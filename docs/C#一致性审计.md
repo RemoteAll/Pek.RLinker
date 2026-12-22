@@ -1,0 +1,41 @@
+# 与 C# 版（`G:\GitHub\linker`）一致性审计
+
+> **用户硬约束（2026-12-22）**：「一定要记住一点，一定要和C#版本的功能实现一模一样」。
+> 以后新增 / 修改任何功能，先在 `G:\GitHub\linker\src` 找到对应 C# 实现照着做（字段名、线格式、算法、参数、边界）；
+> **做不到 1:1 移植必须先跟用户确认，不许自行改用替代算法或自创协议**。
+
+审计时间：2026-12-22。C# 源目录：`G:\GitHub\linker\src`（下表中的路径都相对它）。
+
+## 一、已对齐（按 C# 抄的逻辑 / 线格式）
+
+| 功能 | C# 源 | 我们的实现 | 说明 |
+|---|---|---|---|
+| 隧道数据包分帧 | `linker.tunnel\connection\TunnelConnectionTcp.cs` / `StickyPacketCodec.cs` / `ITunnelConnection.cs` | `core/packet.rs` + `zig/src/packet.zig` | `[flag][rsv]` / `[len u16 LE][flag][rsv][data]` |
+| 数据面加密 | `linker.libs\Crypto.cs`（`AesGcmFast`） | `core/crypto.rs` + `zig/src/crypto.zig` | key=SHA256(machineId)[..16]，`[nonce:12][ct][tag:16]` |
+| KCP | `linker.kcp\Kcp.cs` | `core/kcp.rs` | 按 linker.kcp 移植（ACK_RANGE / FastAck / RTO / 窗口探测） |
+| STUN 编解码 | `linker.stun\StunMessageCodec.cs` | `core/stun/*` + `zig/src/stun.zig` | RFC 5389/5780；属性顺序与 C# 一致 |
+| 信标 WAN 端口探测 | `linker.tunnel\wanport\TunnelWanPortProtocolLinker.cs` | `core/beacon.rs` + `zig/src/beacon.zig` | 异或编码 + `AddressFamily` 数值（IPv4=2 / IPv6=23） |
+| Radar 端口预测 | `linker.tunnel\RadarTransfer.cs` | `core/radar.rs` | 模式判定与预测（对齐 linker） |
+| 打洞传输 | `linker.tunnel\transport\TransportUdpP2PNAT.cs` / `TransportTcpP2PNAT.cs` | `rt/transport.rs` | 同时打开（5 轮 / 500ms / auth-end 串） |
+| 端口映射（UPnP / NAT-PMP） | `linker.upnp\PortMappingUpnpService.cs` / `PortMappingPmpService.cs` / `PortMappingUtility.cs` | `core/portmap.rs` + `rt/portmap.rs` + `zig` 待补 | SSDP 报文、SOAP 动作与字段、NAT-PMP 12/16 字节报文按 C# 抄 |
+
+## 二、自创 / 简化 —— **与 C# 不一致，待改**
+
+| 功能 | C# 源 | 我们现在的做法 | 差异 | 优先级 |
+|---|---|---|---|---|
+| **FEC** | `linker.fec\LinkerFecCodec.cs`（52KB，`linker.fec` 共 17 文件 224KB），RaptorQ 风格预编码 | `core/fec.rs`：GF(256) 柯西 RS 块级码（10 源 + 4 修复） | **算法、编码结构、线格式全都不同**，不能与 C# 互通 | 高 |
+| **信令** | `linker.messenger.*`（`linker.messenger.tunnel` / `serializer.memorypack` 等，MemoryPack 序列化 + `ITunnelMessengerAdapter`） | 自有 JSON 长度前缀帧 `[len:u32 LE][{"t":"...",...}]`，另有自创 Relay 消息 | 序列化方式与消息结构完全不同 | 高 |
+| **端口转发多路复用** | `linker.forward\ForwardProxy` + `linker.messenger.forward\ForwardProxy.cs`（Packet / Channel 抽象） | 自有 mux 帧 `[stream_id:u16 LE][kind:u8][payload]` | 帧格式自创 | 高 |
+| **服务端 Relay** | `linker.messenger.relay`（22 文件 96KB） | 自有 `TcpRelay`（复用信令 TCP 通道转发） | 机制与协议不同 | 中 |
+| **虚拟网卡 / 租约** | `linker.tun`（12 文件 90KB）+ `linker.messenger.tuntap`（22 文件 148KB） | 简化 L3 路由 + wintun / tun 直接配 IP | 缺 C# 的 DHCP 租约 / opcode / 多网段流程 | 中 |
+| **Web 配置** | `linker.libs\web\WebApiServer.cs` + 各 `*ApiController.cs` | agent 内嵌自有 HTTP `/api/*` | 接口集合与形状不一致（不参与端到端互通） | 低 |
+
+## 三、处理原则与待办
+
+1. **先重做 FEC**：把 `linker.fec\LinkerFecCodec.cs`（+ `LinkerFecEncodedSymbol.cs` / `LinkerFecOptions.cs` 等）1:1 移植到
+   Rust `core::fec`（再 Zig 对齐），连同 `configure["fec"]` 的取值语义一起对齐 C#；旧的 GF(256) 实现作废。
+2. **信令**：按 C# 的 messenger 消息（字段、类型、序列化）对齐，替换自有 JSON 帧。
+3. **转发 mux / relay / tuntap**：按 C# 实现逐个替换。
+4. 在上述四项对齐之前：**Zig 端不再给自创实现加对齐向量**（避免把偏差固化）。
+   （`zig/src/fec.zig` 的 GF(256) 草稿已移出仓库到 `artifacts/fec_gf256_not_committed.zig`，不入库。）
+5. 以后每轮「按推荐继续推进」的推荐顺序改为：**先补 C# 一致性缺口，再做新功能**。

@@ -3,6 +3,9 @@
 复刻 [snltty/linker](https://github.com/snltty/linker)（C#）的 **P2P 打洞逻辑**，用于后续 P2P 打洞与
 多地内部办公组网。设计上保证 **Rust 与 Zig 都能实现一模一样的逻辑**，并支持 **桌面 / App / 嵌入式 / 浏览器（Web 配置）** 多端。
 
+> **铁律（用户 2026-12-22）**：所有功能必须与 C# 版（`G:\GitHub\linker`）**实现一模一样**（字段/线格式/算法/参数）；
+> 做不到 1:1 先跟用户确认，禁止自创替代实现。现状差距见 `docs/C#一致性审计.md`（FEC / 信令 / 转发 mux / relay / tuntap 待改）。
+
 > 当前状态：**Rust 端**为主体（打洞、转发、虚拟组网、KCP/FEC、Relay、端口映射）；
 > **Zig 端已开始**（`zig/`）：已移植 `crypto` / `packet` / `mux` / `beacon` / `signaling`分帧 / `stun` / `nat` / `vnet`，
 > 31 条对齐向量与 Rust 逐字节一致（`tools/align-core.ps1` → `ALIGN-OK`）；其余模块待移植（见 `zig/README.md`）。

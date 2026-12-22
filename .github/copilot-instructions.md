@@ -15,19 +15,23 @@
 
 | 事项 | 约定 |
 |---|---|
+| **与 C# 一致（铁律）** | 用户 2026-12-22：「一定要记住一点，**一定要和C#版本的功能实现一模一样**」。任何功能先在 `G:\GitHub\linker\src` 找对应 C# 实现照做（字段名/线格式/算法/参数/边界）；做不到 1:1 必须先用户确认，**禁止自创替代算法或自创协议**。现状缺口见 `docs/C#一致性审计.md`（FEC / 信令 / 转发 mux / relay / tuntap）。 |
 | 打洞逻辑来源 | 以 `G:\GitHub\linker`（C#）为准；改动前先对照原实现 |
 | 分帧/加密 | TunnelPacket 分帧；AES-128-GCM（key=SHA256(machineId)[..16]、nonce=TickCount64\|\|TickCount） |
-| 信令 | JSON 长度前缀帧（自有端到端；Zig 易实现） |
+| 信令 | 现为自有 JSON 长度前缀帧（**与 C# 不一致，待改**，见 `docs/C#一致性审计.md`） |
+| 端口映射 | UPnP/NAT-PMP 按 `linker.upnp` 实现（SSDP/SOAP/NAT-PMP 报文逐字节对齐） |
 | Web 配置 | `rlinker-agent` 内嵌 HTTP 配置面 + `/api/*` 令牌鉴权；前端禁止原生 `alert/confirm/prompt` |
 | 依赖镜像 | `.cargo/config.toml` 已配 rsproxy-sparse |
 
 ## 常用命令
 
 ```powershell
-cargo test -p rlinker-core           # 纯逻辑单测（26 个）
+cargo test -p rlinker-core           # 纯逻辑单测（当前 56 个）
+cargo test -p rlinker-rt             # 运行时单测（当前 5 个）
 cargo check --workspace              # 工作区编译
 cargo build --workspace --bins       # 出信令服务端 / agent 二进制
-.\tools\regression.ps1               # 一键回归（tests + check，退出码 0/1）
+.\tools\regression.ps1               # 一键回归（tests + check + Zig 对齐，退出码 0/1）
+.\tools\align-core.ps1               # Rust <-> Zig 对齐向量逐行对比（ALIGN-OK）
 .\tools\smoke.ps1                    # 端到端打洞冒烟（起服务端 + 两 agent）
 ```
 

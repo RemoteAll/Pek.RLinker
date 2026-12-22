@@ -206,7 +206,7 @@ pub fn writeAll(alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
         const sv = vnet.ipv4Src(v2).?;
         const dv = vnet.ipv4Dest(v2).?;
         const text = try std.fmt.bufPrint(&tb, "src={d}.{d}.{d}.{d} dst={d}.{d}.{d}.{d} proto={d} ttl={d} payload={s}", .{
-            sv[0], sv[1], sv[2], sv[3], dv[0], dv[1], dv[2], dv[3],
+            sv[0],                   sv[1],              sv[2],    sv[3], dv[0], dv[1], dv[2], dv[3],
             vnet.ipv4Protocol(v2).?, vnet.ipv4Ttl(v2).?, ph[0..n],
         });
         try emitText(out, alloc, "vnet.parse(build_ipv4_proto)", text);
