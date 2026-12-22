@@ -215,6 +215,7 @@ async fn main() -> anyhow::Result<()> {
         sessions: Mutex::new(HashMap::new()),
         forwards: Mutex::new(Vec::new()),
         vnet: Mutex::new(web::VnetState::default()),
+        portmap: Mutex::new(web::PortMapState::default()),
         token,
     });
     state.set_transfer(transfer.clone());

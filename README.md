@@ -23,6 +23,7 @@
 - **候选端点生成**：同网段内网 → 外网（UDP 预测/扫描，TCP +0/+1/+2）→ IPv6，含排除 CIDR / 无 v6 / 回环 / 本机 / Addrs 掩码过滤。
 - **同时打开打洞**：UDP/TCP 并发连接对方候选端点，固定握手串，5 轮重试、每轮 500ms。
 - **数据面**：`[len][flag][rsv][data]`（TCP）/ `[flag][rsv][data]`（UDP）分帧 + AES-128-GCM（key=SHA256(machineId)[..16]）+ 心跳。
+- **端口映射（UPnP IGD / NAT-PMP，对齐 linker.upnp）**：`core::portmap` 纯逻辑（SSDP/SOAP/NAT-PMP 编解码）+ `rt::portmap`（组播发现 / 映射增删查 / 网关发现）；agent `/api/portmap`；详 `docs/协议规范.md §13`。
 - **服务端 Relay 兜底（TcpRelay）**：复用信令控制 TCP 通道做中继承载（`[len:u32 LE][0x01][relay_id:u64 LE][data]`），P2P 失败时自动回退（`--relay`）或直接走中继（`--relay-only`）；线格式见 `docs/协议规范.md §6.1`。
 - **KCP 可靠层（UDP 可选，对齐 linker.kcp）**：`core::kcp` 纯逻辑移植（ACK_RANGE 压缩、FastAck 快速重传、RTO、窗口探测、死链检测）；`configure["kcp"]="1"` 或 agent `--kcp` / `/api/config` 开启；参数 `conv=12138, mtu=1500, window=8192, nodelay=1, interval=10, resend=2, nc=1`。
 - **块级 FEC（UDP 可选，抗丢包）**：`core::fec` GF(256) 柯西 RS 系统码（10 源 + 4 修复、符号容量 1420；帧头 Magic 0x52 / Version 10）；`configure["fec"]="10,4,1420"` 或 agent `--fec` / `/api/config` 开启，优先于 KCP；线格式见 `docs/协议规范.md §11`。
@@ -77,6 +78,8 @@ target\debug\rlinker-agent.exe --machine-id A --server 1.2.3.4 --web-port 18090 
 | GET | `/api/forwards` | 已启用的转发规则列表 |
 | POST | `/api/forward/close` | `{"local_port"}` 关闭本地监听（端口转发 / SOCKS5） |
 | POST | `/api/socks5` | `{"peer","local_port"}` 启用 SOCKS5 代理（经该对端出口，点对网） |
+| GET | `/api/portmap` | 端口映射快照（默认网关、已发现的 UPnP/NAT-PMP 设备、网关映射、本端已添加映射） |
+| POST | `/api/portmap` | `{"action":"discover"\|"add"\|"delete"\|"list", ...}`：发现（可带 `location` 手工指定 IGD 描述地址）/ 添加（`protocol`、`internal_port`、`external_port`、`lease`、`client_ip`）/ 删除（`external_port`）/ 枚举网关映射 |
 | GET | `/api/vnet` | 读取虚拟组网状态（vip/prefix/peers/routes/device） |
 | POST | `/api/vnet` | `{"vip":"10.0.0.1/24","peers":{vip:peer},"routes":[{"cidr":"10.0.1.0/24","peer":"B"}]}` 配置虚拟组网 |
 | POST | `/api/vnet/device` | `{"kind":"os"\|"loopback","name":"rlinker","auto_config":true}` 启动虚拟网卡设备并接通桥接（可同时带 vip/peers/routes） |
@@ -90,8 +93,8 @@ target\debug\rlinker-agent.exe --machine-id A --server 1.2.3.4 --web-port 18090 
 
 - 依赖镜像：`.cargo/config.toml` 已配置 `rsproxy-sparse`。
 - 构建分档：日常 `cargo check`；交付 `cargo build --profile fast`；发布 `--release`。
-- 单元测试（纯逻辑层）：`cargo test -p rlinker-core`（分帧/AES/STUN/NAT/Radar/信标/候选/信令/mux/vnet/kcp/fec，共 48 个）；运行时：`cargo test -p rlinker-rt`（2 个）。
-- 端到端冒烟：`tools\smoke.ps1`（打洞）、`tools\smoke-forward.ps1`（TCP 转发）、`tools\smoke-forward-udp.ps1`（UDP 转发）、`tools\smoke-socks5.ps1`（SOCKS5）、`tools\smoke-kcp.ps1`（KCP 隧道转发，小包+100KB 回显）、`tools\smoke-fec.ps1`（FEC 隧道转发，小包+100KB 回显）、`tools\smoke-relay.ps1`（服务端中继 TcpRelay，小包+100KB 回显）、`tools\smoke-vnet.ps1`（L3 注入）、`tools\smoke-vnet-device.ps1`（loopback 设备：直连 VIP / 点对网 / 网对网转发）、`tools\smoke-vnet-tun.ps1`（Windows wintun 创建设备+配地址+删除）、`tools\smoke-vnet-os.ps1`（真实 wintun + ping 端到端，需管理员与 `RLINKER_WINTUN_DLL`）。
+- 单元测试（纯逻辑层）：`cargo test -p rlinker-core`（分帧/AES/STUN/NAT/Radar/信标/候选/信令/mux/vnet/kcp/fec/portmap，共 56 个）；运行时：`cargo test -p rlinker-rt`（5 个，含 mock IGD / mock NAT-PMP 网关）。
+- 端到端冒烟：`tools\smoke.ps1`（打洞）、`tools\smoke-forward.ps1`（TCP 转发）、`tools\smoke-forward-udp.ps1`（UDP 转发）、`tools\smoke-socks5.ps1`（SOCKS5）、`tools\smoke-kcp.ps1`（KCP 隧道转发，小包+100KB 回显）、`tools\smoke-fec.ps1`（FEC 隧道转发，小包+100KB 回显）、`tools\smoke-relay.ps1`（服务端中继 TcpRelay，小包+100KB 回显）、`tools\smoke-portmap.ps1`（mock IGD 的 UPnP 发现/增/查/删）、`tools\smoke-vnet.ps1`（L3 注入）、`tools\smoke-vnet-device.ps1`（loopback 设备：直连 VIP / 点对网 / 网对网转发）、`tools\smoke-vnet-tun.ps1`（Windows wintun 创建设备+配地址+删除）、`tools\smoke-vnet-os.ps1`（真实 wintun + ping 端到端，需管理员与 `RLINKER_WINTUN_DLL`）。
 - 一键回归：`tools\regression.ps1`（core ≥ 46、rt ≥ 2、workspace check）。
 - 跨平台：平台相关代码集中在两处（`rt::net::ignore_udp_connreset`、`rt::tun` 的 Linux /dev/net/tun 与 Windows wintun；其它平台创建 os 设备返回「不支持」）；已交叉校验 `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-musl`；出包用 `cargo zigbuild`。
 - Windows 虚拟网卡需要 `wintun.dll`（放到 agent 同目录、系统 PATH，或设 `RLINKER_WINTUN_DLL=<路径>`）与管理员权限；Linux 需要 root/CAP_NET_ADMIN。`wintun.dll` 不随仓库分发（仅为运行期依赖）。
@@ -99,6 +102,6 @@ target\debug\rlinker-agent.exe --machine-id A --server 1.2.3.4 --web-port 18090 
 ## 后续路线（未含于本次）
 
 - **跨语言/跨平台互通**：Rust ↔ Zig、桌面/App/嵌入式/Web 各端**直接互通** —— `docs/协议规范.md` 为唯一对齐基线，线格式不得任一语言私改。
-- UPnP/NAT-PMP 端口映射、Mesh 中继、IPv6 直连优化。
+- 端口映射接入打洞候选 / linker 的 `UdpPortMap`/`TcpPortMap` 传输、Mesh 中继、IPv6 直连优化。
 - Tauri 正式封装（多端打包）、Zig 端按 `docs/协议规范.md` 实现并跑同一测试向量。
 - 虚拟网卡进阶（按 linker 对齐）：多网段/组网密钥、租约与发现（DHCP/广播回环）、IPv6/双栈、MTU/MSS 自动调整。

@@ -392,7 +392,18 @@ pub struct AppState {
     pub forwards: Mutex<Vec<ForwardInfo>>,
     /// 虚拟网卡（L3 路由）状态
     pub vnet: Mutex<VnetState>,
+    /// 端口映射（UPnP IGD / NAT-PMP）状态
+    pub portmap: Mutex<PortMapState>,
     pub token: String,
+}
+
+/// 端口映射状态：本轮发现到的网关设备与最近一次枚举/添加的映射。
+#[derive(Default)]
+pub struct PortMapState {
+    pub upnp: Vec<rlinker_rt::portmap::UpnpDevice>,
+    pub pmp: Vec<rlinker_rt::portmap::PmpDevice>,
+    pub mappings: Vec<rlinker_core::portmap::PortMapping>,
+    pub added: Vec<rlinker_core::portmap::PortMapping>,
 }
 
 impl AppState {
@@ -693,6 +704,11 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
             "fec": cfg.fec,
             "relay": cfg.relay,
             "relay_only": cfg.relay_only,
+            "portmap": {
+                "upnp": state.portmap.lock().unwrap().upnp.len(),
+                "pmp": state.portmap.lock().unwrap().pmp.len(),
+                "added": state.portmap.lock().unwrap().added.clone(),
+            },
             "connections": conns,
             "sessions": sessions_info,
         });
@@ -1182,7 +1198,314 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
 
+    if method == "GET" && path == "/api/portmap" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let resp = portmap_snapshot(&state);
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/portmap" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#);
+                return respond_json(&mut stream, 400, &msg).await;
+            }
+        };
+        let action = v.get("action").and_then(|x| x.as_str()).unwrap_or("discover");
+        let resp = portmap_action(&state, action, &v).await;
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+
     respond_json(&mut stream, 404, r#"{"ok":false,"error":"not found"}"#).await
+}
+
+/// 端口映射状态快照（供 GET /api/portmap 与 /api/status 使用）。
+fn portmap_snapshot(state: &Arc<AppState>) -> serde_json::Value {
+    let pm = state.portmap.lock().unwrap();
+    let mut devices: Vec<serde_json::Value> = pm
+        .upnp
+        .iter()
+        .map(|d| {
+            serde_json::json!({
+                "kind": "Upnp",
+                "gateway": d.gateway.to_string(),
+                "wan_ip": d.wan_ip.map(|i| i.to_string()),
+                "location": d.location,
+                "control_url": d.control_url,
+                "service_type": d.service_type,
+                "local_ip": d.local_ip.to_string(),
+            })
+        })
+        .collect();
+    for d in &pm.pmp {
+        devices.push(serde_json::json!({
+            "kind": "Pmp",
+            "gateway": d.gateway.to_string(),
+            "wan_ip": d.wan_ip.map(|i| i.to_string()),
+        }));
+    }
+    serde_json::json!({
+        "ok": true,
+        "gateways": rlinker_rt::portmap::default_gateways().iter().map(|g| g.to_string()).collect::<Vec<_>>(),
+        "devices": devices,
+        "mappings": pm.mappings,
+        "added": pm.added,
+    })
+}
+
+/// `/api/portmap` 动作：discover / add / delete / list。
+async fn portmap_action(
+    state: &Arc<AppState>,
+    action: &str,
+    v: &serde_json::Value,
+) -> serde_json::Value {
+    match action {
+        "discover" => {
+            if let Some(location) = v.get("location").and_then(|x| x.as_str()) {
+                let gateway: Ipv4Addr = v
+                    .get("gateway")
+                    .and_then(|x| x.as_str())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(Ipv4Addr::new(127, 0, 0, 1));
+                let local_ip: Ipv4Addr = match v.get("local_ip").and_then(|x| x.as_str()) {
+                    Some(s) => match s.parse() {
+                        Ok(ip) => ip,
+                        Err(_) => {
+                            return serde_json::json!({
+                                "ok": false,
+                                "error": format!("local_ip 不是合法 IPv4: {s}"),
+                            })
+                        }
+                    },
+                    None => match rlinker_rt::net::egress_local_ip("8.8.8.8:53".parse().unwrap()).await {
+                        Some(IpAddr::V4(ip)) => ip,
+                        _ => Ipv4Addr::new(127, 0, 0, 1),
+                    },
+                };
+                match rlinker_rt::portmap::upnp_probe_location(location, gateway, local_ip).await {
+                    Some(dev) => {
+                        let mut pm = state.portmap.lock().unwrap();
+                        pm.upnp.retain(|d| d.control_url != dev.control_url);
+                        log::info!(
+                            "已探测 UPnP IGD（location={location}）：服务 {} 控制地址 {} 网关 {} 外网 IP {:?}",
+                            dev.service_type,
+                            dev.control_url,
+                            dev.gateway,
+                            dev.wan_ip
+                        );
+                        pm.upnp.push(dev);
+                    }
+                    None => {
+                        return serde_json::json!({
+                            "ok": false,
+                            "error": format!("无法从 {location} 获取 UPnP 设备描述或未找到 WANIPConnection/WANPPPConnection 服务（检查地址与设备是否支持 IGD）"),
+                        })
+                    }
+                }
+            } else {
+                let (upnp, pmp) = rlinker_rt::portmap::discover_all().await;
+                let mut pm = state.portmap.lock().unwrap();
+                for d in upnp {
+                    if !pm.upnp.iter().any(|x| x.control_url == d.control_url) {
+                        pm.upnp.push(d);
+                    }
+                }
+                for d in pmp {
+                    if !pm.pmp.iter().any(|x| x.gateway == d.gateway) {
+                        pm.pmp.push(d);
+                    }
+                }
+                log::info!(
+                    "端口映射设备扫描完成：UPnP {} 个，NAT-PMP {} 个",
+                    pm.upnp.len(),
+                    pm.pmp.len()
+                );
+            }
+            portmap_snapshot(state)
+        }
+        "add" => {
+            let proto = match rlinker_core::portmap::PortProto::parse(
+                v.get("protocol").and_then(|x| x.as_str()).unwrap_or("udp"),
+            ) {
+                Some(p) => p,
+                None => {
+                    return serde_json::json!({"ok": false, "error": "protocol 只能是 udp 或 tcp"})
+                }
+            };
+            let internal: u16 = match v.get("internal_port").and_then(|x| x.as_u64()) {
+                Some(n) if n > 0 && n <= 65535 => n as u16,
+                _ => {
+                    return serde_json::json!({"ok": false, "error": "internal_port 必须在 1..=65535"})
+                }
+            };
+            let external: u16 = v
+                .get("external_port")
+                .and_then(|x| x.as_u64())
+                .map(|n| n.clamp(1, 65535) as u16)
+                .unwrap_or(internal);
+            let lease: u32 = v.get("lease").and_then(|x| x.as_u64()).unwrap_or(3600) as u32;
+            let client_ip = v
+                .get("client_ip")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let (upnp, pmp) = {
+                let pm = state.portmap.lock().unwrap();
+                (pm.upnp.clone(), pm.pmp.clone())
+            };
+            if upnp.is_empty() && pmp.is_empty() {
+                return serde_json::json!({
+                    "ok": false,
+                    "error": "尚未发现端口映射设备，请先 POST /api/portmap {\"action\":\"discover\"}"
+                });
+            }
+            let mut results: Vec<serde_json::Value> = Vec::new();
+            let mut errors: Vec<String> = Vec::new();
+            let mut any = false;
+            for dev in &upnp {
+                let m = rlinker_core::portmap::PortMapping {
+                    client_ip: if client_ip.is_empty() {
+                        dev.local_ip.to_string()
+                    } else {
+                        client_ip.clone()
+                    },
+                    public_port: external,
+                    private_port: internal,
+                    protocol: proto,
+                    enabled: true,
+                    description: format!("rlinker tunnel {}", proto.as_str()),
+                    lease_duration: lease,
+                };
+                let ok = rlinker_rt::portmap::upnp_add_mapping(dev, &m).await;
+                if ok {
+                    any = true;
+                    state.portmap.lock().unwrap().added.push(m);
+                } else {
+                    errors.push(format!(
+                        "UPnP 网关 {} 添加 {} {}:{} 失败",
+                        dev.gateway,
+                        proto.as_str(),
+                        external,
+                        internal
+                    ));
+                }
+                results.push(serde_json::json!({
+                    "kind": "Upnp",
+                    "gateway": dev.gateway.to_string(),
+                    "wan_ip": dev.wan_ip.map(|i| i.to_string()),
+                    "internal_port": internal,
+                    "external_port": external,
+                    "protocol": proto.as_str(),
+                    "ok": ok,
+                }));
+            }
+            for dev in &pmp {
+                match rlinker_rt::portmap::pmp_add_mapping(dev, proto, internal, external, lease).await {
+                    Some(ext) => {
+                        any = true;
+                        state.portmap.lock().unwrap().added.push(
+                            rlinker_core::portmap::PortMapping {
+                                client_ip: client_ip.clone(),
+                                public_port: ext,
+                                private_port: internal,
+                                protocol: proto,
+                                enabled: true,
+                                description: format!("rlinker tunnel {}", proto.as_str()),
+                                lease_duration: lease,
+                            },
+                        );
+                        results.push(serde_json::json!({
+                            "kind": "Pmp",
+                            "gateway": dev.gateway.to_string(),
+                            "wan_ip": dev.wan_ip.map(|i| i.to_string()),
+                            "internal_port": internal,
+                            "external_port": ext,
+                            "protocol": proto.as_str(),
+                            "ok": true,
+                        }));
+                    }
+                    None => {
+                        errors.push(format!(
+                            "NAT-PMP 网关 {} 添加 {} {}:{} 失败",
+                            dev.gateway,
+                            proto.as_str(),
+                            external,
+                            internal
+                        ));
+                        results.push(serde_json::json!({
+                            "kind": "Pmp",
+                            "gateway": dev.gateway.to_string(),
+                            "wan_ip": dev.wan_ip.map(|i| i.to_string()),
+                            "internal_port": internal,
+                            "external_port": external,
+                            "protocol": proto.as_str(),
+                            "ok": false,
+                        }));
+                    }
+                }
+            }
+            serde_json::json!({"ok": any, "results": results, "errors": errors})
+        }
+        "delete" => {
+            let proto = match rlinker_core::portmap::PortProto::parse(
+                v.get("protocol").and_then(|x| x.as_str()).unwrap_or("udp"),
+            ) {
+                Some(p) => p,
+                None => {
+                    return serde_json::json!({"ok": false, "error": "protocol 只能是 udp 或 tcp"})
+                }
+            };
+            let external: u16 = match v.get("external_port").and_then(|x| x.as_u64()) {
+                Some(n) if n > 0 && n <= 65535 => n as u16,
+                _ => return serde_json::json!({"ok": false, "error": "external_port 必须在 1..=65535"}),
+            };
+            let (upnp, pmp) = {
+                let pm = state.portmap.lock().unwrap();
+                (pm.upnp.clone(), pm.pmp.clone())
+            };
+            let mut any = false;
+            let mut results: Vec<serde_json::Value> = Vec::new();
+            for dev in &upnp {
+                let ok = rlinker_rt::portmap::upnp_delete_mapping(dev, external, proto).await;
+                any = any || ok;
+                results.push(serde_json::json!({"kind": "Upnp", "gateway": dev.gateway.to_string(), "ok": ok}));
+            }
+            for dev in &pmp {
+                let ok = rlinker_rt::portmap::pmp_delete_mapping(dev, proto, external).await;
+                any = any || ok;
+                results.push(serde_json::json!({"kind": "Pmp", "gateway": dev.gateway.to_string(), "ok": ok}));
+            }
+            {
+                let mut pm = state.portmap.lock().unwrap();
+                pm.added.retain(|m| !(m.public_port == external && m.protocol == proto));
+            }
+            serde_json::json!({"ok": any, "results": results})
+        }
+        "list" => {
+            let upnp = {
+                let pm = state.portmap.lock().unwrap();
+                pm.upnp.clone()
+            };
+            if upnp.is_empty() {
+                return serde_json::json!({"ok": false, "error": "尚无 UPnP 设备，请先 POST /api/portmap {\"action\":\"discover\"}"});
+            }
+            let mut out = Vec::new();
+            for dev in &upnp {
+                out.extend(rlinker_rt::portmap::upnp_get_mappings(dev).await);
+            }
+            state.portmap.lock().unwrap().mappings = out.clone();
+            serde_json::json!({"ok": true, "mappings": out})
+        }
+        other => serde_json::json!({
+            "ok": false,
+            "error": format!("未知 action: {other}（支持 discover / add / delete / list）")
+        }),
+    }
 }
 
 fn authorized(headers: &str, query: &str, token: &str) -> bool {
@@ -1276,6 +1599,13 @@ pre{background:#0f172a;border-radius:8px;padding:12px;overflow:auto;font-size:12
 <button class="secondary" onclick="saveVnet()">保存虚拟组网</button>
 <button onclick="startVnet()">启动虚拟网卡</button>
 <button class="secondary" onclick="stopVnet()">关闭虚拟网卡</button>
+<label>端口映射（UPnP IGD / NAT-PMP）：内网端口</label>
+<input id="pm_internal" type="number" placeholder="18082" />
+<label>外网端口（留空则与内网端口相同）</label>
+<input id="pm_external" type="number" placeholder="18082" />
+<button class="secondary" onclick="pmDiscover()">扫描 UPnP / NAT-PMP 网关</button>
+<button onclick="pmAdd()">添加端口映射</button>
+<button class="secondary" onclick="pmList()">查看网关映射</button>
 <div class="status" id="status"></div>
 <pre id="out">{"..."}</pre>
 </div>
@@ -1307,6 +1637,24 @@ async function saveConfig(){
   const body={server_host:$('server_host').value.trim(),control_port:+$('control_port').value,beacon_port:+$('beacon_port').value,kcp:$('kcp').checked,fec:$('fec').checked,relay:$('relay').checked,relay_only:$('relay_only').checked};
   const r=await api('/api/config',{method:'POST',body:JSON.stringify(body)});
   $('out').textContent=JSON.stringify(r,null,2);$('status').textContent=r.ok?'已保存':'保存失败: '+(r.error||'');
+}
+async function pmDiscover(){
+  $('status').textContent='正在扫描 UPnP / NAT-PMP 网关...';
+  const r=await api('/api/portmap',{method:'POST',body:JSON.stringify({action:'discover'})});
+  $('out').textContent=JSON.stringify(r,null,2);
+  $('status').textContent=r.ok?('发现端口映射设备 '+(r.devices||[]).length+' 个'):('扫描失败: '+(r.error||''));
+}
+async function pmAdd(){
+  const internal=+$('pm_internal').value, external=+$('pm_external').value||internal;
+  if(!internal){$('status').textContent='请填内网端口';return;}
+  const r=await api('/api/portmap',{method:'POST',body:JSON.stringify({action:'add',protocol:'udp',internal_port:internal,external_port:external})});
+  $('out').textContent=JSON.stringify(r,null,2);
+  $('status').textContent=r.ok?'端口映射已添加':'添加失败: '+((r.errors||[]).join('；')||r.error||'');
+}
+async function pmList(){
+  const r=await api('/api/portmap',{method:'POST',body:JSON.stringify({action:'list'})});
+  $('out').textContent=JSON.stringify(r,null,2);
+  $('status').textContent=r.ok?('网关映射 '+(r.mappings||[]).length+' 条'):('查询失败: '+(r.error||''));
 }
 async function connectPeer(){
   const to=$('peer').value.trim();if(!to){$('status').textContent='请输入对端机 ID';return;}

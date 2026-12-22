@@ -17,6 +17,7 @@ pub mod kcp;
 pub mod model;
 pub mod mux;
 pub mod packet;
+pub mod portmap;
 pub mod radar;
 pub mod signaling;
 pub mod stun;

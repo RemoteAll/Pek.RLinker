@@ -4,6 +4,7 @@
 pub mod connection;
 pub mod forward;
 pub mod net;
+pub mod portmap;
 pub mod signaling;
 pub mod socks5;
 pub mod stun_client;

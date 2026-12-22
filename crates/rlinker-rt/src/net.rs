@@ -91,7 +91,7 @@ pub fn bind_udp_family(port: u16, ipv6: bool) -> io::Result<UdpSocket> {
 
 /// Windows 下关闭「UDP ICMP 端口不可达 → recv_from 返回 10054」行为（对应 linker `WindowsUdpBug`）。
 #[cfg(windows)]
-fn ignore_udp_connreset(std_sock: &std::net::UdpSocket) {
+pub(crate) fn ignore_udp_connreset(std_sock: &std::net::UdpSocket) {
     use std::os::windows::io::AsRawSocket;
     #[link(name = "ws2_32")]
     extern "system" {
@@ -126,7 +126,7 @@ fn ignore_udp_connreset(std_sock: &std::net::UdpSocket) {
 }
 
 #[cfg(not(windows))]
-fn ignore_udp_connreset(_std_sock: &std::net::UdpSocket) {}
+pub(crate) fn ignore_udp_connreset(_std_sock: &std::net::UdpSocket) {}
 
 /// 创建绑定到指定本地端口的 TCP 客户端 socket（启用 SO_REUSEADDR，用于同时打开）。
 pub fn tcp_client_socket_for(bind_port: u16, target: SocketAddr) -> io::Result<TcpSocket> {
