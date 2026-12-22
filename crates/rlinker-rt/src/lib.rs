@@ -2,6 +2,7 @@
 //! STUN 客户端、信标 WAN 端口探测、UDP/TCP 同时打开传输、连接数据面、信令与编排。
 
 pub mod connection;
+pub mod forward;
 pub mod net;
 pub mod signaling;
 pub mod stun_client;

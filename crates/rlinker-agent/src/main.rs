@@ -5,6 +5,7 @@
 
 mod web;
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -16,7 +17,7 @@ use rlinker_rt::signaling;
 use rlinker_rt::stun_client::StunServer;
 use rlinker_rt::transfer::Transfer;
 
-use web::{AgentConfig, AppState, ConnInfo};
+use web::{AgentConfig, AppState};
 
 fn parse_args() -> AgentConfig {
     let mut cfg = AgentConfig {
@@ -51,6 +52,16 @@ async fn resolve_ip(host: &str) -> Option<IpAddr> {
         return Some(ip);
     }
     tokio::net::lookup_host((host, 0)).await.ok()?.next().map(|a| a.ip())
+}
+
+fn parse_echo_port() -> Option<u16> {
+    let mut args = std::env::args();
+    while let Some(a) = args.next() {
+        if a == "--echo-port" {
+            return args.next().and_then(|v| v.parse().ok());
+        }
+    }
+    None
 }
 
 #[tokio::main]
@@ -108,6 +119,8 @@ async fn main() -> anyhow::Result<()> {
         connected: AtomicBool::new(true),
         transfer: Mutex::new(None),
         connections: Mutex::new(Vec::new()),
+        sessions: Mutex::new(HashMap::new()),
+        forwards: Mutex::new(Vec::new()),
         token,
     });
     state.set_transfer(transfer.clone());
@@ -116,6 +129,38 @@ async fn main() -> anyhow::Result<()> {
     {
         let st = state.clone();
         tokio::spawn(async move { web::serve(st).await });
+    }
+
+    // 可选：内置 TCP 回显服务（作为端口转发的目标服务，便于验证）
+    if let Some(ep) = parse_echo_port() {
+        tokio::spawn(async move {
+            match tokio::net::TcpListener::bind(("0.0.0.0", ep)).await {
+                Ok(listener) => {
+                    log::info!("echo server (forward target) on 0.0.0.0:{ep}");
+                    loop {
+                        if let Ok((stream, _)) = listener.accept().await {
+                            tokio::spawn(async move {
+                                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                                let (mut rd, mut wr) = stream.into_split();
+                                let mut buf = [0u8; 4096];
+                                loop {
+                                    match rd.read(&mut buf).await {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            if wr.write_all(&buf[..n]).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+                Err(e) => log::warn!("echo server bind {ep} failed: {e}"),
+            }
+        });
     }
 
     // Radar 周期探测（喂端口预测）
@@ -152,14 +197,7 @@ async fn main() -> anyhow::Result<()> {
                             conn.remote_addr,
                             conn.protocol
                         );
-                        let ci = ConnInfo {
-                            peer: from.clone(),
-                            protocol: format!("{:?}", conn.protocol),
-                            remote_addr: conn.remote_addr.to_string(),
-                            transport: conn.transport_name.clone(),
-                        };
-                        st.connections.lock().unwrap().push(ci);
-                        web::spawn_echo(conn, rx);
+                        st.register_tunnel(from.clone(), conn, rx);
                     } else {
                         log::warn!("打洞失败(应答方) 对端={from}");
                     }

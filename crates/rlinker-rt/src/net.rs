@@ -65,6 +65,7 @@ pub fn bind_udp_dual(port: u16) -> io::Result<UdpSocket> {
     sock.bind(&addr.into())?;
     sock.set_nonblocking(true)?;
     let std_sock: std::net::UdpSocket = sock.into();
+    ignore_udp_connreset(&std_sock);
     UdpSocket::from_std(std_sock)
 }
 
@@ -84,8 +85,48 @@ pub fn bind_udp_family(port: u16, ipv6: bool) -> io::Result<UdpSocket> {
     sock.bind(&addr.into())?;
     sock.set_nonblocking(true)?;
     let std_sock: std::net::UdpSocket = sock.into();
+    ignore_udp_connreset(&std_sock);
     UdpSocket::from_std(std_sock)
 }
+
+/// Windows 下关闭「UDP ICMP 端口不可达 → recv_from 返回 10054」行为（对应 linker `WindowsUdpBug`）。
+#[cfg(windows)]
+fn ignore_udp_connreset(std_sock: &std::net::UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAIoctl(
+            s: usize,
+            dw_io_control_code: u32,
+            lpv_in_buffer: *mut std::ffi::c_void,
+            cb_in_buffer: u32,
+            lpv_out_buffer: *mut std::ffi::c_void,
+            cb_out_buffer: u32,
+            lpcb_bytes_returned: *mut u32,
+            lp_overlapped: *mut std::ffi::c_void,
+            lp_completion_routine: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+    let mut enable: u32 = 0; // FALSE = 忽略 CONNRESET
+    let mut returned: u32 = 0;
+    unsafe {
+        let _ = WSAIoctl(
+            std_sock.as_raw_socket() as usize,
+            SIO_UDP_CONNRESET,
+            &mut enable as *mut u32 as *mut std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn ignore_udp_connreset(_std_sock: &std::net::UdpSocket) {}
 
 /// 创建绑定到指定本地端口的 TCP 客户端 socket（启用 SO_REUSEADDR，用于同时打开）。
 pub fn tcp_client_socket_for(bind_port: u16, target: SocketAddr) -> io::Result<TcpSocket> {

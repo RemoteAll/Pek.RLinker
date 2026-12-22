@@ -121,10 +121,12 @@ pub async fn start_udp(
                 };
                 let body = build_body(crypto.as_deref(), flag, 0, &data);
                 let dest = crate::net::v4_to_v6_mapped_if_needed(&sock, remote);
-                if sock.send_to(&body, dest).await.is_err() {
+                if let Err(e) = sock.send_to(&body, dest).await {
+                    log::warn!("udp writer send failed: {e}");
                     break;
                 }
             }
+            log::info!("udp writer task exit (closed={})", closed.load(Ordering::Relaxed));
             closed.store(true, Ordering::Relaxed);
         });
     }
@@ -140,8 +142,12 @@ pub async fn start_udp(
                 if closed.load(Ordering::Relaxed) {
                     break;
                 }
-                let Ok((n, from)) = sock.recv_from(&mut buf).await else {
-                    break;
+                let (n, from) = match sock.recv_from(&mut buf).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        log::warn!("udp recv failed: {e}");
+                        break;
+                    }
                 };
                 if n == 0 {
                     continue;

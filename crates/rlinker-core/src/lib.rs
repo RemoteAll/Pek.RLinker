@@ -13,6 +13,7 @@ pub mod beacon;
 pub mod candidates;
 pub mod crypto;
 pub mod model;
+pub mod mux;
 pub mod packet;
 pub mod radar;
 pub mod signaling;

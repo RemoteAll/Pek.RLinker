@@ -1,5 +1,6 @@
 //! 内嵌 Web 配置面板 + JSON API（多端共用同一配置入口：Tauri/手机/浏览器/嵌入式）。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,11 +28,22 @@ pub struct ConnInfo {
     pub transport: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ForwardInfo {
+    pub peer: String,
+    pub local_port: u16,
+    pub target: String,
+}
+
 pub struct AppState {
     pub config: Mutex<AgentConfig>,
     pub connected: AtomicBool,
     pub transfer: Mutex<Option<Transfer>>,
     pub connections: Mutex<Vec<ConnInfo>>,
+    /// 每条已建立隧道的多路复用器（键 = 对端机 ID）
+    pub sessions: Mutex<HashMap<String, Arc<rlinker_rt::forward::TunnelMux>>>,
+    /// 已注册的端口转发规则
+    pub forwards: Mutex<Vec<ForwardInfo>>,
     pub token: String,
 }
 
@@ -42,11 +54,37 @@ impl AppState {
     pub fn set_transfer(&self, t: Transfer) {
         *self.transfer.lock().unwrap() = Some(t);
     }
+    /// 注册一条新建立的隧道：创建多路复用器并记录连接信息。
+    pub fn register_tunnel(
+        &self,
+        peer: String,
+        conn: rlinker_rt::connection::TunnelConn,
+        rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ) -> ConnInfo {
+        let info = ConnInfo {
+            peer: peer.clone(),
+            protocol: format!("{:?}", conn.protocol),
+            remote_addr: conn.remote_addr.to_string(),
+            transport: conn.transport_name.clone(),
+        };
+        let mux = rlinker_rt::forward::TunnelMux::start(conn, rx, peer.clone());
+        self.sessions.lock().unwrap().insert(peer, mux);
+        self.connections.lock().unwrap().push(info.clone());
+        info
+    }
 }
 
 #[derive(Deserialize)]
 struct ConnectBody {
     to: String,
+}
+
+#[derive(Deserialize)]
+struct ForwardBody {
+    peer: String,
+    #[serde(default)]
+    local_port: u16,
+    target: String,
 }
 
 /// 启动 Web 配置服务。
@@ -218,14 +256,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         };
         match transfer.connect(&parsed.to).await {
             Some((conn, rx)) => {
-                let info = ConnInfo {
-                    peer: parsed.to.clone(),
-                    protocol: format!("{:?}", conn.protocol),
-                    remote_addr: conn.remote_addr.to_string(),
-                    transport: conn.transport_name.clone(),
-                };
-                state.connections.lock().unwrap().push(info.clone());
-                spawn_echo(conn, rx);
+                let info = state.register_tunnel(parsed.to.clone(), conn, rx);
                 let body = serde_json::json!({ "ok": true, "connection": info });
                 return respond_json(&mut stream, 200, &body.to_string()).await;
             }
@@ -234,18 +265,56 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
             }
         }
     }
+    if method == "POST" && path == "/api/forward" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let parsed: ForwardBody = match serde_json::from_str(body.as_str()) {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#);
+                return respond_json(&mut stream, 400, &msg).await;
+            }
+        };
+        let mux = {
+            let sessions = state.sessions.lock().unwrap();
+            sessions.get(&parsed.peer).cloned()
+        };
+        let Some(mux) = mux else {
+            return respond_json(
+                &mut stream,
+                200,
+                r#"{"ok":false,"error":"未找到到该对端的隧道，请先打洞连接"}"#,
+            )
+            .await;
+        };
+        match mux.add_listener(parsed.local_port, parsed.target.clone()) {
+            Ok(actual_port) => {
+                let fi = ForwardInfo {
+                    peer: parsed.peer.clone(),
+                    local_port: actual_port,
+                    target: parsed.target.clone(),
+                };
+                state.forwards.lock().unwrap().push(fi.clone());
+                let body = serde_json::json!({ "ok": true, "forward": fi });
+                return respond_json(&mut stream, 200, &body.to_string()).await;
+            }
+            Err(e) => {
+                let msg = format!(r#"{{"ok":false,"error":"listen failed: {e}"}}"#);
+                return respond_json(&mut stream, 200, &msg).await;
+            }
+        }
+    }
+    if method == "GET" && path == "/api/forwards" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let list = state.forwards.lock().unwrap().clone();
+        let body = serde_json::json!({ "ok": true, "forwards": list });
+        return respond_json(&mut stream, 200, &body.to_string()).await;
+    }
 
     respond_json(&mut stream, 404, r#"{"ok":false,"error":"not found"}"#).await
-}
-
-/// 连接建立后：把收到的数据回显给对端（用于连通性验证）。
-pub fn spawn_echo(conn: rlinker_rt::connection::TunnelConn, mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>) {
-    tokio::spawn(async move {
-        while let Some(data) = rx.recv().await {
-            log::info!("tunnel recv {} bytes from {}", data.len(), conn.remote_machine_id);
-            let _ = conn.send(data).await;
-        }
-    });
 }
 
 fn authorized(headers: &str, query: &str, token: &str) -> bool {

@@ -13,7 +13,7 @@
 | 无头客户端 | `crates/rlinker-agent` | 连接信令、打洞、建隧道（回显验证），并内嵌 **Web 配置面板 + JSON API**（令牌鉴权）。 |
 | 桌面壳 | `src-tauri` | Tauri 2 桌面/App 壳（薄封装，指向 agent 的 Web 配置，独立于主工作区构建）。 |
 
-> 协议/算法细节见 `docs/协议规范.md`；架构说明见 `docs/架构设计.md`。
+> 协议/算法细节见 `docs/协议规范.md`；架构说明见 `docs/架构设计.md`；需求清单（原话→设计→状态）见 `docs/需求清单.md`。
 
 ## 已实现的核心打洞逻辑（与 linker 对齐）
 
@@ -24,6 +24,7 @@
 - **同时打开打洞**：UDP/TCP 并发连接对方候选端点，固定握手串，5 轮重试、每轮 500ms。
 - **数据面**：`[len][flag][rsv][data]`（TCP）/ `[flag][rsv][data]`（UDP）分帧 + AES-128-GCM（key=SHA256(machineId)[..16]）+ 心跳。
 - **信令**：GetInfo/InfoReply、Begin、Success、Fail 经服务端转发；JSON 长度前缀分帧。
+- **端口转发**：隧道上做流多路复用（`core::mux` + `rt::forward`），本地端口 → 对端 `host:port`。
 
 ## 快速开始（本地验证）
 
@@ -55,16 +56,19 @@ target\debug\rlinker-agent.exe --machine-id B --server 127.0.0.1 --control-port 
 | GET | `/api/status` | 连接状态、当前隧道路由列表 |
 | GET | `/api/info` | 本端公网端点信息（信标 + Radar 预测） |
 | POST | `/api/connect` | `{"to":"对端机ID"}` 发起打洞，返回成功连接信息 |
+| POST | `/api/forward` | `{"peer","local_port","target"}` 启用端口转发（本地监听 → 对端 target） |
+| GET | `/api/forwards` | 已启用的转发规则列表 |
 
 ## 工具链与约定
 
 - 依赖镜像：`.cargo/config.toml` 已配置 `rsproxy-sparse`。
 - 构建分档：日常 `cargo check`；交付 `cargo build --profile fast`；发布 `--release`。
-- 单元测试（纯逻辑层）：`cargo test -p rlinker-core`（分帧/AES/STUN/NAT/Radar/信标/候选/信令，共 26 个）。
+- 单元测试（纯逻辑层）：`cargo test -p rlinker-core`（分帧/AES/STUN/NAT/Radar/信标/候选/信令/mux，共 29 个）。
+- 端到端冒烟：`tools\smoke.ps1`（打洞）、`tools\smoke-forward.ps1`（端口转发）。
 
 ## 后续路线（未含于本次）
 
-- 虚拟网卡（TUN）组网：点对点 / 点对网 / 网对网；端口转发；Socks5。
+- 虚拟网卡（TUN）组网：点对点 / 点对网 / 网对网；Socks5。
 - KCP / FEC 数据面增强（linker 在 UDP 隧道中的可靠性/抗丢包增强）。
 - UPnP/NAT-PMP 端口映射、Mesh 中继、服务端 Relay 兜底、IPv6 直连优化。
 - Tauri 正式封装（多端打包）、Zig 端按 `docs/协议规范.md` 实现并跑同一测试向量。
