@@ -59,6 +59,7 @@ target\debug\rlinker-agent.exe --machine-id B --server 127.0.0.1 --control-port 
 | POST | `/api/connect` | `{"to":"对端机ID"}` 发起打洞，返回成功连接信息 |
 | POST | `/api/forward` | `{"peer","local_port","target"}` 启用端口转发（本地监听 → 对端 target） |
 | GET | `/api/forwards` | 已启用的转发规则列表 |
+| POST | `/api/forward/close` | `{"local_port"}` 关闭本地监听（端口转发 / SOCKS5） |
 | POST | `/api/socks5` | `{"peer","local_port"}` 启用 SOCKS5 代理（经该对端出口，点对网） |
 
 ## 工具链与约定

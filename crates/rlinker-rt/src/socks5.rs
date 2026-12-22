@@ -3,12 +3,8 @@
 //! 流程：本地应用连到本 agent 的 SOCKS5 端口 → 握手拿到目标 `host:port` →
 //! 通过 `TunnelMux::open_stream` 在隧道上开流，由对端 agent 拨号目标服务。
 
-use std::sync::Arc;
-
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-
-use crate::forward::TunnelMux;
+use tokio::net::TcpStream;
 
 /// 处理 SOCKS5 握手（无认证、仅 CONNECT），成功返回目标 `"host:port"`。
 pub async fn handshake(stream: &mut TcpStream) -> Option<String> {
@@ -64,29 +60,4 @@ pub async fn handshake(stream: &mut TcpStream) -> Option<String> {
     Some(format!("{host}:{port}"))
 }
 
-/// 启动 SOCKS5 代理监听：每个连接经 `mux` 转到对端目标。返回实际监听端口。
-pub fn spawn_socks5_listener(mux: Arc<TunnelMux>, local_port: u16) -> std::io::Result<u16> {
-    let lst = std::net::TcpListener::bind(("0.0.0.0", local_port))?;
-    let actual = lst.local_addr()?.port();
-    lst.set_nonblocking(true)?;
-    tokio::spawn(async move {
-        let Ok(listener) = TcpListener::from_std(lst) else {
-            return;
-        };
-        loop {
-            match listener.accept().await {
-                Ok((mut stream, _peer)) => {
-                    let mux = mux.clone();
-                    tokio::spawn(async move {
-                        if let Some(target) = handshake(&mut stream).await {
-                            log::info!("socks5 -> {target}");
-                            mux.open_stream(stream, target).await;
-                        }
-                    });
-                }
-                Err(_) => continue,
-            }
-        }
-    });
-    Ok(actual)
-}
+// 监听循环已移至 `forward::TunnelMux::add_socks5_listener`（与端口转发统一登记/关闭）。

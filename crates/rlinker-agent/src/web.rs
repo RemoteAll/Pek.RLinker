@@ -67,7 +67,8 @@ impl AppState {
             remote_addr: conn.remote_addr.to_string(),
             transport: conn.transport_name.clone(),
         };
-        let mux = rlinker_rt::forward::TunnelMux::start(conn, rx, peer.clone());
+        let local_id = self.config.lock().unwrap().machine_id.clone();
+        let mux = rlinker_rt::forward::TunnelMux::start(conn, rx, peer.clone(), local_id);
         self.sessions.lock().unwrap().insert(peer, mux);
         self.connections.lock().unwrap().push(info.clone());
         info
@@ -91,6 +92,11 @@ struct ForwardBody {
 struct Socks5Body {
     peer: String,
     #[serde(default)]
+    local_port: u16,
+}
+
+#[derive(Deserialize)]
+struct CloseBody {
     local_port: u16,
 }
 
@@ -218,12 +224,26 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         }
         let cfg = state.config.lock().unwrap().clone();
         let conns = state.connections.lock().unwrap().clone();
+        let sessions_info = {
+            let sessions = state.sessions.lock().unwrap();
+            sessions
+                .iter()
+                .map(|(peer, mux)| {
+                    serde_json::json!({
+                        "peer": peer,
+                        "active_streams": mux.active_streams(),
+                        "listeners": mux.listener_ports(),
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
         let body = serde_json::json!({
             "machine_id": cfg.machine_id,
             "connected": state.connected.load(Ordering::Relaxed),
             "server": format!("{}:{}", cfg.server_host, cfg.control_port),
             "beacon_port": cfg.beacon_port,
             "connections": conns,
+            "sessions": sessions_info,
         });
         return respond_json(&mut stream, 200, &body.to_string()).await;
     }
@@ -320,6 +340,41 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         let body = serde_json::json!({ "ok": true, "forwards": list });
         return respond_json(&mut stream, 200, &body.to_string()).await;
     }
+    if method == "POST" && path == "/api/forward/close" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let parsed: CloseBody = match serde_json::from_str(body.as_str()) {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#);
+                return respond_json(&mut stream, 400, &msg).await;
+            }
+        };
+        let owner = {
+            let fw = state.forwards.lock().unwrap();
+            fw.iter()
+                .find(|f| f.local_port == parsed.local_port)
+                .map(|f| f.peer.clone())
+        };
+        let mut closed = false;
+        if let Some(peer) = owner {
+            let mux = {
+                let sessions = state.sessions.lock().unwrap();
+                sessions.get(&peer).cloned()
+            };
+            if let Some(mux) = mux {
+                closed = mux.close_listener(parsed.local_port);
+            }
+            state
+                .forwards
+                .lock()
+                .unwrap()
+                .retain(|f| f.local_port != parsed.local_port);
+        }
+        let resp = serde_json::json!({ "ok": closed });
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
     if method == "POST" && path == "/api/socks5" {
         if !authorized(&headers, query, &state.token) {
             return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
@@ -343,7 +398,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
             )
             .await;
         };
-        match rlinker_rt::socks5::spawn_socks5_listener(mux, parsed.local_port) {
+        match mux.add_socks5_listener(parsed.local_port) {
             Ok(actual) => {
                 let fi = ForwardInfo {
                     peer: parsed.peer.clone(),

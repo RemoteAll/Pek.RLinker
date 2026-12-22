@@ -20,20 +20,28 @@ pub struct TunnelMux {
     /// stream_id → 目标 socket 写队列（收到对端 DATA 就写入）
     streams: Mutex<HashMap<u16, mpsc::Sender<Vec<u8>>>>,
     next_sid: AtomicU16,
+    /// stream_id 最高位：按机 ID 字典序双方各占一位，避免双侧同时发起时冲突
+    side_bit: u16,
+    /// 本地监听端口 → accept 循环任务句柄（用于关闭转发）
+    listeners: Mutex<HashMap<u16, tokio::task::JoinHandle<()>>>,
     pub peer: String,
 }
 
 impl TunnelMux {
-    /// 接管隧道接收端，启动分发循环。
+    /// 接管隧道接收端，启动分发循环。`local_id` 为本端机 ID（与 `peer` 比较决定方向位）。
     pub fn start(
         conn: TunnelConn,
         mut rx: mpsc::Receiver<Vec<u8>>,
         peer: String,
+        local_id: String,
     ) -> Arc<Self> {
+        let side_bit = if local_id < peer { 0x0000 } else { 0x8000 };
         let mux = Arc::new(Self {
             conn,
             streams: Mutex::new(HashMap::new()),
             next_sid: AtomicU16::new(1),
+            side_bit,
+            listeners: Mutex::new(HashMap::new()),
             peer,
         });
         let m = mux.clone();
@@ -45,6 +53,16 @@ impl TunnelMux {
             }
         });
         mux
+    }
+
+    /// 分配本端发起的新 stream_id（带方向位）。
+    fn alloc_sid(&self) -> u16 {
+        loop {
+            let n = self.next_sid.fetch_add(1, Ordering::Relaxed) & 0x7fff;
+            if n != 0 {
+                return self.side_bit | n;
+            }
+        }
     }
 
     async fn handle_frame(self: Arc<Self>, frame: MuxFrame) {
@@ -113,7 +131,7 @@ impl TunnelMux {
         let actual = lst.local_addr()?.port();
         lst.set_nonblocking(true)?;
         let mux = self.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let Ok(listener) = TcpListener::from_std(lst) else {
                 return;
             };
@@ -130,12 +148,64 @@ impl TunnelMux {
                 }
             }
         });
+        self.listeners.lock().unwrap().insert(actual, handle);
         Ok(actual)
+    }
+
+    /// 启动 SOCKS5 代理监听（经本隧道到对端出口），返回实际端口。
+    pub fn add_socks5_listener(self: &Arc<Self>, local_port: u16) -> std::io::Result<u16> {
+        let lst = std::net::TcpListener::bind(("0.0.0.0", local_port))?;
+        let actual = lst.local_addr()?.port();
+        lst.set_nonblocking(true)?;
+        let mux = self.clone();
+        let handle = tokio::spawn(async move {
+            let Ok(listener) = TcpListener::from_std(lst) else {
+                return;
+            };
+            loop {
+                match listener.accept().await {
+                    Ok((mut stream, _peer)) => {
+                        let mux = mux.clone();
+                        tokio::spawn(async move {
+                            if let Some(target) = crate::socks5::handshake(&mut stream).await {
+                                log::info!("socks5 -> {target}");
+                                mux.open_stream(stream, target).await;
+                            }
+                        });
+                    }
+                    Err(_) => continue,
+                }
+            }
+        });
+        self.listeners.lock().unwrap().insert(actual, handle);
+        Ok(actual)
+    }
+
+    /// 关闭一个本地监听端口（端口转发 / SOCKS5）。返回是否找到并关闭。
+    pub fn close_listener(&self, local_port: u16) -> bool {
+        if let Some(h) = self.listeners.lock().unwrap().remove(&local_port) {
+            h.abort();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 当前活动流数量。
+    pub fn active_streams(&self) -> usize {
+        self.streams.lock().unwrap().len()
+    }
+
+    /// 当前监听端口列表。
+    pub fn listener_ports(&self) -> Vec<u16> {
+        let mut v: Vec<u16> = self.listeners.lock().unwrap().keys().copied().collect();
+        v.sort_unstable();
+        v
     }
 
     /// 把一条本地 TCP 连接经隧道转发到对端 `target("host:port")`（供端口转发 / SOCKS5 复用）。
     pub async fn open_stream(self: Arc<Self>, stream: TcpStream, target: String) {
-        let sid = self.next_sid.fetch_add(1, Ordering::Relaxed);
+        let sid = self.alloc_sid();
         log::info!("forward dial sid={sid} target={target}");
         if !self.conn.send(encode_mux(sid, MUX_OPEN, target.as_bytes())).await {
             log::warn!("forward dial sid={sid} send OPEN failed");

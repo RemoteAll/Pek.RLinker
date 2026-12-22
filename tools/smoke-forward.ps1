@@ -46,6 +46,26 @@ try {
 Write-Output ("ECHO: '" + $result + "' expected '" + $payload + "'")
 if ($result -eq $payload) { Write-Output 'FORWARD-OK' } else { Write-Output 'FORWARD-FAIL' }
 
+# status: sessions info (active_streams / listeners)
+try {
+    $st = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/status' -Headers $hdr -TimeoutSec 5 -UseBasicParsing
+    Write-Output ("STATUS: " + $st.Content)
+} catch { Write-Output ("STATUS-ERR: " + $_.Exception.Message) }
+
+# close forward and verify port stops accepting
+try {
+    $cl = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/forward/close' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"local_port":19001}' -TimeoutSec 10 -UseBasicParsing
+    Write-Output ("CLOSE: " + $cl.Content)
+} catch { Write-Output ("CLOSE-ERR: " + $_.Exception.Message) }
+Start-Sleep -Milliseconds 300
+$closedOk = $false
+try {
+    $t2 = New-Object System.Net.Sockets.TcpClient
+    $t2.Connect('127.0.0.1', 19001)
+    $t2.Close()
+} catch { $closedOk = $true }
+if ($closedOk) { Write-Output 'CLOSE-OK' } else { Write-Output 'CLOSE-FAIL' }
+
 foreach ($p in @($a, $b, $sig)) {
     try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
 }
