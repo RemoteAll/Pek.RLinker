@@ -3,6 +3,9 @@
 复刻 [snltty/linker](https://github.com/snltty/linker)（C#）的 **P2P 打洞逻辑**，用于后续 P2P 打洞与
 多地内部办公组网。设计上保证 **Rust 与 Zig 都能实现一模一样的逻辑**，并支持 **桌面 / App / 嵌入式 / 浏览器（Web 配置）** 多端。
 
+> 当前状态：只完成了 **Rust 端**；**Zig 端尚未开始（仓库里目前没有任何 `.zig` 文件）**。
+> `docs/协议规范.md` 与 `rlinker-core` 的纯逻辑/单测向量是将来 Zig 实现时的对齐基线。
+
 ## 架构分层（语言无关、多端复用）
 
 | 层 | crate | 说明 |
