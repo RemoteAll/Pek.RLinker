@@ -332,6 +332,41 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
             }
         }
     }
+    if method == "POST" && path == "/api/forward/udp" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let parsed: ForwardBody = match serde_json::from_str(body.as_str()) {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#);
+                return respond_json(&mut stream, 400, &msg).await;
+            }
+        };
+        let mux = {
+            let sessions = state.sessions.lock().unwrap();
+            sessions.get(&parsed.peer).cloned()
+        };
+        let Some(mux) = mux else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"未找到到该对端的隧道，请先打洞连接"}"#).await;
+        };
+        match mux.add_udp_listener(parsed.local_port, parsed.target.clone()) {
+            Ok(actual_port) => {
+                let fi = ForwardInfo {
+                    peer: parsed.peer.clone(),
+                    local_port: actual_port,
+                    target: format!("udp://{}", parsed.target),
+                };
+                state.forwards.lock().unwrap().push(fi.clone());
+                let body = serde_json::json!({ "ok": true, "forward": fi });
+                return respond_json(&mut stream, 200, &body.to_string()).await;
+            }
+            Err(e) => {
+                let msg = format!(r#"{{"ok":false,"error":"udp listen failed: {e}"}}"#);
+                return respond_json(&mut stream, 200, &msg).await;
+            }
+        }
+    }
     if method == "GET" && path == "/api/forwards" {
         if !authorized(&headers, query, &state.token) {
             return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;

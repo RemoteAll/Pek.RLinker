@@ -64,6 +64,16 @@ fn parse_echo_port() -> Option<u16> {
     None
 }
 
+fn parse_echo_udp_port() -> Option<u16> {
+    let mut args = std::env::args();
+    while let Some(a) = args.next() {
+        if a == "--echo-udp-port" {
+            return args.next().and_then(|v| v.parse().ok());
+        }
+    }
+    None
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -159,6 +169,24 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
                 Err(e) => log::warn!("echo server bind {ep} failed: {e}"),
+            }
+        });
+    }
+
+    // 可选：内置 UDP 回显服务（用于 UDP 转发验证）
+    if let Some(ep) = parse_echo_udp_port() {
+        tokio::spawn(async move {
+            match tokio::net::UdpSocket::bind(("0.0.0.0", ep)).await {
+                Ok(sock) => {
+                    log::info!("echo UDP server (forward target) on 0.0.0.0:{ep}");
+                    let mut buf = vec![0u8; 65536];
+                    loop {
+                        if let Ok((n, from)) = sock.recv_from(&mut buf).await {
+                            let _ = sock.send_to(&buf[..n], from).await;
+                        }
+                    }
+                }
+                Err(e) => log::warn!("echo UDP server bind {ep} failed: {e}"),
             }
         });
     }

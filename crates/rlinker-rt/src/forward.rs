@@ -7,9 +7,11 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rlinker_core::mux::{decode_mux, encode_mux, MuxFrame, MUX_CLOSE, MUX_DATA, MUX_OPEN};
+use rlinker_core::mux::{
+    decode_mux, encode_mux, MuxFrame, MUX_CLOSE, MUX_DATA, MUX_OPEN, MUX_UDP_OPEN,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 
 use crate::connection::TunnelConn;
@@ -121,6 +123,55 @@ impl TunnelMux {
                 log::info!("forward CLOSE sid={}", frame.stream_id);
                 self.streams.lock().unwrap().remove(&frame.stream_id);
             }
+            MUX_UDP_OPEN => {
+                let sid = frame.stream_id;
+                let target = String::from_utf8_lossy(&frame.payload).to_string();
+                log::info!("forward UDP_OPEN sid={sid} target={target}");
+                match UdpSocket::bind("0.0.0.0:0").await {
+                    Ok(udp) => {
+                        if let Err(e) = udp.connect(&target).await {
+                            log::warn!("forward UDP open {target} failed: {e}");
+                            let _ = self.conn.send(encode_mux(sid, MUX_CLOSE, &[])).await;
+                        } else {
+                            let udp = Arc::new(udp);
+                            let (wtx, mut wrx) = mpsc::channel::<Vec<u8>>(64);
+                            self.streams.lock().unwrap().insert(sid, wtx);
+                            let udp_w = udp.clone();
+                            tokio::spawn(async move {
+                                while let Some(d) = wrx.recv().await {
+                                    if udp_w.send(&d).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                            let mux = self.clone();
+                            tokio::spawn(async move {
+                                let mut buf = vec![0u8; 65536];
+                                loop {
+                                    match udp.recv(&mut buf).await {
+                                        Ok(n) => {
+                                            if !mux
+                                                .conn
+                                                .send(encode_mux(sid, MUX_DATA, &buf[..n]))
+                                                .await
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                let _ = mux.conn.send(encode_mux(sid, MUX_CLOSE, &[])).await;
+                                mux.streams.lock().unwrap().remove(&sid);
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("forward UDP bind failed: {e}");
+                        let _ = self.conn.send(encode_mux(sid, MUX_CLOSE, &[])).await;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -201,6 +252,50 @@ impl TunnelMux {
         let mut v: Vec<u16> = self.listeners.lock().unwrap().keys().copied().collect();
         v.sort_unstable();
         v
+    }
+
+    /// 监听本地 UDP 端口，按来源地址建立流向对端 `target("host:port")` 的 UDP 转发。
+    pub fn add_udp_listener(self: &Arc<Self>, local_port: u16, target: String) -> std::io::Result<u16> {
+        let sock = std::net::UdpSocket::bind(("0.0.0.0", local_port))?;
+        let actual = sock.local_addr()?.port();
+        sock.set_nonblocking(true)?;
+        let udp = Arc::new(UdpSocket::from_std(sock)?);
+        let mux = self.clone();
+        let handle = tokio::spawn(async move {
+            let mut map: HashMap<std::net::SocketAddr, u16> = HashMap::new();
+            let mut buf = vec![0u8; 65536];
+            loop {
+                let (n, from) = match udp.recv_from(&mut buf).await {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let sid = match map.get(&from).copied() {
+                    Some(s) if mux.streams.lock().unwrap().contains_key(&s) => s,
+                    _ => {
+                        let s = mux.alloc_sid();
+                        map.insert(from, s);
+                        let _ = mux
+                            .conn
+                            .send(encode_mux(s, MUX_UDP_OPEN, target.as_bytes()))
+                            .await;
+                        let (wtx, mut wrx) = mpsc::channel::<Vec<u8>>(64);
+                        mux.streams.lock().unwrap().insert(s, wtx);
+                        let udp_w = udp.clone();
+                        tokio::spawn(async move {
+                            while let Some(d) = wrx.recv().await {
+                                if udp_w.send_to(&d, from).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        s
+                    }
+                };
+                let _ = mux.conn.send(encode_mux(sid, MUX_DATA, &buf[..n])).await;
+            }
+        });
+        self.listeners.lock().unwrap().insert(actual, handle);
+        Ok(actual)
     }
 
     /// 把一条本地 TCP 连接经隧道转发到对端 `target("host:port")`（供端口转发 / SOCKS5 复用）。

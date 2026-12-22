@@ -2,11 +2,12 @@
 //!
 //! 帧格式（放在 TunnelConn 的 DATA 载荷里，每个 DATA 帧即一个 mux 帧）：
 //! `[stream_id:u16 LE][kind:u8][payload...]`
-//! `kind`：`0=OPEN`（payload = `"host:port"`）、`1=DATA`、`2=CLOSE`。
+//! `kind`：`0=OPEN`（TCP，payload = `"host:port"`）、`1=DATA`、`2=CLOSE`、`3=UDP_OPEN`（UDP 目标 `"host:port"`）。
 
 pub const MUX_OPEN: u8 = 0;
 pub const MUX_DATA: u8 = 1;
 pub const MUX_CLOSE: u8 = 2;
+pub const MUX_UDP_OPEN: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MuxFrame {
