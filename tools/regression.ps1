@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 $fail = 0
-$minCore = 56
+$minCore = 60
 $minRt = 5
 
 function Run-Tests($pkg, $minPassed, $label) {
@@ -20,18 +20,18 @@ function Run-Tests($pkg, $minPassed, $label) {
     return 0
 }
 
-Write-Host '==== [1/4] cargo test -p rlinker-core ===='
+Write-Host '==== [1/5] cargo test -p rlinker-core ===='
 if ((Run-Tests 'rlinker-core' $minCore 'rlinker-core') -ne 0) { $fail++ }
 
-Write-Host '==== [2/4] cargo test -p rlinker-rt ===='
+Write-Host '==== [2/5] cargo test -p rlinker-rt ===='
 if ((Run-Tests 'rlinker-rt' $minRt 'rlinker-rt') -ne 0) { $fail++ }
 
-Write-Host '==== [3/4] cargo check --workspace ===='
+Write-Host '==== [3/5] cargo check --workspace ===='
 $out2 = & cargo check --workspace --message-format=short 2>&1
 $errs = $out2 | Select-String -Pattern ': error'
 if ($errs) { $errs | ForEach-Object { Write-Host $_ }; Write-Host 'FAIL: workspace check'; $fail++ } else { Write-Host 'OK: workspace check' }
 
-Write-Host '==== [4/4] Zig 对齐校验（zig build test + Rust<->Zig 向量逐行对比）===='
+Write-Host '==== [4/5] Zig 对齐校验（zig build test + Rust<->Zig 向量逐行对比）===='
 $zigCmd = Get-Command zig -ErrorAction SilentlyContinue
 if (-not $zigCmd) {
     Write-Host 'SKIP: 未找到 zig 命令，跳过 Zig 对齐校验（不计入 PASS）'
@@ -40,6 +40,17 @@ if (-not $zigCmd) {
     $alignCode = $LASTEXITCODE
     $alignOut | Select-Object -Last 5 | ForEach-Object { Write-Host $_ }
     if ($alignCode -ne 0) { Write-Host "FAIL: zig align (exit $alignCode)"; $fail++ } else { Write-Host 'OK: zig align' }
+}
+
+Write-Host '==== [5/5] C#<->Rust FEC 对齐校验（真实 C# linker.fec 源码 vs Rust fec_linker）===='
+$dotnetCmd = Get-Command dotnet -ErrorAction SilentlyContinue
+if (-not $dotnetCmd) {
+    Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# 对齐校验（不计入 PASS）'
+} else {
+    $csOut = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tools\align-cs-fec.ps1') 2>&1
+    $csCode = $LASTEXITCODE
+    $csOut | Select-Object -Last 5 | ForEach-Object { Write-Host $_ }
+    if ($csCode -ne 0) { Write-Host "FAIL: csharp fec align (exit $csCode)"; $fail++ } else { Write-Host 'OK: csharp fec align' }
 }
 
 if ($fail -gt 0) { Write-Host "REGRESSION FAILED ($fail)"; exit 1 }

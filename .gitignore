@@ -12,3 +12,5 @@ src-tauri/gen/
 rlinker-agent.config.json
 zig-out/
 .zig-cache/
+tools/cs-fec-vectors/bin/
+tools/cs-fec-vectors/obj/

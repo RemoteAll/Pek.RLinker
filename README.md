@@ -105,6 +105,7 @@ target\debug\rlinker-agent.exe --machine-id A --server 1.2.3.4 --web-port 18090 
 - 端到端冒烟：`tools\smoke.ps1`（打洞）、`tools\smoke-forward.ps1`（TCP 转发）、`tools\smoke-forward-udp.ps1`（UDP 转发）、`tools\smoke-socks5.ps1`（SOCKS5）、`tools\smoke-kcp.ps1`（KCP 隧道转发，小包+100KB 回显）、`tools\smoke-fec.ps1`（FEC 隧道转发，小包+100KB 回显）、`tools\smoke-relay.ps1`（服务端中继 TcpRelay，小包+100KB 回显）、`tools\smoke-portmap.ps1`（mock IGD 的 UPnP 发现/增/查/删）、`tools\smoke-vnet.ps1`（L3 注入）、`tools\smoke-vnet-device.ps1`（loopback 设备：直连 VIP / 点对网 / 网对网转发）、`tools\smoke-vnet-tun.ps1`（Windows wintun 创建设备+配地址+删除）、`tools\smoke-vnet-os.ps1`（真实 wintun + ping 端到端，需管理员与 `RLINKER_WINTUN_DLL`）。
 - 一键回归：`tools\regression.ps1`（core ≥ 56、rt ≥ 5、workspace check、Zig 对齐校验）。
 - Zig 端：`cd zig; zig build test`（单测）、`zig build vectors`（对齐向量）；`tools\align-core.ps1` 把 Rust 与 Zig 向量逐行对比（`ALIGN-OK`）。
+- C# 端（FEC）：`tools\cs-fec-vectors` 直接编译 `G:\GitHub\linker\src\linker.fec\**\*.cs` 输出黄金向量，`tools\align-cs-fec.ps1` 与 Rust `examples/fec_linker_vectors.rs` 逐行对比（`CS-FEC-ALIGN-OK`）。
 - 跨平台：平台相关代码集中在两处（`rt::net::ignore_udp_connreset`、`rt::tun` 的 Linux /dev/net/tun 与 Windows wintun；其它平台创建 os 设备返回「不支持」）；已交叉校验 `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-musl`；出包用 `cargo zigbuild`。
 - Windows 虚拟网卡需要 `wintun.dll`（放到 agent 同目录、系统 PATH，或设 `RLINKER_WINTUN_DLL=<路径>`）与管理员权限；Linux 需要 root/CAP_NET_ADMIN。`wintun.dll` 不随仓库分发（仅为运行期依赖）。
 
