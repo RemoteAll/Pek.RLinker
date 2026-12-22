@@ -4,8 +4,8 @@
 多地内部办公组网。设计上保证 **Rust 与 Zig 都能实现一模一样的逻辑**，并支持 **桌面 / App / 嵌入式 / 浏览器（Web 配置）** 多端。
 
 > 当前状态：**Rust 端**为主体（打洞、转发、虚拟组网、KCP/FEC、Relay、端口映射）；
-> **Zig 端已开始**（`zig/`）：已移植 `crypto` / `packet` / `mux` / `beacon` / `signaling`分帧，
-> 15 条对齐向量与 Rust 逐字节一致（`tools/align-core.ps1` → `ALIGN-OK`）；其余模块待移植（见 `zig/README.md`）。
+> **Zig 端已开始**（`zig/`）：已移植 `crypto` / `packet` / `mux` / `beacon` / `signaling`分帧 / `stun` / `nat` / `vnet`，
+> 31 条对齐向量与 Rust 逐字节一致（`tools/align-core.ps1` → `ALIGN-OK`）；其余模块待移植（见 `zig/README.md`）。
 
 ## 架构分层（语言无关、多端复用）
 

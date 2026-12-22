@@ -20,20 +20,23 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\align-core.ps1   # Rus
 | `src/mux.zig` | `mux.rs` | `[stream_id:u16 LE][kind:u8][payload]`（OPEN/DATA/CLOSE/UDP_OPEN/IP_PACKET） |
 | `src/beacon.zig` | `beacon.rs` | 信标请求/响应（`[family][ip][port LE]` 逐字节 `^0xFF` + 16 字节尾部） |
 | `src/signaling.zig` | `signaling.rs`（分帧部分） | 控制通道 `[len:u32 LE][body]`、中继数据帧 `[len][0x01][relay_id:u64 LE][data]`；HelloOk / Hello / RelayReady 的 JSON 字节 |
-| `src/vectors.zig` | `examples/vectors.rs` | 15 条固定向量（`crypto / packet / mux / beacon / signaling`） |
+| `src/stun.zig` | `stun/message.rs` | STUN 编解码（RFC 5389/5780）：Binding 请求、成功/错误响应、XOR-MAPPED/MAPPED/OTHER/ORIGIN/ALTERNATE、`tryReadMappedEndpoint` |
+| `src/nat.zig` | `stun/nat.rs` | NAT 映射/过滤行为与 P2P 成功概率估算（同一张分数表） |
+| `src/vnet.zig` | `vnet.rs` | IPv4 包构造/解析/校验和、TTL 递减、前缀匹配与最长前缀路由 |
+| `src/vectors.zig` | `examples/vectors.rs` | 31 条固定向量（`crypto / packet / mux / beacon / signaling / stun / nat / vnet`，hex + 文本） |
 
 对齐证据（`tools/align-core.ps1`）：
 
 ```
-rust: exit=0 lines=15
-zig : exit=0 testExit=0 lines=15
-VECTORS IDENTICAL (15 lines)
+rust: exit=0 lines=31
+zig : exit=0 testExit=0 lines=31
+VECTORS IDENTICAL (31 lines)
 ALIGN-OK
 ```
 
 ## 尚未移植（下一步）
 
-`model` / `stun` / `candidates` / `radar` / `vnet` / `kcp` / `fec` / `portmap`，
+`model` / `candidates` / `radar` / `kcp` / `fec` / `portmap`，
 以及完整的信令 JSON 消息结构（当前只覆盖分帧与 3 条消息的字节输出）、
 `rlinker-rt` 等价层（socket / 定时器 / 设备）与 Zig 版 agent / 信令服务端。
 

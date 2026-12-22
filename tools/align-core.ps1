@@ -7,16 +7,21 @@ $art = Join-Path $root 'artifacts'
 New-Item -ItemType Directory -Force -Path $art | Out-Null
 
 function Filter-Vectors($lines) {
-    return @($lines | ForEach-Object { "$_" } | Where-Object { $_ -match '^(crypto|packet|mux|beacon|signaling)\.' })
+    $out = @()
+    foreach ($l in $lines) {
+        $s = "$l"
+        if ($s -match '^(crypto|packet|mux|beacon|signaling|stun|nat|vnet)\.') { $out += $s }
+    }
+    return $out
 }
 
 Push-Location $root
-$rustLines = Filter-Vectors (& cargo run -q -p rlinker-core --example vectors 2>&1)
+$rustLines = @(Filter-Vectors (& cargo run -q -p rlinker-core --example vectors 2>&1))
 $rustExit = $LASTEXITCODE
 Pop-Location
 
 Push-Location (Join-Path $root 'zig')
-$zigLines = Filter-Vectors (& zig build vectors 2>&1)
+$zigLines = @(Filter-Vectors (& zig build vectors 2>&1))
 $zigExit = $LASTEXITCODE
 & zig build test 2>&1 | Out-Null
 $zigTestExit = $LASTEXITCODE
@@ -28,16 +33,22 @@ $zigLines | Out-File -Encoding ascii (Join-Path $art 'align-zig.txt')
 Write-Output ("rust: exit=$rustExit lines=" + $rustLines.Count)
 Write-Output ("zig : exit=$zigExit testExit=$zigTestExit lines=" + $zigLines.Count)
 
-$diff = Compare-Object $rustLines $zigLines -SyncWindow 0
 $ok = $true
 if ($rustExit -ne 0 -or $zigExit -ne 0 -or $zigTestExit -ne 0) { $ok = $false }
-if ($rustLines.Count -lt 15 -or $zigLines.Count -lt 15) { $ok = $false }
-if ($diff) {
-    $ok = $false
-    Write-Output ("DIFF count=" + $diff.Count)
-    $diff | Select-Object -First 8 | ForEach-Object { Write-Output ("  " + $_.SideIndicator + " " + $_.InputObject) }
+if ($rustLines.Count -lt 30 -or $zigLines.Count -lt 30) { $ok = $false }
+
+if ($rustLines.Count -gt 0 -and $zigLines.Count -gt 0) {
+    $diff = @(Compare-Object $rustLines $zigLines -SyncWindow 0)
+    if ($diff.Count -gt 0) {
+        $ok = $false
+        Write-Output ("DIFF count=" + $diff.Count)
+        $diff | Select-Object -First 8 | ForEach-Object { Write-Output ("  " + $_.SideIndicator + " " + $_.InputObject) }
+    } elseif ($ok) {
+        Write-Output ("VECTORS IDENTICAL (" + $rustLines.Count + " lines)")
+    }
 } else {
-    Write-Output ("VECTORS IDENTICAL (" + $rustLines.Count + " lines)")
+    $ok = $false
+    Write-Output 'NO VECTORS (one side produced 0 lines)'
 }
 
 if ($ok) {

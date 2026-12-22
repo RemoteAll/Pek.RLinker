@@ -89,7 +89,7 @@ test "packet: frame roundtrip" {
     try testing.expectEqual(f.len, d.used);
     // 不足一帧
     try testing.expect(decodeFrame(f[0 .. f.len - 1]) == null);
-    try testing.expect(decodeFrame(&[_]u8{ 1 }) == null);
+    try testing.expect(decodeFrame(&[_]u8{1}) == null);
 }
 
 test "packet: datagram roundtrip" {

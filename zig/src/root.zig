@@ -8,6 +8,9 @@ pub const packet = @import("packet.zig");
 pub const mux = @import("mux.zig");
 pub const beacon = @import("beacon.zig");
 pub const signaling = @import("signaling.zig");
+pub const stun = @import("stun.zig");
+pub const nat = @import("nat.zig");
+pub const vnet = @import("vnet.zig");
 pub const vectors = @import("vectors.zig");
 
 test {
@@ -16,4 +19,7 @@ test {
     _ = @import("mux.zig");
     _ = @import("beacon.zig");
     _ = @import("signaling.zig");
+    _ = @import("stun.zig");
+    _ = @import("nat.zig");
+    _ = @import("vnet.zig");
 }
