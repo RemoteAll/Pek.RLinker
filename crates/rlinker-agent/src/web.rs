@@ -1,6 +1,7 @@
 //! 内嵌 Web 配置面板 + JSON API（多端共用同一配置入口：Tauri/手机/浏览器/嵌入式）。
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use rlinker_core::vnet;
+use rlinker_rt::forward::TunnelMux;
 use rlinker_rt::transfer::Transfer;
+use rlinker_rt::tun::VnetDevice;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentConfig {
@@ -35,11 +39,307 @@ pub struct ForwardInfo {
     pub target: String,
 }
 
-#[derive(Default)]
+/// 虚拟网卡子网路由：`network/prefix` → 对端机 ID（点对网/网对网）。
+#[derive(Clone, Debug)]
+pub struct VnetRoute {
+    pub network: Ipv4Addr,
+    pub prefix: u8,
+    pub peer: String,
+}
+
+/// 虚拟网卡（L3 路由）状态。
 pub struct VnetState {
-    pub my_vip: Option<std::net::IpAddr>,
-    pub peer_vips: HashMap<std::net::IpAddr, String>,
+    /// 本机虚拟 IP
+    pub my_vip: Option<IpAddr>,
+    /// 本机虚拟网段前缀（默认 24）
+    pub my_prefix: u8,
+    /// 对端虚拟 IP → 对端机 ID（精确匹配）
+    pub peer_vips: HashMap<IpAddr, String>,
+    /// 子网路由（最长前缀匹配）
+    pub routes: Vec<VnetRoute>,
+    /// 最近收到的 IP 包记录（诊断用，最多 256 条）
     pub rx: Vec<serde_json::Value>,
+    /// 当前虚拟网卡设备（系统 TUN 或 loopback）
+    pub device: Option<Arc<VnetDevice>>,
+    /// 设备侧读包 → 隧道的桥接任务
+    pub bridge: Option<tokio::task::JoinHandle<()>>,
+    pub device_name: Option<String>,
+    pub device_kind: Option<String>,
+}
+
+impl Default for VnetState {
+    fn default() -> Self {
+        Self {
+            my_vip: None,
+            my_prefix: 24,
+            peer_vips: HashMap::new(),
+            routes: Vec::new(),
+            rx: Vec::new(),
+            device: None,
+            bridge: None,
+            device_name: None,
+            device_kind: None,
+        }
+    }
+}
+
+/// 已启动虚拟网卡设备的信息。
+#[derive(Clone, Serialize)]
+pub struct VnetDeviceInfo {
+    pub kind: String,
+    pub name: String,
+    /// 地址/路由自动配置的错误（设备本身已创建成功）
+    pub config_errors: Vec<String>,
+}
+
+fn push_rx(vn: &mut VnetState, v: serde_json::Value) {
+    if vn.rx.len() >= 256 {
+        vn.rx.remove(0);
+    }
+    vn.rx.push(v);
+}
+
+/// 解析目标 IPv4 地址应走哪个对端：VIP 精确匹配 → 子网路由最长前缀匹配。
+pub fn resolve_peer(vn: &VnetState, dst: Ipv4Addr) -> Option<String> {
+    if let Some(peer) = vn.peer_vips.get(&IpAddr::V4(dst)) {
+        return Some(peer.clone());
+    }
+    let entries: Vec<(Ipv4Addr, u8, &str)> = vn
+        .routes
+        .iter()
+        .map(|r| (r.network, r.prefix, r.peer.as_str()))
+        .collect();
+    let idx = vnet::match_route(dst, &entries)?;
+    Some(entries[idx].2.to_string())
+}
+
+fn vnet_json(vn: &VnetState) -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "vip": vn.my_vip.map(|i| i.to_string()),
+        "prefix": vn.my_prefix,
+        "peers": vn
+            .peer_vips
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect::<HashMap<String, String>>(),
+        "routes": vn
+            .routes
+            .iter()
+            .map(|r| serde_json::json!({"cidr": format!("{}/{}", r.network, r.prefix), "peer": r.peer}))
+            .collect::<Vec<_>>(),
+        "device": vn.device_kind.as_ref().map(|k| serde_json::json!({
+            "kind": k,
+            "name": vn.device_name.clone().unwrap_or_default(),
+        })),
+    })
+}
+
+fn parse_cidr(s: &str) -> Option<(Ipv4Addr, u8)> {
+    let (ip_s, plen_s) = s.split_once('/')?;
+    let ip: Ipv4Addr = ip_s.trim().parse().ok()?;
+    let plen: u8 = plen_s.trim().parse().ok()?;
+    if plen > 32 {
+        return None;
+    }
+    Some((vnet::ipv4_network(ip, plen), plen))
+}
+
+/// 把请求体里的 vip/prefix/peers/routes 应用到虚拟组网状态（`/api/vnet` 与 `/api/vnet/device` 共用）。
+pub fn apply_vnet_body(vn: &mut VnetState, v: &serde_json::Value) -> Result<(), String> {
+    if let Some(vip) = v.get("vip").and_then(|x| x.as_str()) {
+        let vip = vip.trim();
+        if vip.is_empty() {
+            vn.my_vip = None;
+        } else if let Some((ip_s, plen_s)) = vip.split_once('/') {
+            let ip: IpAddr = ip_s
+                .trim()
+                .parse()
+                .map_err(|_| format!("vip 不是合法 IP: {vip}"))?;
+            let plen: u8 = plen_s
+                .trim()
+                .parse()
+                .map_err(|_| format!("vip 前缀非法: {vip}"))?;
+            if plen > 32 {
+                return Err(format!("vip 前缀超过 32: {vip}"));
+            }
+            vn.my_vip = Some(ip);
+            vn.my_prefix = plen;
+        } else {
+            let ip: IpAddr = vip.parse().map_err(|_| format!("vip 不是合法 IP: {vip}"))?;
+            vn.my_vip = Some(ip);
+        }
+    }
+    if let Some(p) = v.get("prefix").and_then(|x| x.as_u64()) {
+        if p > 32 {
+            return Err(format!("prefix 超过 32: {p}"));
+        }
+        vn.my_prefix = p as u8;
+    }
+    if let Some(peers) = v.get("peers").and_then(|x| x.as_object()) {
+        vn.peer_vips.clear();
+        for (k, val) in peers {
+            let ip: IpAddr = k.parse().map_err(|_| format!("peers 键不是合法 IP: {k}"))?;
+            let peer = val
+                .as_str()
+                .ok_or_else(|| format!("peers[{k}] 必须是对端机 ID 字符串"))?;
+            vn.peer_vips.insert(ip, peer.to_string());
+        }
+    }
+    if let Some(routes) = v.get("routes").and_then(|x| x.as_array()) {
+        let mut parsed = Vec::with_capacity(routes.len());
+        for item in routes {
+            let cidr = item.get("cidr").and_then(|x| x.as_str()).unwrap_or("");
+            let peer = item.get("peer").and_then(|x| x.as_str()).unwrap_or("");
+            if peer.is_empty() {
+                return Err(format!("routes 项缺少 peer: {item}"));
+            }
+            let (network, prefix) =
+                parse_cidr(cidr).ok_or_else(|| format!("routes cidr 非法: {cidr:?}（应形如 10.0.1.0/24）"))?;
+            parsed.push(VnetRoute {
+                network,
+                prefix,
+                peer: peer.to_string(),
+            });
+        }
+        vn.routes = parsed;
+    }
+    Ok(())
+}
+
+/// 启动虚拟网卡设备并接通桥接（设备 ↔ 隧道）；若已有设备会先关闭。
+pub async fn start_vnet_device(
+    state: &Arc<AppState>,
+    kind: &str,
+    name: &str,
+    auto_config: bool,
+) -> Result<VnetDeviceInfo, String> {
+    stop_vnet_device(state);
+    let device = match VnetDevice::create(kind, name).await {
+        Ok(d) => Arc::new(d),
+        Err(e) => return Err(format!("创建虚拟网卡失败（kind={kind}, name={name}）: {e}")),
+    };
+    let dev_name = device.name();
+    let dev_kind = device.kind().to_string();
+
+    let mut config_errors: Vec<String> = Vec::new();
+    if dev_kind == "os" && auto_config {
+        let (my_vip, prefix, routes) = {
+            let vn = state.vnet.lock().unwrap();
+            (vn.my_vip, vn.my_prefix, vn.routes.clone())
+        };
+        match my_vip {
+            Some(IpAddr::V4(v4)) => {
+                if let Err(e) = rlinker_rt::tun::configure_address(&dev_name, v4, prefix).await {
+                    log::warn!("虚拟网卡地址配置失败（{dev_name} {v4}/{prefix}）: {e}");
+                    config_errors.push(e.to_string());
+                }
+            }
+            Some(other) => config_errors.push(format!("vip {other} 不是 IPv4，跳过自动地址配置")),
+            None => config_errors.push("未设置 vip，跳过自动地址配置".to_string()),
+        }
+        for r in &routes {
+            if let Err(e) = rlinker_rt::tun::add_route(&dev_name, r.network, r.prefix).await {
+                log::warn!("虚拟网卡路由配置失败（{dev_name} {}/{}）: {e}", r.network, r.prefix);
+                config_errors.push(e.to_string());
+            }
+        }
+    }
+
+    // 桥接：设备侧读包 → 按路由经隧道发往对端
+    let st = state.clone();
+    let dev = device.clone();
+    let handle = tokio::spawn(async move {
+        let mut buf = vec![0u8; 65536];
+        loop {
+            let n = match dev.read_packet(&mut buf).await {
+                Ok(n) => n,
+                Err(e) => {
+                    if dev.is_closed() {
+                        log::info!("虚拟网卡 {} 已关闭，桥接任务退出: {e}", dev.name());
+                        break;
+                    }
+                    log::warn!("虚拟网卡 {} 读包失败: {e}", dev.name());
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let pkt = buf[..n].to_vec();
+            let dst = match vnet::ipv4_dest(&pkt) {
+                Some(IpAddr::V4(v)) => v,
+                _ => {
+                    log::debug!("虚拟网卡收到非 IPv4 包（{n} 字节），丢弃");
+                    continue;
+                }
+            };
+            if vnet::ipv4_is_broadcast(&pkt) {
+                let all: Vec<Arc<TunnelMux>> = {
+                    let s = st.sessions.lock().unwrap();
+                    s.values().cloned().collect()
+                };
+                for mux in &all {
+                    mux.send_ip(pkt.clone()).await;
+                }
+                continue;
+            }
+            let peer = {
+                let vn = st.vnet.lock().unwrap();
+                resolve_peer(&vn, dst)
+            };
+            let Some(peer) = peer else {
+                log::debug!("虚拟网卡包 dst={dst} 没有匹配的对端路由，丢弃（{n} 字节）");
+                continue;
+            };
+            let mux = {
+                let s = st.sessions.lock().unwrap();
+                s.get(&peer).cloned()
+            };
+            match mux {
+                Some(mux) => {
+                    if !mux.send_ip(pkt).await {
+                        log::warn!("虚拟网卡发包失败：经 {peer} 的隧道发送失败（dst={dst}, {n} 字节）");
+                    }
+                }
+                None => log::debug!("虚拟网卡包 dst={dst} 命中对端 {peer}，但当前没有该对端的隧道，丢弃"),
+            }
+        }
+    });
+
+    {
+        let mut vn = state.vnet.lock().unwrap();
+        vn.device = Some(device);
+        vn.bridge = Some(handle);
+        vn.device_name = Some(dev_name.clone());
+        vn.device_kind = Some(dev_kind.clone());
+    }
+    log::info!("虚拟网卡已启动: kind={dev_kind} name={dev_name}");
+    Ok(VnetDeviceInfo {
+        kind: dev_kind,
+        name: dev_name,
+        config_errors,
+    })
+}
+
+/// 关闭当前虚拟网卡设备与桥接任务；返回是否有关闭掉的设备。
+pub fn stop_vnet_device(state: &AppState) -> bool {
+    let (device, handle) = {
+        let mut vn = state.vnet.lock().unwrap();
+        let d = vn.device.take();
+        let h = vn.bridge.take();
+        vn.device_name = None;
+        vn.device_kind = None;
+        (d, h)
+    };
+    if let Some(h) = handle {
+        h.abort();
+    }
+    match device {
+        Some(d) => {
+            d.close();
+            true
+        }
+        None => false,
+    }
 }
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -48,6 +348,23 @@ fn to_hex(bytes: &[u8]) -> String {
         s.push_str(&format!("{:02x}", b));
     }
     s
+}
+
+fn from_hex(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let mut i = 0;
+    while i < b.len() {
+        let hi = (b[i] as char).to_digit(16)?;
+        let lo = (b[i + 1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+        i += 2;
+    }
+    Some(out)
 }
 
 pub struct AppState {
@@ -90,22 +407,75 @@ impl AppState {
         mux.set_ip_sink(ip_tx);
         self.sessions.lock().unwrap().insert(peer.clone(), mux);
         self.connections.lock().unwrap().push(info.clone());
-        // 虚拟网卡：收到的对端 IP 包记录（真实部署此处写入 TUN 设备）
+        // 虚拟网卡：收到的对端 IP 包 → 本机 VIP 写设备；其他网段按路由转发（网对网，TTL 递减）
         let st = self.clone();
         let from_peer = peer;
         tokio::spawn(async move {
             while let Some(pkt) = ip_rx.recv().await {
-                let src = rlinker_core::vnet::ipv4_src(&pkt).map(|i| i.to_string());
-                let dst = rlinker_core::vnet::ipv4_dest(&pkt).map(|i| i.to_string());
-                let payload_hex = rlinker_core::vnet::ipv4_payload(&pkt)
-                    .map(to_hex)
-                    .unwrap_or_default();
-                st.vnet.lock().unwrap().rx.push(serde_json::json!({
-                    "from": from_peer.clone(),
-                    "src": src,
-                    "dst": dst,
-                    "payload_hex": payload_hex,
-                }));
+                let src = vnet::ipv4_src(&pkt).map(|i| i.to_string());
+                let dst = vnet::ipv4_dest(&pkt).map(|i| i.to_string());
+                let payload_hex = vnet::ipv4_payload(&pkt).map(to_hex).unwrap_or_default();
+                {
+                    let mut vn = st.vnet.lock().unwrap();
+                    push_rx(
+                        &mut vn,
+                        serde_json::json!({
+                            "from": from_peer.clone(),
+                            "src": src,
+                            "dst": dst,
+                            "payload_hex": payload_hex,
+                        }),
+                    );
+                }
+                let Some(IpAddr::V4(dst4)) = vnet::ipv4_dest(&pkt) else {
+                    continue;
+                };
+                let broadcast = vnet::ipv4_is_broadcast(&pkt);
+                let (my_vip, device, route_peer) = {
+                    let vn = st.vnet.lock().unwrap();
+                    (vn.my_vip, vn.device.clone(), resolve_peer(&vn, dst4))
+                };
+                if Some(IpAddr::V4(dst4)) == my_vip || broadcast {
+                    match device {
+                        Some(dev) => {
+                            if let Err(e) = dev.write_packet(&pkt).await {
+                                log::warn!(
+                                    "写入虚拟网卡失败（dst={dst4}, 来自 {from_peer}, {} 字节）: {e}",
+                                    pkt.len()
+                                );
+                            }
+                        }
+                        None => {} // 未启动虚拟网卡设备：仅记录到 rx
+                    }
+                    continue;
+                }
+                // 网对网中转：目标不是本机，按路由转发给下一跳对端
+                let Some(peer) = route_peer else {
+                    continue;
+                };
+                if peer == from_peer {
+                    // split horizon：避免把包发回来源对端形成环路
+                    continue;
+                }
+                let mut fwd = pkt;
+                if !vnet::decrement_ttl(&mut fwd) {
+                    log::debug!("转发丢弃：TTL 过期（dst={dst4}, 来自 {from_peer}）");
+                    continue;
+                }
+                let mux = {
+                    let s = st.sessions.lock().unwrap();
+                    s.get(&peer).cloned()
+                };
+                match mux {
+                    Some(mux) => {
+                        if !mux.send_ip(fwd).await {
+                            log::warn!("转发 IP 包失败：经 {peer} 的隧道发送失败（dst={dst4}）");
+                        }
+                    }
+                    None => log::warn!(
+                        "转发 IP 包失败：dst={dst4} 需要经 {peer}，但当前没有该对端的隧道"
+                    ),
+                }
             }
         });
         info
@@ -488,6 +858,16 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         }
     }
 
+    if method == "GET" && path == "/api/vnet" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let resp = {
+            let vn = state.vnet.lock().unwrap();
+            vnet_json(&vn)
+        };
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
     if method == "POST" && path == "/api/vnet" {
         if !authorized(&headers, query, &state.token) {
             return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
@@ -499,27 +879,202 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
                 return respond_json(&mut stream, 400, &msg).await;
             }
         };
-        let resp = {
+        let apply_err = {
             let mut vn = state.vnet.lock().unwrap();
-            if let Some(vip) = v.get("vip").and_then(|x| x.as_str()) {
-                if let Ok(ip) = vip.parse::<std::net::IpAddr>() {
-                    vn.my_vip = Some(ip);
-                }
-            }
-            if let Some(peers) = v.get("peers").and_then(|x| x.as_object()) {
-                vn.peer_vips.clear();
-                for (k, val) in peers {
-                    if let (Ok(ip), Some(peer)) = (k.parse::<std::net::IpAddr>(), val.as_str()) {
-                        vn.peer_vips.insert(ip, peer.to_string());
+            apply_vnet_body(&mut vn, &v).err()
+        };
+        if let Some(e) = apply_err {
+            let resp = serde_json::json!({"ok": false, "error": e});
+            return respond_json(&mut stream, 200, &resp.to_string()).await;
+        }
+        // 系统虚拟网卡运行中：为新配置的子网路由补系统路由（尽力而为）
+        let mut route_errors: Vec<String> = Vec::new();
+        {
+            let (dev_kind, dev_name, routes) = {
+                let vn = state.vnet.lock().unwrap();
+                (vn.device_kind.clone(), vn.device_name.clone(), vn.routes.clone())
+            };
+            if dev_kind.as_deref() == Some("os") {
+                if let Some(dev_name) = dev_name {
+                    for r in routes {
+                        if let Err(e) =
+                            rlinker_rt::tun::add_route(&dev_name, r.network, r.prefix).await
+                        {
+                            log::warn!("{e}");
+                            route_errors.push(e.to_string());
+                        }
                     }
                 }
             }
-            serde_json::json!({
-                "ok": true,
-                "vip": vn.my_vip.map(|i| i.to_string()),
-                "peers": vn.peer_vips.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<HashMap<String, String>>(),
-            })
+        }
+        let resp = {
+            let vn = state.vnet.lock().unwrap();
+            let mut j = vnet_json(&vn);
+            if !route_errors.is_empty() {
+                j["route_errors"] = serde_json::json!(route_errors);
+            }
+            j
         };
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/vnet/device" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#);
+                return respond_json(&mut stream, 400, &msg).await;
+            }
+        };
+        // 允许在启动设备时一并配置 vip / peers / routes
+        let apply_err = {
+            let mut vn = state.vnet.lock().unwrap();
+            apply_vnet_body(&mut vn, &v).err()
+        };
+        if let Some(e) = apply_err {
+            let resp = serde_json::json!({"ok": false, "error": e});
+            return respond_json(&mut stream, 200, &resp.to_string()).await;
+        }
+        let kind = v
+            .get("kind")
+            .and_then(|x| x.as_str())
+            .unwrap_or("os")
+            .to_string();
+        let name = v
+            .get("name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("rlinker")
+            .to_string();
+        let auto_config = v
+            .get("auto_config")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(true);
+        match start_vnet_device(&state, &kind, &name, auto_config).await {
+            Ok(info) => {
+                let resp = serde_json::json!({"ok": true, "device": info});
+                return respond_json(&mut stream, 200, &resp.to_string()).await;
+            }
+            Err(e) => {
+                let resp = serde_json::json!({"ok": false, "error": e});
+                return respond_json(&mut stream, 200, &resp.to_string()).await;
+            }
+        }
+    }
+    if method == "POST" && path == "/api/vnet/device/close" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let closed = stop_vnet_device(&state);
+        let resp = serde_json::json!({"ok": true, "closed": closed});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/vnet/dev/os-inject" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#);
+                return respond_json(&mut stream, 400, &msg).await;
+            }
+        };
+        let (dev, my_vip) = {
+            let vn = state.vnet.lock().unwrap();
+            (vn.device.clone(), vn.my_vip)
+        };
+        let Some(dev) = dev else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"未启动虚拟网卡，请先 POST /api/vnet/device"}"#).await;
+        };
+        let Some(lb) = dev.as_loopback() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"当前虚拟网卡不是 loopback，无法注入"}"#).await;
+        };
+        let src_s = v.get("src").and_then(|x| x.as_str()).unwrap_or("");
+        let src: Ipv4Addr = if !src_s.is_empty() {
+            match src_s.parse() {
+                Ok(ip) => ip,
+                Err(_) => {
+                    let resp = serde_json::json!({"ok": false, "error": format!("src 不是合法 IPv4: {src_s}")});
+                    return respond_json(&mut stream, 200, &resp.to_string()).await;
+                }
+            }
+        } else {
+            match my_vip {
+                Some(IpAddr::V4(ip)) => ip,
+                _ => {
+                    return respond_json(&mut stream, 200, r#"{"ok":false,"error":"未设置 IPv4 vip，且请求未提供 src"}"#).await;
+                }
+            }
+        };
+        let dst_s = v.get("dst").and_then(|x| x.as_str()).unwrap_or("");
+        let Ok(dst) = dst_s.parse::<Ipv4Addr>() else {
+            let resp = serde_json::json!({"ok": false, "error": format!("dst 不是合法 IPv4: {dst_s}")});
+            return respond_json(&mut stream, 200, &resp.to_string()).await;
+        };
+        let payload_bytes: Vec<u8> = if let Some(hex) = v.get("payload_hex").and_then(|x| x.as_str()) {
+            match from_hex(hex) {
+                Some(b) => b,
+                None => {
+                    let resp = serde_json::json!({"ok": false, "error": "payload_hex 不是合法十六进制"});
+                    return respond_json(&mut stream, 200, &resp.to_string()).await;
+                }
+            }
+        } else {
+            v.get("payload")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .as_bytes()
+                .to_vec()
+        };
+        // IP 协议号：不指定则用 253（实验）；ICMP 用 1、UDP 用 17
+        let proto = v.get("protocol").and_then(|x| x.as_u64()).unwrap_or(253);
+        let proto = u8::try_from(proto).unwrap_or(253);
+        let pkt = vnet::build_ipv4_proto(src, dst, proto, &payload_bytes);
+        match lb.os_inject(pkt) {
+            Ok(()) => {
+                let resp = serde_json::json!({
+                    "ok": true,
+                    "src": src.to_string(),
+                    "dst": dst.to_string(),
+                    "bytes": vnet::IPV4_MIN_HEADER + payload_bytes.len(),
+                });
+                return respond_json(&mut stream, 200, &resp.to_string()).await;
+            }
+            Err(e) => {
+                let resp = serde_json::json!({"ok": false, "error": format!("注入失败: {e}")});
+                return respond_json(&mut stream, 200, &resp.to_string()).await;
+            }
+        }
+    }
+    if method == "GET" && path == "/api/vnet/dev/out" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let dev = {
+            let vn = state.vnet.lock().unwrap();
+            vn.device.clone()
+        };
+        let Some(dev) = dev else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"未启动虚拟网卡"}"#).await;
+        };
+        let Some(lb) = dev.as_loopback() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"当前虚拟网卡不是 loopback"}"#).await;
+        };
+        let items: Vec<serde_json::Value> = lb
+            .os_drain()
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "src": vnet::ipv4_src(p).map(|i| i.to_string()),
+                    "dst": vnet::ipv4_dest(p).map(|i| i.to_string()),
+                    "ttl": vnet::ipv4_ttl(p),
+                    "payload_hex": vnet::ipv4_payload(p).map(to_hex).unwrap_or_default(),
+                })
+            })
+            .collect();
+        let resp = serde_json::json!({"ok": true, "packets": items});
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
     if method == "POST" && path == "/api/vnet/inject" {
@@ -540,7 +1095,11 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         };
         let (my_vip, peer) = {
             let vn = state.vnet.lock().unwrap();
-            (vn.my_vip, vn.peer_vips.get(&dst_ip).cloned())
+            let peer = match dst_ip {
+                IpAddr::V4(v4) => resolve_peer(&vn, v4),
+                _ => None,
+            };
+            (vn.my_vip, peer)
         };
         let Some(std::net::IpAddr::V4(src_v4)) = my_vip else {
             return respond_json(&mut stream, 200, r#"{"ok":false,"error":"my vip not set (IPv4 required)"}"#).await;
@@ -558,7 +1117,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         let Some(mux) = mux else {
             return respond_json(&mut stream, 200, r#"{"ok":false,"error":"no tunnel to peer"}"#).await;
         };
-        let pkt = rlinker_core::vnet::build_ipv4(src_v4, dst_v4, payload.as_bytes());
+        let pkt = vnet::build_ipv4(src_v4, dst_v4, payload.as_bytes());
         let sent = mux.send_ip(pkt).await;
         let resp = serde_json::json!({ "ok": sent, "dst": dst_str, "peer": peer });
         return respond_json(&mut stream, 200, &resp.to_string()).await;
@@ -662,6 +1221,13 @@ pre{background:#0f172a;border-radius:8px;padding:12px;overflow:auto;font-size:12
 <label>SOCKS5 代理本地端口（经当前对端出口）</label>
 <input id="socks_port" type="number" value="1080" />
 <button class="secondary" onclick="enableSocks5()">启用 SOCKS5</button>
+<label>虚拟组网：本机虚拟 IP（如 10.0.0.1/24）</label>
+<input id="vnet_vip" placeholder="10.0.0.1/24" />
+<label>虚拟组网：对端 VIP（如 10.0.0.2=B，多个用逗号分隔）</label>
+<input id="vnet_peers" placeholder="10.0.0.2=B" />
+<button class="secondary" onclick="saveVnet()">保存虚拟组网</button>
+<button onclick="startVnet()">启动虚拟网卡</button>
+<button class="secondary" onclick="stopVnet()">关闭虚拟网卡</button>
 <div class="status" id="status"></div>
 <pre id="out">{"..."}</pre>
 </div>
@@ -680,6 +1246,9 @@ async function loadAll(){
     const st=await api('/api/status');
     $('out').textContent=JSON.stringify(st,null,2);
     $('status').textContent=st.connected?('已连接信令服务 '+st.server+'，隧道数 '+st.connections.length):'未连接信令服务';
+    const vn=await api('/api/vnet');
+    $('vnet_vip').value=vn.vip?(vn.vip+(vn.vip.indexOf(':')<0?('/'+vn.prefix):'')):'';
+    $('vnet_peers').value=Object.entries(vn.peers||{}).map(([k,v])=>k+'='+v).join(',');
   }catch(e){$('status').textContent='加载失败: '+e;}
 }
 async function saveConfig(){
@@ -699,6 +1268,30 @@ async function enableSocks5(){
   const r=await api('/api/socks5',{method:'POST',body:JSON.stringify({peer:to,local_port:+$('socks_port').value})});
   $('out').textContent=JSON.stringify(r,null,2);
   $('status').textContent=r.ok?('SOCKS5 已启用 127.0.0.1:'+r.local_port+' -> '+to):('启用失败: '+(r.error||''));
+}
+function parsePeers(){
+  const o={};
+  ($('vnet_peers').value||'').split(',').forEach(p=>{
+    const i=p.indexOf('=');
+    if(i>0){o[p.slice(0,i).trim()]=p.slice(i+1).trim();}
+  });
+  return o;
+}
+async function saveVnet(){
+  const r=await api('/api/vnet',{method:'POST',body:JSON.stringify({vip:$('vnet_vip').value.trim(),peers:parsePeers()})});
+  $('out').textContent=JSON.stringify(r,null,2);
+  $('status').textContent=r.ok?'虚拟组网已保存':'保存失败: '+(r.error||'');
+}
+async function startVnet(){
+  $('status').textContent='正在启动虚拟网卡...';
+  const r=await api('/api/vnet/device',{method:'POST',body:JSON.stringify({kind:'os',name:'rlinker'})});
+  $('out').textContent=JSON.stringify(r,null,2);
+  $('status').textContent=r.ok?('虚拟网卡已启动: '+r.device.name):('启动失败: '+(r.error||''));
+}
+async function stopVnet(){
+  const r=await api('/api/vnet/device/close',{method:'POST',body:'{}'});
+  $('out').textContent=JSON.stringify(r,null,2);
+  $('status').textContent=r.closed?'虚拟网卡已关闭':'没有运行中的虚拟网卡';
 }
 loadAll();
 </script></body></html>"##;

@@ -74,6 +74,54 @@ fn parse_echo_udp_port() -> Option<u16> {
     None
 }
 
+/// 虚拟组网启动参数（命令行，供无头/嵌入式使用；也可改用 Web API 配置）。
+struct VnetCli {
+    vip: String,
+    name: String,
+    kind: String,
+    /// `<cidr>=<peer>` 形式，可重复
+    routes: Vec<String>,
+    auto_config: bool,
+}
+
+fn parse_vnet_cli() -> Option<VnetCli> {
+    let mut vip: Option<String> = None;
+    let mut name = "rlinker".to_string();
+    let mut kind = "os".to_string();
+    let mut routes = Vec::new();
+    let mut auto_config = true;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--vnet-ip" => vip = args.next(),
+            "--vnet-name" => {
+                if let Some(v) = args.next() {
+                    name = v;
+                }
+            }
+            "--vnet-kind" => {
+                if let Some(v) = args.next() {
+                    kind = v;
+                }
+            }
+            "--vnet-route" => {
+                if let Some(v) = args.next() {
+                    routes.push(v);
+                }
+            }
+            "--vnet-no-config" => auto_config = false,
+            _ => {}
+        }
+    }
+    vip.map(|vip| VnetCli {
+        vip,
+        name,
+        kind,
+        routes,
+        auto_config,
+    })
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -140,6 +188,52 @@ async fn main() -> anyhow::Result<()> {
     {
         let st = state.clone();
         tokio::spawn(async move { web::serve(st).await });
+    }
+
+    // 可选：按命令行启动虚拟网卡（--vnet-ip 10.0.0.1/24 [--vnet-route 10.0.1.0/24=B]）
+    if let Some(cli) = parse_vnet_cli() {
+        let mut body = serde_json::json!({ "vip": cli.vip });
+        if !cli.routes.is_empty() {
+            let mut arr = Vec::new();
+            for r in &cli.routes {
+                match r.split_once('=') {
+                    Some((cidr, peer)) if !cidr.trim().is_empty() && !peer.trim().is_empty() => {
+                        arr.push(serde_json::json!({ "cidr": cidr.trim(), "peer": peer.trim() }));
+                    }
+                    _ => log::warn!(
+                        "--vnet-route 参数格式应为 <cidr>=<peer>（收到 {r:?}），已忽略"
+                    ),
+                }
+            }
+            body["routes"] = serde_json::Value::Array(arr);
+        }
+        {
+            let mut vn = state.vnet.lock().unwrap();
+            if let Err(e) = web::apply_vnet_body(&mut vn, &body) {
+                log::error!("虚拟组网参数非法: {e}");
+            }
+        }
+        let st = state.clone();
+        let kind = cli.kind;
+        let name = cli.name;
+        let auto_config = cli.auto_config;
+        tokio::spawn(async move {
+            match web::start_vnet_device(&st, &kind, &name, auto_config).await {
+                Ok(info) => {
+                    if info.config_errors.is_empty() {
+                        log::info!("虚拟网卡已启动: kind={} name={}", info.kind, info.name);
+                    } else {
+                        log::warn!(
+                            "虚拟网卡已启动: kind={} name={}，但地址/路由配置有错误: {:?}",
+                            info.kind,
+                            info.name,
+                            info.config_errors
+                        );
+                    }
+                }
+                Err(e) => log::error!("虚拟网卡启动失败: {e}"),
+            }
+        });
     }
 
     // 可选：内置 TCP 回显服务（作为端口转发的目标服务，便于验证）

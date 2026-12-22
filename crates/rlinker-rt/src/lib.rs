@@ -9,4 +9,5 @@ pub mod socks5;
 pub mod stun_client;
 pub mod transfer;
 pub mod transport;
+pub mod tun;
 pub mod wanport;

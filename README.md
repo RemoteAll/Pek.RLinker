@@ -8,7 +8,7 @@
 | 层 | crate | 说明 |
 |---|---|---|
 | 纯逻辑层 | `crates/rlinker-core` | 无 I/O、无异步运行时。分帧、AES-GCM KDF、STUN 编解码、NAT 行为分类、Radar 端口预测、候选端点生成、信令 schema、信标编解码。**Zig 移植的对齐基线**。 |
-| 运行时层 | `crates/rlinker-rt` | tokio + socket2。STUN 客户端、信标 WAN 端口探测、UDP/TCP 同时打开打洞、连接数据面、信令客户端、打洞编排。 |
+| 运行时层 | `crates/rlinker-rt` | tokio + socket2。STUN 客户端、信标 WAN 端口探测、UDP/TCP 同时打开打洞、连接数据面、信令客户端、打洞编排；虚拟网卡设备（Linux `/dev/net/tun`、Windows wintun.dll、进程内 loopback）与地址/路由配置。 |
 | 信令服务 | `crates/rlinker-signal` | 服务端：控制通道（登录/端点请求/信令转发）+ UDP/TCP 信标（回传公网端点，UDP 兼 STUN）。 |
 | 无头客户端 | `crates/rlinker-agent` | 连接信令、打洞、建隧道（回显验证），并内嵌 **Web 配置面板 + JSON API**（令牌鉴权）。 |
 | 桌面壳 | `src-tauri` | Tauri 2 桌面/App 壳（薄封装，指向 agent 的 Web 配置，独立于主工作区构建）。 |
@@ -26,7 +26,7 @@
 - **信令**：GetInfo/InfoReply、Begin、Success、Fail 经服务端转发；JSON 长度前缀分帧。
 - **端口转发**：隧道上做流多路复用（`core::mux` + `rt::forward`），本地端口 → 对端 `host:port`。
 - **SOCKS5 代理（点对网）**：本地 SOCKS5 → 隧道 → 对端出口（`rt::socks5`，`/api/socks5`）。
-- **虚拟组网（L3 路由）**：虚拟 IP 路由 + 隧道 IP 包（`core::vnet` + `MUX_IP_PACKET`）；OS TUN 设备适配待接。
+- **虚拟组网（L3 路由）**：虚拟 IP + 子网路由（最长前缀匹配）→ 隧道 IP 包（`core::vnet` + `MUX_IP_PACKET`）；OS TUN 设备适配（Linux `/dev/net/tun`、Windows `wintun.dll`）+ 地址/路由自动配置；点对网/网对网转发（TTL 递减、split horizon）；进程内 loopback 设备用于无特权验证。
 
 ## 快速开始（本地验证）
 
@@ -44,6 +44,15 @@ target\debug\rlinker-agent.exe --machine-id B --server 127.0.0.1 --control-port 
 
 打开浏览器 `http://127.0.0.1:18090/`，输入令牌 `test`，在「连接到对端机 ID」填 `B`，发起打洞。
 （Tauri 桌面壳 `src/index.html` 直接 iframe 嵌入同一 Web 配置页，浏览器 / 手机 / 桌面共用入口。）
+
+无头/嵌入式也可用命令行直接起虚拟网卡：
+
+```powershell
+# 需要管理员（Windows，wintun.dll 放在程序目录或用 RLINKER_WINTUN_DLL 指定）或 root（Linux）
+target\debug\rlinker-agent.exe --machine-id A --server 1.2.3.4 --web-port 18090 --token test `
+  --vnet-ip 10.0.0.1/24 --vnet-name rlinker --vnet-route 10.0.1.0/24=B
+# 可选：--vnet-kind loopback（进程内回环，无需权限）；--vnet-no-config（不自动配置地址/路由）
+```
 
 ## Web 配置 API
 
@@ -63,21 +72,28 @@ target\debug\rlinker-agent.exe --machine-id B --server 127.0.0.1 --control-port 
 | GET | `/api/forwards` | 已启用的转发规则列表 |
 | POST | `/api/forward/close` | `{"local_port"}` 关闭本地监听（端口转发 / SOCKS5） |
 | POST | `/api/socks5` | `{"peer","local_port"}` 启用 SOCKS5 代理（经该对端出口，点对网） |
-| POST | `/api/vnet` | `{"vip","peers":{vip:peer}}` 配置本端虚拟 IP 与对端虚拟 IP 路由 |
+| GET | `/api/vnet` | 读取虚拟组网状态（vip/prefix/peers/routes/device） |
+| POST | `/api/vnet` | `{"vip":"10.0.0.1/24","peers":{vip:peer},"routes":[{"cidr":"10.0.1.0/24","peer":"B"}]}` 配置虚拟组网 |
+| POST | `/api/vnet/device` | `{"kind":"os"\|"loopback","name":"rlinker","auto_config":true}` 启动虚拟网卡设备并接通桥接（可同时带 vip/peers/routes） |
+| POST | `/api/vnet/device/close` | 关闭虚拟网卡设备与桥接 |
 | POST | `/api/vnet/inject` | `{"dst","payload"}` 从虚拟网卡侧注入 IPv4 包（经隧道路由到对端） |
 | GET | `/api/vnet/rx` | 已接收的对端 IP 包（`?clear=1` 清空） |
+| POST | `/api/vnet/dev/os-inject` | loopback 设备专用：`{"dst","payload"\|"payload_hex","protocol":1}` 模拟 OS 发包含经桥接 |
+| GET | `/api/vnet/dev/out` | loopback 设备专用：取走桥接写给「OS 侧」的包（含 ttl） |
 
 ## 工具链与约定
 
 - 依赖镜像：`.cargo/config.toml` 已配置 `rsproxy-sparse`。
 - 构建分档：日常 `cargo check`；交付 `cargo build --profile fast`；发布 `--release`。
-- 单元测试（纯逻辑层）：`cargo test -p rlinker-core`（分帧/AES/STUN/NAT/Radar/信标/候选/信令/mux，共 29 个）。
-- 端到端冒烟：`tools\smoke.ps1`（打洞）、`tools\smoke-forward.ps1`（TCP 转发）、`tools\smoke-forward-udp.ps1`（UDP 转发）、`tools\smoke-socks5.ps1`（SOCKS5）、`tools\smoke-vnet.ps1`（虚拟网卡 L3 路由）。
-- 跨平台：仅 1 处平台相关代码（`net.rs::ignore_udp_connreset`，按 `cfg` 隔离）；已交叉校验 `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-musl`；出包用 `cargo zigbuild`。
+- 单元测试（纯逻辑层）：`cargo test -p rlinker-core`（分帧/AES/STUN/NAT/Radar/信标/候选/信令/mux/vnet，共 33 个）；运行时：`cargo test -p rlinker-rt`（2 个）。
+- 端到端冒烟：`tools\smoke.ps1`（打洞）、`tools\smoke-forward.ps1`（TCP 转发）、`tools\smoke-forward-udp.ps1`（UDP 转发）、`tools\smoke-socks5.ps1`（SOCKS5）、`tools\smoke-vnet.ps1`（L3 注入）、`tools\smoke-vnet-device.ps1`（loopback 设备：直连 VIP / 点对网 / 网对网转发）、`tools\smoke-vnet-tun.ps1`（Windows wintun 创建设备+配地址+删除）、`tools\smoke-vnet-os.ps1`（真实 wintun + ping 端到端，需管理员与 `RLINKER_WINTUN_DLL`）。
+- 一键回归：`tools\regression.ps1`（core ≥ 33、rt ≥ 2、workspace check）。
+- 跨平台：平台相关代码集中在两处（`rt::net::ignore_udp_connreset`、`rt::tun` 的 Linux /dev/net/tun 与 Windows wintun；其它平台创建 os 设备返回「不支持」）；已交叉校验 `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-musl`；出包用 `cargo zigbuild`。
+- Windows 虚拟网卡需要 `wintun.dll`（放到 agent 同目录、系统 PATH，或设 `RLINKER_WINTUN_DLL=<路径>`）与管理员权限；Linux 需要 root/CAP_NET_ADMIN。`wintun.dll` 不随仓库分发（仅为运行期依赖）。
 
 ## 后续路线（未含于本次）
 
-- 接 OS TUN 设备适配（Linux /dev/net/tun、Windows wintun）+ 点对网 / 网对网路由（L3 路由与隧道 IP 包已完成）。
 - KCP / FEC 数据面增强（linker 在 UDP 隧道中的可靠性/抗丢包增强）。
 - UPnP/NAT-PMP 端口映射、Mesh 中继、服务端 Relay 兜底、IPv6 直连优化。
 - Tauri 正式封装（多端打包）、Zig 端按 `docs/协议规范.md` 实现并跑同一测试向量。
+- 虚拟网卡进阶（按 linker 对齐）：多网段/组网密钥、租约与发现（DHCP/广播回环）、IPv6/双栈、MTU/MSS 自动调整。
