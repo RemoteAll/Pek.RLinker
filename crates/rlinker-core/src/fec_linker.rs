@@ -273,6 +273,81 @@ impl LinkerFecOptions {
     }
 }
 
+/// 对应 C# `TunnelConnectionUdp.InitializeFec` 里写死的三项：`SourceSymbolsPerBlock = 10`、
+/// `RepairSymbolsPerBlock = 4`、`SymbolSize = 1420 + LinkerFecEncodedSymbol.HeaderSize`（1428）。
+pub const CONFIGURE_FEC_SOURCE_SYMBOLS_PER_BLOCK: usize = 10;
+pub const CONFIGURE_FEC_REPAIR_SYMBOLS_PER_BLOCK: usize = 4;
+pub const CONFIGURE_FEC_SYMBOL_SIZE: usize = 1420 + HEADER_SIZE;
+
+/// 内置默认 repair profile：`[{SourceSymbols:10, RepairSymbols:4}]`（与 C# 里
+/// `SourceSymbolsPerBlock=10 / RepairSymbolsPerBlock=4` 的语义一致；C# 侧由 tuntap 配置下发）。
+pub fn default_repair_profile() -> Vec<LinkerFecRepairProfilePoint> {
+    vec![LinkerFecRepairProfilePoint {
+        source_symbols: CONFIGURE_FEC_SOURCE_SYMBOLS_PER_BLOCK,
+        repair_symbols: CONFIGURE_FEC_REPAIR_SYMBOLS_PER_BLOCK,
+    }]
+}
+
+/// 对应 C# `TuntapProxy.GetFecProfileInfo(...).ToJson()`：把 profile 序列化成
+/// `[{"SourceSymbols":10,"RepairSymbols":4}]`（PascalCase，与 C# 属性名一致）。
+pub fn profile_to_configure_value(profile: &[LinkerFecRepairProfilePoint]) -> String {
+    let mut out = String::from("[");
+    for (i, p) in profile.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"SourceSymbols\":{},\"RepairSymbols\":{}}}",
+            p.source_symbols, p.repair_symbols
+        ));
+    }
+    out.push(']');
+    out
+}
+
+/// 对应 C# `TunnelConnectionUdp.InitializeFec()`：
+/// `configure["fec"]` 是 `LinkerFecRepairProfilePoint[]` 的 JSON（`SourceSymbols` / `RepairSymbols`，
+/// 多余字段如 `Disabled` 忽略）。没有「两项都非 0」的点、JSON 不合法、或 `Validate()` 失败 → 返回 `None`
+/// （C# 里就是 `return` / catch 后 FEC 不启用）。
+pub fn options_from_configure_value(value: &str) -> Option<LinkerFecOptions> {
+    let parsed: serde_json::Value = serde_json::from_str(value).ok()?;
+    let array = parsed.as_array()?;
+    let mut points: Vec<LinkerFecRepairProfilePoint> = Vec::new();
+    for item in array {
+        let object = item.as_object()?;
+        let mut source_symbols = 0usize;
+        let mut repair_symbols = 0usize;
+        for (key, val) in object {
+            let Some(n) = val.as_u64() else { continue };
+            if key.eq_ignore_ascii_case("sourcesymbols") {
+                source_symbols = n as usize;
+            } else if key.eq_ignore_ascii_case("repairsymbols") {
+                repair_symbols = n as usize;
+            }
+        }
+        if source_symbols == 0 || repair_symbols == 0 {
+            continue;
+        }
+        points.push(LinkerFecRepairProfilePoint {
+            source_symbols,
+            repair_symbols,
+        });
+    }
+    if points.is_empty() {
+        return None;
+    }
+    let options = LinkerFecOptions {
+        symbol_size: CONFIGURE_FEC_SYMBOL_SIZE,
+        source_symbols_per_block: CONFIGURE_FEC_SOURCE_SYMBOLS_PER_BLOCK,
+        repair_symbols_per_block: CONFIGURE_FEC_REPAIR_SYMBOLS_PER_BLOCK,
+        repair_profile: Some(points),
+        ..Default::default()
+    };
+    // C# 里 `new LinkerFecCodec(fecOption)` 会 `Validate()`，抛错被 catch → FEC 不启用
+    options.validate().ok()?;
+    Some(options)
+}
+
 /// 对应 C# `LinkerFecEncodedSymbol`。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkerFecEncodedSymbol {
@@ -807,5 +882,37 @@ mod tests {
         let mut frame2 = LinkerFecEncodedSymbol::new(0, 0, 1428, 10, 2, 0, false, &[1]).unwrap().to_array();
         frame2[1] |= REPAIR_FLAG; // 标成修复但 symbol_id=0（源）
         assert!(LinkerFecEncodedSymbol::parse(&frame2, &LinkerFecOptions::default()).is_err());
+    }
+
+    #[test]
+    fn configure_value_roundtrip_matches_csharp_semantics() {
+        // 序列化形式（C# `TuntapProxy.GetFecProfileInfo(...).ToJson()`）
+        let profile = default_repair_profile();
+        let json = profile_to_configure_value(&profile);
+        assert_eq!(json, "[{\"SourceSymbols\":10,\"RepairSymbols\":4}]");
+
+        // 解析回来：source=10 / repair=4 / symbol_size=1420+8
+        let o = options_from_configure_value(&json).unwrap();
+        assert_eq!(o.source_symbols_per_block, 10);
+        assert_eq!(o.repair_symbols_per_block, 4);
+        assert_eq!(o.symbol_size, 1428);
+        assert_eq!(o.repair_profile, Some(profile.clone()));
+        // 多余字段（C# TuntapFecProfileInfo 的 Disabled）忽略
+        let with_extra =
+            "[{\"SourceSymbols\":2,\"RepairSymbols\":1,\"Disabled\":true},{\"SourceSymbols\":10,\"RepairSymbols\":4}]";
+        let o2 = options_from_configure_value(with_extra).unwrap();
+        assert_eq!(
+            o2.repair_profile,
+            Some(vec![
+                LinkerFecRepairProfilePoint { source_symbols: 2, repair_symbols: 1 },
+                LinkerFecRepairProfilePoint { source_symbols: 10, repair_symbols: 4 },
+            ])
+        );
+        // 空数组 / 全 0 点 / 非法 JSON / 结尾不在 10（Validate 失败）→ 不启用
+        assert!(options_from_configure_value("[]").is_none());
+        assert!(options_from_configure_value("[{\"SourceSymbols\":0,\"RepairSymbols\":4}]").is_none());
+        assert!(options_from_configure_value("").is_none());
+        assert!(options_from_configure_value("\"10,4,1420\"").is_none());
+        assert!(options_from_configure_value("[{\"SourceSymbols\":5,\"RepairSymbols\":2}]").is_none());
     }
 }

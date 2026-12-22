@@ -121,18 +121,20 @@ pub async fn udp_p2p_nat(
             }
         }
 
-        // 数据面模式：configure["fec"]（块级 FEC）优先于 configure["kcp"]（KCP 可靠层）
+        // 数据面模式：configure["fec"]（对齐 C# `TunnelConnectionUdp.InitializeFec`：值是
+        // `[{"SourceSymbols":10,"RepairSymbols":4}]` 的 repair profile JSON）优先于 configure["kcp"]
         let use_kcp = info
             .configure
             .get("kcp")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         let mode = if let Some(fec) = info.configure.get("fec") {
-            match rlinker_core::fec::FecOptions::parse(fec) {
-                Some(o) => UdpMode::Fec(o),
+            match rlinker_core::fec_linker::options_from_configure_value(fec) {
+                Some(o) => UdpMode::Fec(Box::new(o)),
                 None => {
                     log::warn!(
-                        "configure.fec={fec:?} 不是合法 FEC 参数（形如 \"10,4\" 或 \"10,4,1420\"），已忽略"
+                        "configure.fec={fec:?} 不是合法的 repair profile JSON（形如 \
+                         [{{\"SourceSymbols\":10,\"RepairSymbols\":4}}]，且末点 SourceSymbols 必须为 10），已忽略"
                     );
                     if use_kcp { UdpMode::Kcp } else { UdpMode::Raw }
                 }

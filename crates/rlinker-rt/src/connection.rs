@@ -149,35 +149,64 @@ fn kcp_process_ready(
     (k.take_outputs(), msgs, fin)
 }
 
-/// FEC 模式下 UDP 数据报的外层包装字节：`[0x00][body]` 未参与 FEC 的原始帧体；`[0x01][fec_frame]` FEC 符号帧。
-pub const FEC_WRAP_RAW: u8 = 0;
-pub const FEC_WRAP_FRAME: u8 = 1;
-/// FEC 未满块的等待超时（毫秒）：超时后编码成块发出。
-const FEC_FLUSH_MS: u64 = 20;
+/// FEC 记录长度前缀（对齐 C# `TunnelPacket.PacketLengthSize` / `LinkerFecOptions.RecordLengthPrefixSize`）。
+const FEC_RECORD_PREFIX: usize = 2;
+/// FEC 批次聚合窗口（毫秒）：C# `FlushTaskFec` 是「写入唤醒即刷」，这里给一个极小窗口把短时间内的记录凑成一批。
+const FEC_COALESCE_MS: u64 = 3;
 
 /// UDP 数据面模式。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UdpMode {
     /// 原始 UDP：每条数据报 = 一个隧道帧体
     Raw,
     /// KCP 可靠层（每条 KCP 消息 = 一个隧道帧体）
     Kcp,
-    /// 块级 FEC（抗丢包）
-    Fec(rlinker_core::fec::FecOptions),
+    /// 块级 FEC（对齐 C# `TunnelConnectionUdp.InitializeFec` + `linker.fec` 1:1）
+    Fec(Box<rlinker_core::fec_linker::LinkerFecOptions>),
 }
 
-fn fec_wrap_frame(frame: &[u8]) -> Vec<u8> {
-    let mut d = Vec::with_capacity(1 + frame.len());
-    d.push(FEC_WRAP_FRAME);
-    d.extend_from_slice(frame);
-    d
-}
-
-fn fec_wrap_raw(body: &[u8]) -> Vec<u8> {
-    let mut d = Vec::with_capacity(1 + body.len());
-    d.push(FEC_WRAP_RAW);
+/// 把一条隧道帧体包成 FEC 记录 `[u16 len LE][body]`。
+fn fec_record(body: &[u8]) -> Vec<u8> {
+    let mut d = Vec::with_capacity(FEC_RECORD_PREFIX + body.len());
+    d.extend_from_slice(&(body.len() as u16).to_le_bytes());
     d.extend_from_slice(body);
     d
+}
+
+/// 统计缓冲里完整的记录条数。
+fn fec_count_records(buf: &[u8]) -> usize {
+    let mut off = 0usize;
+    let mut count = 0usize;
+    while off + FEC_RECORD_PREFIX <= buf.len() {
+        let len = u16::from_le_bytes([buf[off], buf[off + 1]]) as usize;
+        if off + FEC_RECORD_PREFIX + len > buf.len() {
+            break;
+        }
+        off += FEC_RECORD_PREFIX + len;
+        count += 1;
+    }
+    count
+}
+
+/// 从待发缓冲里取一批完整记录（不超过 `max_count` 条 / `max_bytes` 字节；第一条总是取，避免饿死）。
+fn fec_take_batch(pending: &std::sync::Mutex<Vec<u8>>, max_count: usize, max_bytes: usize) -> Vec<u8> {
+    let mut guard = pending.lock().unwrap();
+    let mut off = 0usize;
+    let mut count = 0usize;
+    while off + FEC_RECORD_PREFIX <= guard.len() && count < max_count {
+        let len = u16::from_le_bytes([guard[off], guard[off + 1]]) as usize;
+        if off + FEC_RECORD_PREFIX + len > guard.len() {
+            break;
+        }
+        if count > 0 && off + FEC_RECORD_PREFIX + len > max_bytes {
+            break;
+        }
+        off += FEC_RECORD_PREFIX + len;
+        count += 1;
+    }
+    let batch = guard[..off].to_vec();
+    guard.drain(..off);
+    batch
 }
 
 /// 启动 UDP 连接。`mode` 选择数据面：原始 / KCP 可靠层 / 块级 FEC。
@@ -193,6 +222,27 @@ pub async fn start_udp(
     mode: UdpMode,
 ) -> (TunnelConn, mpsc::Receiver<Vec<u8>>) {
     let use_kcp = mode == UdpMode::Kcp;
+    // FEC 编解码器先建好：`LinkerFecCodec::new` 会 `Validate()`，失败按 C# 同样「FEC 不启用」回退到原始 UDP
+    let fec_codecs: Option<(
+        rlinker_core::fec_linker::LinkerFecOptions,
+        rlinker_core::fec_linker::codec::LinkerFecCodec,
+        rlinker_core::fec_linker::codec::LinkerFecCodec,
+    )> = match &mode {
+        UdpMode::Fec(opts) => {
+            let first = rlinker_core::fec_linker::codec::LinkerFecCodec::new((**opts).clone());
+            let second = rlinker_core::fec_linker::codec::LinkerFecCodec::new((**opts).clone());
+            match (first, second) {
+                (Ok(enc), Ok(dec)) => Some(((**opts).clone(), enc, dec)),
+                (Err(err), _) | (_, Err(err)) => {
+                    log::error!(
+                        "FEC 初始化失败（options={opts:?}）：{err}；回退到原始 UDP 数据面"
+                    );
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     let (tx, mut rx) = mpsc::channel::<Wire>(512);
     let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(512);
     let closed = Arc::new(AtomicBool::new(false));
@@ -342,159 +392,229 @@ pub async fn start_udp(
                 }
             });
         }
-    } else if let UdpMode::Fec(fec_opts) = mode {
-    // ---- FEC 模式（块级 Reed-Solomon：UDP 数据报 = [0x00|原始帧体] 或 [0x01|FEC 帧]） ----
-    let enc = Arc::new(std::sync::Mutex::new(rlinker_core::fec::FecEncoder::new(fec_opts)));
-    let dec = Arc::new(std::sync::Mutex::new(rlinker_core::fec::FecDecoder::new(fec_opts)));
+    } else if let Some((fec_options, fec_enc, fec_dec)) = fec_codecs {
+        // ---- FEC 模式（对齐 C# `TunnelConnectionUdp.InitializeFec` + `LinkerFecCodec`） ----
+        // 发送：隧道帧体 → 记录 `[u16 len][body]` 入批次 → `TryEncodePacket` → 逐帧一个 UDP 数据报（无包装字节）。
+        // 接收：每条数据报直接 `TryDecodeFrame`，解出的记录逐条处理。
+        let max_record_payload = fec_options.symbol_size;
+        let max_sources = fec_options.source_symbols_per_block;
+        let fec_options = Arc::new(fec_options);
+        let enc = Arc::new(std::sync::Mutex::new(fec_enc));
+        let dec = Arc::new(std::sync::Mutex::new(fec_dec));
+        let pending: Arc<std::sync::Mutex<Vec<u8>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let notify = Arc::new(tokio::sync::Notify::new());
 
-    // 发送任务：Wire → 隧道帧体 → 入 FEC 块（超限体直发）
-    {
-        let sock = socket.clone();
-        let crypto = crypto.clone();
-        let closed = closed.clone();
-        let enc = enc.clone();
-        tokio::spawn(async move {
-            while let Some(wire) = rx.recv().await {
-                let (flag, data) = match wire {
-                    Wire::Data(d) => (FLAG_DATA, d),
-                    Wire::Ctrl(f, d) => (f, d),
-                };
-                let body = build_body(crypto.as_deref(), flag, 0, &data);
-                let now = now_ms();
-                let datagrams: Vec<Vec<u8>> = {
-                    let mut e = enc.lock().unwrap();
-                    if body.len() > e.max_body_len() {
-                        vec![fec_wrap_raw(&body)]
-                    } else {
-                        e.push_body(&body, now)
-                            .iter()
-                            .map(|f| fec_wrap_frame(f))
-                            .collect()
-                    }
-                };
-                for d in datagrams {
-                    let dest = crate::net::v4_to_v6_mapped_if_needed(&sock, remote);
-                    if let Err(e) = sock.send_to(&d, dest).await {
-                        log::warn!("fec writer send failed: {e}");
-                        break;
-                    }
-                }
-            }
-            log::info!("fec writer task exit (closed={})", closed.load(Ordering::Relaxed));
-            closed.store(true, Ordering::Relaxed);
-        });
-    }
-
-    // 定时任务：未满块等待超时后编码发出
-    {
-        let sock = socket.clone();
-        let closed = closed.clone();
-        let enc = enc.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_millis(FEC_FLUSH_MS)).await;
-                if closed.load(Ordering::Relaxed) {
-                    break;
-                }
-                let now = now_ms();
-                let frames = {
-                    let mut e = enc.lock().unwrap();
-                    e.flush_due(now, FEC_FLUSH_MS as u32)
-                };
-                for f in frames {
-                    let d = fec_wrap_frame(&f);
-                    let dest = crate::net::v4_to_v6_mapped_if_needed(&sock, remote);
-                    let _ = sock.send_to(&d, dest).await;
-                }
-            }
-        });
-    }
-
-    // 接收任务：UDP 数据报 → FEC 解码 / 原始体 → 逐条处理（同 raw 的 flag 语义）
-    {
-        let sock = socket.clone();
-        let crypto = crypto.clone();
-        let closed = closed.clone();
-        let enc = enc.clone();
-        let dec = dec.clone();
-        let out_tx = out_tx.clone();
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                if closed.load(Ordering::Relaxed) {
-                    break;
-                }
-                let (n, _from) = match sock.recv_from(&mut buf).await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        log::warn!("udp recv failed: {e}");
-                        break;
-                    }
-                };
-                if n < 2 {
-                    continue;
-                }
-                let mut bodies: Vec<Vec<u8>> = Vec::new();
-                match buf[0] {
-                    FEC_WRAP_FRAME => {
-                        let mut d = dec.lock().unwrap();
-                        for item in d.input(&buf[1..n]) {
-                            bodies.push(item.body);
-                        }
-                    }
-                    FEC_WRAP_RAW => bodies.push(buf[1..n].to_vec()),
-                    other => {
-                        log::debug!("fec recv 未知包装字节 {other}（{n} 字节），忽略");
-                        continue;
-                    }
-                }
-                let mut stop = false;
-                for body in bodies {
-                    let Some((flag, data)) = parse_body(crypto.as_deref(), &body) else {
-                        continue;
+        // 发送任务：只入批次并唤醒刷出任务（同 C# `SendAsyncFec` → StickyPacketCodec）
+        {
+            let crypto = crypto.clone();
+            let closed = closed.clone();
+            let pending = pending.clone();
+            let notify = notify.clone();
+            tokio::spawn(async move {
+                while let Some(wire) = rx.recv().await {
+                    let (flag, data) = match wire {
+                        Wire::Data(d) => (FLAG_DATA, d),
+                        Wire::Ctrl(f, d) => (f, d),
                     };
-                    match flag {
-                        FLAG_DATA => {
-                            if out_tx.send(data).await.is_err() {
-                                stop = true;
-                                break;
-                            }
+                    let body = build_body(crypto.as_deref(), flag, 0, &data);
+                    if body.len() > max_record_payload {
+                        log::warn!(
+                            "FEC 发送跳过：隧道帧体 {} 字节超过单符号容量 {}（flag={flag}），无法装入一个记录",
+                            body.len(),
+                            max_record_payload
+                        );
+                        continue;
+                    }
+                    pending.lock().unwrap().extend_from_slice(&fec_record(&body));
+                    notify.notify_one();
+                }
+                log::info!(
+                    "fec writer task exit (closed={})",
+                    closed.load(Ordering::Relaxed)
+                );
+                closed.store(true, Ordering::Relaxed);
+            });
+        }
+
+        // 刷出任务：聚合一小段时间 → 按一块的上限切批 → `TryEncodePacket` → 逐帧发送
+        {
+            let sock = socket.clone();
+            let closed = closed.clone();
+            let enc = enc.clone();
+            let fec_options = fec_options.clone();
+            let pending = pending.clone();
+            let notify = notify.clone();
+            tokio::spawn(async move {
+                let mut encode_buffer = vec![0u8; fec_options.max_encode_buffer_size()];
+                loop {
+                    if closed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    // 等数据（带超时，以便能退出）
+                    let _ = tokio::time::timeout(Duration::from_millis(50), notify.notified()).await;
+                    if pending.lock().unwrap().is_empty() {
+                        continue;
+                    }
+                    // 聚合窗口：凑满一块或到时间就刷
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(FEC_COALESCE_MS);
+                    loop {
+                        let enough = {
+                            let guard = pending.lock().unwrap();
+                            fec_count_records(&guard) >= max_sources
+                                || guard.len() + 64 >= encode_buffer.len()
+                        };
+                        if enough {
+                            break;
                         }
-                        FLAG_PING => {
-                            let payload = rand::random::<u64>().to_le_bytes().to_vec();
-                            let pong = build_body(crypto.as_deref(), FLAG_PONG, 0, &payload);
-                            let now = now_ms();
-                            let datagrams: Vec<Vec<u8>> = {
-                                let mut e = enc.lock().unwrap();
-                                if pong.len() > e.max_body_len() {
-                                    vec![fec_wrap_raw(&pong)]
-                                } else {
-                                    e.push_body(&pong, now)
-                                        .iter()
-                                        .map(|f| fec_wrap_frame(f))
-                                        .collect()
+                        let now = tokio::time::Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let _ = tokio::time::timeout(deadline - now, notify.notified()).await;
+                    }
+                    // 逐批编码发送（缓冲区里可能不止一批）
+                    loop {
+                        let batch = fec_take_batch(&pending, max_sources, encode_buffer.len());
+                        if batch.is_empty() {
+                            break;
+                        }
+                        let encoded = {
+                            let mut codec = enc.lock().unwrap();
+                            codec.try_encode_packet(&batch, &mut encode_buffer, false)
+                        };
+                        match encoded {
+                            Ok(Some(e)) => {
+                                let mut off = 0usize;
+                                let mut failed = false;
+                                while off + FEC_RECORD_PREFIX <= e.bytes_written {
+                                    let flen = u16::from_le_bytes([
+                                        encode_buffer[off],
+                                        encode_buffer[off + 1],
+                                    ]) as usize;
+                                    let frame = &encode_buffer[off + 2..off + 2 + flen];
+                                    let dest = crate::net::v4_to_v6_mapped_if_needed(&sock, remote);
+                                    if let Err(err) = sock.send_to(frame, dest).await {
+                                        log::warn!("FEC 发送失败（帧 {flen} 字节）：{err}");
+                                        failed = true;
+                                        break;
+                                    }
+                                    off += 2 + flen;
                                 }
-                            };
-                            for d in datagrams {
-                                let dest = crate::net::v4_to_v6_mapped_if_needed(&sock, remote);
-                                let _ = sock.send_to(&d, dest).await;
+                                if failed {
+                                    break;
+                                }
+                            }
+                            Ok(None) => {
+                                log::error!(
+                                    "FEC 编码失败：编码缓冲不足（批 {} 字节，缓冲 {} 字节），已丢弃该批",
+                                    batch.len(),
+                                    encode_buffer.len()
+                                );
+                            }
+                            Err(err) => {
+                                log::error!(
+                                    "FEC 编码失败：{err}（批 {} 字节，{} 条记录），已丢弃该批",
+                                    batch.len(),
+                                    fec_count_records(&batch)
+                                );
                             }
                         }
-                        FLAG_PONG => {}
-                        FLAG_FIN => {
-                            stop = true;
-                        }
-                        _ => {}
                     }
                 }
-                if stop {
-                    closed.store(true, Ordering::Relaxed);
-                    break;
+                log::info!(
+                    "fec flush task exit (closed={})",
+                    closed.load(Ordering::Relaxed)
+                );
+            });
+        }
+
+        // 接收任务：UDP 数据报 = 一个 FEC 帧 → 解出的记录逐条处理（同 raw 的 flag 语义）
+        {
+            let sock = socket.clone();
+            let crypto = crypto.clone();
+            let closed = closed.clone();
+            let dec = dec.clone();
+            let fec_options = fec_options.clone();
+            let pending = pending.clone();
+            let notify = notify.clone();
+            let out_tx = out_tx.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut decode_buffer = vec![0u8; fec_options.max_decode_buffer_size()];
+                loop {
+                    if closed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let (n, _from) = match sock.recv_from(&mut buf).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            log::warn!("udp recv failed: {e}");
+                            break;
+                        }
+                    };
+                    if n == 0 {
+                        continue;
+                    }
+                    let decoded = {
+                        let mut codec = dec.lock().unwrap();
+                        codec.try_decode_frame(&buf[..n], &mut decode_buffer)
+                    };
+                    let decoded = match decoded {
+                        Ok(v) => v,
+                        Err(err) => {
+                            log::debug!("FEC 解码忽略非法数据报（{n} 字节）：{err}");
+                            continue;
+                        }
+                    };
+                    let Some(d) = decoded else { continue };
+                    let mut stop = false;
+                    let mut off = 0usize;
+                    while off + FEC_RECORD_PREFIX <= d.bytes_written {
+                        let plen = u16::from_le_bytes([
+                            decode_buffer[off],
+                            decode_buffer[off + 1],
+                        ]) as usize;
+                        let body = decode_buffer[off + 2..off + 2 + plen].to_vec();
+                        off += FEC_RECORD_PREFIX + plen;
+                        let Some((flag, data)) = parse_body(crypto.as_deref(), &body) else {
+                            continue;
+                        };
+                        match flag {
+                            FLAG_DATA => {
+                                if out_tx.send(data).await.is_err() {
+                                    stop = true;
+                                    break;
+                                }
+                            }
+                            FLAG_PING => {
+                                let payload = rand::random::<u64>().to_le_bytes().to_vec();
+                                let pong = build_body(crypto.as_deref(), FLAG_PONG, 0, &payload);
+                                if pong.len() <= max_record_payload {
+                                    pending.lock().unwrap().extend_from_slice(&fec_record(&pong));
+                                    notify.notify_one();
+                                } else {
+                                    log::warn!(
+                                        "FEC 回 PONG 跳过：{} 字节超过单符号容量 {}",
+                                        pong.len(),
+                                        max_record_payload
+                                    );
+                                }
+                            }
+                            FLAG_PONG => {}
+                            FLAG_FIN => {
+                                stop = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if stop {
+                        closed.store(true, Ordering::Relaxed);
+                        break;
+                    }
                 }
-            }
-            closed.store(true, Ordering::Relaxed);
-        });
-    }
+                closed.store(true, Ordering::Relaxed);
+            });
+        }
     } else {
     // 发送任务
     {

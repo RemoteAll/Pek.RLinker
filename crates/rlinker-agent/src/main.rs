@@ -194,13 +194,13 @@ async fn main() -> anyhow::Result<()> {
         log::info!("UDP 隧道启用 KCP 可靠层（conv=12138, mtu=1500, window=8192, nodelay=1, interval=10, resend=2, nc=1）");
     }
     if config.fec {
-        let o = rlinker_core::fec::FecOptions::default();
+        let profile = rlinker_core::fec_linker::default_repair_profile();
         log::info!(
-            "UDP 隧道启用块级 FEC（{} 源 + {} 修复，符号容量 {}，配置串 {}）",
-            o.source_symbols,
-            o.repair_symbols,
-            o.symbol_size,
-            o.to_config_string()
+            "UDP 隧道启用 FEC（对齐 C# linker.fec：{} 源/块、{} 修复/块、符号 {}，configure[\"fec\"]={}）",
+            rlinker_core::fec_linker::CONFIGURE_FEC_SOURCE_SYMBOLS_PER_BLOCK,
+            rlinker_core::fec_linker::CONFIGURE_FEC_REPAIR_SYMBOLS_PER_BLOCK,
+            rlinker_core::fec_linker::CONFIGURE_FEC_SYMBOL_SIZE,
+            rlinker_core::fec_linker::profile_to_configure_value(&profile)
         );
         if config.kcp {
             log::warn!("同时启用了 KCP 与 FEC：按优先级 FEC 生效，KCP 将不启用");

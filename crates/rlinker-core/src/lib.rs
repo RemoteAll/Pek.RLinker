@@ -12,7 +12,6 @@
 pub mod beacon;
 pub mod candidates;
 pub mod crypto;
-pub mod fec;
 pub mod fec_linker;
 pub mod kcp;
 pub mod model;

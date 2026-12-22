@@ -18,12 +18,13 @@
 | Radar 端口预测 | `linker.tunnel\RadarTransfer.cs` | `core/radar.rs` | 模式判定与预测（对齐 linker） |
 | 打洞传输 | `linker.tunnel\transport\TransportUdpP2PNAT.cs` / `TransportTcpP2PNAT.cs` | `rt/transport.rs` | 同时打开（5 轮 / 500ms / auth-end 串） |
 | 端口映射（UPnP / NAT-PMP） | `linker.upnp\PortMappingUpnpService.cs` / `PortMappingPmpService.cs` / `PortMappingUtility.cs` | `core/portmap.rs` + `rt/portmap.rs` + `zig` 待补 | SSDP 报文、SOAP 动作与字段、NAT-PMP 12/16 字节报文按 C# 抄 |
+| **FEC** | `linker.fec\*`（17 文件 224KB）+ `linker.tunnel\connection\TunnelConnectionUdp.cs`（`InitializeFec` / `FlushTaskFec`） | `core/fec_linker/`（**全量 1:1 移植**）+ `rt/connection.rs` FEC 数据面 | 64 条黄金向量逐行一致（`tools/align-cs-fec.ps1`）；旧 `core/fec.rs`（GF(256) 柯西 RS）**已删除** |
 
 ## 二、自创 / 简化 —— **与 C# 不一致，待改**
 
 | 功能 | C# 源 | 我们现在的做法 | 差异 | 优先级 |
 |---|---|---|---|---|
-| **FEC** | `linker.fec\LinkerFecCodec.cs`（52KB，`linker.fec` 共 17 文件 224KB），RaptorQ 风格预编码 | `core/fec.rs`：GF(256) 柯西 RS（**待废**）；新 `core/fec_linker/`（**第 1+2 步已完成**：Options + EncodedSymbol 帧格式 + `Internal/*` 数学层 1:1 移植） | 旧实现算法/结构/线格式全不同；新移植已与 C# 逐字节对得上（见下） | 高 |
+
 | **信令** | `linker.messenger.*`（`linker.messenger.tunnel` / `serializer.memorypack` 等，MemoryPack 序列化 + `ITunnelMessengerAdapter`） | 自有 JSON 长度前缀帧 `[len:u32 LE][{"t":"...",...}]`，另有自创 Relay 消息 | 序列化方式与消息结构完全不同 | 高 |
 | **端口转发多路复用** | `linker.forward\ForwardProxy` + `linker.messenger.forward\ForwardProxy.cs`（Packet / Channel 抽象） | 自有 mux 帧 `[stream_id:u16 LE][kind:u8][payload]` | 帧格式自创 | 高 |
 | **服务端 Relay** | `linker.messenger.relay`（22 文件 96KB） | 自有 `TcpRelay`（复用信令 TCP 通道转发） | 机制与协议不同 | 中 |
@@ -32,15 +33,21 @@
 
 ## 三、处理原则与待办
 
-1. **先重做 FEC**：把 `linker.fec\LinkerFecCodec.cs`（+ `LinkerFecEncodedSymbol.cs` / `LinkerFecOptions.cs` 等）1:1 移植到
-   Rust `core::fec`（再 Zig 对齐），连同 `configure["fec"]` 的取值语义一起对齐 C#；旧的 GF(256) 实现作废。
+1. **先重做 FEC** ✅（2026-12-22 四步全部完成）：把 `linker.fec\LinkerFecCodec.cs`（+ `LinkerFecEncodedSymbol.cs` / `LinkerFecOptions.cs` 等）1:1 移植到
+   Rust `core::fec_linker`，连同 `configure["fec"]` 的取值语义一起对齐 C#；旧的 GF(256) 实现**已删除**（`crates/rlinker-core/src/fec.rs` 不在仓库里了）。
    - 进度（2026-12-22 第 1 步）：`crates/rlinker-core/src/fec_linker.rs` 已移植 `LinkerFecOptions`（默认 symbol_size=1428=1420+头 8、
      10 源 / **2 修复**（C# 默认不是 4）、MaxDecoderBlocks 256、MaxSkipBlocks 30、repair profile 插值）、`LinkerFecEncodedSymbol`
      （8 字节头 `[0x52][10<<4|flags][blockId u32 LE][sourceCount][symbolId]`；修复符号在 `[8..10]` 多一个 `lengthSymbol u16 LE`）。
    - 对齐证据：`tools/align-cs-fec.ps1` —— C# 直接用 `G:\GitHub\linker\src\linker.fec\**\*.cs` 编译
      （`tools/cs-fec-vectors`）输出 29 条黄金向量，与 Rust `examples/fec_linker_vectors.rs` 逐行对比 →
      `FEC VECTORS IDENTICAL (29 lines)` + `CS-FEC-ALIGN-OK`（已入 `tools/regression.ps1` 第 5 步）。
-   - 待做：换掉 `rt::connection` 里的旧 FEC 并删 `core/fec.rs`（`linker.fec` 全模块已移植完，见第 3 步）。
+   - 进度（2026-12-22 第 4 步，**FEC 收尾**）：`ct::connection` 的 FEC 数据面换成 C# 1:1 路径——
+     数据报 = 一个完整 FEC 帧（**去掉了旧的 `0x00/0x01` 包装字节**），隧道帧体作为记录 `[u16 len][body]` 入批，
+     刷出时 `TryEncodePacket` 逐帧各发一个 UDP 数据报；接收对每个数据报 `TryDecodeFrame` 后逐条按 flag 处理；
+     `UdpMode::Fec(Box<LinkerFecOptions>)`；`configure["fec"]` 改按 C# 解析 repair profile JSON
+     （`fec_linker::options_from_configure_value` / `profile_to_configure_value`，参数固定 10 源 / 4 修复 / 符号 1428）；
+     **删除**旧 `crates/rlinker-core/src/fec.rs`（GF(256) 柯西 RS，含其 8 个单测）；
+     验证：`tools/smoke-fec.ps1` → `FEC-OK`（小包 + 100KB 回显）、`tools/smoke-forward.ps1` → `FORWARD-OK`（raw 路径未受影响）。
    - 进度（2026-12-22 第 2 步）：`crates/rlinker-core/src/fec_linker/` 新增 `tables.rs`（`FecTables` 机械生成：477 条参数 + V0..V3 各 256）、
      `params.rs`（`FecParameters`：K'/J/S/H/W 与 L/P/P1/U/B）、`galois.rs`（`GaloisField256` 0x11D + `GaloisMatrix.Invert` + `MultiplyBySourceRows` + `SymbolOperations.AddScaled`）、
      `generators.rs`（`FecGenerators.Rand/Deg/Tuple`）、`matrix.rs`（`BuildPrecodeRows` LDPC/HDPC/Gamma + `BuildEncodingRow`）、

@@ -145,9 +145,13 @@ impl Transfer {
         info.flow_id = rand::random::<u32>();
         info.remote_endpoints = parse_remote_endpoints(&local, &remote, transport_type, Addrs::ALL, &[]);
         if self.fec {
+            // 对齐 C# `TuntapProxy.GetFecProfileInfo(machineId).ToJson()`：
+            // configure["fec"] = repair profile 的 JSON 数组
             info.configure.insert(
                 "fec".to_string(),
-                rlinker_core::fec::FecOptions::default().to_config_string(),
+                rlinker_core::fec_linker::profile_to_configure_value(
+                    &rlinker_core::fec_linker::default_repair_profile(),
+                ),
             );
         } else if self.kcp {
             info.configure.insert("kcp".to_string(), "1".to_string());
