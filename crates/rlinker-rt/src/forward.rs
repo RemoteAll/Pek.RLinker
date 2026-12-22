@@ -123,7 +123,7 @@ impl TunnelMux {
                         let mux = mux.clone();
                         let target = target.clone();
                         tokio::spawn(async move {
-                            mux.clone().dial_stream(stream, target).await;
+                            mux.clone().open_stream(stream, target).await;
                         });
                     }
                     Err(_) => continue,
@@ -133,7 +133,8 @@ impl TunnelMux {
         Ok(actual)
     }
 
-    async fn dial_stream(self: Arc<Self>, stream: TcpStream, target: String) {
+    /// 把一条本地 TCP 连接经隧道转发到对端 `target("host:port")`（供端口转发 / SOCKS5 复用）。
+    pub async fn open_stream(self: Arc<Self>, stream: TcpStream, target: String) {
         let sid = self.next_sid.fetch_add(1, Ordering::Relaxed);
         log::info!("forward dial sid={sid} target={target}");
         if !self.conn.send(encode_mux(sid, MUX_OPEN, target.as_bytes())).await {

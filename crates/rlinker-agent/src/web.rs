@@ -87,6 +87,13 @@ struct ForwardBody {
     target: String,
 }
 
+#[derive(Deserialize)]
+struct Socks5Body {
+    peer: String,
+    #[serde(default)]
+    local_port: u16,
+}
+
 /// 启动 Web 配置服务。
 pub async fn serve(state: Arc<AppState>) {
     let port = state.config.lock().unwrap().web_port;
@@ -313,6 +320,46 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         let body = serde_json::json!({ "ok": true, "forwards": list });
         return respond_json(&mut stream, 200, &body.to_string()).await;
     }
+    if method == "POST" && path == "/api/socks5" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let parsed: Socks5Body = match serde_json::from_str(body.as_str()) {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#);
+                return respond_json(&mut stream, 400, &msg).await;
+            }
+        };
+        let mux = {
+            let sessions = state.sessions.lock().unwrap();
+            sessions.get(&parsed.peer).cloned()
+        };
+        let Some(mux) = mux else {
+            return respond_json(
+                &mut stream,
+                200,
+                r#"{"ok":false,"error":"未找到到该对端的隧道，请先打洞连接"}"#,
+            )
+            .await;
+        };
+        match rlinker_rt::socks5::spawn_socks5_listener(mux, parsed.local_port) {
+            Ok(actual) => {
+                let fi = ForwardInfo {
+                    peer: parsed.peer.clone(),
+                    local_port: actual,
+                    target: "socks5".to_string(),
+                };
+                state.forwards.lock().unwrap().push(fi);
+                let body = serde_json::json!({ "ok": true, "local_port": actual });
+                return respond_json(&mut stream, 200, &body.to_string()).await;
+            }
+            Err(e) => {
+                let msg = format!(r#"{{"ok":false,"error":"socks5 listen failed: {e}"}}"#);
+                return respond_json(&mut stream, 200, &msg).await;
+            }
+        }
+    }
 
     respond_json(&mut stream, 404, r#"{"ok":false,"error":"not found"}"#).await
 }
@@ -394,6 +441,9 @@ pre{background:#0f172a;border-radius:8px;padding:12px;overflow:auto;font-size:12
 <label>连接到对端机 ID</label>
 <input id="peer" placeholder="peer-machine-id" />
 <button onclick="connectPeer()">发起打洞连接</button>
+<label>SOCKS5 代理本地端口（经当前对端出口）</label>
+<input id="socks_port" type="number" value="1080" />
+<button class="secondary" onclick="enableSocks5()">启用 SOCKS5</button>
 <div class="status" id="status"></div>
 <pre id="out">{"..."}</pre>
 </div>
@@ -425,6 +475,12 @@ async function connectPeer(){
   const r=await api('/api/connect',{method:'POST',body:JSON.stringify({to})});
   $('out').textContent=JSON.stringify(r,null,2);
   $('status').textContent=r.ok?('打洞成功: '+r.connection.transport+' '+r.connection.remote_addr):('打洞失败: '+(r.error||''));
+}
+async function enableSocks5(){
+  const to=$('peer').value.trim();if(!to){$('status').textContent='请先填对端机 ID';return;}
+  const r=await api('/api/socks5',{method:'POST',body:JSON.stringify({peer:to,local_port:+$('socks_port').value})});
+  $('out').textContent=JSON.stringify(r,null,2);
+  $('status').textContent=r.ok?('SOCKS5 已启用 127.0.0.1:'+r.local_port+' -> '+to):('启用失败: '+(r.error||''));
 }
 loadAll();
 </script></body></html>"##;
