@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pek.RLinker</title>
+<style>
+html,body{margin:0;height:100%;background:#0f172a;color:#e2e8f0;font-family:system-ui,sans-serif}
+.bar{padding:8px 12px;font-size:13px;color:#94a3b8;display:flex;gap:8px;align-items:center}
+input{background:#0f172a;border:1px solid #334155;border-radius:8px;color:#e2e8f0;padding:6px}
+button{background:#3b82f6;border:0;color:#fff;border-radius:8px;padding:6px 12px;cursor:pointer}
+iframe{flex:1;width:100%;border:0;background:#0f172a}
+.wrap{display:flex;flex-direction:column;height:100%}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="bar">
+    <span>Agent Web 配置地址</span>
+    <input id="agent" value="http://127.0.0.1:18090/" style="width:280px"/>
+    <button onclick="document.getElementById('view').src=document.getElementById('agent').value">打开</button>
+    <span>（桌面壳与浏览器/手机端共用同一配置入口；先启动 rlinker-agent）</span>
+  </div>
+  <iframe id="view" src="http://127.0.0.1:18090/"></iframe>
+</div>
+</body>
+</html>

@@ -1,0 +1,13 @@
+[package]
+name = "rlinker-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# 纯逻辑层：只依赖可移植库，无 tokio / 无 std 网络。
+# 目标是 Rust 与 Zig 都能实现一模一样的行为，Zig 端按 docs/协议规范.md 对齐。
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+aes-gcm = { workspace = true }
+sha2 = { workspace = true }

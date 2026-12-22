@@ -1,0 +1,14 @@
+{
+  "name": "pek-rlinker",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Pek.RLinker - P2P 打洞与多地组网（复刻 snltty/linker 逻辑）",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}

@@ -1,0 +1,222 @@
+//! 打洞传输：UDP / TCP 同时打开（对齐 linker `TransportUdpP2PNAT` / `TransportTcpP2PNAT`）。
+//!
+//! A 经信令通知 B「开始」，A、B 同时向对方候选端点发起连接；任一方收到对方握手即回 end。
+//! 重试 5 轮，每轮收包/连接超时 500ms。
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rlinker_core::model::TunnelTransportInfo;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+
+use crate::connection::{start_tcp, start_udp, TunnelConn};
+use crate::net;
+
+const TAG: &str = "pkrlinker";
+
+/// 打洞握手请求串（与 linker 形状一致）。
+pub fn auth_bytes(is_tcp: bool) -> Vec<u8> {
+    let suffix = if is_tcp { "tcp" } else { "udp" };
+    format!(
+        "GET /snltty/tcp/index.html HTTP/1.1\r\nHost: www.snltty.com\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nCookie: {TAG}.{suffix}.ttl1\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+/// 打洞握手应答串。
+pub fn end_bytes(is_tcp: bool) -> Vec<u8> {
+    let suffix = if is_tcp { "tcp" } else { "udp" };
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\nContent-Type: text/html\r\nCookie: {TAG}.{suffix}.end1\r\n\r\nOK"
+    )
+    .into_bytes()
+}
+
+async fn recv_timeout(
+    sock: &tokio::net::UdpSocket,
+    buf: &mut [u8],
+    dur: Duration,
+) -> Option<(usize, SocketAddr)> {
+    match tokio::time::timeout(dur, sock.recv_from(buf)).await {
+        Ok(Ok(v)) => Some(v),
+        _ => None,
+    }
+}
+
+/// UDP 同时打开打洞。
+pub async fn udp_p2p_nat(
+    info: &TunnelTransportInfo,
+    password: String,
+) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
+    let local_port = info.local.local.port();
+    let sock = net::bind_udp_dual(local_port).ok()?;
+    let sock = Arc::new(sock);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let auth = auth_bytes(false);
+    let end = end_bytes(false);
+    let v4_eps: Vec<SocketAddr> = info
+        .remote_endpoints
+        .iter()
+        .filter(|e| e.is_ipv4())
+        .cloned()
+        .collect();
+    let v6_eps: Vec<SocketAddr> = info
+        .remote_endpoints
+        .iter()
+        .filter(|e| e.is_ipv6())
+        .cloned()
+        .collect();
+    let mut buf = vec![0u8; 4096];
+
+    for _ in 0..5 {
+        // 先试 IPv4 候选
+        for ep in &v4_eps {
+            let _ = sock.send_to(&auth, net::v4_to_v6_mapped(*ep)).await;
+        }
+        let mut got: Option<SocketAddr> = None;
+        if let Some((n, from)) = recv_timeout(&sock, &mut buf, Duration::from_millis(500)).await {
+            let dest = net::v4_to_v6_mapped_if_needed(&sock, from);
+            let _ = sock.send_to(&end, dest).await;
+            if &buf[..n] != end.as_slice() {
+                if let Some((_n2, from2)) =
+                    recv_timeout(&sock, &mut buf, Duration::from_millis(500)).await
+                {
+                    got = Some(net::normalize_addr(from2));
+                } else {
+                    got = Some(net::normalize_addr(from));
+                }
+            } else {
+                got = Some(net::normalize_addr(from));
+            }
+        } else {
+            // 再试 IPv6 候选
+            for ep in &v6_eps {
+                let _ = sock.send_to(&auth, *ep).await;
+            }
+            if let Some((n, from)) = recv_timeout(&sock, &mut buf, Duration::from_millis(500)).await {
+                let dest = net::v4_to_v6_mapped_if_needed(&sock, from);
+                let _ = sock.send_to(&end, dest).await;
+                if &buf[..n] != end.as_slice() {
+                    let _ = recv_timeout(&sock, &mut buf, Duration::from_millis(500)).await;
+                }
+                got = Some(net::normalize_addr(from));
+            }
+        }
+        let Some(remote) = got else { continue };
+
+        // 1 秒内持续把对方的 auth 回应为 end
+        loop {
+            match recv_timeout(&sock, &mut buf, Duration::from_millis(1000)).await {
+                Some((n, from)) => {
+                    if &buf[..n] == auth.as_slice() {
+                        let dest = net::v4_to_v6_mapped_if_needed(&sock, from);
+                        let _ = sock.send_to(&end, dest).await;
+                    }
+                }
+                None => break,
+            }
+        }
+
+        let (conn, rx) = start_udp(
+            sock,
+            remote,
+            info.remote.machine_id.clone(),
+            info.transaction_id.clone(),
+            "UdpP2PNAT".to_string(),
+            info.ssl,
+            Some(password),
+        )
+        .await;
+        return Some((conn, rx));
+    }
+    None
+}
+
+async fn tcp_handshake(
+    mut stream: TcpStream,
+    auth: &[u8],
+    end: &[u8],
+    is_client: bool,
+) -> Option<TcpStream> {
+    let mut buf = [0u8; 2048];
+    if is_client {
+        stream.write_all(auth).await.ok()?;
+        let n = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut buf))
+            .await
+            .ok()?
+            .ok()?;
+        if n == 0 {
+            return None;
+        }
+    } else {
+        let n = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut buf))
+            .await
+            .ok()?
+            .ok()?;
+        if n == 0 {
+            return None;
+        }
+        stream.write_all(end).await.ok()?;
+    }
+    Some(stream)
+}
+
+/// TCP 同时打开打洞。`is_client` = 主动发起方(A)。
+pub async fn tcp_p2p_nat(
+    info: &TunnelTransportInfo,
+    password: String,
+    is_client: bool,
+) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
+    let bind_port = info.local.local.port();
+    let auth = auth_bytes(true);
+    let end = end_bytes(true);
+    let endpoints = info.remote_endpoints.clone();
+
+    for _ in 0..5 {
+        // 并发连接所有候选端点
+        let mut handles = Vec::new();
+        for ep in endpoints.iter().cloned() {
+            let bp = bind_port;
+            handles.push(tokio::spawn(async move {
+                let res = tokio::time::timeout(Duration::from_millis(500), async {
+                    let sock = net::tcp_client_socket_for(bp, ep).ok()?;
+                    sock.connect(ep).await.ok()
+                })
+                .await
+                .ok()
+                .flatten();
+                (ep, res)
+            }));
+        }
+        let mut ok_streams: Vec<(SocketAddr, TcpStream)> = Vec::new();
+        for h in handles {
+            if let Ok((ep, Some(stream))) = h.await {
+                ok_streams.push((ep, stream));
+            }
+        }
+        if ok_streams.is_empty() {
+            continue;
+        }
+        let (_ep, stream) = ok_streams.remove(0);
+        drop(ok_streams);
+
+        let Some(stream) = tcp_handshake(stream, &auth, &end, is_client).await else {
+            continue;
+        };
+        let (conn, rx) = start_tcp(
+            stream,
+            info.remote.machine_id.clone(),
+            info.transaction_id.clone(),
+            "TcpP2PNAT".to_string(),
+            info.ssl,
+            Some(password),
+        )
+        .await;
+        return Some((conn, rx));
+    }
+    None
+}

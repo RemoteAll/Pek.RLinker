@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rlinker-core",
+    "crates/rlinker-rt",
+    "crates/rlinker-signal",
+    "crates/rlinker-agent",
+]
+# Tauri 桌面壳为独立构建（不引入主工作区，避免重型依赖拖慢核心）
+exclude = ["src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+aes-gcm = "0.10"
+sha2 = "0.10"
+rand = "0.8"
+tokio = { version = "1", features = ["full"] }
+socket2 = "0.5"
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+
+# 规范要求：每个 Rust 项目自带 fast 档（继承 release、关 LTO、并行 codegen、增量）
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+strip = true

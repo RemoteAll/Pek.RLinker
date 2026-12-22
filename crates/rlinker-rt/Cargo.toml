@@ -1,0 +1,11 @@
+[package]
+name = "rlinker-rt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rlinker-core = { path = "../rlinker-core" }
+tokio = { workspace = true }
+socket2 = { workspace = true }
+rand = { workspace = true }

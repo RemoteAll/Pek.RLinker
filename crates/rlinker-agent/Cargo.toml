@@ -1,0 +1,20 @@
+[package]
+name = "rlinker-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rlinker-agent"
+path = "src/main.rs"
+
+[dependencies]
+rlinker-core = { path = "../rlinker-core" }
+rlinker-rt = { path = "../rlinker-rt" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+log = { workspace = true }
+env_logger = { workspace = true }
+anyhow = { workspace = true }
+rand = { workspace = true }

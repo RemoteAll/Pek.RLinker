@@ -1,0 +1,12 @@
+/target/
+**/target/
+Cargo.lock
+dist/
+artifacts/
+*.pdb
+*.swp
+.DS_Store
+node_modules/
+src-tauri/target/
+src-tauri/gen/
+rlinker-agent.config.json

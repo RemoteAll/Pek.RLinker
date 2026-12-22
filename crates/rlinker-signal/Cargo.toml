@@ -1,0 +1,18 @@
+[package]
+name = "rlinker-signal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rlinker-signal"
+path = "src/main.rs"
+
+[dependencies]
+rlinker-core = { path = "../rlinker-core" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+log = { workspace = true }
+env_logger = { workspace = true }
+anyhow = { workspace = true }

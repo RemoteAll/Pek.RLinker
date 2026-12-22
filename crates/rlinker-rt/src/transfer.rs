@@ -1,0 +1,207 @@
+//! 打洞编排（对齐 linker `TunnelTransfer`）。
+//!
+//! 职责：取本端/对端公网端点、生成候选端点、发起/响应 UDP/TCP 同时打开、收发打洞信令。
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+
+use rlinker_core::candidates::parse_remote_endpoints;
+use rlinker_core::model::{
+    Addrs, TunnelDirection, TunnelProtocolType, TunnelTransportInfo, WanPortInfo,
+    WanPortProtocolType,
+};
+use rlinker_core::radar::{PublicEndpointSample, RadarAnalyzer, RadarOptions};
+use tokio::sync::mpsc;
+use tokio::sync::Mutex as AsyncMutex;
+
+use crate::connection::TunnelConn;
+use crate::signaling::SignalClient;
+use crate::stun_client::{query_binding, StunServer};
+use crate::transport::{tcp_p2p_nat, udp_p2p_nat};
+use crate::wanport;
+
+/// 打洞编排器。
+#[derive(Clone)]
+pub struct Transfer {
+    pub machine_id: String,
+    pub signal: SignalClient,
+    pub server_ip: IpAddr,
+    pub beacon_port: u16,
+    pub stun_fallback: Option<StunServer>,
+    pub local_ip: Option<IpAddr>,
+    pub radar: Arc<AsyncMutex<RadarAnalyzer>>,
+}
+
+impl Transfer {
+    pub fn new(
+        machine_id: String,
+        signal: SignalClient,
+        server_ip: IpAddr,
+        beacon_port: u16,
+        stun_fallback: Option<StunServer>,
+    ) -> Self {
+        Self {
+            machine_id,
+            signal,
+            server_ip,
+            beacon_port,
+            stun_fallback,
+            local_ip: None,
+            radar: Arc::new(AsyncMutex::new(RadarAnalyzer::new(RadarOptions::default()))),
+        }
+    }
+
+    fn beacon_addr(&self) -> SocketAddr {
+        SocketAddr::new(self.server_ip, self.beacon_port)
+    }
+
+    /// 采集一次 STUN 样本喂给 Radar（用于端口预测）。
+    pub async fn radar_probe_once(&self) {
+        if let Some(stun) = &self.stun_fallback {
+            if let Some(out) = query_binding(stun, std::time::Duration::from_millis(1200)).await {
+                let mut r = self.radar.lock().await;
+                r.add_sample(PublicEndpointSample {
+                    address: out.reflexive.ip(),
+                    port: out.reflexive.port(),
+                    source: format!("{}:{}", stun.host, stun.port),
+                    timestamp: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0),
+                });
+            }
+        }
+    }
+
+    /// 构造本端某协议的公网端点信息（用于回复对端 GetInfo 或自己打洞）。
+    pub async fn build_wan_port_info(
+        &self,
+        protocol: WanPortProtocolType,
+    ) -> Option<WanPortInfo> {
+        let ep = wanport::get_wan_port(self.beacon_addr(), protocol, self.stun_fallback.as_ref())
+            .await?;
+        let predict_ports = {
+            let r = self.radar.lock().await;
+            r.predict(ep.remote.port(), 64)
+        };
+        let mut local_ips: Vec<IpAddr> = Vec::new();
+        if let Some(ip) = self.local_ip {
+            local_ips.push(ip);
+        }
+        Some(WanPortInfo {
+            local: ep.local,
+            remote: ep.remote,
+            local_ips,
+            route_level: 0,
+            machine_id: self.machine_id.clone(),
+            port_map_lan: 0,
+            port_map_wan: 0,
+            predict_ports,
+        })
+    }
+
+    /// 处理对端的 GetInfo：计算本端端点并回复。
+    pub async fn handle_info_request(&self, from: &str, protocol: u8) {
+        let proto = WanPortProtocolType(protocol);
+        if let Some(info) = self.build_wan_port_info(proto).await {
+            self.signal.send_info_answer(from, info).await;
+        }
+    }
+
+    fn build_transport_info(
+        &self,
+        local: WanPortInfo,
+        remote: WanPortInfo,
+        protocol: WanPortProtocolType,
+    ) -> TunnelTransportInfo {
+        let transport_type = if protocol.contains(WanPortProtocolType::TCP) {
+            TunnelProtocolType::Tcp
+        } else {
+            TunnelProtocolType::Udp
+        };
+        let transport_name = match transport_type {
+            TunnelProtocolType::Tcp => "TcpP2PNAT".to_string(),
+            TunnelProtocolType::Udp => "UdpP2PNAT".to_string(),
+        };
+        let mut info = TunnelTransportInfo::default();
+        info.transaction_id = format!("{}@{}", remote.machine_id, rand::random::<u32>());
+        info.transport_type = transport_type;
+        info.transport_name = transport_name;
+        info.direction = TunnelDirection::Forward;
+        info.ssl = true;
+        info.buffer_size = 3;
+        info.flow_id = rand::random::<u32>();
+        info.remote_endpoints = parse_remote_endpoints(&local, &remote, transport_type, Addrs::ALL, &[]);
+        info.local = local;
+        info.remote = remote;
+        info
+    }
+
+    /// 主动打洞连接 `remote_machine_id`。成功返回连接句柄与数据接收器。
+    pub async fn connect(
+        &self,
+        remote_machine_id: &str,
+    ) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
+        for proto in [WanPortProtocolType::UDP, WanPortProtocolType::TCP] {
+            let Some(local) = self.build_wan_port_info(proto).await else {
+                continue;
+            };
+            let Some(remote) = self.signal.get_remote_wan_port(remote_machine_id, proto.0).await else {
+                continue;
+            };
+            let info = self.build_transport_info(local, remote, proto);
+            if info.remote_endpoints.is_empty() {
+                continue;
+            }
+            // 通知对端开始（对端会作为应答方同时打洞）
+            self.signal.send_begin(remote_machine_id, info.clone()).await;
+            // 主动方：加密口令 = 应答方机 ID（= remote.machine_id）
+            let password = info.remote.machine_id.clone();
+            let result = match proto {
+                p if p.contains(WanPortProtocolType::TCP) => {
+                    tcp_p2p_nat(&info, password, true).await
+                }
+                _ => udp_p2p_nat(&info, password).await,
+            };
+            match result {
+                Some(conn) => {
+                    self.signal.send_success(remote_machine_id, info).await;
+                    return Some(conn);
+                }
+                None => {
+                    self.signal.send_fail(remote_machine_id, info).await;
+                }
+            }
+        }
+        None
+    }
+
+    /// 收到对端 Begin：作为应答方同时打洞。
+    pub async fn on_begin(
+        &self,
+        mut info: TunnelTransportInfo,
+    ) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
+        // 交换：本端成为 local，对端成为 remote
+        std::mem::swap(&mut info.local, &mut info.remote);
+        let transport_type = info.transport_type;
+        info.remote_endpoints =
+            parse_remote_endpoints(&info.local, &info.remote, transport_type, Addrs::ALL, &[]);
+        let remote_id = info.remote.machine_id.clone();
+        // 应答方：加密口令 = 本端机 ID（= local.machine_id）
+        let password = info.local.machine_id.clone();
+        let result = match transport_type {
+            TunnelProtocolType::Tcp => tcp_p2p_nat(&info, password, false).await,
+            TunnelProtocolType::Udp => udp_p2p_nat(&info, password).await,
+        };
+        match result {
+            Some(conn) => {
+                self.signal.send_success(&remote_id, info).await;
+                Some(conn)
+            }
+            None => {
+                self.signal.send_fail(&remote_id, info).await;
+                None
+            }
+        }
+    }
+}

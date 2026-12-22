@@ -1,0 +1,19 @@
+//! rlinker-core：Pek.RLinker 的纯逻辑层（语言无关）。
+//!
+//! 本 crate 不含异步运行时、不含 syscall / 定时器 / 平台 API，只做：
+//! 字节编解码、加解密 KDF、纯算法与决策。Rust 与 Zig 两端都以 `docs/协议规范.md`
+//! 与本 crate 的单元测试向量为对齐基线，保证打洞逻辑「一模一样」。
+//!
+//! 分层：
+//! - `rlinker-core`（本 crate）：纯逻辑
+//! - `rlinker-rt`：运行时 / I/O 层（tokio + socket2）
+//! - 壳：`src-tauri`（桌面/App）、`rlinker-agent`（嵌入式/无头 + Web 配置）
+
+pub mod beacon;
+pub mod candidates;
+pub mod crypto;
+pub mod model;
+pub mod packet;
+pub mod radar;
+pub mod signaling;
+pub mod stun;
