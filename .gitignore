@@ -16,3 +16,5 @@ tools/cs-fec-vectors/bin/
 tools/cs-fec-vectors/obj/
 tools/cs-signal-vectors/bin/
 tools/cs-signal-vectors/obj/
+tools/cs-payload-vectors/bin/
+tools/cs-payload-vectors/obj/

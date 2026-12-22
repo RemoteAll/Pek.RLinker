@@ -25,7 +25,7 @@
 | 功能 | C# 源 | 我们现在的做法 | 差异 | 优先级 |
 |---|---|---|---|---|
 
-| **信令** | `linker.messenger.*`（`linker.messenger.tunnel` / `serializer.memorypack` 等，MemoryPack 序列化 + `ITunnelMessengerAdapter`） | **第 1 步已完成**：帧层已 1:1 移植（`core/messenger.rs`：流分帧 `[u32 len][body]` + Request/Response body 布局，`tools/align-cs-signal.ps1` 18 条黄金向量一致）；**payload 仍是自创 JSON**，MemoryPack 与消息体待做 | 帧层一致；payload 编码与消息集合待对齐 | 高 |
+| **信令** | `linker.messenger.*`（`linker.messenger.tunnel` / `serializer.memorypack` 等，MemoryPack 序列化 + `ITunnelMessengerAdapter`） | **第 1 步**：帧层已 1:1（`core/messenger.rs`，18 条向量）；**第 2 步**：MemoryPack 子集 + 三个打洞消息体已 1:1（`core/memorypack.rs` + `core/tunnel_signal.rs`：`TunnelWanPortProtocolInfo` / `TunnelTransportWanPortInfo` / `TunnelTransportInfo`，21 条向量）；**`rt/signaling.rs` 仍是自创 JSON 帧、尚未切换** | 帧层 + 打洞 payload 一致；消息集合与 rt 切换待做 | 高 |
 | **端口转发多路复用** | `linker.forward\ForwardProxy` + `linker.messenger.forward\ForwardProxy.cs`（Packet / Channel 抽象） | 自有 mux 帧 `[stream_id:u16 LE][kind:u8][payload]` | 帧格式自创 | 高 |
 | **服务端 Relay** | `linker.messenger.relay`（22 文件 96KB） | 自有 `TcpRelay`（复用信令 TCP 通道转发） | 机制与协议不同 | 中 |
 | **虚拟网卡 / 租约** | `linker.tun`（12 文件 90KB）+ `linker.messenger.tuntap`（22 文件 148KB） | 简化 L3 路由 + wintun / tun 直接配 IP | 缺 C# 的 DHCP 租约 / opcode / 多网段流程 | 中 |

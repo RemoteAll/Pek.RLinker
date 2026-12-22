@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 $fail = 0
-$minCore = 67
+$minCore = 71
 $minRt = 5
 
 function Run-Tests($pkg, $minPassed, $label) {
@@ -20,18 +20,18 @@ function Run-Tests($pkg, $minPassed, $label) {
     return 0
 }
 
-Write-Host '==== [1/6] cargo test -p rlinker-core ===='
+Write-Host '==== [1/7] cargo test -p rlinker-core ===='
 if ((Run-Tests 'rlinker-core' $minCore 'rlinker-core') -ne 0) { $fail++ }
 
-Write-Host '==== [2/6] cargo test -p rlinker-rt ===='
+Write-Host '==== [2/7] cargo test -p rlinker-rt ===='
 if ((Run-Tests 'rlinker-rt' $minRt 'rlinker-rt') -ne 0) { $fail++ }
 
-Write-Host '==== [3/6] cargo check --workspace ===='
+Write-Host '==== [3/7] cargo check --workspace ===='
 $out2 = & cargo check --workspace --message-format=short 2>&1
 $errs = $out2 | Select-String -Pattern ': error'
 if ($errs) { $errs | ForEach-Object { Write-Host $_ }; Write-Host 'FAIL: workspace check'; $fail++ } else { Write-Host 'OK: workspace check' }
 
-Write-Host '==== [4/6] Zig 对齐校验（zig build test + Rust<->Zig 向量逐行对比）===='
+Write-Host '==== [4/7] Zig 对齐校验（zig build test + Rust<->Zig 向量逐行对比）===='
 $zigCmd = Get-Command zig -ErrorAction SilentlyContinue
 if (-not $zigCmd) {
     Write-Host 'SKIP: 未找到 zig 命令，跳过 Zig 对齐校验（不计入 PASS）'
@@ -42,7 +42,7 @@ if (-not $zigCmd) {
     if ($alignCode -ne 0) { Write-Host "FAIL: zig align (exit $alignCode)"; $fail++ } else { Write-Host 'OK: zig align' }
 }
 
-Write-Host '==== [5/6] C#<->Rust FEC 对齐校验（真实 C# linker.fec 源码 vs Rust fec_linker）===='
+Write-Host '==== [5/7] C#<->Rust FEC 对齐校验（真实 C# linker.fec 源码 vs Rust fec_linker）===='
 $dotnetCmd = Get-Command dotnet -ErrorAction SilentlyContinue
 if (-not $dotnetCmd) {
     Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# 对齐校验（不计入 PASS）'
@@ -53,7 +53,7 @@ if (-not $dotnetCmd) {
     if ($csCode -ne 0) { Write-Host "FAIL: csharp fec align (exit $csCode)"; $fail++ } else { Write-Host 'OK: csharp fec align' }
 }
 
-Write-Host '==== [6/6] C#<->Rust 信令帧对齐校验（真实 C# MessengerWrap.cs vs Rust messenger）===='
+Write-Host '==== [6/7] C#<->Rust 信令帧对齐校验（真实 C# MessengerWrap.cs vs Rust messenger）===='
 if (-not $dotnetCmd) {
     Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# 信令对齐校验（不计入 PASS）'
 } else {
@@ -61,6 +61,16 @@ if (-not $dotnetCmd) {
     $sigCode = $LASTEXITCODE
     $sigOut | Select-Object -Last 5 | ForEach-Object { Write-Host $_ }
     if ($sigCode -ne 0) { Write-Host "FAIL: csharp signal align (exit $sigCode)"; $fail++ } else { Write-Host 'OK: csharp signal align' }
+}
+
+Write-Host '==== [7/7] C#<->Rust 信令 payload 对齐校验（真 MemoryPack + TunnelSerializer.cs vs Rust tunnel_signal）===='
+if (-not $dotnetCmd) {
+    Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# payload 对齐校验（不计入 PASS）'
+} else {
+    $payOut = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tools\align-cs-payload.ps1') 2>&1
+    $payCode = $LASTEXITCODE
+    $payOut | Select-Object -Last 5 | ForEach-Object { Write-Host $_ }
+    if ($payCode -ne 0) { Write-Host "FAIL: csharp payload align (exit $payCode)"; $fail++ } else { Write-Host 'OK: csharp payload align' }
 }
 
 if ($fail -gt 0) { Write-Host "REGRESSION FAILED ($fail)"; exit 1 }

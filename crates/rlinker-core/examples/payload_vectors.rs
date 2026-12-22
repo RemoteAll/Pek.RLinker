@@ -1,0 +1,195 @@
+//! C# MemoryPack 打洞信令 payload 的黄金向量（Rust 侧）。
+//!
+//! 对端：C# `tools/cs-payload-vectors`（真 MemoryPack 1.21.3 + 真 `TunnelSerializer.cs` / `IPEndPointFormatter.cs` /
+//! `IPAddressFormatter.cs`）。两边输出逐行逐字节一致（`tools/align-cs-payload.ps1` 对比）。
+
+use std::net::IpAddr;
+
+use rlinker_core::memorypack::MpWriter;
+use rlinker_core::tunnel_signal::{
+    IpEndPoint, TunnelTransportInfo, TunnelTransportWanPortInfo, TunnelWanPortProtocolInfo,
+};
+
+fn emit(key: &str, bytes: &[u8]) {
+    let mut line = String::from(key);
+    line.push('=');
+    for b in bytes {
+        line.push_str(&format!("{b:02x}"));
+    }
+    println!("{line}");
+}
+
+fn emit_text(key: &str, value: &str) {
+    println!("{key}={value}");
+}
+
+fn ip(s: &str) -> IpAddr {
+    s.parse().unwrap()
+}
+
+fn ep(addr: &str, port: u16) -> Option<IpEndPoint> {
+    Some(IpEndPoint {
+        addr: ip(addr),
+        port,
+    })
+}
+
+fn cs_bool(v: bool) -> &'static str {
+    if v {
+        "True"
+    } else {
+        "False"
+    }
+}
+
+fn main() {
+    // ---- 原始类型（MemoryPack 基础编码）----
+    let mut w = MpWriter::new();
+    w.u8(0x7f);
+    emit("payload.u8", &w.into_vec());
+    let mut w = MpWriter::new();
+    w.u16(0x1234);
+    emit("payload.u16", &w.into_vec());
+    let mut w = MpWriter::new();
+    w.u32(0x0a0b_0c0d);
+    emit("payload.u32", &w.into_vec());
+    let mut w = MpWriter::new();
+    w.i32(-2);
+    emit("payload.i32", &w.into_vec());
+    let mut w = MpWriter::new();
+    w.boolean(true);
+    emit("payload.bool", &w.into_vec());
+    for (key, s) in [
+        ("payload.string.empty", Some("")),
+        ("payload.string.ascii", Some("B")),
+        ("payload.string.ascii2", Some("BC")),
+        ("payload.string.cn", Some("中")),
+        ("payload.string.mixed", Some("中a")),
+        ("payload.string.emoji", Some("😀")),
+        ("payload.string.null", None),
+    ] {
+        let mut w = MpWriter::new();
+        w.string(s);
+        emit(key, &w.into_vec());
+    }
+    let mut w = MpWriter::new();
+    w.collection_header(Some(0));
+    emit("payload.i32arr.empty", &w.into_vec());
+    let mut w = MpWriter::new();
+    w.collection_header(None);
+    emit("payload.i32arr.null", &w.into_vec());
+
+    // ---- TunnelWanPortProtocolInfo ----
+    {
+        let info = TunnelWanPortProtocolInfo {
+            machine_id: "B".to_string(),
+            protocol_type: 2,
+        };
+        let bytes = info.serialize();
+        emit("payload.wanport_protocol_info", &bytes);
+        let back = TunnelWanPortProtocolInfo::deserialize(&bytes).unwrap().unwrap();
+        emit_text(
+            "payload.wanport_protocol_info.back",
+            &format!("{},{}", back.machine_id, back.protocol_type),
+        );
+    }
+
+    // ---- TunnelTransportWanPortInfo ----
+    {
+        let v = TunnelTransportWanPortInfo {
+            local: ep("192.168.1.10", 1024),
+            remote: ep("203.0.113.5", 5000),
+            local_ips: vec![ip("192.168.1.10"), ip("fe80::1")],
+            route_level: 2,
+            machine_id: "B".to_string(),
+            machine_name: "B-pc".to_string(),
+            port_map_wan: 0,
+            port_map_lan: 0,
+            predict_ports: vec![5000, 5001, 5002],
+        };
+        let bytes = v.serialize();
+        emit("payload.wanport_info", &bytes);
+        let back = TunnelTransportWanPortInfo::deserialize(&bytes).unwrap().unwrap();
+        let show_ep = |ep: &Option<IpEndPoint>| match ep {
+            Some(e) if e.addr.is_ipv4() => format!("{}:{}", e.addr, e.port),
+            Some(e) => format!("[{}]:{}", e.addr, e.port),
+            None => String::new(),
+        };
+        emit_text(
+            "payload.wanport_info.back",
+            &format!(
+                "{}/{}/{}/{}/{}/{}/{}",
+                show_ep(&back.local),
+                show_ep(&back.remote),
+                back.local_ips.len(),
+                back.route_level,
+                back.machine_id,
+                back.machine_name,
+                back.predict_ports.len()
+            ),
+        );
+        let _ = &back.local_ips;
+    }
+
+    // ---- TunnelTransportInfo ----
+    {
+        let local = TunnelTransportWanPortInfo {
+            local: ep("192.168.1.10", 1024),
+            remote: ep("203.0.113.5", 5000),
+            local_ips: vec![ip("192.168.1.10")],
+            route_level: 1,
+            machine_id: "B".to_string(),
+            machine_name: "B-pc".to_string(),
+            port_map_wan: 0,
+            port_map_lan: 0,
+            predict_ports: vec![5001],
+        };
+        let info = TunnelTransportInfo {
+            local: Some(Box::new(local)),
+            remote: None,
+            transaction_id: "B@3735928559".to_string(),
+            transport_type: 2,
+            transport_name: "UdpP2PNAT".to_string(),
+            direction: 0,
+            ssl: true,
+            buffer_size: 3,
+            flow_id: 0xdead_beef,
+            configure: vec![
+                (
+                    "fec".to_string(),
+                    "[{\"SourceSymbols\":10,\"RepairSymbols\":4}]".to_string(),
+                ),
+                ("kcp".to_string(), "1".to_string()),
+            ],
+        };
+        let bytes = info.serialize();
+        emit("payload.transport_info", &bytes);
+        let back = TunnelTransportInfo::deserialize(&bytes).unwrap().unwrap();
+        emit_text(
+            "payload.transport_info.back",
+            &format!(
+                "{}/{}/{}/{}/{}/{}/{}/{}/{}/{}",
+                back.local
+                    .as_ref()
+                    .map(|l| l.machine_id.clone())
+                    .unwrap_or_default(),
+                cs_bool(back.remote.is_none()),
+                back.transport_type,
+                back.transport_name,
+                back.direction,
+                cs_bool(back.ssl),
+                back.buffer_size,
+                back.flow_id,
+                back.configure.len(),
+                back.transaction_id
+            ),
+        );
+    }
+
+    // ---- null 对象（WriteNullObjectHeader）----
+    {
+        let mut w = MpWriter::new();
+        w.object_header(None);
+        emit("payload.transport_info.null", &w.into_vec());
+    }
+}
