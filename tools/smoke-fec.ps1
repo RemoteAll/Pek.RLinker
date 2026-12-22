@@ -1,0 +1,82 @@
+﻿# FEC 隧道冒烟：两端 agent 带 --fec -> A 连 B（UDP/FEC）-> TCP 端口转发 -> 小包 + 100KB 大包回显
+$ErrorActionPreference = 'Continue'
+$root = 'G:\Code\Rust\Pek.RLinker'
+$bin = Join-Path $root 'target\debug'
+$art = Join-Path $root 'artifacts'
+New-Item -ItemType Directory -Force -Path $art | Out-Null
+
+function Start-Bg($exe, $argsArr, $outName, $errName) {
+    $o = Join-Path $art $outName
+    $e = Join-Path $art $errName
+    return Start-Process -FilePath (Join-Path $bin $exe) -ArgumentList $argsArr `
+        -RedirectStandardOutput $o -RedirectStandardError $e -PassThru -WindowStyle Hidden
+}
+function PostApi($port, $path, $body) {
+    $hdr = @{'X-Token'='test'}
+    return (Invoke-WebRequest -Uri ("http://127.0.0.1:$port$path") -Method POST -Headers $hdr -ContentType 'application/json' -Body $body -TimeoutSec 20 -UseBasicParsing).Content
+}
+function GetApi($port, $path) {
+    $hdr = @{'X-Token'='test'}
+    return (Invoke-WebRequest -Uri ("http://127.0.0.1:$port$path") -Method GET -Headers $hdr -TimeoutSec 10 -UseBasicParsing).Content
+}
+function EchoRoundTrip($port, [byte[]]$bytes) {
+    $tcp = New-Object System.Net.Sockets.TcpClient
+    $tcp.Connect('127.0.0.1', $port)
+    $stream = $tcp.GetStream()
+    $stream.ReadTimeout = 15000
+    $stream.WriteTimeout = 15000
+    $stream.Write($bytes, 0, $bytes.Length)
+    $stream.Flush()
+    $got = New-Object System.Collections.Generic.List[byte]
+    $buf = New-Object byte[] 8192
+    while ($got.Count -lt $bytes.Length) {
+        $n = $stream.Read($buf, 0, [Math]::Min($buf.Length, $bytes.Length - $got.Count))
+        if ($n -le 0) { break }
+        for ($i = 0; $i -lt $n; $i++) { $got.Add($buf[$i]) }
+    }
+    $tcp.Close()
+    return ,$got.ToArray()
+}
+
+$sig = Start-Bg 'rlinker-signal.exe' @('--host','127.0.0.1','--control-port','18580','--beacon-port','18581') 'sfec-sig.out.txt' 'sfec-sig.err.txt'
+Start-Sleep -Milliseconds 800
+$a = Start-Bg 'rlinker-agent.exe' @('--machine-id','A','--server','127.0.0.1','--control-port','18580','--beacon-port','18581','--web-port','18590','--token','test','--fec') 'sfec-a.out.txt' 'sfec-a.err.txt'
+$b = Start-Bg 'rlinker-agent.exe' @('--machine-id','B','--server','127.0.0.1','--control-port','18580','--beacon-port','18581','--web-port','18591','--token','test','--fec','--echo-port','19500') 'sfec-b.out.txt' 'sfec-b.err.txt'
+Start-Sleep -Milliseconds 1500
+
+$ok = 0
+try {
+    $c = PostApi 18590 '/api/connect' '{"to":"B"}'
+    Write-Output ("CONNECT: " + $c)
+    if ($c -like '*"fec":true*') { Write-Output 'CONNECT-FEC-OK'; $ok++ } else { Write-Output 'CONNECT-FEC-FAIL' }
+
+    $st = GetApi 18590 '/api/status'
+    Write-Output ("STATUS: " + $st)
+    if ($st -like '*"fec":true*') { Write-Output 'STATUS-FEC-OK'; $ok++ } else { Write-Output 'STATUS-FEC-FAIL' }
+
+    $f = PostApi 18590 '/api/forward' '{"peer":"B","local_port":19501,"target":"127.0.0.1:19500"}'
+    Write-Output ("FORWARD: " + $f)
+
+    $small = [System.Text.Encoding]::UTF8.GetBytes('ping-fec')
+    $r1 = EchoRoundTrip 19501 $small
+    $s1 = [System.Text.Encoding]::UTF8.GetString($r1)
+    Write-Output ("ECHO-SMALL: '" + $s1 + "'")
+    if ($s1 -eq 'ping-fec') { Write-Output 'ECHO-SMALL-OK'; $ok++ } else { Write-Output 'ECHO-SMALL-FAIL' }
+
+    $big = New-Object byte[] 102400
+    $rnd = New-Object System.Random 4321
+    $rnd.NextBytes($big)
+    $r2 = EchoRoundTrip 19501 $big
+    $same = ($r2.Length -eq $big.Length)
+    if ($same) { for ($i = 0; $i -lt $big.Length; $i++) { if ($r2[$i] -ne $big[$i]) { $same = $false; break } } }
+    Write-Output ("ECHO-BIG: got=" + $r2.Length + " expected=" + $big.Length + " equal=" + $same)
+    if ($same) { Write-Output 'ECHO-BIG-OK'; $ok++ } else { Write-Output 'ECHO-BIG-FAIL' }
+
+    if ($ok -eq 4) { Write-Output 'FEC-OK' } else { Write-Output ("FEC-FAIL ok=$ok") }
+} catch {
+    Write-Output ("ERR: " + $_.Exception.Message)
+    try { Write-Output ("A-ERR: " + ((Get-Content (Join-Path $art 'sfec-a.err.txt') -Encoding UTF8 -ErrorAction SilentlyContinue | Select-Object -Last 6) -join ' | ')) } catch {}
+}
+foreach ($p in @($a, $b, $sig)) {
+    try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+}

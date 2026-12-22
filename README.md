@@ -24,6 +24,7 @@
 - **同时打开打洞**：UDP/TCP 并发连接对方候选端点，固定握手串，5 轮重试、每轮 500ms。
 - **数据面**：`[len][flag][rsv][data]`（TCP）/ `[flag][rsv][data]`（UDP）分帧 + AES-128-GCM（key=SHA256(machineId)[..16]）+ 心跳。
 - **KCP 可靠层（UDP 可选，对齐 linker.kcp）**：`core::kcp` 纯逻辑移植（ACK_RANGE 压缩、FastAck 快速重传、RTO、窗口探测、死链检测）；`configure["kcp"]="1"` 或 agent `--kcp` / `/api/config` 开启；参数 `conv=12138, mtu=1500, window=8192, nodelay=1, interval=10, resend=2, nc=1`。
+- **块级 FEC（UDP 可选，抗丢包）**：`core::fec` GF(256) 柯西 RS 系统码（10 源 + 4 修复、符号容量 1420；帧头 Magic 0x52 / Version 10）；`configure["fec"]="10,4,1420"` 或 agent `--fec` / `/api/config` 开启，优先于 KCP；线格式见 `docs/协议规范.md §11`。
 - **信令**：GetInfo/InfoReply、Begin、Success、Fail 经服务端转发；JSON 长度前缀分帧。
 - **端口转发**：隧道上做流多路复用（`core::mux` + `rt::forward`），本地端口 → 对端 `host:port`。
 - **SOCKS5 代理（点对网）**：本地 SOCKS5 → 隧道 → 对端出口（`rt::socks5`，`/api/socks5`）。
@@ -53,7 +54,7 @@ target\debug\rlinker-agent.exe --machine-id B --server 127.0.0.1 --control-port 
 target\debug\rlinker-agent.exe --machine-id A --server 1.2.3.4 --web-port 18090 --token test `
   --vnet-ip 10.0.0.1/24 --vnet-name rlinker --vnet-route 10.0.1.0/24=B
 # 可选：--vnet-kind loopback（进程内回环，无需权限）；--vnet-no-config（不自动配置地址/路由）
-# 可选：--kcp（UDP 隧道启用 KCP 可靠层；也可通过 Web /api/config 的 kcp 开关随时切换）
+# 可选：--kcp（UDP 隧道启用 KCP 可靠层）；--fec（UDP 隧道启用块级 FEC，优先于 KCP）；也可通过 Web /api/config 的 kcp/fec 开关随时切换
 ```
 
 ## Web 配置 API
@@ -65,7 +66,7 @@ target\debug\rlinker-agent.exe --machine-id A --server 1.2.3.4 --web-port 18090 
 |---|---|---|
 | GET | `/` | 配置面板（HTML） |
 | GET | `/api/config` | 读取配置（机 ID / 信令地址 / 端口） |
-| POST | `/api/config` | 修改配置（`server_host` / `control_port` / `beacon_port` / `kcp`），写回 `rlinker-agent.config.json`（`kcp` 同时热更新已起打的打洞编排器） |
+| POST | `/api/config` | 修改配置（`server_host` / `control_port` / `beacon_port` / `kcp` / `fec`），写回 `rlinker-agent.config.json`（`kcp`/`fec` 同时热更新打洞编排器） |
 | GET | `/api/status` | 连接状态、当前隧道路由列表 |
 | GET | `/api/info` | 本端公网端点信息（信标 + Radar 预测） |
 | POST | `/api/connect` | `{"to":"对端机ID"}` 发起打洞，返回成功连接信息 |
@@ -87,15 +88,14 @@ target\debug\rlinker-agent.exe --machine-id A --server 1.2.3.4 --web-port 18090 
 
 - 依赖镜像：`.cargo/config.toml` 已配置 `rsproxy-sparse`。
 - 构建分档：日常 `cargo check`；交付 `cargo build --profile fast`；发布 `--release`。
-- 单元测试（纯逻辑层）：`cargo test -p rlinker-core`（分帧/AES/STUN/NAT/Radar/信标/候选/信令/mux/vnet/kcp，共 38 个）；运行时：`cargo test -p rlinker-rt`（2 个）。
-- 端到端冒烟：`tools\smoke.ps1`（打洞）、`tools\smoke-forward.ps1`（TCP 转发）、`tools\smoke-forward-udp.ps1`（UDP 转发）、`tools\smoke-socks5.ps1`（SOCKS5）、`tools\smoke-kcp.ps1`（KCP 隧道转发，小包+100KB 回显）、`tools\smoke-vnet.ps1`（L3 注入）、`tools\smoke-vnet-device.ps1`（loopback 设备：直连 VIP / 点对网 / 网对网转发）、`tools\smoke-vnet-tun.ps1`（Windows wintun 创建设备+配地址+删除）、`tools\smoke-vnet-os.ps1`（真实 wintun + ping 端到端，需管理员与 `RLINKER_WINTUN_DLL`）。
-- 一键回归：`tools\regression.ps1`（core ≥ 38、rt ≥ 2、workspace check）。
+- 单元测试（纯逻辑层）：`cargo test -p rlinker-core`（分帧/AES/STUN/NAT/Radar/信标/候选/信令/mux/vnet/kcp/fec，共 46 个）；运行时：`cargo test -p rlinker-rt`（2 个）。
+- 端到端冒烟：`tools\smoke.ps1`（打洞）、`tools\smoke-forward.ps1`（TCP 转发）、`tools\smoke-forward-udp.ps1`（UDP 转发）、`tools\smoke-socks5.ps1`（SOCKS5）、`tools\smoke-kcp.ps1`（KCP 隧道转发，小包+100KB 回显）、`tools\smoke-fec.ps1`（FEC 隧道转发，小包+100KB 回显）、`tools\smoke-vnet.ps1`（L3 注入）、`tools\smoke-vnet-device.ps1`（loopback 设备：直连 VIP / 点对网 / 网对网转发）、`tools\smoke-vnet-tun.ps1`（Windows wintun 创建设备+配地址+删除）、`tools\smoke-vnet-os.ps1`（真实 wintun + ping 端到端，需管理员与 `RLINKER_WINTUN_DLL`）。
+- 一键回归：`tools\regression.ps1`（core ≥ 46、rt ≥ 2、workspace check）。
 - 跨平台：平台相关代码集中在两处（`rt::net::ignore_udp_connreset`、`rt::tun` 的 Linux /dev/net/tun 与 Windows wintun；其它平台创建 os 设备返回「不支持」）；已交叉校验 `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-musl`；出包用 `cargo zigbuild`。
 - Windows 虚拟网卡需要 `wintun.dll`（放到 agent 同目录、系统 PATH，或设 `RLINKER_WINTUN_DLL=<路径>`）与管理员权限；Linux 需要 root/CAP_NET_ADMIN。`wintun.dll` 不随仓库分发（仅为运行期依赖）。
 
 ## 后续路线（未含于本次）
 
-- FEC 前向纠错（对齐 linker.fec，tuntap 方向抗丢包）；KCP 已完成。
 - UPnP/NAT-PMP 端口映射、Mesh 中继、服务端 Relay 兜底、IPv6 直连优化。
 - Tauri 正式封装（多端打包）、Zig 端按 `docs/协议规范.md` 实现并跑同一测试向量。
 - 虚拟网卡进阶（按 linker 对齐）：多网段/组网密钥、租约与发现（DHCP/广播回环）、IPv6/双栈、MTU/MSS 自动调整。

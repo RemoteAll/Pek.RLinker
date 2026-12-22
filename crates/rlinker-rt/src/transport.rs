@@ -12,7 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
-use crate::connection::{start_tcp, start_udp, TunnelConn};
+use crate::connection::{start_tcp, start_udp, TunnelConn, UdpMode};
 use crate::net;
 
 const TAG: &str = "pkrlinker";
@@ -121,11 +121,27 @@ pub async fn udp_p2p_nat(
             }
         }
 
+        // 数据面模式：configure["fec"]（块级 FEC）优先于 configure["kcp"]（KCP 可靠层）
         let use_kcp = info
             .configure
             .get("kcp")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let mode = if let Some(fec) = info.configure.get("fec") {
+            match rlinker_core::fec::FecOptions::parse(fec) {
+                Some(o) => UdpMode::Fec(o),
+                None => {
+                    log::warn!(
+                        "configure.fec={fec:?} 不是合法 FEC 参数（形如 \"10,4\" 或 \"10,4,1420\"），已忽略"
+                    );
+                    if use_kcp { UdpMode::Kcp } else { UdpMode::Raw }
+                }
+            }
+        } else if use_kcp {
+            UdpMode::Kcp
+        } else {
+            UdpMode::Raw
+        };
         let (conn, rx) = start_udp(
             sock,
             remote,
@@ -134,7 +150,7 @@ pub async fn udp_p2p_nat(
             "UdpP2PNAT".to_string(),
             info.ssl,
             Some(password),
-            use_kcp,
+            mode,
         )
         .await;
         return Some((conn, rx));

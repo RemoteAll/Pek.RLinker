@@ -32,6 +32,8 @@ pub struct Transfer {
     pub radar: Arc<AsyncMutex<RadarAnalyzer>>,
     /// UDP 隧道是否走 KCP 可靠层（在 `configure["kcp"]` 中随打洞信息传给对端）
     pub kcp: bool,
+    /// UDP 隧道是否走块级 FEC（在 `configure["fec"]` 中随打洞信息传给对端；优先于 kcp）
+    pub fec: bool,
 }
 
 impl Transfer {
@@ -51,6 +53,7 @@ impl Transfer {
             local_ip: None,
             radar: Arc::new(AsyncMutex::new(RadarAnalyzer::new(RadarOptions::default()))),
             kcp: false,
+            fec: false,
         }
     }
 
@@ -135,7 +138,12 @@ impl Transfer {
         info.buffer_size = 3;
         info.flow_id = rand::random::<u32>();
         info.remote_endpoints = parse_remote_endpoints(&local, &remote, transport_type, Addrs::ALL, &[]);
-        if self.kcp {
+        if self.fec {
+            info.configure.insert(
+                "fec".to_string(),
+                rlinker_core::fec::FecOptions::default().to_config_string(),
+            );
+        } else if self.kcp {
             info.configure.insert("kcp".to_string(), "1".to_string());
         }
         info.local = local;

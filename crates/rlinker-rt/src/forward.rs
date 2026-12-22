@@ -91,10 +91,10 @@ impl TunnelMux {
                             }
                             let _ = wr.shutdown().await;
                         });
-                        // 目标 socket 读 → 隧道发回
+                        // 目标 socket 读 → 隧道发回（读块 1200 ≤ FEC 单符号容量，确保数据帧可被 FEC 保护）
                         let mux = self.clone();
                         tokio::spawn(async move {
-                            let mut buf = vec![0u8; 8192];
+                            let mut buf = vec![0u8; 1200];
                             loop {
                                 match rd.read(&mut buf).await {
                                     Ok(0) => break,
@@ -337,10 +337,10 @@ impl TunnelMux {
             }
             let _ = wr.shutdown().await;
         });
-        // 本地客户端 socket 读 → 隧道发出
+        // 本地客户端 socket 读 → 隧道发出（读块 1200 ≤ FEC 单符号容量）
         let mux = self.clone();
         tokio::spawn(async move {
-            let mut buf = vec![0u8; 8192];
+            let mut buf = vec![0u8; 1200];
             loop {
                 match rd.read(&mut buf).await {
                     Ok(0) => {

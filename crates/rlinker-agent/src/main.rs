@@ -27,6 +27,7 @@ fn parse_args() -> AgentConfig {
         beacon_port: 18081,
         web_port: 18090,
         kcp: false,
+        fec: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -43,6 +44,7 @@ fn parse_args() -> AgentConfig {
                 cfg.web_port = args.next().and_then(|v| v.parse().ok()).unwrap_or(cfg.web_port)
             }
             "--kcp" => cfg.kcp = true,
+            "--fec" => cfg.fec = true,
             _ => {}
         }
     }
@@ -174,8 +176,22 @@ async fn main() -> anyhow::Result<()> {
         log::info!("egress local ip: {ip}");
     }
     transfer.kcp = config.kcp;
+    transfer.fec = config.fec;
     if config.kcp {
         log::info!("UDP 隧道启用 KCP 可靠层（conv=12138, mtu=1500, window=8192, nodelay=1, interval=10, resend=2, nc=1）");
+    }
+    if config.fec {
+        let o = rlinker_core::fec::FecOptions::default();
+        log::info!(
+            "UDP 隧道启用块级 FEC（{} 源 + {} 修复，符号容量 {}，配置串 {}）",
+            o.source_symbols,
+            o.repair_symbols,
+            o.symbol_size,
+            o.to_config_string()
+        );
+        if config.kcp {
+            log::warn!("同时启用了 KCP 与 FEC：按优先级 FEC 生效，KCP 将不启用");
+        }
     }
 
     let state = Arc::new(AppState {
