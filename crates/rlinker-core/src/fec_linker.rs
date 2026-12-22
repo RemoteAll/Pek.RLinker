@@ -9,7 +9,18 @@
 //! 修复符号在 `[8..10]` 追加 `lengthSymbol u16 LE`（源符号无这两字节），随后 payload。
 //! flags：bit0 = 末块（FinalBlockFlag），bit1 = 修复符号（RepairFlag）。
 //!
-//! 待移植（后续轮次）：`Internal/*`（RaptorQ 风格预编码 / GF(256) / 线性求解 / DecoderBlock）、`LinkerFecCodec`。
+//! 待移植（后续轮次）：`Internal/*`（RaptorQ 风格预编码 / 线性求解 / DecoderBlock）、`LinkerFecCodec`。
+//!
+//! 已移植的 `Internal/*`：`tables`（`FecTables` 机械生成）、`params`（`FecParameters`）、`galois`（`GaloisField256` +
+//! `GaloisMatrix` + `SymbolOperations::AddScaled`）、`generators`（`FecGenerators`）、`matrix`（`FecMatrix`）、
+//! `solver`（`LinearSystemSolver`）。
+
+pub mod galois;
+pub mod generators;
+pub mod matrix;
+pub mod params;
+pub mod solver;
+pub mod tables;
 
 pub const HEADER_SIZE: usize = 8;
 pub const REPAIR_LENGTH_SYMBOL_SIZE: usize = 2;

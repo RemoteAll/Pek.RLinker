@@ -1,4 +1,4 @@
-# C# <-> Rust alignment check for linker.fec (step 1: LinkerFecOptions + LinkerFecEncodedSymbol).
+# C# <-> Rust alignment check for linker.fec (step 1+2: LinkerFecOptions + EncodedSymbol + Internal math).
 # C# side compiles G:\GitHub\linker\src\linker.fec\**\*.cs directly (tools/cs-fec-vectors);
 # Rust side is crates/rlinker-core (module fec_linker). Outputs must match line by line.
 $ErrorActionPreference = 'Continue'
@@ -30,7 +30,7 @@ Write-Output ("rust  : exit=$rustExit lines=" + $rustLines.Count)
 
 $ok = $true
 if ($csExit -ne 0 -or $rustExit -ne 0) { $ok = $false }
-if ($csLines.Count -lt 26 -or $rustLines.Count -lt 26) { $ok = $false }
+if ($csLines.Count -lt 44 -or $rustLines.Count -lt 44) { $ok = $false }
 
 if ($csLines.Count -gt 0 -and $rustLines.Count -gt 0) {
     $diff = @(Compare-Object $csLines $rustLines -SyncWindow 0)

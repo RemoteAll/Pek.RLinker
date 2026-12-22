@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Text;
 using linker.fec;
+using linker.fec.Internal;
 
 namespace CsFecVectors;
 
@@ -90,5 +91,56 @@ internal static class Program
         EmitText("fec_linker.parse.repair.block_id", parsedRep.BlockId.ToString());
         Emit("fec_linker.parse.repair.payload", parsedRep.Payload.ToArray());
         EmitText("fec_linker.parse.repair.block_length", parsedRep.BlockLength.ToString());
+
+        // ---- Internal 数学层（第 2 步）----
+        var p10 = FecParameters.ForSourceSymbolCount(10);
+        EmitText("fec_linker.params(k=10)",
+            $"{p10.KPrime},{p10.J},{p10.S},{p10.H},{p10.W},{p10.L},{p10.P},{p10.P1},{p10.U},{p10.B}");
+        var p3 = FecParameters.ForSourceSymbolCount(3);
+        EmitText("fec_linker.params(k=3)",
+            $"{p3.KPrime},{p3.J},{p3.S},{p3.H},{p3.W},{p3.L},{p3.P},{p3.P1},{p3.U},{p3.B}");
+
+        var t0 = FecGenerators.Tuple(p10, 0);
+        EmitText("fec_linker.tuple(k=10,id=0)", $"{t0.D},{t0.A},{t0.B},{t0.D1},{t0.A1},{t0.B1}");
+        var t3 = FecGenerators.Tuple(p10, 3);
+        EmitText("fec_linker.tuple(k=10,id=3)", $"{t3.D},{t3.A},{t3.B},{t3.D1},{t3.A1},{t3.B1}");
+
+        EmitText("fec_linker.rand(12345,0..2,1000)",
+            $"{FecGenerators.Rand(12345,0,1000)},{FecGenerators.Rand(12345,1,1000)},{FecGenerators.Rand(12345,2,1000)}");
+        EmitText("fec_linker.deg(123456,17)", FecGenerators.Deg(123456, 17).ToString());
+
+        EmitText("fec_linker.gf.mul(0x57,0x83)", GaloisField256.Multiply(0x57, 0x83).ToString());
+        EmitText("fec_linker.gf.inv(0x57)", GaloisField256.Inverse(0x57).ToString());
+        EmitText("fec_linker.gf.div(0x57,0x83)", GaloisField256.Divide(0x57, 0x83).ToString());
+        EmitText("fec_linker.gf.alpha_power(100)", GaloisField256.AlphaPower(100).ToString());
+
+        int rows = p10.S + p10.H, cols = p10.L;
+        var mat = new byte[rows * cols];
+        FecMatrix.BuildPrecodeRows(p10, mat, rows, cols);
+        Emit("fec_linker.precode_rows(k=10)", mat);
+        var encRow0 = new byte[cols];
+        FecMatrix.BuildEncodingRow(p10, 0, encRow0);
+        Emit("fec_linker.encoding_row(k=10,id=0)", encRow0);
+        var encRow3 = new byte[cols];
+        FecMatrix.BuildEncodingRow(p10, 3, encRow3);
+        Emit("fec_linker.encoding_row(k=10,id=3)", encRow3);
+
+        var m4 = new byte[] { 2, 1, 0, 0, 0, 3, 1, 0, 0, 0, 4, 1, 1, 0, 0, 5 };
+        try
+        {
+            var inv4 = GaloisMatrix.Invert(m4, 4);
+            Emit("fec_linker.galois.invert(4x4)", inv4);
+        }
+        catch (Exception)
+        {
+            EmitText("fec_linker.galois.invert(4x4)", "singular");
+        }
+
+        var sm = new byte[] { 1, 1, 1, 2 };
+        var sv = new byte[] { 3, 5 };
+        if (LinearSystemSolver.TrySolve(sm, 2, 2, sv, 1, out var syms))
+            EmitText("fec_linker.solver.2x2", $"{syms[0][0]},{syms[1][0]}");
+        else
+            EmitText("fec_linker.solver.2x2", "fail");
     }
 }

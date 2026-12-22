@@ -4,7 +4,8 @@
 //! 两边输出必须逐行逐字节一致（`tools/align-cs-fec.ps1` 对比）。
 
 use rlinker_core::fec_linker::{
-    LinkerFecEncodedSymbol, LinkerFecOptions, LinkerFecRepairProfilePoint,
+    galois, generators, matrix, params::FecParameters, solver, LinkerFecEncodedSymbol,
+    LinkerFecOptions, LinkerFecRepairProfilePoint,
 };
 
 fn emit(key: &str, bytes: &[u8]) {
@@ -159,4 +160,95 @@ fn main() {
         "fec_linker.parse.repair.block_length",
         &parsed_rep.block_length.to_string(),
     );
+
+    // ---- Internal 数学层（第 2 步）----
+    let params_text = |p: &FecParameters| {
+        format!(
+            "{},{},{},{},{},{},{},{},{},{}",
+            p.k_prime,
+            p.j,
+            p.s,
+            p.h,
+            p.w,
+            p.l(),
+            p.p(),
+            p.p1(),
+            p.u(),
+            p.b()
+        )
+    };
+    let p10 = FecParameters::for_source_symbol_count(10).unwrap();
+    emit_text("fec_linker.params(k=10)", &params_text(&p10));
+    let p3 = FecParameters::for_source_symbol_count(3).unwrap();
+    emit_text("fec_linker.params(k=3)", &params_text(&p3));
+
+    let t0 = generators::tuple(&p10, 0).unwrap();
+    emit_text(
+        "fec_linker.tuple(k=10,id=0)",
+        &format!("{},{},{},{},{},{}", t0.d, t0.a, t0.b, t0.d1, t0.a1, t0.b1),
+    );
+    let t3 = generators::tuple(&p10, 3).unwrap();
+    emit_text(
+        "fec_linker.tuple(k=10,id=3)",
+        &format!("{},{},{},{},{},{}", t3.d, t3.a, t3.b, t3.d1, t3.a1, t3.b1),
+    );
+
+    emit_text(
+        "fec_linker.rand(12345,0..2,1000)",
+        &format!(
+            "{},{},{}",
+            generators::rand(12345, 0, 1000).unwrap(),
+            generators::rand(12345, 1, 1000).unwrap(),
+            generators::rand(12345, 2, 1000).unwrap()
+        ),
+    );
+    emit_text(
+        "fec_linker.deg(123456,17)",
+        &generators::deg(123456, 17).unwrap().to_string(),
+    );
+
+    emit_text(
+        "fec_linker.gf.mul(0x57,0x83)",
+        &galois::multiply(0x57, 0x83).to_string(),
+    );
+    emit_text(
+        "fec_linker.gf.inv(0x57)",
+        &galois::inverse(0x57).unwrap().to_string(),
+    );
+    emit_text(
+        "fec_linker.gf.div(0x57,0x83)",
+        &galois::divide(0x57, 0x83).unwrap().to_string(),
+    );
+    emit_text(
+        "fec_linker.gf.alpha_power(100)",
+        &galois::alpha_power(100).to_string(),
+    );
+
+    let rows = p10.s + p10.h;
+    let cols = p10.l();
+    let mut precode = vec![0u8; rows * cols];
+    matrix::build_precode_rows(&p10, &mut precode, rows, cols).unwrap();
+    emit("fec_linker.precode_rows(k=10)", &precode);
+    let mut enc0 = vec![0u8; cols];
+    matrix::build_encoding_row(&p10, 0, &mut enc0).unwrap();
+    emit("fec_linker.encoding_row(k=10,id=0)", &enc0);
+    let mut enc3 = vec![0u8; cols];
+    matrix::build_encoding_row(&p10, 3, &mut enc3).unwrap();
+    emit("fec_linker.encoding_row(k=10,id=3)", &enc3);
+
+    let m4 = vec![2u8, 1, 0, 0, 0, 3, 1, 0, 0, 0, 4, 1, 1, 0, 0, 5];
+    match galois::invert(&m4, 4) {
+        Ok(inv) => emit("fec_linker.galois.invert(4x4)", &inv),
+        Err(_) => emit_text("fec_linker.galois.invert(4x4)", "singular"),
+    }
+
+    let mut sm = vec![1u8, 1, 1, 2];
+    let mut sv = vec![3u8, 5];
+    match solver::try_solve(&mut sm, 2, 2, &mut sv, 1).unwrap() {
+        Some(syms) => emit_text(
+            "fec_linker.solver.2x2",
+            &format!("{},{}", syms[0][0], syms[1][0]),
+        ),
+        None => emit_text("fec_linker.solver.2x2", "fail"),
+    }
 }
