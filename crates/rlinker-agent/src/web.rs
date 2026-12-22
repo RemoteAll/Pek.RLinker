@@ -35,6 +35,21 @@ pub struct ForwardInfo {
     pub target: String,
 }
 
+#[derive(Default)]
+pub struct VnetState {
+    pub my_vip: Option<std::net::IpAddr>,
+    pub peer_vips: HashMap<std::net::IpAddr, String>,
+    pub rx: Vec<serde_json::Value>,
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
+}
+
 pub struct AppState {
     pub config: Mutex<AgentConfig>,
     pub connected: AtomicBool,
@@ -44,6 +59,8 @@ pub struct AppState {
     pub sessions: Mutex<HashMap<String, Arc<rlinker_rt::forward::TunnelMux>>>,
     /// 已注册的端口转发规则
     pub forwards: Mutex<Vec<ForwardInfo>>,
+    /// 虚拟网卡（L3 路由）状态
+    pub vnet: Mutex<VnetState>,
     pub token: String,
 }
 
@@ -54,9 +71,9 @@ impl AppState {
     pub fn set_transfer(&self, t: Transfer) {
         *self.transfer.lock().unwrap() = Some(t);
     }
-    /// 注册一条新建立的隧道：创建多路复用器并记录连接信息。
+    /// 注册一条新建立的隧道：创建多路复用器并记录连接信息；接通虚拟网卡 IP 包接收。
     pub fn register_tunnel(
-        &self,
+        self: &Arc<Self>,
         peer: String,
         conn: rlinker_rt::connection::TunnelConn,
         rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
@@ -69,8 +86,28 @@ impl AppState {
         };
         let local_id = self.config.lock().unwrap().machine_id.clone();
         let mux = rlinker_rt::forward::TunnelMux::start(conn, rx, peer.clone(), local_id);
-        self.sessions.lock().unwrap().insert(peer, mux);
+        let (ip_tx, mut ip_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+        mux.set_ip_sink(ip_tx);
+        self.sessions.lock().unwrap().insert(peer.clone(), mux);
         self.connections.lock().unwrap().push(info.clone());
+        // 虚拟网卡：收到的对端 IP 包记录（真实部署此处写入 TUN 设备）
+        let st = self.clone();
+        let from_peer = peer;
+        tokio::spawn(async move {
+            while let Some(pkt) = ip_rx.recv().await {
+                let src = rlinker_core::vnet::ipv4_src(&pkt).map(|i| i.to_string());
+                let dst = rlinker_core::vnet::ipv4_dest(&pkt).map(|i| i.to_string());
+                let payload_hex = rlinker_core::vnet::ipv4_payload(&pkt)
+                    .map(to_hex)
+                    .unwrap_or_default();
+                st.vnet.lock().unwrap().rx.push(serde_json::json!({
+                    "from": from_peer.clone(),
+                    "src": src,
+                    "dst": dst,
+                    "payload_hex": payload_hex,
+                }));
+            }
+        });
         info
     }
 }
@@ -449,6 +486,97 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
                 return respond_json(&mut stream, 200, &msg).await;
             }
         }
+    }
+
+    if method == "POST" && path == "/api/vnet" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#);
+                return respond_json(&mut stream, 400, &msg).await;
+            }
+        };
+        let resp = {
+            let mut vn = state.vnet.lock().unwrap();
+            if let Some(vip) = v.get("vip").and_then(|x| x.as_str()) {
+                if let Ok(ip) = vip.parse::<std::net::IpAddr>() {
+                    vn.my_vip = Some(ip);
+                }
+            }
+            if let Some(peers) = v.get("peers").and_then(|x| x.as_object()) {
+                vn.peer_vips.clear();
+                for (k, val) in peers {
+                    if let (Ok(ip), Some(peer)) = (k.parse::<std::net::IpAddr>(), val.as_str()) {
+                        vn.peer_vips.insert(ip, peer.to_string());
+                    }
+                }
+            }
+            serde_json::json!({
+                "ok": true,
+                "vip": vn.my_vip.map(|i| i.to_string()),
+                "peers": vn.peer_vips.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<HashMap<String, String>>(),
+            })
+        };
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/vnet/inject" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#);
+                return respond_json(&mut stream, 400, &msg).await;
+            }
+        };
+        let dst_str = v.get("dst").and_then(|x| x.as_str()).unwrap_or("");
+        let payload = v.get("payload").and_then(|x| x.as_str()).unwrap_or("");
+        let Ok(dst_ip) = dst_str.parse::<std::net::IpAddr>() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"invalid dst"}"#).await;
+        };
+        let (my_vip, peer) = {
+            let vn = state.vnet.lock().unwrap();
+            (vn.my_vip, vn.peer_vips.get(&dst_ip).cloned())
+        };
+        let Some(std::net::IpAddr::V4(src_v4)) = my_vip else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"my vip not set (IPv4 required)"}"#).await;
+        };
+        let std::net::IpAddr::V4(dst_v4) = dst_ip else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"dst must be IPv4"}"#).await;
+        };
+        let Some(peer) = peer else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"no peer route for dst"}"#).await;
+        };
+        let mux = {
+            let sessions = state.sessions.lock().unwrap();
+            sessions.get(&peer).cloned()
+        };
+        let Some(mux) = mux else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"no tunnel to peer"}"#).await;
+        };
+        let pkt = rlinker_core::vnet::build_ipv4(src_v4, dst_v4, payload.as_bytes());
+        let sent = mux.send_ip(pkt).await;
+        let resp = serde_json::json!({ "ok": sent, "dst": dst_str, "peer": peer });
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "GET" && path == "/api/vnet/rx" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let rx = {
+            let mut vn = state.vnet.lock().unwrap();
+            if query.contains("clear=1") {
+                std::mem::take(&mut vn.rx)
+            } else {
+                vn.rx.clone()
+            }
+        };
+        let resp = serde_json::json!({ "ok": true, "rx": rx });
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
 
     respond_json(&mut stream, 404, r#"{"ok":false,"error":"not found"}"#).await

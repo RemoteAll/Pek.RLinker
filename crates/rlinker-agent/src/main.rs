@@ -131,6 +131,7 @@ async fn main() -> anyhow::Result<()> {
         connections: Mutex::new(Vec::new()),
         sessions: Mutex::new(HashMap::new()),
         forwards: Mutex::new(Vec::new()),
+        vnet: Mutex::new(web::VnetState::default()),
         token,
     });
     state.set_transfer(transfer.clone());

@@ -8,6 +8,8 @@ pub const MUX_OPEN: u8 = 0;
 pub const MUX_DATA: u8 = 1;
 pub const MUX_CLOSE: u8 = 2;
 pub const MUX_UDP_OPEN: u8 = 3;
+/// 虚拟网卡 L3 IP 包（stream_id 固定 0，payload = 完整 IP 包）
+pub const MUX_IP_PACKET: u8 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MuxFrame {

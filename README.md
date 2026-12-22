@@ -26,6 +26,7 @@
 - **信令**：GetInfo/InfoReply、Begin、Success、Fail 经服务端转发；JSON 长度前缀分帧。
 - **端口转发**：隧道上做流多路复用（`core::mux` + `rt::forward`），本地端口 → 对端 `host:port`。
 - **SOCKS5 代理（点对网）**：本地 SOCKS5 → 隧道 → 对端出口（`rt::socks5`，`/api/socks5`）。
+- **虚拟组网（L3 路由）**：虚拟 IP 路由 + 隧道 IP 包（`core::vnet` + `MUX_IP_PACKET`）；OS TUN 设备适配待接。
 
 ## 快速开始（本地验证）
 
@@ -62,18 +63,21 @@ target\debug\rlinker-agent.exe --machine-id B --server 127.0.0.1 --control-port 
 | GET | `/api/forwards` | 已启用的转发规则列表 |
 | POST | `/api/forward/close` | `{"local_port"}` 关闭本地监听（端口转发 / SOCKS5） |
 | POST | `/api/socks5` | `{"peer","local_port"}` 启用 SOCKS5 代理（经该对端出口，点对网） |
+| POST | `/api/vnet` | `{"vip","peers":{vip:peer}}` 配置本端虚拟 IP 与对端虚拟 IP 路由 |
+| POST | `/api/vnet/inject` | `{"dst","payload"}` 从虚拟网卡侧注入 IPv4 包（经隧道路由到对端） |
+| GET | `/api/vnet/rx` | 已接收的对端 IP 包（`?clear=1` 清空） |
 
 ## 工具链与约定
 
 - 依赖镜像：`.cargo/config.toml` 已配置 `rsproxy-sparse`。
 - 构建分档：日常 `cargo check`；交付 `cargo build --profile fast`；发布 `--release`。
 - 单元测试（纯逻辑层）：`cargo test -p rlinker-core`（分帧/AES/STUN/NAT/Radar/信标/候选/信令/mux，共 29 个）。
-- 端到端冒烟：`tools\smoke.ps1`（打洞）、`tools\smoke-forward.ps1`（TCP 转发）、`tools\smoke-forward-udp.ps1`（UDP 转发）、`tools\smoke-socks5.ps1`（SOCKS5）。
+- 端到端冒烟：`tools\smoke.ps1`（打洞）、`tools\smoke-forward.ps1`（TCP 转发）、`tools\smoke-forward-udp.ps1`（UDP 转发）、`tools\smoke-socks5.ps1`（SOCKS5）、`tools\smoke-vnet.ps1`（虚拟网卡 L3 路由）。
 - 跨平台：仅 1 处平台相关代码（`net.rs::ignore_udp_connreset`，按 `cfg` 隔离）；已交叉校验 `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-musl`；出包用 `cargo zigbuild`。
 
 ## 后续路线（未含于本次）
 
-- 虚拟网卡（TUN）组网：点对点 / 点对网 / 网对网。
+- 接 OS TUN 设备适配（Linux /dev/net/tun、Windows wintun）+ 点对网 / 网对网路由（L3 路由与隧道 IP 包已完成）。
 - KCP / FEC 数据面增强（linker 在 UDP 隧道中的可靠性/抗丢包增强）。
 - UPnP/NAT-PMP 端口映射、Mesh 中继、服务端 Relay 兜底、IPv6 直连优化。
 - Tauri 正式封装（多端打包）、Zig 端按 `docs/协议规范.md` 实现并跑同一测试向量。

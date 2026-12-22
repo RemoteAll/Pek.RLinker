@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rlinker_core::mux::{
-    decode_mux, encode_mux, MuxFrame, MUX_CLOSE, MUX_DATA, MUX_OPEN, MUX_UDP_OPEN,
+    decode_mux, encode_mux, MuxFrame, MUX_CLOSE, MUX_DATA, MUX_IP_PACKET, MUX_OPEN, MUX_UDP_OPEN,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -26,6 +26,8 @@ pub struct TunnelMux {
     side_bit: u16,
     /// 本地监听端口 → accept 循环任务句柄（用于关闭转发）
     listeners: Mutex<HashMap<u16, tokio::task::JoinHandle<()>>>,
+    /// 收到的对端 IP 包（MUX_IP_PACKET）投递终点（虚拟网卡/路由）
+    ip_sink: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     pub peer: String,
 }
 
@@ -44,6 +46,7 @@ impl TunnelMux {
             next_sid: AtomicU16::new(1),
             side_bit,
             listeners: Mutex::new(HashMap::new()),
+            ip_sink: Mutex::new(None),
             peer,
         });
         let m = mux.clone();
@@ -172,8 +175,24 @@ impl TunnelMux {
                     }
                 }
             }
+            MUX_IP_PACKET => {
+                let sink = self.ip_sink.lock().unwrap().clone();
+                if let Some(tx) = sink {
+                    let _ = tx.send(frame.payload).await;
+                }
+            }
             _ => {}
         }
+    }
+
+    /// 设置「收到对端 IP 包」的接收端（虚拟网卡/路由）。
+    pub fn set_ip_sink(&self, tx: mpsc::Sender<Vec<u8>>) {
+        *self.ip_sink.lock().unwrap() = Some(tx);
+    }
+
+    /// 经隧道发送一个虚拟网卡 IP 包（MUX_IP_PACKET，stream_id 固定 0）。
+    pub async fn send_ip(&self, packet: Vec<u8>) -> bool {
+        self.conn.send(encode_mux(0, MUX_IP_PACKET, &packet)).await
     }
 
     /// 监听本地端口，把连接转发到对端 `target("host:port")`。返回实际监听端口。
