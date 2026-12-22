@@ -54,6 +54,16 @@
      对齐向量扩到 **64 条**：新增单源编码 2 帧 + 只喂修复帧恢复、多源 3 条记录编码 5 帧 + 丢 2 源由修复恢复（report `1:22:1;0;1:124:2;`）、
      `FecAlgorithm` 中间符号 / 编码符号（向量/扁平两个重载）/ 修复符号（与编码符号**逐字节相等**）/ 源系数 / `TryDecode` 三元组恢复 →
      `FEC VECTORS IDENTICAL (64 lines)`。
+   - 第 4 步调研结论（C# `linker.tunnel\connection\TunnelConnectionUdp.cs` + `StickyPacketCodec.cs`，待实现）：
+     - `configure["fec"]` 的值是 **`LinkerFecRepairProfilePoint[]` 的 JSON**（不是 `"10,4,1420"`）；
+       空 / 空白 / 没有合法点（SourceSymbols、RepairSymbols 均非 0）→ FEC **不启用**；
+     - 启用时 `LinkerFecOptions { SourceSymbolsPerBlock = 10, RepairSymbolsPerBlock = 4, SymbolSize = 1420 + 8 = 1428, RepairProfile = profile }`
+       （`Validate` 抛错被 catch → 该连接退回默认收发，**不报错**）；
+     - **FEC / KCP 是「按事务类型」二选一**：`TransactionId == "tuntap"` → `InitializeFec()`；其它事务 → `InitializeKcp()`；
+     - 发送：`StickyPacketCodec(maxRemaining = 128*1024, maxEncodeBufferSize, maxSourceSymbolsPerEncodedBlock)` 把 `packet.RawData`
+       攒批成「记录列表」，`TryEncodePacket` 出 `[2 字节帧长][帧]`，**逐帧单独发一个 UDP 数据报**（去掉 2 字节前缀）；
+     - 接收：每个数据报直接 `fecDecoder.TryDecodeFrame(data, ...)`，把解出的记录逐条 `ProcessPacket`；
+     - 待做：把 `StickyPacketCodec`（129 行）也 1:1 移植，然后替换 `rt::connection` 的 `UdpMode::Fec` 并删 `crates/rlinker-core/src/fec.rs`。
    - **C# 侧发现（重要，不复制）**：C# `SymbolOperations` 的 GFNI SIMD 分支在支持 GFNI 的 CPU 上把 `AddScaled(dest,src,185)` 算成**全 0**
      （导致中间符号/编码符号/TryDecode 输出全 0，`repair_symbol != encoding_symbol`）；`DOTNET_EnableHWIntrinsic=0` 走标量分支后一切自洽。
      黄金向量一律在标量路径生成（`tools/align-cs-fec.ps1` 里已设该环境变量）——两边比的是算法语义，不是某颗 CPU 的 SIMD 指令。2. **信令**：按 C# 的 messenger 消息（字段、类型、序列化）对齐，替换自有 JSON 帧。
