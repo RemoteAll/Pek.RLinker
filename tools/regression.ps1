@@ -20,16 +20,27 @@ function Run-Tests($pkg, $minPassed, $label) {
     return 0
 }
 
-Write-Host '==== [1/3] cargo test -p rlinker-core ===='
+Write-Host '==== [1/4] cargo test -p rlinker-core ===='
 if ((Run-Tests 'rlinker-core' $minCore 'rlinker-core') -ne 0) { $fail++ }
 
-Write-Host '==== [2/3] cargo test -p rlinker-rt ===='
+Write-Host '==== [2/4] cargo test -p rlinker-rt ===='
 if ((Run-Tests 'rlinker-rt' $minRt 'rlinker-rt') -ne 0) { $fail++ }
 
-Write-Host '==== [3/3] cargo check --workspace ===='
+Write-Host '==== [3/4] cargo check --workspace ===='
 $out2 = & cargo check --workspace --message-format=short 2>&1
 $errs = $out2 | Select-String -Pattern ': error'
 if ($errs) { $errs | ForEach-Object { Write-Host $_ }; Write-Host 'FAIL: workspace check'; $fail++ } else { Write-Host 'OK: workspace check' }
+
+Write-Host '==== [4/4] Zig 对齐校验（zig build test + Rust<->Zig 向量逐行对比）===='
+$zigCmd = Get-Command zig -ErrorAction SilentlyContinue
+if (-not $zigCmd) {
+    Write-Host 'SKIP: 未找到 zig 命令，跳过 Zig 对齐校验（不计入 PASS）'
+} else {
+    $alignOut = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tools\align-core.ps1') 2>&1
+    $alignCode = $LASTEXITCODE
+    $alignOut | Select-Object -Last 5 | ForEach-Object { Write-Host $_ }
+    if ($alignCode -ne 0) { Write-Host "FAIL: zig align (exit $alignCode)"; $fail++ } else { Write-Host 'OK: zig align' }
+}
 
 if ($fail -gt 0) { Write-Host "REGRESSION FAILED ($fail)"; exit 1 }
 Write-Host 'REGRESSION OK'

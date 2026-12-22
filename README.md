@@ -3,8 +3,9 @@
 复刻 [snltty/linker](https://github.com/snltty/linker)（C#）的 **P2P 打洞逻辑**，用于后续 P2P 打洞与
 多地内部办公组网。设计上保证 **Rust 与 Zig 都能实现一模一样的逻辑**，并支持 **桌面 / App / 嵌入式 / 浏览器（Web 配置）** 多端。
 
-> 当前状态：只完成了 **Rust 端**；**Zig 端尚未开始（仓库里目前没有任何 `.zig` 文件）**。
-> `docs/协议规范.md` 与 `rlinker-core` 的纯逻辑/单测向量是将来 Zig 实现时的对齐基线。
+> 当前状态：**Rust 端**为主体（打洞、转发、虚拟组网、KCP/FEC、Relay、端口映射）；
+> **Zig 端已开始**（`zig/`）：已移植 `crypto` / `packet` / `mux` / `beacon` / `signaling`分帧，
+> 15 条对齐向量与 Rust 逐字节一致（`tools/align-core.ps1` → `ALIGN-OK`）；其余模块待移植（见 `zig/README.md`）。
 
 ## 架构分层（语言无关、多端复用）
 
@@ -15,6 +16,7 @@
 | 信令服务 | `crates/rlinker-signal` | 服务端：控制通道（登录/端点请求/信令转发）+ UDP/TCP 信标（回传公网端点，UDP 兼 STUN）。 |
 | 无头客户端 | `crates/rlinker-agent` | 连接信令、打洞、建隧道（回显验证），并内嵌 **Web 配置面板 + JSON API**（令牌鉴权）。 |
 | 桌面壳 | `src-tauri` | Tauri 2 桌面/App 壳（薄封装，指向 agent 的 Web 配置，独立于主工作区构建）。 |
+| Zig 纯逻辑 | `zig/` | `rlinker-core` 的 Zig 实现（`zig build test` / `zig build vectors`，与 Rust 逐字节对比）。 |
 
 > 协议/算法细节见 `docs/协议规范.md`；架构说明见 `docs/架构设计.md`；需求清单（原话→设计→状态）见 `docs/需求清单.md`。
 
@@ -98,7 +100,8 @@ target\debug\rlinker-agent.exe --machine-id A --server 1.2.3.4 --web-port 18090 
 - 构建分档：日常 `cargo check`；交付 `cargo build --profile fast`；发布 `--release`。
 - 单元测试（纯逻辑层）：`cargo test -p rlinker-core`（分帧/AES/STUN/NAT/Radar/信标/候选/信令/mux/vnet/kcp/fec/portmap，共 56 个）；运行时：`cargo test -p rlinker-rt`（5 个，含 mock IGD / mock NAT-PMP 网关）。
 - 端到端冒烟：`tools\smoke.ps1`（打洞）、`tools\smoke-forward.ps1`（TCP 转发）、`tools\smoke-forward-udp.ps1`（UDP 转发）、`tools\smoke-socks5.ps1`（SOCKS5）、`tools\smoke-kcp.ps1`（KCP 隧道转发，小包+100KB 回显）、`tools\smoke-fec.ps1`（FEC 隧道转发，小包+100KB 回显）、`tools\smoke-relay.ps1`（服务端中继 TcpRelay，小包+100KB 回显）、`tools\smoke-portmap.ps1`（mock IGD 的 UPnP 发现/增/查/删）、`tools\smoke-vnet.ps1`（L3 注入）、`tools\smoke-vnet-device.ps1`（loopback 设备：直连 VIP / 点对网 / 网对网转发）、`tools\smoke-vnet-tun.ps1`（Windows wintun 创建设备+配地址+删除）、`tools\smoke-vnet-os.ps1`（真实 wintun + ping 端到端，需管理员与 `RLINKER_WINTUN_DLL`）。
-- 一键回归：`tools\regression.ps1`（core ≥ 46、rt ≥ 2、workspace check）。
+- 一键回归：`tools\regression.ps1`（core ≥ 56、rt ≥ 5、workspace check、Zig 对齐校验）。
+- Zig 端：`cd zig; zig build test`（单测）、`zig build vectors`（对齐向量）；`tools\align-core.ps1` 把 Rust 与 Zig 向量逐行对比（`ALIGN-OK`）。
 - 跨平台：平台相关代码集中在两处（`rt::net::ignore_udp_connreset`、`rt::tun` 的 Linux /dev/net/tun 与 Windows wintun；其它平台创建 os 设备返回「不支持」）；已交叉校验 `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-musl`；出包用 `cargo zigbuild`。
 - Windows 虚拟网卡需要 `wintun.dll`（放到 agent 同目录、系统 PATH，或设 `RLINKER_WINTUN_DLL=<路径>`）与管理员权限；Linux 需要 root/CAP_NET_ADMIN。`wintun.dll` 不随仓库分发（仅为运行期依赖）。
 
@@ -106,5 +109,5 @@ target\debug\rlinker-agent.exe --machine-id A --server 1.2.3.4 --web-port 18090 
 
 - **跨语言/跨平台互通**：Rust ↔ Zig、桌面/App/嵌入式/Web 各端**直接互通** —— `docs/协议规范.md` 为唯一对齐基线，线格式不得任一语言私改。
 - 端口映射接入打洞候选 / linker 的 `UdpPortMap`/`TcpPortMap` 传输、Mesh 中继、IPv6 直连优化。
-- Tauri 正式封装（多端打包）、Zig 端按 `docs/协议规范.md` 实现并跑同一测试向量。
+- Tauri 正式封装（多端打包）、Zig 端继续移植剩余 core 模块（`model`/`stun`/`candidates`/`radar`/`vnet`/`kcp`/`fec`/`portmap`）与 rt/agent。
 - 虚拟网卡进阶（按 linker 对齐）：多网段/组网密钥、租约与发现（DHCP/广播回环）、IPv6/双栈、MTU/MSS 自动调整。

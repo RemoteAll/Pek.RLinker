@@ -10,3 +10,5 @@ node_modules/
 src-tauri/target/
 src-tauri/gen/
 rlinker-agent.config.json
+zig-out/
+.zig-cache/
