@@ -12,6 +12,7 @@
 pub mod beacon;
 pub mod candidates;
 pub mod crypto;
+pub mod kcp;
 pub mod model;
 pub mod mux;
 pub mod packet;

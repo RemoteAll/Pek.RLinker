@@ -25,6 +25,8 @@ pub struct TunnelConn {
     pub transaction_id: String,
     pub transport_name: String,
     pub ssl: bool,
+    /// UDP 是否走 KCP 可靠层（对齐 linker `TunnelConnectionUdp` 非 tuntap 的 KCP 模式）
+    pub kcp: bool,
     tx: mpsc::Sender<Wire>,
     closed: Arc<AtomicBool>,
 }
@@ -89,7 +91,64 @@ fn parse_body(crypto: Option<&SymmetricGcm>, body: &[u8]) -> Option<(u8, Vec<u8>
     Some((plain[0], plain[PACKET_FLAG_SIZE..].to_vec()))
 }
 
-/// 启动 UDP 连接。
+/// KCP 参数（对齐 linker `new KcpConnection(12138, 1500, 8192, 1, 10, 2, 1, ...)`）。
+pub const KCP_CONV: u32 = 12138;
+pub const KCP_MTU: i32 = 1500;
+pub const KCP_WINDOW: i32 = 8192;
+pub const KCP_NODELAY: i32 = 1;
+pub const KCP_INTERVAL_MS: u64 = 10;
+pub const KCP_RESEND: i32 = 2;
+pub const KCP_NC: i32 = 1;
+
+/// 进程启动起的毫秒时间（用于 KCP 相对时间戳，32 位自然回绕）。
+fn now_ms() -> u32 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    BASE.get_or_init(Instant::now).elapsed().as_millis() as u32
+}
+
+/// 从 KCP 已就绪的消息里取数据/处理控制帧；返回 (待发送的 KCP 报文, 应用数据列表, 是否 FIN)。
+fn kcp_process_ready(
+    k: &mut rlinker_core::kcp::Kcp,
+    crypto: Option<&SymmetricGcm>,
+    now: u32,
+) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, bool) {
+    let mut msgs: Vec<Vec<u8>> = Vec::new();
+    let mut fin = false;
+    loop {
+        let size = k.peek_size();
+        if size <= 0 {
+            break;
+        }
+        let mut msg = vec![0u8; size as usize];
+        let got = k.recv(&mut msg);
+        if got <= 0 {
+            break;
+        }
+        msg.truncate(got as usize);
+        let Some((flag, data)) = parse_body(crypto, &msg) else {
+            continue;
+        };
+        match flag {
+            FLAG_DATA => msgs.push(data),
+            FLAG_PING => {
+                let payload = rand::random::<u64>().to_le_bytes().to_vec();
+                let pong = build_body(crypto, FLAG_PONG, 0, &payload);
+                if k.send(&pong) == 0 {
+                    k.flush_pending(now);
+                }
+            }
+            FLAG_PONG => {}
+            FLAG_FIN => fin = true,
+            _ => {}
+        }
+    }
+    (k.take_outputs(), msgs, fin)
+}
+
+/// 启动 UDP 连接。`use_kcp` = true 时在 UDP 上跑 KCP 可靠层（每条消息为一个 `[flag][rsv][data]` 帧）。
+#[allow(clippy::too_many_arguments)]
 pub async fn start_udp(
     socket: Arc<UdpSocket>,
     remote: SocketAddr,
@@ -98,6 +157,7 @@ pub async fn start_udp(
     transport_name: String,
     ssl: bool,
     password: Option<String>,
+    use_kcp: bool,
 ) -> (TunnelConn, mpsc::Receiver<Vec<u8>>) {
     let (tx, mut rx) = mpsc::channel::<Wire>(512);
     let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(512);
@@ -108,6 +168,147 @@ pub async fn start_udp(
         None
     };
 
+    if use_kcp {
+        // ---- KCP 模式（对齐 linker TunnelConnectionUdp 非 tuntap 路径） ----
+        let kcp = Arc::new(std::sync::Mutex::new(rlinker_core::kcp::Kcp::configured(
+            KCP_CONV,
+            KCP_MTU,
+            KCP_WINDOW,
+            KCP_NODELAY,
+            KCP_INTERVAL_MS as i32,
+            KCP_RESEND,
+            KCP_NC,
+        )));
+
+        // 发送任务：Wire → KCP 消息（[flag][rsv][data] / 加密体）
+        {
+            let sock = socket.clone();
+            let crypto = crypto.clone();
+            let closed = closed.clone();
+            let kcp = kcp.clone();
+            tokio::spawn(async move {
+                while let Some(wire) = rx.recv().await {
+                    let (flag, data) = match wire {
+                        Wire::Data(d) => (FLAG_DATA, d),
+                        Wire::Ctrl(f, d) => (f, d),
+                    };
+                    let body = build_body(crypto.as_deref(), flag, 0, &data);
+                    let now = now_ms();
+                    let pkts = {
+                        let mut k = kcp.lock().unwrap();
+                        let rc = k.send(&body);
+                        if rc != 0 {
+                            log::warn!("kcp send 失败: rc={rc}（body {} 字节）", body.len());
+                        }
+                        k.flush_pending(now);
+                        k.take_outputs()
+                    };
+                    for p in pkts {
+                        let dest = crate::net::v4_to_v6_mapped_if_needed(&sock, remote);
+                        if let Err(e) = sock.send_to(&p, dest).await {
+                            log::warn!("kcp writer send failed: {e}");
+                            break;
+                        }
+                    }
+                }
+                log::info!(
+                    "kcp writer task exit (closed={})",
+                    closed.load(Ordering::Relaxed)
+                );
+                closed.store(true, Ordering::Relaxed);
+            });
+        }
+
+        // 接收任务：UDP 报文 → KCP.input；就绪消息 → 数据/控制帧
+        {
+            let sock = socket.clone();
+            let crypto = crypto.clone();
+            let closed = closed.clone();
+            let kcp = kcp.clone();
+            let out_tx = out_tx.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    if closed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let (n, _from) = match sock.recv_from(&mut buf).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            log::warn!("udp recv failed: {e}");
+                            break;
+                        }
+                    };
+                    if n == 0 {
+                        continue;
+                    }
+                    let now = now_ms();
+                    let (pkts, msgs, fin) = {
+                        let mut k = kcp.lock().unwrap();
+                        let rc = k.input(&buf[..n], now, false);
+                        if rc != 0 {
+                            log::debug!("kcp input 非法报文: rc={rc}（{n} 字节）");
+                        }
+                        kcp_process_ready(&mut k, crypto.as_deref(), now)
+                    };
+                    for p in pkts {
+                        let dest = crate::net::v4_to_v6_mapped_if_needed(&sock, remote);
+                        let _ = sock.send_to(&p, dest).await;
+                    }
+                    let mut stop = fin;
+                    for data in msgs {
+                        if out_tx.send(data).await.is_err() {
+                            stop = true;
+                            break;
+                        }
+                    }
+                    if stop {
+                        closed.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+                closed.store(true, Ordering::Relaxed);
+            });
+        }
+
+        // 定时驱动：每 10ms update（重传 / ACK / 窗口探测）
+        {
+            let sock = socket.clone();
+            let crypto = crypto.clone();
+            let closed = closed.clone();
+            let kcp = kcp.clone();
+            let out_tx = out_tx.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(KCP_INTERVAL_MS)).await;
+                    if closed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let now = now_ms();
+                    let (pkts, msgs, fin) = {
+                        let mut k = kcp.lock().unwrap();
+                        k.update(now);
+                        kcp_process_ready(&mut k, crypto.as_deref(), now)
+                    };
+                    for p in pkts {
+                        let dest = crate::net::v4_to_v6_mapped_if_needed(&sock, remote);
+                        let _ = sock.send_to(&p, dest).await;
+                    }
+                    let mut stop = fin;
+                    for data in msgs {
+                        if out_tx.send(data).await.is_err() {
+                            stop = true;
+                            break;
+                        }
+                    }
+                    if stop {
+                        closed.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            });
+        }
+    } else {
     // 发送任务
     {
         let sock = socket.clone();
@@ -178,6 +379,7 @@ pub async fn start_udp(
             closed.store(true, Ordering::Relaxed);
         });
     }
+    } // end if use_kcp / else (raw UDP)
 
     // 心跳任务
     {
@@ -207,6 +409,7 @@ pub async fn start_udp(
         transaction_id,
         transport_name,
         ssl,
+        kcp: use_kcp,
         tx,
         closed,
     };
@@ -340,6 +543,7 @@ pub async fn start_tcp(
         transaction_id,
         transport_name,
         ssl,
+        kcp: false,
         tx,
         closed,
     };

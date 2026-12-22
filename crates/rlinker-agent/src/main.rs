@@ -26,6 +26,7 @@ fn parse_args() -> AgentConfig {
         control_port: 18080,
         beacon_port: 18081,
         web_port: 18090,
+        kcp: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -41,6 +42,7 @@ fn parse_args() -> AgentConfig {
             "--web-port" => {
                 cfg.web_port = args.next().and_then(|v| v.parse().ok()).unwrap_or(cfg.web_port)
             }
+            "--kcp" => cfg.kcp = true,
             _ => {}
         }
     }
@@ -170,6 +172,10 @@ async fn main() -> anyhow::Result<()> {
     transfer.local_ip = net::egress_local_ip(control_addr).await;
     if let Some(ip) = transfer.local_ip {
         log::info!("egress local ip: {ip}");
+    }
+    transfer.kcp = config.kcp;
+    if config.kcp {
+        log::info!("UDP 隧道启用 KCP 可靠层（conv=12138, mtu=1500, window=8192, nodelay=1, interval=10, resend=2, nc=1）");
     }
 
     let state = Arc::new(AppState {

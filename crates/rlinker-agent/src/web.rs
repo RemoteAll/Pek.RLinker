@@ -22,6 +22,9 @@ pub struct AgentConfig {
     pub control_port: u16,
     pub beacon_port: u16,
     pub web_port: u16,
+    /// UDP 隧道是否启用 KCP 可靠层（默认关，新打洞隧道的双方一致）
+    #[serde(default)]
+    pub kcp: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -30,6 +33,7 @@ pub struct ConnInfo {
     pub protocol: String,
     pub remote_addr: String,
     pub transport: String,
+    pub kcp: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -400,6 +404,7 @@ impl AppState {
             protocol: format!("{:?}", conn.protocol),
             remote_addr: conn.remote_addr.to_string(),
             transport: conn.transport_name.clone(),
+            kcp: conn.kcp,
         };
         let local_id = self.config.lock().unwrap().machine_id.clone();
         let mux = rlinker_rt::forward::TunnelMux::start(conn, rx, peer.clone(), local_id);
@@ -614,6 +619,12 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
                     if let Some(p) = v.get("beacon_port").and_then(|x| x.as_u64()) {
                         cfg.beacon_port = p as u16;
                     }
+                    if let Some(b) = v.get("kcp").and_then(|x| x.as_bool()) {
+                        cfg.kcp = b;
+                        if let Some(t) = state.transfer.lock().unwrap().as_mut() {
+                            t.kcp = b;
+                        }
+                    }
                     serde_json::to_string_pretty(&*cfg).unwrap_or_default()
                 };
                 let _ = std::fs::write("rlinker-agent.config.json", saved);
@@ -649,6 +660,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
             "connected": state.connected.load(Ordering::Relaxed),
             "server": format!("{}:{}", cfg.server_host, cfg.control_port),
             "beacon_port": cfg.beacon_port,
+            "kcp": cfg.kcp,
             "connections": conns,
             "sessions": sessions_info,
         });
@@ -1213,6 +1225,7 @@ pre{background:#0f172a;border-radius:8px;padding:12px;overflow:auto;font-size:12
 <div><label>控制端口</label><input id="control_port" type="number" /></div>
 <div><label>信标端口</label><input id="beacon_port" type="number" /></div>
 </div>
+<label style="display:flex;align-items:center;gap:8px"><input id="kcp" type="checkbox" style="width:auto" />UDP 隧道启用 KCP 可靠层（对后续新建的隧道生效）</label>
 <button onclick="saveConfig()">保存配置</button>
 <button class="secondary" onclick="loadAll()">刷新</button>
 <label>连接到对端机 ID</label>
@@ -1243,6 +1256,7 @@ async function loadAll(){
     const cfg=await api('/api/config');
     $('server_host').value=cfg.server_host||'';$('control_port').value=cfg.control_port||'';
     $('beacon_port').value=cfg.beacon_port||'';
+    $('kcp').checked=!!cfg.kcp;
     const st=await api('/api/status');
     $('out').textContent=JSON.stringify(st,null,2);
     $('status').textContent=st.connected?('已连接信令服务 '+st.server+'，隧道数 '+st.connections.length):'未连接信令服务';
@@ -1252,7 +1266,7 @@ async function loadAll(){
   }catch(e){$('status').textContent='加载失败: '+e;}
 }
 async function saveConfig(){
-  const body={server_host:$('server_host').value.trim(),control_port:+$('control_port').value,beacon_port:+$('beacon_port').value};
+  const body={server_host:$('server_host').value.trim(),control_port:+$('control_port').value,beacon_port:+$('beacon_port').value,kcp:$('kcp').checked};
   const r=await api('/api/config',{method:'POST',body:JSON.stringify(body)});
   $('out').textContent=JSON.stringify(r,null,2);$('status').textContent=r.ok?'已保存':'保存失败: '+(r.error||'');
 }

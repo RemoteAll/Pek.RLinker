@@ -30,6 +30,8 @@ pub struct Transfer {
     pub stun_fallback: Option<StunServer>,
     pub local_ip: Option<IpAddr>,
     pub radar: Arc<AsyncMutex<RadarAnalyzer>>,
+    /// UDP 隧道是否走 KCP 可靠层（在 `configure["kcp"]` 中随打洞信息传给对端）
+    pub kcp: bool,
 }
 
 impl Transfer {
@@ -48,6 +50,7 @@ impl Transfer {
             stun_fallback,
             local_ip: None,
             radar: Arc::new(AsyncMutex::new(RadarAnalyzer::new(RadarOptions::default()))),
+            kcp: false,
         }
     }
 
@@ -132,6 +135,9 @@ impl Transfer {
         info.buffer_size = 3;
         info.flow_id = rand::random::<u32>();
         info.remote_endpoints = parse_remote_endpoints(&local, &remote, transport_type, Addrs::ALL, &[]);
+        if self.kcp {
+            info.configure.insert("kcp".to_string(), "1".to_string());
+        }
         info.local = local;
         info.remote = remote;
         info
