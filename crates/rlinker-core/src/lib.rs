@@ -14,6 +14,7 @@ pub mod candidates;
 pub mod crypto;
 pub mod fec_linker;
 pub mod kcp;
+pub mod messenger;
 pub mod model;
 pub mod mux;
 pub mod packet;
