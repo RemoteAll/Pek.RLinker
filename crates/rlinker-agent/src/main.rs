@@ -28,6 +28,8 @@ fn parse_args() -> AgentConfig {
         web_port: 18090,
         kcp: false,
         fec: false,
+        relay: false,
+        relay_only: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -45,6 +47,8 @@ fn parse_args() -> AgentConfig {
             }
             "--kcp" => cfg.kcp = true,
             "--fec" => cfg.fec = true,
+            "--relay" => cfg.relay = true,
+            "--relay-only" => cfg.relay_only = true,
             _ => {}
         }
     }
@@ -177,6 +181,15 @@ async fn main() -> anyhow::Result<()> {
     }
     transfer.kcp = config.kcp;
     transfer.fec = config.fec;
+    transfer.relay = config.relay;
+    transfer.relay_only = config.relay_only;
+    if config.relay || config.relay_only {
+        log::info!(
+            "服务端中继已启用（relay={} relay_only={}）：P2P 失败或按要求时走 TcpRelay",
+            config.relay,
+            config.relay_only
+        );
+    }
     if config.kcp {
         log::info!("UDP 隧道启用 KCP 可靠层（conv=12138, mtu=1500, window=8192, nodelay=1, interval=10, resend=2, nc=1）");
     }
@@ -351,6 +364,36 @@ async fn main() -> anyhow::Result<()> {
             ServerToClient::Success { from, .. } => log::info!("对端 {from} 打洞成功"),
             ServerToClient::Fail { from, .. } => log::warn!("对端 {from} 打洞失败"),
             ServerToClient::Error { message } => log::error!("服务端错误: {message}"),
+            ServerToClient::RelayReady {
+                relay_id, peer, ..
+            } => {
+                log::debug!("服务端中继已就绪 relay_id={relay_id} peer={peer}");
+            }
+            ServerToClient::RelayOffer {
+                from,
+                relay_id,
+                transaction_id,
+            } => {
+                let t = transfer.clone();
+                let st = state.clone();
+                tokio::spawn(async move {
+                    log::info!("收到 {from} 的中继请求(RelayOffer) relay_id={relay_id}");
+                    match t.on_relay_offer(relay_id, from.clone(), transaction_id).await {
+                        Some((conn, rx)) => {
+                            log::info!(
+                                "中继隧道已建立(应答方) 对端={} 传输={}",
+                                conn.remote_machine_id,
+                                conn.transport_name
+                            );
+                            st.register_tunnel(from.clone(), conn, rx);
+                        }
+                        None => log::warn!("中继隧道建立失败(应答方) 对端={from} relay_id={relay_id}"),
+                    }
+                });
+            }
+            ServerToClient::RelayClosed { relay_id } => {
+                log::info!("服务端中继已关闭 relay_id={relay_id}");
+            }
         }
     }
 

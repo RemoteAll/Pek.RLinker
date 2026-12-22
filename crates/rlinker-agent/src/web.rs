@@ -28,6 +28,12 @@ pub struct AgentConfig {
     /// UDP 隧道是否启用块级 FEC（默认关；优 先于 kcp）
     #[serde(default)]
     pub fec: bool,
+    /// P2P 失败时是否回退到服务端中继（TcpRelay）
+    #[serde(default)]
+    pub relay: bool,
+    /// 跳过 P2P，直接走服务端中继（仅调试/受限网络）
+    #[serde(default)]
+    pub relay_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -636,6 +642,18 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
                             t.fec = b;
                         }
                     }
+                    if let Some(b) = v.get("relay").and_then(|x| x.as_bool()) {
+                        cfg.relay = b;
+                        if let Some(t) = state.transfer.lock().unwrap().as_mut() {
+                            t.relay = b;
+                        }
+                    }
+                    if let Some(b) = v.get("relay_only").and_then(|x| x.as_bool()) {
+                        cfg.relay_only = b;
+                        if let Some(t) = state.transfer.lock().unwrap().as_mut() {
+                            t.relay_only = b;
+                        }
+                    }
                     serde_json::to_string_pretty(&*cfg).unwrap_or_default()
                 };
                 let _ = std::fs::write("rlinker-agent.config.json", saved);
@@ -673,6 +691,8 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
             "beacon_port": cfg.beacon_port,
             "kcp": cfg.kcp,
             "fec": cfg.fec,
+            "relay": cfg.relay,
+            "relay_only": cfg.relay_only,
             "connections": conns,
             "sessions": sessions_info,
         });
@@ -1239,6 +1259,8 @@ pre{background:#0f172a;border-radius:8px;padding:12px;overflow:auto;font-size:12
 </div>
 <label style="display:flex;align-items:center;gap:8px"><input id="kcp" type="checkbox" style="width:auto" />UDP 隧道启用 KCP 可靠层（对后续新建的隧道生效）</label>
 <label style="display:flex;align-items:center;gap:8px"><input id="fec" type="checkbox" style="width:auto" />UDP 隧道启用块级 FEC（10 源 + 4 修复，抗丢包；优先于 KCP）</label>
+<label style="display:flex;align-items:center;gap:8px"><input id="relay" type="checkbox" style="width:auto" />P2P 失败时回退到服务端中继（TcpRelay，带宽经服务端）</label>
+<label style="display:flex;align-items:center;gap:8px"><input id="relay_only" type="checkbox" style="width:auto" />跳过 P2P，直接走服务端中继（relay-only）</label>
 <button onclick="saveConfig()">保存配置</button>
 <button class="secondary" onclick="loadAll()">刷新</button>
 <label>连接到对端机 ID</label>
@@ -1271,6 +1293,8 @@ async function loadAll(){
     $('beacon_port').value=cfg.beacon_port||'';
     $('kcp').checked=!!cfg.kcp;
     $('fec').checked=!!cfg.fec;
+    $('relay').checked=!!cfg.relay;
+    $('relay_only').checked=!!cfg.relay_only;
     const st=await api('/api/status');
     $('out').textContent=JSON.stringify(st,null,2);
     $('status').textContent=st.connected?('已连接信令服务 '+st.server+'，隧道数 '+st.connections.length):'未连接信令服务';
@@ -1280,7 +1304,7 @@ async function loadAll(){
   }catch(e){$('status').textContent='加载失败: '+e;}
 }
 async function saveConfig(){
-  const body={server_host:$('server_host').value.trim(),control_port:+$('control_port').value,beacon_port:+$('beacon_port').value,kcp:$('kcp').checked,fec:$('fec').checked};
+  const body={server_host:$('server_host').value.trim(),control_port:+$('control_port').value,beacon_port:+$('beacon_port').value,kcp:$('kcp').checked,fec:$('fec').checked,relay:$('relay').checked,relay_only:$('relay_only').checked};
   const r=await api('/api/config',{method:'POST',body:JSON.stringify(body)});
   $('out').textContent=JSON.stringify(r,null,2);$('status').textContent=r.ok?'已保存':'保存失败: '+(r.error||'');
 }

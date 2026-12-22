@@ -14,7 +14,7 @@ use rlinker_core::radar::{PublicEndpointSample, RadarAnalyzer, RadarOptions};
 use tokio::sync::mpsc;
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::connection::TunnelConn;
+use crate::connection::{start_relay, TunnelConn};
 use crate::signaling::SignalClient;
 use crate::stun_client::{query_binding, StunServer};
 use crate::transport::{tcp_p2p_nat, udp_p2p_nat};
@@ -34,6 +34,10 @@ pub struct Transfer {
     pub kcp: bool,
     /// UDP 隧道是否走块级 FEC（在 `configure["fec"]` 中随打洞信息传给对端；优先于 kcp）
     pub fec: bool,
+    /// P2P 失败时是否回退到服务端中继（TcpRelay）
+    pub relay: bool,
+    /// 跳过 P2P，直接走服务端中继（验证/受限网络）
+    pub relay_only: bool,
 }
 
 impl Transfer {
@@ -54,6 +58,8 @@ impl Transfer {
             radar: Arc::new(AsyncMutex::new(RadarAnalyzer::new(RadarOptions::default()))),
             kcp: false,
             fec: false,
+            relay: false,
+            relay_only: false,
         }
     }
 
@@ -152,10 +158,12 @@ impl Transfer {
     }
 
     /// 主动打洞连接 `remote_machine_id`。成功返回连接句柄与数据接收器。
+    /// P2P（UDP/TCP）失败且开启 `relay`（或 `relay_only`）时回退到服务端中继（TcpRelay）。
     pub async fn connect(
         &self,
         remote_machine_id: &str,
     ) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
+        if !self.relay_only {
         for proto in [WanPortProtocolType::UDP, WanPortProtocolType::TCP] {
             let Some(local) = self.build_wan_port_info(proto).await else {
                 continue;
@@ -187,7 +195,69 @@ impl Transfer {
                 }
             }
         }
+        } // end if !relay_only
+        if self.relay || self.relay_only {
+            log::info!("P2P 未成功或按要求，尝试服务端中继（TcpRelay）-> {remote_machine_id}");
+            if let Some(r) = self.relay_connect(remote_machine_id).await {
+                return Some(r);
+            }
+            log::warn!("服务端中继建立失败（对端 {remote_machine_id}）");
+        }
         None
+    }
+
+    /// 发起服务端中继连接（TcpRelay）：请求服务端配对，等 RelayReady 后接通中继隧道。
+    async fn relay_connect(
+        &self,
+        remote_machine_id: &str,
+    ) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
+        let transaction_id = format!(
+            "relay@{}@{}",
+            remote_machine_id,
+            rand::random::<u32>()
+        );
+        let (relay_id, peer) = self
+            .signal
+            .relay_open(remote_machine_id, &transaction_id)
+            .await?;
+        let relay_rx = self.signal.take_relay_rx(relay_id).await?;
+        // 主动方口令 = 应答方机 ID（与 P2P 约定一致）
+        let password = peer.clone();
+        let (conn, rx) = start_relay(
+            relay_rx,
+            self.signal.clone(),
+            relay_id,
+            remote_machine_id.to_string(),
+            transaction_id,
+            true,
+            Some(password),
+        )
+        .await;
+        log::info!("服务端中继隧道已建立 relay_id={relay_id} 对端={remote_machine_id}");
+        Some((conn, rx))
+    }
+
+    /// 应答方：收到服务端 RelayOffer 后接通中继隧道（口令 = 本端机 ID，与 P2P 约定一致）。
+    pub async fn on_relay_offer(
+        &self,
+        relay_id: u64,
+        from: String,
+        transaction_id: String,
+    ) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
+        let relay_rx = self.signal.take_relay_rx(relay_id).await?;
+        let password = self.machine_id.clone();
+        let (conn, rx) = start_relay(
+            relay_rx,
+            self.signal.clone(),
+            relay_id,
+            from.clone(),
+            transaction_id,
+            true,
+            Some(password),
+        )
+        .await;
+        log::info!("服务端中继隧道已建立（应答方）relay_id={relay_id} 对端={from}");
+        Some((conn, rx))
     }
 
     /// 收到对端 Begin：作为应答方同时打洞。

@@ -9,16 +9,34 @@ use std::sync::{Arc, Mutex};
 
 use rlinker_core::beacon;
 use rlinker_core::signaling::{
-    decode_control, encode_control, ClientToServer, ServerToClient,
+    decode_relay_data, encode_control, next_frame, ClientToServer, ServerToClient,
 };
 use rlinker_core::stun::message::{
     write_binding_success_response, BINDING_REQUEST, MAGIC_COOKIE,
 };
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 
-type Registry = Arc<Mutex<HashMap<String, mpsc::Sender<ServerToClient>>>>;
+type Registry = Arc<Mutex<HashMap<String, mpsc::Sender<Out>>>>;
+type Relays = Arc<Mutex<HashMap<u64, RelaySession>>>;
+
+/// 服务端写任务的输出：控制消息（JSON 帧）或中继数据原始帧（已含长度前缀）。
+pub enum Out {
+    Control(ServerToClient),
+    Raw(Vec<u8>),
+}
+
+struct RelaySession {
+    a_id: String,
+    b_id: String,
+    a_tx: mpsc::Sender<Out>,
+    b_tx: mpsc::Sender<Out>,
+}
+
+/// 中继会话 ID 生成器（进程内单调递增，从 1 开始）。
+static RELAY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn parse_args() -> (String, u16, u16) {
     let mut host = "0.0.0.0".to_string();
@@ -46,7 +64,7 @@ async fn forward(registry: &Registry, to: &str, msg: ServerToClient) {
         map.get(to).cloned()
     };
     if let Some(tx) = tx {
-        let _ = tx.send(msg).await;
+        let _ = tx.send(Out::Control(msg)).await;
     } else {
         log::warn!("forward to {to} failed: peer not online");
     }
@@ -55,14 +73,15 @@ async fn forward(registry: &Registry, to: &str, msg: ServerToClient) {
 async fn handle_msg(
     msg: ClientToServer,
     machine_id: &mut Option<String>,
-    tx: &mpsc::Sender<ServerToClient>,
+    tx: &mpsc::Sender<Out>,
     registry: &Registry,
+    relays: &Relays,
 ) {
     match msg {
         ClientToServer::Hello { machine_id: id } => {
             registry.lock().unwrap().insert(id.clone(), tx.clone());
             *machine_id = Some(id);
-            let _ = tx.send(ServerToClient::HelloOk).await;
+            let _ = tx.send(Out::Control(ServerToClient::HelloOk)).await;
         }
         ClientToServer::GetInfo { to, protocol } => {
             if let Some(from) = machine_id.clone() {
@@ -97,18 +116,93 @@ async fn handle_msg(
                 forward(registry, &to, ServerToClient::Fail { from, info }).await;
             }
         }
+        ClientToServer::RelayOpen { to, transaction_id } => {
+            let Some(from) = machine_id.clone() else {
+                log::warn!("relay open 未登录，已忽略");
+                return;
+            };
+            let to_tx = {
+                let map = registry.lock().unwrap();
+                map.get(&to).cloned()
+            };
+            let Some(to_tx) = to_tx else {
+                let _ = tx
+                    .send(Out::Control(ServerToClient::Error {
+                        message: format!("中继建立失败：对端 {to} 不在线（发起方 {from}）"),
+                    }))
+                    .await;
+                return;
+            };
+            let relay_id = loop {
+                let id = RELAY_SEQ.fetch_add(1, Ordering::Relaxed);
+                if id != 0 && !relays.lock().unwrap().contains_key(&id) {
+                    break id;
+                }
+            };
+            relays.lock().unwrap().insert(
+                relay_id,
+                RelaySession {
+                    a_id: from.clone(),
+                    b_id: to.clone(),
+                    a_tx: tx.clone(),
+                    b_tx: to_tx.clone(),
+                },
+            );
+            log::info!("relay open relay_id={relay_id} {from} <-> {to} transaction={transaction_id}");
+            let _ = tx
+                .send(Out::Control(ServerToClient::RelayReady {
+                    relay_id,
+                    peer: to.clone(),
+                    transaction_id: transaction_id.clone(),
+                }))
+                .await;
+            let _ = to_tx
+                .send(Out::Control(ServerToClient::RelayOffer {
+                    from: from.clone(),
+                    relay_id,
+                    transaction_id,
+                }))
+                .await;
+        }
+        ClientToServer::RelayClose { relay_id } => {
+            let Some(from) = machine_id.clone() else {
+                return;
+            };
+            let removed = relays.lock().unwrap().remove(&relay_id);
+            if let Some(s) = removed {
+                let peer_tx = if s.a_id == from {
+                    Some(s.b_tx)
+                } else if s.b_id == from {
+                    Some(s.a_tx)
+                } else {
+                    None
+                };
+                if let Some(ptx) = peer_tx {
+                    let _ = ptx
+                        .send(Out::Control(ServerToClient::RelayClosed { relay_id }))
+                        .await;
+                }
+                log::info!("relay close relay_id={relay_id} by {from}");
+            }
+        }
     }
 }
 
-async fn handle_client(stream: TcpStream, registry: Registry) {
+async fn handle_client(stream: TcpStream, registry: Registry, relays: Relays) {
     let (mut rd, mut wr) = stream.into_split();
-    let (tx, mut rx) = mpsc::channel::<ServerToClient>(256);
+    let (tx, mut rx) = mpsc::channel::<Out>(1024);
 
     // 写任务
     tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            let bytes = encode_control(&msg);
-            if wr.write_all(&bytes).await.is_err() {
+        while let Some(out) = rx.recv().await {
+            let ok = match out {
+                Out::Control(msg) => {
+                    let bytes = encode_control(&msg);
+                    wr.write_all(&bytes).await.is_ok()
+                }
+                Out::Raw(bytes) => wr.write_all(&bytes).await.is_ok(),
+            };
+            if !ok {
                 break;
             }
         }
@@ -127,17 +221,79 @@ async fn handle_client(stream: TcpStream, registry: Registry) {
         };
         acc.extend_from_slice(&tmp[..n]);
         loop {
-            match decode_control::<ClientToServer>(&acc) {
-                Some((msg, used)) => {
-                    acc.drain(..used);
-                    handle_msg(msg, &mut machine_id, &tx, &registry).await;
+            let Some((body, used)) = next_frame(&acc) else {
+                break;
+            };
+            let body = body.to_vec();
+            acc.drain(..used);
+            if body.first() == Some(&b'{') {
+                match serde_json::from_slice::<ClientToServer>(&body) {
+                    Ok(msg) => handle_msg(msg, &mut machine_id, &tx, &registry, &relays).await,
+                    Err(e) => {
+                        log::warn!("控制帧 JSON 解析失败（{} 字节）: {e}", body.len())
+                    }
                 }
-                None => break,
+            } else if let Some((relay_id, data)) = decode_relay_data(&body) {
+                let peer = {
+                    let map = relays.lock().unwrap();
+                    map.get(&relay_id).and_then(|s| match machine_id.as_deref() {
+                        Some(id) if id == s.a_id => Some(s.b_tx.clone()),
+                        Some(id) if id == s.b_id => Some(s.a_tx.clone()),
+                        _ => None,
+                    })
+                };
+                match peer {
+                    Some(ptx) => {
+                        // 原样转发中继数据帧（重建长度前缀帧）
+                        let body_len = 1 + 8 + data.len();
+                        let mut frame = Vec::with_capacity(4 + body_len);
+                        frame.extend_from_slice(&(body_len as u32).to_le_bytes());
+                        frame.extend_from_slice(&body);
+                        if ptx.send(Out::Raw(frame)).await.is_err() {
+                            log::warn!(
+                                "relay_id={relay_id} 转发失败（对端写通道已关闭，{} 字节）",
+                                data.len()
+                            );
+                        }
+                    }
+                    None => log::debug!(
+                        "relay_id={relay_id} 无会话或本方未绑定，丢弃 {} 字节",
+                        data.len()
+                    ),
+                }
+            } else {
+                log::debug!(
+                    "未知控制帧首字节 {:?}，忽略（{} 字节）",
+                    body.first(),
+                    body.len()
+                );
             }
         }
     }
+    // 清理：移除注册与中继会话，通知对端
     if let Some(id) = machine_id {
         registry.lock().unwrap().remove(&id);
+        let removed: Vec<(u64, mpsc::Sender<Out>)> = {
+            let mut map = relays.lock().unwrap();
+            let ids: Vec<u64> = map
+                .iter()
+                .filter(|(_, s)| s.a_id == id || s.b_id == id)
+                .map(|(k, _)| *k)
+                .collect();
+            ids.into_iter()
+                .filter_map(|rid| {
+                    map.remove(&rid).map(|s| {
+                        let peer = if s.a_id == id { s.b_tx } else { s.a_tx };
+                        (rid, peer)
+                    })
+                })
+                .collect()
+        };
+        for (rid, ptx) in removed {
+            let _ = ptx
+                .send(Out::Control(ServerToClient::RelayClosed { relay_id: rid }))
+                .await;
+        }
     }
 }
 
@@ -194,18 +350,21 @@ async fn main() -> anyhow::Result<()> {
     let ip: IpAddr = host.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
 
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+    let relays: Relays = Arc::new(Mutex::new(HashMap::new()));
 
     // 控制端口
     let control_listener = TcpListener::bind((host.as_str(), control_port)).await?;
     log::info!("control TCP listening on {host}:{control_port}");
     let reg = registry.clone();
+    let rel = relays.clone();
     tokio::spawn(async move {
         loop {
             match control_listener.accept().await {
                 Ok((stream, peer)) => {
                     log::debug!("client connected: {peer}");
                     let reg = reg.clone();
-                    tokio::spawn(handle_client(stream, reg));
+                    let rel = rel.clone();
+                    tokio::spawn(handle_client(stream, reg, rel));
                 }
                 Err(_) => continue,
             }

@@ -1,0 +1,88 @@
+# Relay fallback smoke test: both agents with --relay-only -> A connects B via TcpRelay
+# -> TCP port forward -> small packet + 100KB echo. Ports: 18580/18581 ctrl/beacon,
+# 18590/18591 web, 19500 echo target, 19501 forward local port.
+$ErrorActionPreference = 'Continue'
+$root = 'G:\Code\Rust\Pek.RLinker'
+$bin = Join-Path $root 'target\debug'
+$art = Join-Path $root 'artifacts'
+New-Item -ItemType Directory -Force -Path $art | Out-Null
+
+function Start-Bg($exe, $argsArr, $outName, $errName) {
+    $o = Join-Path $art $outName
+    $e = Join-Path $art $errName
+    return Start-Process -FilePath (Join-Path $bin $exe) -ArgumentList $argsArr `
+        -RedirectStandardOutput $o -RedirectStandardError $e -PassThru -WindowStyle Hidden
+}
+function PostApi($port, $path, $body) {
+    $hdr = @{'X-Token'='test'}
+    return (Invoke-WebRequest -Uri ("http://127.0.0.1:$port$path") -Method POST -Headers $hdr -ContentType 'application/json' -Body $body -TimeoutSec 20 -UseBasicParsing).Content
+}
+function GetApi($port, $path) {
+    $hdr = @{'X-Token'='test'}
+    return (Invoke-WebRequest -Uri ("http://127.0.0.1:$port$path") -Method GET -Headers $hdr -TimeoutSec 10 -UseBasicParsing).Content
+}
+function EchoRoundTrip($port, [byte[]]$bytes) {
+    $tcp = New-Object System.Net.Sockets.TcpClient
+    $tcp.Connect('127.0.0.1', $port)
+    $stream = $tcp.GetStream()
+    $stream.ReadTimeout = 20000
+    $stream.WriteTimeout = 20000
+    $stream.Write($bytes, 0, $bytes.Length)
+    $stream.Flush()
+    $got = New-Object System.Collections.Generic.List[byte]
+    $buf = New-Object byte[] 8192
+    while ($got.Count -lt $bytes.Length) {
+        $n = $stream.Read($buf, 0, [Math]::Min($buf.Length, $bytes.Length - $got.Count))
+        if ($n -le 0) { break }
+        for ($i = 0; $i -lt $n; $i++) { $got.Add($buf[$i]) }
+    }
+    $tcp.Close()
+    return ,$got.ToArray()
+}
+
+$sig = Start-Bg 'rlinker-signal.exe' @('--host','127.0.0.1','--control-port','18580','--beacon-port','18581') 'srel-sig.out.txt' 'srel-sig.err.txt'
+Start-Sleep -Milliseconds 800
+$a = Start-Bg 'rlinker-agent.exe' @('--machine-id','A','--server','127.0.0.1','--control-port','18580','--beacon-port','18581','--web-port','18590','--token','test','--relay-only') 'srel-a.out.txt' 'srel-a.err.txt'
+$b = Start-Bg 'rlinker-agent.exe' @('--machine-id','B','--server','127.0.0.1','--control-port','18580','--beacon-port','18581','--web-port','18591','--token','test','--relay-only','--echo-port','19500') 'srel-b.out.txt' 'srel-b.err.txt'
+Start-Sleep -Milliseconds 1500
+
+$ok = 0
+try {
+    $c = PostApi 18590 '/api/connect' '{"to":"B"}'
+    Write-Output ("CONNECT: " + $c)
+    if ($c -like '*TcpRelay*') { Write-Output 'CONNECT-RELAY-OK'; $ok++ } else { Write-Output 'CONNECT-RELAY-FAIL' }
+
+    $st = GetApi 18590 '/api/status'
+    Write-Output ("STATUS: " + $st)
+    if ($st -like '*"relay_only":true*') { Write-Output 'STATUS-RELAY-OK'; $ok++ } else { Write-Output 'STATUS-RELAY-FAIL' }
+
+    $f = PostApi 18590 '/api/forward' '{"peer":"B","local_port":19501,"target":"127.0.0.1:19500"}'
+    Write-Output ("FORWARD: " + $f)
+
+    # 1) small packet echo
+    $small = [System.Text.Encoding]::UTF8.GetBytes('ping-relay')
+    $r1 = EchoRoundTrip 19501 $small
+    $s1 = [System.Text.Encoding]::UTF8.GetString($r1)
+    Write-Output ("ECHO-SMALL: '" + $s1 + "'")
+    if ($s1 -eq 'ping-relay') { Write-Output 'ECHO-SMALL-OK'; $ok++ } else { Write-Output 'ECHO-SMALL-FAIL' }
+
+    # 2) 100KB big packet
+    $big = New-Object byte[] 102400
+    $rnd = New-Object System.Random 54321
+    $rnd.NextBytes($big)
+    $r2 = EchoRoundTrip 19501 $big
+    $same = ($r2.Length -eq $big.Length)
+    if ($same) { for ($i = 0; $i -lt $big.Length; $i++) { if ($r2[$i] -ne $big[$i]) { $same = $false; break } } }
+    Write-Output ("ECHO-BIG: got=" + $r2.Length + " expected=" + $big.Length + " equal=" + $same)
+    if ($same) { Write-Output 'ECHO-BIG-OK'; $ok++ } else { Write-Output 'ECHO-BIG-FAIL' }
+
+    if ($ok -eq 4) { Write-Output 'RELAY-OK' } else { Write-Output ("RELAY-FAIL ok=$ok") }
+} catch {
+    Write-Output ("ERR: " + $_.Exception.Message)
+    try { Write-Output ("A-ERR: " + ((Get-Content (Join-Path $art 'srel-a.err.txt') -Encoding UTF8 -ErrorAction SilentlyContinue | Select-Object -Last 6) -join ' | ')) } catch {}
+    try { Write-Output ("B-ERR: " + ((Get-Content (Join-Path $art 'srel-b.err.txt') -Encoding UTF8 -ErrorAction SilentlyContinue | Select-Object -Last 6) -join ' | ')) } catch {}
+    try { Write-Output ("SIG-ERR: " + ((Get-Content (Join-Path $art 'srel-sig.err.txt') -Encoding UTF8 -ErrorAction SilentlyContinue | Select-Object -Last 6) -join ' | ')) } catch {}
+}
+foreach ($p in @($a, $b, $sig)) {
+    try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+}
