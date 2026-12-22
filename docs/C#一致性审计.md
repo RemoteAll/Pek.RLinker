@@ -40,13 +40,23 @@
    - 对齐证据：`tools/align-cs-fec.ps1` —— C# 直接用 `G:\GitHub\linker\src\linker.fec\**\*.cs` 编译
      （`tools/cs-fec-vectors`）输出 29 条黄金向量，与 Rust `examples/fec_linker_vectors.rs` 逐行对比 →
      `FEC VECTORS IDENTICAL (29 lines)` + `CS-FEC-ALIGN-OK`（已入 `tools/regression.ps1` 第 5 步）。
-   - 待做：`SymbolOperations`/`ReceivedSymbol`/`DecoderBlock`/`FecAlgorithm` 与 `LinkerFecCodec`（EncodePacket/TryDecodeFrame），然后换掉 `rt::connection` 里的旧 FEC 并删 `core/fec.rs`。
+   - 待做：换掉 `rt::connection` 里的旧 FEC 并删 `core/fec.rs`（`linker.fec` 全模块已移植完，见第 3 步）。
    - 进度（2026-12-22 第 2 步）：`crates/rlinker-core/src/fec_linker/` 新增 `tables.rs`（`FecTables` 机械生成：477 条参数 + V0..V3 各 256）、
      `params.rs`（`FecParameters`：K'/J/S/H/W 与 L/P/P1/U/B）、`galois.rs`（`GaloisField256` 0x11D + `GaloisMatrix.Invert` + `MultiplyBySourceRows` + `SymbolOperations.AddScaled`）、
      `generators.rs`（`FecGenerators.Rand/Deg/Tuple`）、`matrix.rs`（`BuildPrecodeRows` LDPC/HDPC/Gamma + `BuildEncodingRow`）、
      `solver.rs`（`LinearSystemSolver.TrySolve/TrySolveInPlace`，高斯消元，校验顺序与 C# 一致）。
-     对齐向量扩到 **44 条**（新增 params/tuple/rand/deg/gf 四则/预编码 17 行/编码行 ×2/4x4 逆矩阵/2x2 求解）→ `FEC VECTORS IDENTICAL (44 lines)`。
-2. **信令**：按 C# 的 messenger 消息（字段、类型、序列化）对齐，替换自有 JSON 帧。
+     对齐向量扩到 **44 条**（新增 params/tuple/rand/deg/gf 四则/预编码 17 行/编码行 ×2/4x4 逆矩阵/2x2 求解）→ `FEC VECTORS IDENTICAL (44 lines)`。   - 进度（2026-12-22 第 3 步，**`linker.fec` 已全量移植完**）：`crates/rlinker-core/src/fec_linker/` 新增
+     `symbol_ops.rs`（`SymbolOperations` 六个函数的标量语义：`xor/add_scaled/scale_to/scale_to_padded/add_scaled_padded/multiply_in_place`）、
+     `received_symbol.rs`（`ReceivedSymbol` 解析与校验）、`decoder_block.rs`（`DecoderBlock`：系统码直出 / 单源恢复 / 多源高斯消元 + 记录打包）、
+     `fec_algorithm.rs`（`FecAlgorithm` + `EncodingPlan` 缓存：中间符号 / 编码符号 / 修复符号 / 源系数 / `TryDecode` / ESI→内部 ID）、
+     `codec.rs`（`LinkerFecCodec`：`EncodePacket`/`TryEncodePacket`、`DecodeFrame`/`TryDecodeFrame(+packetKinds)`、单源快路径、
+     中间符号修复路径、解码滑动窗口 `AdvanceDecodeWindow`/`ExpandDecodeBlockId`、`FecRecoveredPacketCount`）。
+     对齐向量扩到 **64 条**：新增单源编码 2 帧 + 只喂修复帧恢复、多源 3 条记录编码 5 帧 + 丢 2 源由修复恢复（report `1:22:1;0;1:124:2;`）、
+     `FecAlgorithm` 中间符号 / 编码符号（向量/扁平两个重载）/ 修复符号（与编码符号**逐字节相等**）/ 源系数 / `TryDecode` 三元组恢复 →
+     `FEC VECTORS IDENTICAL (64 lines)`。
+   - **C# 侧发现（重要，不复制）**：C# `SymbolOperations` 的 GFNI SIMD 分支在支持 GFNI 的 CPU 上把 `AddScaled(dest,src,185)` 算成**全 0**
+     （导致中间符号/编码符号/TryDecode 输出全 0，`repair_symbol != encoding_symbol`）；`DOTNET_EnableHWIntrinsic=0` 走标量分支后一切自洽。
+     黄金向量一律在标量路径生成（`tools/align-cs-fec.ps1` 里已设该环境变量）——两边比的是算法语义，不是某颗 CPU 的 SIMD 指令。2. **信令**：按 C# 的 messenger 消息（字段、类型、序列化）对齐，替换自有 JSON 帧。
 3. **转发 mux / relay / tuntap**：按 C# 实现逐个替换。
 4. 在上述四项对齐之前：**Zig 端不再给自创实现加对齐向量**（避免把偏差固化）。
    （`zig/src/fec.zig` 的 GF(256) 草稿已移出仓库到 `artifacts/fec_gf256_not_committed.zig`，不入库。）

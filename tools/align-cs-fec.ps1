@@ -1,4 +1,4 @@
-# C# <-> Rust alignment check for linker.fec (step 1+2: LinkerFecOptions + EncodedSymbol + Internal math).
+# C# <-> Rust alignment check for linker.fec (step 1+2+3: Options + EncodedSymbol + Internal math + codec).
 # C# side compiles G:\GitHub\linker\src\linker.fec\**\*.cs directly (tools/cs-fec-vectors);
 # Rust side is crates/rlinker-core (module fec_linker). Outputs must match line by line.
 $ErrorActionPreference = 'Continue'
@@ -16,6 +16,10 @@ function Filter-Fec($lines) {
 }
 
 Push-Location $root
+# 2026-12-22 实测：C# linker.fec 的 GFNI SIMD 路径在本机（支持 GFNI 的 CPU）算出全 0，
+# `SymbolOperations.AddScaled(dest,src,185)` 返回全 0；关掉硬件内建走标量分支才与算法语义一致。
+# 黄金向量一律在标量路径下生成（两边比较的是算法语义，不是某台机器的 SIMD 指令）。
+$env:DOTNET_EnableHWIntrinsic = '0'
 $csLines = @(Filter-Fec (& dotnet run --project (Join-Path $root 'tools\cs-fec-vectors\CsFecVectors.csproj') -v q 2>&1))
 $csExit = $LASTEXITCODE
 $rustLines = @(Filter-Fec (& cargo run -q -p rlinker-core --example fec_linker_vectors 2>&1))
@@ -30,7 +34,7 @@ Write-Output ("rust  : exit=$rustExit lines=" + $rustLines.Count)
 
 $ok = $true
 if ($csExit -ne 0 -or $rustExit -ne 0) { $ok = $false }
-if ($csLines.Count -lt 44 -or $rustLines.Count -lt 44) { $ok = $false }
+if ($csLines.Count -lt 64 -or $rustLines.Count -lt 64) { $ok = $false }
 
 if ($csLines.Count -gt 0 -and $rustLines.Count -gt 0) {
     $diff = @(Compare-Object $csLines $rustLines -SyncWindow 0)

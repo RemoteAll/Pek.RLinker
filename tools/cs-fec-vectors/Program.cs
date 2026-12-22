@@ -142,5 +142,175 @@ internal static class Program
             EmitText("fec_linker.solver.2x2", $"{syms[0][0]},{syms[1][0]}");
         else
             EmitText("fec_linker.solver.2x2", "fail");
+
+        // ---- 编解码（第 3 步）----
+        static byte[] BuildRecords(params int[] lengths)
+        {
+            var total = 0;
+            foreach (var len in lengths) total += 2 + len;
+            var buf = new byte[total];
+            var off = 0;
+            var seed = 1;
+            foreach (var len in lengths)
+            {
+                buf[off] = (byte)(len & 0xFF);
+                buf[off + 1] = (byte)(len >> 8);
+                off += 2;
+                for (var i = 0; i < len; i++)
+                {
+                    buf[off + i] = (byte)((seed * 7 + i * 3) & 0xFF);
+                }
+                off += len;
+                seed++;
+            }
+            return buf;
+        }
+
+        static byte[] Repeat(byte value, int count)
+        {
+            var arr = new byte[count];
+            for (var i = 0; i < count; i++) arr[i] = value;
+            return arr;
+        }
+
+        // 单源快路径（1 条记录，K=1 默认 repair=2? 见下：K=1 时 GetRepairSymbolsForSourceCount(1)=2，不走快路径）
+        // → 用维修数=1 的 options 触发单源路径（repair_profile 只有 (1,1) 且 source_symbols_per_block 至少 2）
+        var singleOpts = new LinkerFecOptions
+        {
+            SourceSymbolsPerBlock = 4,
+            RepairSymbolsPerBlock = 1,
+        };
+        using (var codec = new LinkerFecCodec(singleOpts))
+        {
+            var raw = BuildRecords(20);
+            var enc = new byte[codec.Options.MaxEncodeBufferSize];
+            var written = codec.EncodePacket(raw, enc, out var pc, isFinalPacket: true);
+            var encoded = new byte[written];
+            Array.Copy(enc, encoded, written);
+            Emit("fec_linker.codec.single.encode", encoded);
+            EmitText("fec_linker.codec.single.packets", pc.ToString());
+
+            // 只喂第 2 帧（修复符号）→ 单源快路径恢复
+            var f1len = encoded[0] | (encoded[1] << 8);
+            var f2off = 2 + f1len;
+            var f2len = encoded[f2off] | (encoded[f2off + 1] << 8);
+            var frame2 = new byte[f2len];
+            Array.Copy(encoded, f2off + 2, frame2, 0, f2len);
+            using var decoder = new LinkerFecCodec(singleOpts);
+            var outBuf = new byte[decoder.Options.MaxDecodeBufferSize];
+            var ok = decoder.TryDecodeFrame(frame2, outBuf, out var bw, out var outPc);
+            EmitText("fec_linker.codec.single.decode_repair", ok ? "ok" : "no");
+            EmitText("fec_linker.codec.single.decode_repair.bytes", bw.ToString());
+            EmitText("fec_linker.codec.single.decode_repair.packets", outPc.ToString());
+            EmitText("fec_linker.codec.single.decode_repair.recovered", decoder.FecRecoveredPacketCount.ToString());
+            var ob = new byte[bw];
+            Array.Copy(outBuf, ob, bw);
+            Emit("fec_linker.codec.single.decode_repair.data", ob);
+        }
+
+        // 多源（3 条记录：30 / 90 / 20 字节）+ 丢 2 个源符号后由修复恢复
+        using (var codec = new LinkerFecCodec())
+        {
+            var raw = BuildRecords(30, 90, 20);
+            var enc = new byte[codec.Options.MaxEncodeBufferSize];
+            var written = codec.EncodePacket(raw, enc, out var pc, isFinalPacket: true);
+            var encoded = new byte[written];
+            Array.Copy(enc, encoded, written);
+            Emit("fec_linker.codec.multi.encode", encoded);
+            EmitText("fec_linker.codec.multi.packets", pc.ToString());
+
+            // 拆帧
+            var frames = new List<byte[]>();
+            var off = 0;
+            while (off < encoded.Length)
+            {
+                var flen = encoded[off] | (encoded[off + 1] << 8);
+                var f = new byte[flen];
+                Array.Copy(encoded, off + 2, f, 0, flen);
+                frames.Add(f);
+                off += 2 + flen;
+            }
+
+            using var decoder = new LinkerFecCodec();
+            var outBuf = new byte[decoder.Options.MaxDecodeBufferSize];
+            var combined = new List<byte>();
+            var report = new StringBuilder();
+            foreach (var idx in new[] { 2, 3, 4 })
+            {
+                var ok = decoder.TryDecodeFrame(frames[idx], outBuf, out var bw, out var opc);
+                report.Append(ok ? $"1:{bw}:{opc}" : "0");
+                if (ok)
+                {
+                    for (var i = 0; i < bw; i++) combined.Add(outBuf[i]);
+                }
+                report.Append(';');
+            }
+            EmitText("fec_linker.codec.multi.decode_report", report.ToString());
+            Emit("fec_linker.codec.multi.decode_data", combined.ToArray());
+            EmitText("fec_linker.codec.multi.decode_recovered", decoder.FecRecoveredPacketCount.ToString());
+        }
+
+        // FecAlgorithm：中间符号 / 编码符号 / 修复符号 / 源系数 / TryDecode（symbol_size = 128，K = 3）
+        {
+            const int symbolSize = 128;
+            const int k = 3;
+            var sources = new byte[k][];
+            for (var s = 0; s < k; s++)
+            {
+                var arr = new byte[symbolSize];
+                for (var i = 0; i < symbolSize; i++) arr[i] = (byte)((s * 37 + i * 5 + 1) & 0xFF);
+                sources[s] = arr;
+            }
+
+            var intermediate = FecAlgorithm.GenerateIntermediateSymbols(sources, symbolSize);
+            var flatIntermediate = new byte[intermediate.Length * symbolSize];
+            for (var i = 0; i < intermediate.Length; i++)
+                Array.Copy(intermediate[i], 0, flatIntermediate, i * symbolSize, symbolSize);
+            Emit("fec_linker.alg.intermediate", flatIntermediate);
+
+            var esi = k; // 第一个修复符号
+            var encSym = new byte[symbolSize];
+            FecAlgorithm.GenerateEncodingSymbol(k, intermediate, esi, encSym);
+            Emit("fec_linker.alg.encoding_symbol", encSym);
+
+            var encSymFlat = new byte[symbolSize / 2];
+            FecAlgorithm.GenerateEncodingSymbol(k, flatIntermediate, symbolSize, esi, encSymFlat);
+            Emit("fec_linker.alg.encoding_symbol_flat", encSymFlat);
+
+            var repairSym = new byte[symbolSize];
+            FecAlgorithm.GenerateRepairSymbol(k, sources, esi, repairSym);
+            Emit("fec_linker.alg.repair_symbol", repairSym);
+            EmitText("fec_linker.alg.repair_symbol_equals_encoding",
+                ToHex(repairSym) == ToHex(encSym) ? "true" : "false");
+
+            var coefficients = FecAlgorithm.GetSourceCoefficientsForEncodingSymbol(k, esi);
+            Emit("fec_linker.alg.coefficients", coefficients);
+
+            // TryDecode：给 [源 1, 修复 esi=3, 修复 esi=4]，应恢复全部 3 个源符号
+            var rep3 = new byte[symbolSize];
+            var rep4 = new byte[symbolSize];
+            FecAlgorithm.GenerateRepairSymbol(k, sources, 3, rep3);
+            FecAlgorithm.GenerateRepairSymbol(k, sources, 4, rep4);
+            var blockLength = k * (symbolSize + 2);
+            var received = new List<LinkerFecEncodedSymbol>
+            {
+                new LinkerFecEncodedSymbol(1, blockLength, symbolSize, k, 4, 1, true, sources[1]),
+                new LinkerFecEncodedSymbol(1, blockLength, symbolSize, k, 4, 3, true, rep3),
+                new LinkerFecEncodedSymbol(1, blockLength, symbolSize, k, 4, 4, true, rep4),
+            };
+            if (FecAlgorithm.TryDecode(k, symbolSize, received, out var recovered))
+            {
+                EmitText("fec_linker.alg.try_decode", "ok");
+                var flatRecovered = new byte[k * symbolSize];
+                for (var i = 0; i < k; i++)
+                    Array.Copy(recovered[i], 0, flatRecovered, i * symbolSize, symbolSize);
+                Emit("fec_linker.alg.try_decode.data", flatRecovered);
+            }
+            else
+            {
+                EmitText("fec_linker.alg.try_decode", "fail");
+            }
+            _ = Repeat(0, 1);
+        }
     }
 }

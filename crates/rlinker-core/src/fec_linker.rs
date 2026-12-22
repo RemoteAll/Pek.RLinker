@@ -15,11 +15,16 @@
 //! `GaloisMatrix` + `SymbolOperations::AddScaled`）、`generators`（`FecGenerators`）、`matrix`（`FecMatrix`）、
 //! `solver`（`LinearSystemSolver`）。
 
+pub mod codec;
+pub mod decoder_block;
+pub mod fec_algorithm;
 pub mod galois;
 pub mod generators;
 pub mod matrix;
 pub mod params;
+pub mod received_symbol;
 pub mod solver;
+pub mod symbol_ops;
 pub mod tables;
 
 pub const HEADER_SIZE: usize = 8;
@@ -434,6 +439,167 @@ impl LinkerFecEncodedSymbol {
         frame[6] = source_symbol_count as u8;
         frame[7] = symbol_id as u8;
         let _ = (block_length, repair_symbol_count, payload_length);
+    }
+
+    /// 对应 C# `WriteHeaderUnchecked`：只写 8 字节头，不做 `Validate`（调用方负责）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_header_unchecked(
+        frame: &mut [u8],
+        block_id: u64,
+        _block_length: u32,
+        source_symbol_count: u32,
+        _repair_symbol_count: u32,
+        symbol_id: u32,
+        is_final_block: bool,
+        payload_length: u32,
+    ) -> Result<(), String> {
+        if payload_length > u16::MAX as u32 {
+            return Err("Payload length exceeds the compact frame limit.".to_string());
+        }
+        let is_repair = symbol_id >= source_symbol_count;
+        let flags: u8 = (if is_final_block { FINAL_BLOCK_FLAG } else { 0 })
+            | (if is_repair { REPAIR_FLAG } else { 0 });
+        frame[0] = MAGIC;
+        frame[1] = (VERSION << VERSION_SHIFT) | (flags & FLAGS_MASK);
+        frame[2..6].copy_from_slice(&(block_id as u32).to_le_bytes());
+        frame[6] = source_symbol_count as u8;
+        frame[7] = symbol_id as u8;
+        Ok(())
+    }
+
+    /// 对应 C# `WriteFrame(frame, blockId, blockLength, symbolSize, sourceSymbolCount,
+    /// repairSymbolCount, symbolId, isFinalBlock, payload, lengthSymbol)`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_frame_with_length_symbol(
+        frame: &mut [u8],
+        block_id: u64,
+        block_length: usize,
+        symbol_size: usize,
+        source_symbol_count: usize,
+        repair_symbol_count: usize,
+        symbol_id: usize,
+        is_final_block: bool,
+        payload: &[u8],
+        length_symbol: u16,
+    ) -> Result<(), String> {
+        let repair_metadata_length = if symbol_id >= source_symbol_count {
+            REPAIR_LENGTH_SYMBOL_SIZE
+        } else {
+            0
+        };
+        if frame.len() < HEADER_SIZE + repair_metadata_length + payload.len() {
+            return Err("Destination frame buffer is too small.".to_string());
+        }
+        if repair_metadata_length != 0 {
+            frame[HEADER_SIZE..HEADER_SIZE + 2].copy_from_slice(&length_symbol.to_le_bytes());
+        }
+        frame[HEADER_SIZE + repair_metadata_length..HEADER_SIZE + repair_metadata_length + payload.len()]
+            .copy_from_slice(payload);
+        validate_fields(
+            block_length,
+            symbol_size,
+            source_symbol_count,
+            repair_symbol_count,
+            symbol_id,
+            payload.len(),
+        )?;
+        Self::write_header(
+            frame,
+            block_id,
+            block_length,
+            symbol_size,
+            source_symbol_count,
+            repair_symbol_count,
+            symbol_id,
+            is_final_block,
+            payload.len(),
+        );
+        Ok(())
+    }
+
+    /// 对应 C# `WriteFrame(..., payload)`（`lengthSymbol = payload.len() as u16`）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_frame(
+        frame: &mut [u8],
+        block_id: u64,
+        block_length: usize,
+        symbol_size: usize,
+        source_symbol_count: usize,
+        repair_symbol_count: usize,
+        symbol_id: usize,
+        is_final_block: bool,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        let length_symbol = payload.len() as u16;
+        Self::write_frame_with_length_symbol(
+            frame,
+            block_id,
+            block_length,
+            symbol_size,
+            source_symbol_count,
+            repair_symbol_count,
+            symbol_id,
+            is_final_block,
+            payload,
+            length_symbol,
+        )
+    }
+
+    /// 对应 C# `ReadFlags`（`header[1] & 0x0F`）。
+    pub fn read_flags(header: &[u8]) -> u8 {
+        header[1] & FLAGS_MASK
+    }
+
+    /// 对应 C# `ReadBlockId`（u32 LE 零扩展到 u64）。
+    pub fn read_block_id(header: &[u8]) -> u32 {
+        u32::from_le_bytes([header[2], header[3], header[4], header[5]])
+    }
+
+    /// 对应 C# `ReadBlockSequence`。
+    pub fn read_block_sequence(frame: &[u8]) -> u32 {
+        Self::read_block_id(frame)
+    }
+
+    /// 对应 C# `ReadSymbolId`。
+    pub fn read_symbol_id(header: &[u8]) -> usize {
+        header[7] as usize
+    }
+
+    /// 对应 C# `ReadSourceSymbolCount`。
+    pub fn read_source_symbol_count(header: &[u8]) -> usize {
+        header[6] as usize
+    }
+
+    /// 对应 C# `IsRepairFrame`。
+    pub fn is_repair_frame(frame: &[u8]) -> bool {
+        (Self::read_flags(frame) & REPAIR_FLAG) != 0
+    }
+
+    /// 对应 C# `GetPayloadOffset`。
+    pub fn get_payload_offset(frame: &[u8]) -> usize {
+        HEADER_SIZE
+            + if Self::is_repair_frame(frame) {
+                REPAIR_LENGTH_SYMBOL_SIZE
+            } else {
+                0
+            }
+    }
+
+    /// 对应 C# `ReadPayloadLength`。
+    pub fn read_payload_length(frame: &[u8]) -> usize {
+        if frame.len() < HEADER_SIZE {
+            return 0;
+        }
+        let offset = Self::get_payload_offset(frame);
+        frame.len().saturating_sub(offset)
+    }
+
+    /// 对应 C# `ReadLengthSymbol`（源符号 = payload 长度，修复符号读 `[8..10]`）。
+    pub fn read_length_symbol(frame: &[u8]) -> u16 {
+        if !Self::is_repair_frame(frame) {
+            return Self::read_payload_length(frame) as u16;
+        }
+        u16::from_le_bytes([frame[HEADER_SIZE], frame[HEADER_SIZE + 1]])
     }
 
     /// 对应 C# `TryGetFrameLength`（返回最小帧长 = HEADER_SIZE + 修复元数据）。

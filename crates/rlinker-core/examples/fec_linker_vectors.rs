@@ -4,9 +4,27 @@
 //! 两边输出必须逐行逐字节一致（`tools/align-cs-fec.ps1` 对比）。
 
 use rlinker_core::fec_linker::{
-    galois, generators, matrix, params::FecParameters, solver, LinkerFecEncodedSymbol,
-    LinkerFecOptions, LinkerFecRepairProfilePoint,
+    codec::LinkerFecCodec, fec_algorithm::FecAlgorithm, galois, generators, matrix,
+    params::FecParameters, solver, LinkerFecEncodedSymbol, LinkerFecOptions,
+    LinkerFecRepairProfilePoint,
 };
+
+/// 与 C# 向量程序同构：`[u16 LE len][payload]` 拼接多条记录。
+fn build_records(lengths: &[usize]) -> Vec<u8> {
+    let total: usize = lengths.iter().map(|l| 2 + l).sum();
+    let mut buf = vec![0u8; total];
+    let mut off = 0usize;
+    for (seed, len) in lengths.iter().enumerate() {
+        buf[off] = (*len & 0xff) as u8;
+        buf[off + 1] = (*len >> 8) as u8;
+        off += 2;
+        for i in 0..*len {
+            buf[off + i] = (((seed + 1) * 7 + i * 3) & 0xff) as u8;
+        }
+        off += len;
+    }
+    buf
+}
 
 fn emit(key: &str, bytes: &[u8]) {
     let mut line = String::new();
@@ -250,5 +268,159 @@ fn main() {
             &format!("{},{}", syms[0][0], syms[1][0]),
         ),
         None => emit_text("fec_linker.solver.2x2", "fail"),
+    }
+
+    // ---- 编解码（第 3 步）----
+    // 单源快路径（K=1 且 repairs=1）
+    let single_options = LinkerFecOptions {
+        source_symbols_per_block: 4,
+        repair_symbols_per_block: 1,
+        ..Default::default()
+    };
+    {
+        let mut codec = LinkerFecCodec::new(single_options.clone()).unwrap();
+        let raw = build_records(&[20]);
+        let mut enc = vec![0u8; codec.options().max_encode_buffer_size()];
+        let e = codec.encode_packet(&raw, &mut enc, true).unwrap();
+        let encoded = enc[..e.bytes_written].to_vec();
+        emit("fec_linker.codec.single.encode", &encoded);
+        emit_text("fec_linker.codec.single.packets", &e.packet_count.to_string());
+
+        let f1len = (encoded[0] as usize) | ((encoded[1] as usize) << 8);
+        let f2off = 2 + f1len;
+        let f2len = (encoded[f2off] as usize) | ((encoded[f2off + 1] as usize) << 8);
+        let frame2 = encoded[f2off + 2..f2off + 2 + f2len].to_vec();
+        let mut decoder = LinkerFecCodec::new(single_options.clone()).unwrap();
+        let mut out_buf = vec![0u8; decoder.options().max_decode_buffer_size()];
+        let decoded = decoder.try_decode_frame(&frame2, &mut out_buf).unwrap();
+        emit_text(
+            "fec_linker.codec.single.decode_repair",
+            if decoded.is_some() { "ok" } else { "no" },
+        );
+        let (bw, opc) = decoded
+            .map(|d| (d.bytes_written, d.packet_count))
+            .unwrap_or((0, 0));
+        emit_text("fec_linker.codec.single.decode_repair.bytes", &bw.to_string());
+        emit_text("fec_linker.codec.single.decode_repair.packets", &opc.to_string());
+        emit_text(
+            "fec_linker.codec.single.decode_repair.recovered",
+            &decoder.fec_recovered_packet_count().to_string(),
+        );
+        emit("fec_linker.codec.single.decode_repair.data", &out_buf[..bw]);
+    }
+
+    // 多源（3 条记录 30/90/20）+ 丢 2 个源符号后由修复恢复
+    {
+        let mut codec = LinkerFecCodec::new(LinkerFecOptions::default()).unwrap();
+        let raw = build_records(&[30, 90, 20]);
+        let mut enc = vec![0u8; codec.options().max_encode_buffer_size()];
+        let e = codec.encode_packet(&raw, &mut enc, true).unwrap();
+        let encoded = enc[..e.bytes_written].to_vec();
+        emit("fec_linker.codec.multi.encode", &encoded);
+        emit_text("fec_linker.codec.multi.packets", &e.packet_count.to_string());
+
+        let mut frames: Vec<Vec<u8>> = Vec::new();
+        let mut off = 0usize;
+        while off < encoded.len() {
+            let flen = (encoded[off] as usize) | ((encoded[off + 1] as usize) << 8);
+            frames.push(encoded[off + 2..off + 2 + flen].to_vec());
+            off += 2 + flen;
+        }
+
+        let mut decoder = LinkerFecCodec::new(LinkerFecOptions::default()).unwrap();
+        let mut out_buf = vec![0u8; decoder.options().max_decode_buffer_size()];
+        let mut combined: Vec<u8> = Vec::new();
+        let mut report = String::new();
+        for idx in [2usize, 3, 4] {
+            let decoded = decoder.try_decode_frame(&frames[idx], &mut out_buf).unwrap();
+            match decoded {
+                Some(d) => {
+                    report.push_str(&format!("1:{}:{}", d.bytes_written, d.packet_count));
+                    combined.extend_from_slice(&out_buf[..d.bytes_written]);
+                }
+                None => report.push('0'),
+            }
+            report.push(';');
+        }
+        emit_text("fec_linker.codec.multi.decode_report", &report);
+        emit("fec_linker.codec.multi.decode_data", &combined);
+        emit_text(
+            "fec_linker.codec.multi.decode_recovered",
+            &decoder.fec_recovered_packet_count().to_string(),
+        );
+    }
+
+    // FecAlgorithm：中间符号 / 编码符号 / 修复符号 / 源系数 / TryDecode（symbol_size = 128，K = 3）
+    {
+        let symbol_size = 128usize;
+        let k = 3usize;
+        let mut sources: Vec<Vec<u8>> = Vec::new();
+        for s in 0..k {
+            let mut arr = vec![0u8; symbol_size];
+            for i in 0..symbol_size {
+                arr[i] = ((s * 37 + i * 5 + 1) & 0xff) as u8;
+            }
+            sources.push(arr);
+        }
+        let intermediate = FecAlgorithm::generate_intermediate_symbols(&sources, symbol_size).unwrap();
+        let mut flat_intermediate = vec![0u8; intermediate.len() * symbol_size];
+        for (i, sym) in intermediate.iter().enumerate() {
+            flat_intermediate[i * symbol_size..(i + 1) * symbol_size].copy_from_slice(sym);
+        }
+        emit("fec_linker.alg.intermediate", &flat_intermediate);
+
+        let esi = k;
+        let enc_sym = FecAlgorithm::generate_encoding_symbol(k, &intermediate, esi).unwrap();
+        emit("fec_linker.alg.encoding_symbol", &enc_sym);
+
+        let mut enc_sym_flat = vec![0u8; symbol_size / 2];
+        FecAlgorithm::generate_encoding_symbol_into(
+            k,
+            &flat_intermediate,
+            symbol_size,
+            esi,
+            &mut enc_sym_flat,
+        )
+        .unwrap();
+        emit("fec_linker.alg.encoding_symbol_flat", &enc_sym_flat);
+
+        let mut repair_sym = vec![0u8; symbol_size];
+        FecAlgorithm::generate_repair_symbol(k, &sources, esi, &mut repair_sym).unwrap();
+        emit("fec_linker.alg.repair_symbol", &repair_sym);
+        emit_text(
+            "fec_linker.alg.repair_symbol_equals_encoding",
+            if repair_sym == enc_sym { "true" } else { "false" },
+        );
+
+        let coefficients =
+            FecAlgorithm::get_source_coefficients_for_encoding_symbol(k, esi).unwrap();
+        emit("fec_linker.alg.coefficients", &coefficients);
+
+        // TryDecode：[源 1, 修复 esi=3, 修复 esi=4] 恢复全部 3 个源符号
+        let mut rep3 = vec![0u8; symbol_size];
+        let mut rep4 = vec![0u8; symbol_size];
+        FecAlgorithm::generate_repair_symbol(k, &sources, 3, &mut rep3).unwrap();
+        FecAlgorithm::generate_repair_symbol(k, &sources, 4, &mut rep4).unwrap();
+        let block_length = k * (symbol_size + 2);
+        let received = vec![
+            LinkerFecEncodedSymbol::new(1, block_length, symbol_size, k, 4, 1, true, &sources[1])
+                .unwrap(),
+            LinkerFecEncodedSymbol::new(1, block_length, symbol_size, k, 4, 3, true, &rep3)
+                .unwrap(),
+            LinkerFecEncodedSymbol::new(1, block_length, symbol_size, k, 4, 4, true, &rep4)
+                .unwrap(),
+        ];
+        match FecAlgorithm::try_decode(k, symbol_size, &received).unwrap() {
+            Some(recovered) => {
+                emit_text("fec_linker.alg.try_decode", "ok");
+                let mut flat_recovered = vec![0u8; k * symbol_size];
+                for (i, sym) in recovered.iter().enumerate() {
+                    flat_recovered[i * symbol_size..(i + 1) * symbol_size]
+                        .copy_from_slice(&sym[..symbol_size]);
+                }
+                emit("fec_linker.alg.try_decode.data", &flat_recovered);
+            }
+            None => emit_text("fec_linker.alg.try_decode", "fail"),
+        }
     }
 }
