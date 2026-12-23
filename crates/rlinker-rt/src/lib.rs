@@ -9,6 +9,7 @@ pub mod net;
 pub mod portmap;
 pub mod relay_node;
 pub mod relay_transport;
+pub mod reverse_client;
 pub mod signaling;
 pub mod stun_client;
 pub mod tls;

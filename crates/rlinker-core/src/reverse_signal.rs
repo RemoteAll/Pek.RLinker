@@ -487,6 +487,8 @@ pub struct ReverseInfo {
     pub remote_port_min: i32,
     pub remote_port_max: i32,
     pub node_id: String,
+    /// C# `ReverseInfo.NodeId1`（**不上线**：formatter 只写 12 个成员；客户端记住「上次 Start 用的节点」）
+    pub node_id1: String,
 }
 
 impl ReverseInfo {
@@ -529,6 +531,7 @@ impl ReverseInfo {
             remote_port_min: r.i32()?,
             remote_port_max: r.i32()?,
             node_id: r.string()?.unwrap_or_default(),
+            node_id1: String::new(),
         }))
     }
 
@@ -826,6 +829,7 @@ mod tests {
             remote_port_min: 1025,
             remote_port_max: 65535,
             node_id: "N1".to_string(),
+            node_id1: String::new(),
         };
         let b = info.serialize();
         assert_eq!(b[0], 12);

@@ -484,6 +484,7 @@ fn main() {
             remote_port_min: 1025,
             remote_port_max: 65535,
             node_id: "N1".to_string(),
+            node_id1: String::new(),
         };
         emit("relay.rev.info.hex", &hex(&info.serialize()));
         let addf = ReverseAddForwardInfo {

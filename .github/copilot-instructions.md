@@ -32,6 +32,7 @@
 | 内网穿透（reverse）· 控制面 | **第 53 步**：6 个控制面 DTO（Add/Result/Info/AddForward/RemoveForward/Proxy，向量 `relay.rev.{add,result,info,addfwd,removefwd,proxy}.hex` → align **52** 行）+ `ReverseServerCahing` 1:1 + `node_start/node_stop`（2348/2350，逐字文案）/`master_start/master_stop`（2349/2351，`node not found` 等）+ signal 接 11 个 id（2305/2308/2310/2312/2314/2316 六转发 + 2348/2350 + 2349/2351 + 2353 ProxyForward→2352）；signal 单测 **15**；**数据面 `ReverseProxyTcp/Udp` 与客户端 `ReverseClientMessenger` 未接（第 54 步）** |
 | 内网穿透（reverse）· 数据面(TCP) | **第 54 步**：`crates/rlinker-signal/src/reverse_proxy.rs` 的 `ReverseProxy`（照 C# `ReverseProxyTcp.cs`：`FLAG="snltty.Reverse"`、`ns` 起 65537、`start_tcp` 双栈监听（socket2 设 IPV6_V6ONLY=false）+ EADDRINUSE 重试、`handle_conn` 回连配对 / `2353 ProxyForward` / 5s 等回连 / 补发首包 / `copy_bidirectional`）；`node_start`/`node_stop` 变 async 真起停监听；signal 单测 **16**（含 `tcp_proxy_forwards_after_flag_pairing` 端到端）；**UDP 数据面 / HTTP Host 路由 / 客户端侧 `ReverseClientMessenger` 未接（第 55 步）** |
 | 内网穿透（reverse）· 数据面(UDP) | **第 55 步**：`reverse_proxy.rs` 增 UDP（照 C# `ReverseProxyUdp.cs`：`udp_listens`/`udp_pending`/`udp_conns` 双向 source↔remote/`udp_waiting` 占位、`start_udp`（0.0.0.0 + broadcast + EADDRINUSE 重试）、`udp_loop`（已映射→转发 / FLAG+id→交等待者 / 新源→`udp_connect`）、`udp_connect`（2353 `PROTOCOL_TYPE_UDP` → 等回连 5s → 双向映射 → 补发首包）；`start_port`=StartTcp+StartUdp、`stop`=stop_tcp+stop_udp；signal 单测 **17**（`udp_proxy_forwards_after_flag_pairing`）；**过期清理 / HTTP Host 路由 / 客户端侧未接（第 56 步）** |
+| 内网穿透（reverse）· 客户端 | **第 56 步**：`crates/rlinker-rt/src/reverse_client.rs` 的 `ReverseClient`（store `get_all/add/remove/get_by_domain` + `local_ep_for`（含区间推进）+ `handle_proxy`（2352 → Tcp/Udp）+ `on_connect_tcp/on_connect_udp`（先发 `snltty.Reverse`+u64 LE id）+ `start`(2349)/`stop`(2351)/`test_local`(2311)）；`signaling.rs` 入站加 7 个分支（2306/2307/2309/2311/2313/2315/2352）；rt 单测 **30**；**agent `/api/reverse/*`、HTTP Host 路由、UDP 过期清理未接（第 57 步）** |
 | Web 配置 | `rlinker-agent` 内嵌 HTTP 配置面 + `/api/*` 令牌鉴权；前端禁止原生 `alert/confirm/prompt` |
 | 依赖镜像 | `.cargo/config.toml` 已配 rsproxy-sparse |
 
@@ -39,7 +40,7 @@
 
 ```powershell
 cargo test -p rlinker-core           # 纯逻辑单测（当前 132 个）
-cargo test -p rlinker-rt             # 运行时单测（当前 26 个）
+cargo test -p rlinker-rt             # 运行时单测（当前 30 个）
 cargo check --workspace              # 工作区编译
 cargo build --workspace --bins       # 出信令服务端 / agent 二进制
 .\tools\regression.ps1               # 一键回归（tests + check + Zig 对齐，退出码 0/1）

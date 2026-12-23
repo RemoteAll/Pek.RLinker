@@ -7,7 +7,7 @@
 //!   `FailForward`(2006, `SendOnly`)、`SuccessForward`(2008, `SendOnly`)；
 //! - 打洞信令（服务端→本端）：`Info`(2001, 需回 `TunnelTransportWanPortInfo`)、`Begin`(2003)、`Fail`(2005)、`Success`(2007)。
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use rlinker_core::decenter_signal::{
@@ -17,6 +17,9 @@ use rlinker_core::decenter_signal::{
 use rlinker_core::messenger::{tunnel_messenger_ids, RESPONSE_CODE_ERROR, RESPONSE_CODE_NOT_FOUND, RESPONSE_CODE_OK};
 use rlinker_core::model::{TunnelTransportInfo, WanPortInfo};
 use rlinker_core::signin_signal::{SignInResponseInfo, SignInfo, SIGNIN_V_1_3_1};
+use rlinker_core::reverse_signal::{
+    reverse_infos_payload, reverse_messenger_ids as rev, ReverseProxyInfo,
+};
 use rlinker_core::relay_signal::{
     parse_nodes_payload, relay_ask_request, relay_get_cache_request, RelayAskResultInfo,
     RelayCacheInfo, RelayServerNodeStoreInfo, RELAY_ASK, RELAY_GET_CACHE, RELAY_IMPORT,
@@ -39,6 +42,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::messenger_conn::{InboundRequest, MessengerConn};
+use crate::reverse_client::ReverseClient;
 
 /// 首字节：C# `ResolverType.Messenger` = 1（服务端 `TcpServer` 据此分流到 TLS messenger）。
 const RESOLVER_TYPE_MESSENGER: u8 = 1;
@@ -86,9 +90,21 @@ pub enum SignalEvent {
 pub struct SignalClient {
     /// C# 对齐的 messenger 通道（TLS）。
     messenger: MessengerConn,
+    /// Reverse（内网穿透）客户端侧状态（C# `ReverseClientStore`：`2306/2307/2309/2311/2313/2315/2352`）
+    reverse: ReverseClient,
 }
 
 impl SignalClient {
+    /// Reverse 客户端状态（`/api/reverse/*` 与入站消息共用）。
+    pub fn reverse(&self) -> ReverseClient {
+        self.reverse.clone()
+    }
+
+    /// messenger 通道句柄（`ReverseClient::start/stop` 等要发请求给它）。
+    pub fn messenger(&self) -> MessengerConn {
+        self.messenger.clone()
+    }
+
     /// 请求对端公网端点信息（C# `TunnelMessengerIds.InfoForward`=2002；`protocol` 为端口协议位：1=TCP,2=UDP）。
     pub async fn get_remote_wan_port(&self, to: &str, protocol: u8) -> Option<WanPortInfo> {
         let info = TunnelWanPortProtocolInfo {
@@ -617,23 +633,40 @@ pub async fn connect(
     );
 
     let (ev_tx, ev_rx) = mpsc::channel::<SignalEvent>(256);
+    // Reverse 客户端（C# `ReverseClientStore`）：入站消息与 API 共用同一份
+    let reverse = ReverseClient::new();
+    let conn_addr: IpAddr = addr.ip();
 
-    // 入站：服务端 → 本端的 messenger 请求（Info / Begin / Fail / Success）
+    // 入站：服务端 → 本端的 messenger 请求（Info / Begin / Fail / Success / Tuntap* / Reverse*）
     {
         let ev_tx = ev_tx.clone();
+        let reverse = reverse.clone();
+        let messenger = messenger.clone();
         tokio::spawn(async move {
             while let Some(req) = inbound.recv().await {
-                handle_inbound(&ev_tx, req).await;
+                handle_inbound(&ev_tx, req, &reverse, &messenger, conn_addr).await;
             }
             log::info!("信令 messenger 通道已断开");
         });
     }
 
-    Ok((SignalClient { messenger }, ev_rx))
+    Ok((
+        SignalClient {
+            messenger,
+            reverse,
+        },
+        ev_rx,
+    ))
 }
 
 /// 处理服务端 → 本端的 messenger 请求（对齐 C# `TunnelClientMessenger`：`Info`/`Begin`/`Fail`/`Success`）。
-async fn handle_inbound(ev_tx: &mpsc::Sender<SignalEvent>, req: InboundRequest) {
+async fn handle_inbound(
+    ev_tx: &mpsc::Sender<SignalEvent>,
+    req: InboundRequest,
+    reverse: &ReverseClient,
+    messenger: &MessengerConn,
+    conn_addr: IpAddr,
+) {
     match req.wrap.messenger_id {
         tunnel_messenger_ids::INFO => {
             // C# `TunnelClientMessenger.Info`：取本端公网端点后 `ReplyOnly`（取不到 → `ERROR` + 空载荷）
@@ -837,6 +870,99 @@ async fn handle_inbound(ev_tx: &mpsc::Sender<SignalEvent>, req: InboundRequest) 
                     req.wrap.payload.len()
                 ),
             }
+        }
+        rev::GET => {
+            // C# `ReverseClientMessenger.Get`（2306）：回 `List<ReverseInfo>`（**不发** reply：`connection.Write` 直接写）
+            req.respond(RESPONSE_CODE_OK, reverse_infos_payload(&reverse.get_all()));
+        }
+        rev::ADD_CLIENT => {
+            // C# `ReverseClientMessenger.AddClient`（2307）：加进 store → 回 `[1]`
+            match rlinker_core::reverse_signal::ReverseInfo::deserialize(&req.wrap.payload) {
+                Ok(Some(info)) => {
+                    let id = info.id;
+                    reverse.add(info);
+                    log::info!("reverse AddClient：id={id} 已加入本机穿透列表");
+                }
+                Ok(None) => log::warn!("reverse AddClient 载荷为 null"),
+                Err(e) => log::warn!(
+                    "reverse AddClient 载荷解析失败（{} 字节）: {e}",
+                    req.wrap.payload.len()
+                ),
+            }
+            req.respond(RESPONSE_CODE_OK, vec![1]);
+        }
+        rev::REMOVE_CLIENT => {
+            // C# `ReverseClientMessenger.RemoveClient`（2309）：载荷 = int32 Id → 删 → 回 `[1]`
+            let mut r = rlinker_core::memorypack::MpReader::new(&req.wrap.payload);
+            match r.i32() {
+                Ok(id) => {
+                    let ok = reverse.remove(id);
+                    log::info!("reverse RemoveClient：id={id} 结果={ok}");
+                }
+                Err(e) => log::warn!("reverse RemoveClient 载荷解析失败: {e}"),
+            }
+            req.respond(RESPONSE_CODE_OK, vec![1]);
+        }
+        rev::START_CLIENT => {
+            // C# `ReverseClientMessenger.StartClient`（2313）：载荷 = int32 Id → 发 `2349 StartForward`
+            let mut r = rlinker_core::memorypack::MpReader::new(&req.wrap.payload);
+            match r.i32() {
+                Ok(id) => {
+                    let reverse = reverse.clone();
+                    let messenger = messenger.clone();
+                    tokio::spawn(async move {
+                        reverse.start(&messenger, id).await;
+                    });
+                }
+                Err(e) => log::warn!("reverse StartClient 载荷解析失败: {e}"),
+            }
+        }
+        rev::STOP_CLIENT => {
+            // C# `ReverseClientMessenger.StopClient`（2315）：载荷 = int32 Id → 发 `2351 StopForward`
+            let mut r = rlinker_core::memorypack::MpReader::new(&req.wrap.payload);
+            match r.i32() {
+                Ok(id) => {
+                    let reverse = reverse.clone();
+                    let messenger = messenger.clone();
+                    tokio::spawn(async move {
+                        reverse.stop(&messenger, id).await;
+                    });
+                }
+                Err(e) => log::warn!("reverse StopClient 载荷解析失败: {e}"),
+            }
+        }
+        rev::TEST_CLIENT => {
+            // C# `ReverseClientMessenger.TestClient`（2311）：跑 `SubscribeTest`（TCP 连本地服务 500ms）
+            let reverse = reverse.clone();
+            tokio::spawn(async move {
+                reverse.test_local().await;
+            });
+        }
+        rev::PROXY => {
+            // C# `ReverseClientMessenger.Proxy`（2352）：`ReverseProxyInfo` → 回连节点 + 连本机服务 → 双向透传；
+            // **总是回 `[1]`**（C# `connection.Write(Helper.TrueArray)`）
+            match ReverseProxyInfo::deserialize(&req.wrap.payload) {
+                Ok(Some(info)) => {
+                    log::info!(
+                        "reverse Proxy：id={} domain={:?} port={} proto={} addr={:?}",
+                        info.id,
+                        info.domain,
+                        info.remote_port,
+                        info.protocol_type,
+                        info.addr
+                    );
+                    let reverse = reverse.clone();
+                    tokio::spawn(async move {
+                        reverse.handle_proxy(&info, conn_addr).await;
+                    });
+                }
+                Ok(None) => log::warn!("reverse Proxy 载荷为 null"),
+                Err(e) => log::warn!(
+                    "reverse Proxy 载荷解析失败（{} 字节）: {e}",
+                    req.wrap.payload.len()
+                ),
+            }
+            req.respond(RESPONSE_CODE_OK, vec![1]);
         }
         other => {
             log::warn!(
