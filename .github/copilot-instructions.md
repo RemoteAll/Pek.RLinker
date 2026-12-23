@@ -62,6 +62,7 @@ cargo build --workspace --bins       # 出信令服务端 / agent 二进制
 - 用户原话：「zig的后面再弄，先把Rust版本和C#对齐弄好，而且同样也需要验证相互之间对接是接做为多节点中继能否打通」。
 - **Zig 后置**：`zig/` 暂不动；重心 = Rust ↔ C# 1:1 + **Rust↔C# 互通** + **多节点中继打通**（1 主控 + 多中继节点）。
 - C# 侧可构建（实测）：`tools/cs-interop-build.ps1`（复制到 `G:\Temp\linker-cs` 并删 `global.json` → `dotnet build src\linker\linker.csproj -c Debug`，0 错）。
+- C# 配置写在 **exe 同目录** `configs/`：`client.json` 的 `Servers[0].Host`（signin 地址端口，默认 127.0.0.1:1802）、`Groups[0].Id`；`server.json` 的 `ServicePort:1802`/`ApiPort:1803`、`Relay{MasterKey,NodeId,ShareKey…}`；`common.json` 的 `Modes:["client","server"]`（同进程双角色）。
 
 ## 每轮收尾（务必）
 
