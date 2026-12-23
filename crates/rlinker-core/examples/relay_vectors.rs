@@ -70,6 +70,7 @@ fn main() {
         public: true,
         last_ticks: 123456,
         manageable: false,
+        share_key: String::new(),
     };
     let nbytes = node.serialize();
     emit("relay.node.hex", &hex(&nbytes));
@@ -124,6 +125,7 @@ fn main() {
         public: false,
         last_ticks: 0,
         manageable: false,
+        share_key: String::new(),
     };
     emit("relay.node.udp_hex", &hex(&p.serialize()));
 
@@ -234,4 +236,17 @@ fn main() {
             "node-1", "mk", "sk",
         )),
     );
+
+    // ---- NodeShareInfo（4 成员）与 shareKey ----
+    {
+        use rlinker_core::relay_signal::{node_share_key, NodeShareInfo};
+        let si = NodeShareInfo {
+            node_id: "node-1".into(),
+            name: "n1".into(),
+            host: "1.2.3.4:1802".into(),
+            master_key: String::new(),
+        };
+        emit("relay.shareinfo.hex", &hex(&si.serialize()));
+        emit("relay.sharekey", &node_share_key(&si));
+    }
 }

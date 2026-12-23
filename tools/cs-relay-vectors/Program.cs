@@ -4,6 +4,7 @@
 using System.Text;
 using linker.libs;
 using linker.messenger.relay.messenger;
+using linker.messenger.node;
 using linker.messenger.relay.server;
 using linker.messenger.serializer.memorypack;
 using linker.tunnel.connection;
@@ -17,6 +18,7 @@ MemoryPackFormatterProvider.Register(new RelayMessageInfoFormatter());
 MemoryPackFormatterProvider.Register(new RelayAskResultInfoFormatter());
 MemoryPackFormatterProvider.Register(new RelayServerNodeStoreInfoFormatter());
 MemoryPackFormatterProvider.Register(new RelayServerNodeReportInfoFormatter());
+MemoryPackFormatterProvider.Register(new NodeShareInfoFormatter());
 
 // ---- RelayMessageInfo{Type, FlowId, FromId, ToId, MasterId} ----
 {
@@ -175,6 +177,14 @@ MemoryPackFormatterProvider.Register(new RelayServerNodeReportInfoFormatter());
 {
     var t3 = ("node-1", "mk", "sk");
     Emit("relay.signin.tuple_hex", Hex(MemoryPackSerializer.Serialize(t3)));
+}
+
+// ---- NodeShareInfo（4 成员：NodeId, Name, Host, MasterKey）与 shareKey（base64(AesCrypto(ser))) ----
+{
+    var si = new NodeShareInfo { NodeId = "node-1", Name = "n1", Host = "1.2.3.4:1802", MasterKey = "" };
+    var b = MemoryPackSerializer.Serialize(si);
+    Emit("relay.shareinfo.hex", Hex(b));
+    Emit("relay.sharekey", Convert.ToBase64String(Core_Crypto().Encode(b)));
 }
 
 static linker.libs.ISymmetricCrypto Core_Crypto() => CryptoFactory.CreateSymmetric(Helper.GlobalString);

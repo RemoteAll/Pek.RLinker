@@ -28,9 +28,10 @@ use rlinker_core::tuntap_signal::{
     TT_SUBSCRIBE_FORWARD_TEST_FORWARD, TT_UPDATE, TT_UPDATE_FORWARD,
 };
 use rlinker_core::relay_signal::{
-    nodes_payload, parse_relay_ask_request, parse_relay_get_cache_request, RelayAskResultInfo,
-    RelayCacheInfo, RelayServerNodeStoreInfo, RELAY_ASK, RELAY_GET_CACHE, RELAY_NODES,
-    TUNNEL_PROTOCOL_TCP,
+    node_share_key, nodes_payload, parse_relay_ask_request, parse_relay_get_cache_request,
+    parse_relay_signin_request, NodeShareInfo, RelayAskResultInfo, RelayCacheInfo,
+    RelayServerNodeReportInfo, RelayServerNodeStoreInfo, RELAY_ASK, RELAY_GET_CACHE, RELAY_NODES,
+    RELAY_REPORT, RELAY_SIGNIN, TUNNEL_PROTOCOL_TCP,
 };
 use rlinker_core::tuntap_lease::LeaseServer;
 use rlinker_core::tuntap_signal::{
@@ -83,6 +84,16 @@ type Decenters = Arc<Mutex<HashMap<String, HashMap<String, DecenterCache>>>>;
 static CONN_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEW_ID_SEQ: AtomicU32 = AtomicU32::new(1);
 
+/// 节点/Master 边连接（C# `NodeConnectionTransfer` 的 `ConnectionInfo`；本项目按 `conn_id` 记）。
+struct NodeConn {
+    /// SignIn 报上来的对端节点 ID（C# `connection.Id = serverId`）
+    server_id: String,
+    /// C# `Manageable = masterKey == Config.MasterKey || shareKey == Config.ShareKeyManager`
+    ///（待 `2136~2153` 管理消息 / `UpdateForward` 用）
+    #[allow(dead_code)]
+    manageable: bool,
+}
+
 /// 中继许可缓存条目（C# `IRelayServerCaching.TryAdd(key, cache, 15000)`）。
 struct RelayCacheEntry {
     cache: RelayCacheInfo,
@@ -109,6 +120,17 @@ struct RelayMasterInner {
     node: Arc<rlinker_rt::relay_node::RelayNode>,
     /// 许可缓存（C# `relayCaching`）：键 `{from}->{to}->{flow}` → (RelayCacheInfo, 过期时刻)
     caches: HashMap<String, RelayCacheEntry>,
+    /// C# `RelayServerConfigInfo.MasterKey`（`Guid.ToString().Md5()` = 32 位小写十六进制；
+    /// 本项目随机生成同形值，只做本机校验用，不与 C# 同值）
+    master_key: String,
+    /// C# `NodeReportTransfer.BuildShareKey` 生成的两把分享钥匙：`ShareKey`（不含 MasterKey）与
+    /// `ShareKeyManager`（含 MasterKey）
+    share_key: String,
+    share_key_manager: String,
+    /// 节点表（C# `RelayServerNodeStore`，LiteDB 语义；本项目进程内）：NodeId → 节点条目
+    nodes: HashMap<String, RelayServerNodeStoreInfo>,
+    /// 节点 / Master 边连接表
+    node_conns: HashMap<u64, NodeConn>,
 }
 
 impl RelayMaster {
@@ -127,12 +149,25 @@ impl RelayMaster {
             c & 0xffff,
             d
         );
+        // C# `RelayServerConfigInfo.MasterKey = Guid.NewGuid().ToString().Md5()`（32 位小写十六进制）
+        let master_key = format!(
+            "{:08x}{:08x}{:08x}{:08x}",
+            rand_u32(),
+            rand_u32(),
+            rand_u32(),
+            rand_u32()
+        );
         Self {
             inner: Arc::new(Mutex::new(RelayMasterInner {
                 node_id,
                 host: String::new(),
                 node,
                 caches: HashMap::new(),
+                master_key,
+                share_key: String::new(),
+                share_key_manager: String::new(),
+                nodes: HashMap::new(),
+                node_conns: HashMap::new(),
             })),
         }
     }
@@ -160,9 +195,51 @@ impl RelayMaster {
         }
     }
 
-    /// 设置节点对外地址（`rlinker-signal --host/--relay-port` 决定）。
+    /// 设置节点对外地址（`rlinker-signal --host/--relay-port` 决定），并按 C# `BuildShareKey` 构建 shareKey
+    /// 与「本机节点」节点表条目。
     pub fn set_host(&self, host: &str) {
-        self.inner.lock().unwrap().host = host.to_string();
+        let mut g = self.inner.lock().unwrap();
+        g.host = host.to_string();
+        let Some((ip, port_s)) = host.rsplit_once(':') else {
+            log::warn!("中继节点 host={host:?} 不是 ip:port，跳过 shareKey 构建（C# BuildShareKey）");
+            return;
+        };
+        let Ok(port) = port_s.parse::<u16>() else {
+            log::warn!("中继节点 host={host:?} 端口非法，跳过 shareKey 构建");
+            return;
+        };
+        // C#：NodeShareInfo{ NodeId = Config.NodeId, Host = $"{Config.Host}:{ServicePort}", Name = Config.Name }
+        let mut info = NodeShareInfo {
+            node_id: g.node_id.clone(),
+            name: "default".to_string(),
+            host: format!("{ip}:{port}"),
+            master_key: String::new(),
+        };
+        let share_key = node_share_key(&info);
+        info.master_key = g.master_key.clone();
+        let share_key_manager = node_share_key(&info);
+        g.share_key = share_key;
+        g.share_key_manager = share_key_manager.clone();
+        // C# 接着把本机节点放进节点表（Host 固定 `127.0.0.1:{ServicePort}`，Manageable=true）
+        let node_id = g.node_id.clone();
+        let self_node = RelayServerNodeStoreInfo {
+            node_id: node_id.clone(),
+            name: "default".to_string(),
+            host: format!("127.0.0.1:{port}"),
+            share_key: share_key_manager,
+            master_key: g.master_key.clone(),
+            manageable: true,
+            ..Default::default()
+        };
+        let same = g
+            .nodes
+            .get(&node_id)
+            .map(|n| n.share_key == self_node.share_key && n.name == self_node.name && n.host == self_node.host)
+            .unwrap_or(false);
+        if !same {
+            g.nodes.insert(node_id.clone(), self_node);
+        }
+        log::info!("中继节点 shareKey 已构建：node_id={node_id} host={ip}:{port}（节点表已放本机节点）");
     }
 
     /// C# `RelayServerMasterTransfer.AddRelay(from, to, flowid)`：
@@ -203,6 +280,84 @@ impl RelayMaster {
                 expire_at: now + RELAY_CACHE_TTL,
             },
         );
+        true
+    }
+
+    /// C# `NodeReportTransfer.SignIn`（**节点侧**处理，2134：主控拨号连到节点后发来）：
+    /// `loopback || masterKey == Config.MasterKey || (shareKey == Config.ShareKey/ShareKeyManager && !denied)`
+    /// → 成功记 Master 边连接（`Manageable = masterKey == MasterKey || shareKey == ShareKeyManager`）。
+    ///
+    /// 偏差：① 本项目没有 deny 存储（C# `nodeMasterDenyStore.Get(...) == false` 恒成立）；
+    /// ② 空的 `shareKey` 视为不匹配（C# 启动即 BuildShareKey 使 ShareKey 非空；本项目未开 `--relay-port` 时为空，
+    ///    不能让它空串放行）。
+    fn node_sign_in(
+        &self,
+        conn_id: u64,
+        server_id: &str,
+        master_key: &str,
+        share_key: &str,
+        is_loopback: bool,
+    ) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        let share_ok = !share_key.is_empty()
+            && (share_key == g.share_key || share_key == g.share_key_manager);
+        let result = is_loopback || master_key == g.master_key || share_ok;
+        if !result {
+            log::warn!(
+                "relay SignIn 被拒：server_id={server_id} conn_id={conn_id} loopback={is_loopback}（MasterKey/ShareKey 不匹配）"
+            );
+            return false;
+        }
+        let manageable = master_key == g.master_key
+            || (!share_key.is_empty() && share_key == g.share_key_manager);
+        g.node_conns.insert(
+            conn_id,
+            NodeConn {
+                server_id: server_id.to_string(),
+                manageable,
+            },
+        );
+        log::info!("relay SignIn 成功：server_id={server_id} conn_id={conn_id} manageable={manageable}");
+        true
+    }
+
+    /// C# `NodeReportTransfer.Report`（**主控侧**处理，2135）：
+    /// `nodeConnectionTransfer.TryGet(Node, conn.Id)` 且 `conn.Id == info.NodeId` → `nodeStore.Report(info)`
+    /// （按 NodeId 更新 13 个字段 + `LastTicks`；命中不到 → false）。
+    fn node_report(&self, conn_id: u64, info: &RelayServerNodeReportInfo) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        match g.node_conns.get(&conn_id) {
+            Some(nc) if nc.server_id == info.node_id => {}
+            _ => {
+                log::warn!(
+                    "relay Report 被拒：conn_id={conn_id} 没有 Node 边连接或 conn.Id != info.NodeId（node_id={}）",
+                    info.node_id
+                );
+                return false;
+            }
+        }
+        let now = tick_ms();
+        let Some(node) = g.nodes.get_mut(&info.node_id) else {
+            log::warn!(
+                "relay Report：节点表里没有 node_id={}（C# LiteDB UpdateMany 0 行 → false）",
+                info.node_id
+            );
+            return false;
+        };
+        // C# `RelayServerNodeStore.Report`：只改这 13 个字段 + LastTicks
+        node.last_ticks = now;
+        node.bandwidth = info.bandwidth;
+        node.connections = info.connections;
+        node.version = info.version.clone();
+        node.connections_ratio = info.connections_ratio;
+        node.bandwidth_ratio = info.bandwidth_ratio;
+        node.url = info.url.clone();
+        node.logo = info.logo.clone();
+        node.data_each_month = info.data_each_month;
+        node.data_remain = info.data_remain;
+        node.name = info.name.clone();
+        node.protocol = info.protocol;
+        node.master_count = info.master_count;
         true
     }
 
@@ -316,6 +471,14 @@ impl SignalState {
         }
         Some((f.machine_name.clone(), f.group_id.clone(), t.clone()))
     }
+}
+
+/// C# `Environment.TickCount64` 的近等价（Unix 毫秒；用于节点上报的「多久没来」判断）。
+fn tick_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// 当前 Unix 秒（租约的「现在」，对齐 C# `DateTime.Now` 的时间基准）。
@@ -964,6 +1127,67 @@ async fn handle_messenger(
                 let mut lease = state.lease.lock().unwrap();
                 let _ = lease.cleanup(now);
                 lease.lease_exp(&from, &group, now);
+            }
+            RELAY_SIGNIN => {
+                // C# `RelayMessenger.SignIn`（2134，节点侧）：payload = `(serverId, masterKey, shareKey)`；
+                // 成功回 `[1]`，失败回 `[0]`（Helper.FalseArray）
+                let payload = match parse_relay_signin_request(&wrap.payload) {
+                    Ok((server_id, master_key, share_key)) => {
+                        if state.relay_master.node_sign_in(
+                            conn_id,
+                            &server_id,
+                            &master_key,
+                            &share_key,
+                            peer.ip().is_loopback(),
+                        ) {
+                            HELPER_TRUE.to_vec()
+                        } else {
+                            HELPER_FALSE.to_vec()
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Relay SignIn 载荷解析失败（conn_id={conn_id}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        HELPER_FALSE.to_vec()
+                    }
+                };
+                send_resp(reply, request_id, RESPONSE_CODE_OK, payload);
+            }
+            RELAY_REPORT => {
+                // C# `RelayMessenger.Report`（2135，主控侧）：payload = `RelayServerNodeReportInfo`；
+                // C# 节点侧是 `SendOnly`（无回执），本项目调试入口用 `SendReply` 时回 `[1]`/`[0]`
+                let info = match RelayServerNodeReportInfo::deserialize(&wrap.payload) {
+                    Ok(Some(i)) => i,
+                    Ok(None) => {
+                        log::warn!("Relay Report 载荷为 null（conn_id={conn_id}）");
+                        send_resp(reply, request_id, RESPONSE_CODE_ERROR, Vec::new());
+                        continue;
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Relay Report 载荷解析失败（conn_id={conn_id}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        send_resp(reply, request_id, RESPONSE_CODE_ERROR, Vec::new());
+                        continue;
+                    }
+                };
+                let ok = state.relay_master.node_report(conn_id, &info);
+                log::debug!(
+                    "Relay Report：node_id={} 版本={} 连接数={} 结果={}",
+                    info.node_id,
+                    info.version,
+                    info.connections_ratio,
+                    ok
+                );
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    if ok { HELPER_TRUE.to_vec() } else { HELPER_FALSE.to_vec() },
+                );
             }
             RELAY_GET_CACHE => {
                 // C# `RelayMessenger.GetCache`（2112）：payload = `(key, nodeId)`；

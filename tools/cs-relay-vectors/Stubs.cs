@@ -134,6 +134,72 @@ namespace linker.messenger.relay.server
     }
 }
 
+namespace linker.messenger.node
+{
+    /// <summary>镜像 C# `linker.messenger.node/INodeConfigStore.cs` 的 `NodeShareInfo`（formatter 写 4 成员）。</summary>
+    public sealed class NodeShareInfo
+    {
+        public string NodeId { get; set; } = string.Empty;
+        public string Host { get; set; } = string.Empty;
+        public string Name { get; set; } = string.Empty;
+        public string MasterKey { get; set; } = string.Empty;
+    }
+
+    // 下列类型只为让真 `NodeSerializer.cs` 能编译（本项目暂未用到它们的线格式）
+    public sealed class MastersRequestInfo
+    {
+        public string NodeId { get; set; }
+        public int Page { get; set; }
+        public int Size { get; set; }
+    }
+    public sealed class MasterConnInfo
+    {
+        public string NodeId { get; set; }
+        public System.Net.IPEndPoint Addr { get; set; }
+    }
+    public sealed class MastersResponseInfo
+    {
+        public int Page { get; set; }
+        public int Size { get; set; }
+        public int Count { get; set; }
+        public List<MasterConnInfo> List { get; set; } = new List<MasterConnInfo>();
+    }
+    public sealed class MasterDenyStoreRequestInfo
+    {
+        public string NodeId { get; set; }
+        public int Page { get; set; }
+        public int Size { get; set; }
+        public string Str { get; set; }
+    }
+    public sealed class MasterDenyStoreResponseInfo
+    {
+        public int Page { get; set; }
+        public int Size { get; set; }
+        public int Count { get; set; }
+        public List<MasterDenyStoreInfo> List { get; set; } = new List<MasterDenyStoreInfo>();
+    }
+    public sealed class MasterDenyStoreInfo
+    {
+        public int Id { get; set; }
+        public uint Ip { get; set; }
+        public uint Plus { get; set; }
+        public string Str { get; set; }
+        public string Remark { get; set; }
+    }
+    public sealed class MasterDenyAddInfo
+    {
+        public string NodeId { get; set; }
+        public int Id { get; set; }
+        public string Str { get; set; }
+        public string Remark { get; set; }
+    }
+    public sealed class MasterDenyDelInfo
+    {
+        public string NodeId { get; set; }
+        public int Id { get; set; }
+    }
+}
+
 namespace linker.libs
 {
     /// <summary>镜像 C# `linker.libs\Helper.cs` 的常量（`GlobalString` 等）。</summary>

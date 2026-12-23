@@ -135,6 +135,8 @@ pub struct RelayServerNodeStoreInfo {
     pub public: bool,
     pub last_ticks: i64,
     pub manageable: bool,
+    /// C# `RelayServerNodeStoreInfo.ShareKey`（**不上线**：formatter 只写 20 个成员）
+    pub share_key: String,
 }
 
 impl RelayServerNodeStoreInfo {
@@ -191,12 +193,140 @@ impl RelayServerNodeStoreInfo {
             public: r.boolean()?,
             last_ticks: r.i64()?,
             manageable: r.boolean()?,
+            // 不上线（C# formatter 不写 ShareKey）
+            share_key: String::new(),
         }))
     }
     pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
         let mut r = MpReader::new(data);
         Self::deserialize_from(&mut r)
     }
+}
+
+// ---------------- NodeShareInfo（4）与 shareKey（C# `BuildShareKey` / `Import`） ----------------
+
+/// C# `NodeShareInfo`（`linker.messenger.node/INodeConfigStore.cs`；formatter 写 4 个成员，
+/// 顺序 **NodeId, Name, Host, MasterKey** —— 注意 Name 在 Host 之前）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NodeShareInfo {
+    pub node_id: String,
+    pub name: String,
+    pub host: String,
+    pub master_key: String,
+}
+
+impl NodeShareInfo {
+    pub fn serialize_into(&self, w: &mut MpWriter) {
+        w.object_header(Some(4));
+        w.string(Some(&self.node_id));
+        w.string(Some(&self.name));
+        w.string(Some(&self.host));
+        w.string(Some(&self.master_key));
+    }
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.serialize_into(&mut w);
+        w.into_vec()
+    }
+    pub fn deserialize_from(r: &mut MpReader) -> Result<Option<Self>, String> {
+        if r.object_header()?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            node_id: r.string()?.unwrap_or_default(),
+            name: r.string()?.unwrap_or_default(),
+            host: r.string()?.unwrap_or_default(),
+            master_key: r.string()?.unwrap_or_default(),
+        }))
+    }
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        Self::deserialize_from(&mut r)
+    }
+}
+
+const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// 标准 base64（带 `=` 填充），与 C# `Convert.ToBase64String` 一致。
+pub fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(B64_ALPHABET[((n >> 18) & 63) as usize] as char);
+        out.push(B64_ALPHABET[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            B64_ALPHABET[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64_ALPHABET[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// 标准 base64 解码（与 C# `Convert.FromBase64String` 同规则：长度须 4 的倍数、`=` 只在末尾）。
+pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let bytes = s.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let val = |c: u8| -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks(4) {
+        let mut n: u32 = 0;
+        let mut pad = 0usize;
+        for (i, &c) in chunk.iter().enumerate() {
+            if c == b'=' {
+                if i < 2 {
+                    return None;
+                }
+                pad += 1;
+                n <<= 6;
+            } else {
+                if pad > 0 {
+                    return None;
+                }
+                n = (n << 6) | val(c)?;
+            }
+        }
+        out.push(((n >> 16) & 0xff) as u8);
+        if pad < 2 {
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        if pad < 1 {
+            out.push((n & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// C# `NodeReportTransfer.BuildShareKey`：`Convert.ToBase64String(crypto.Encode(serializer.Serialize(info)))`，
+/// `crypto = CryptoFactory.CreateSymmetric("snltty")`（与中继握手同一个 `AesCrypto`：AES-128-CBC + ANSIX923）。
+pub fn node_share_key(info: &NodeShareInfo) -> String {
+    b64_encode(&relay_encode(RELAY_PASSWORD, &info.serialize()))
+}
+
+/// 逆向（C# `NodeReportTransfer.Import`）：base64 解码 → `AesCrypto` 解密 → `NodeShareInfo`。
+pub fn parse_node_share_key(share_key: &str) -> Option<NodeShareInfo> {
+    let raw = b64_decode(share_key)?;
+    let plain = relay_decode(RELAY_PASSWORD, &raw)?;
+    NodeShareInfo::deserialize(&plain).ok().flatten()
 }
 
 // ---------------- RelayServerNodeReportInfo（15） ----------------
@@ -732,6 +862,7 @@ mod tests {
             public: true,
             last_ticks: 123456,
             manageable: false,
+            share_key: String::new(),
         };
         let ask = RelayAskResultInfo {
             master_id: "M".to_string(),
@@ -871,6 +1002,31 @@ mod tests {
         );
         // MemoryPack 字符串头：非空 = -(utf8字节数+1) 的 i32 + utf16 长度 + 字节
         assert_eq!(&b[..4], &(-8i32).to_le_bytes());
+    }
+
+    #[test]
+    fn node_share_info_and_key_roundtrip() {
+        // base64 与 C# `Convert.ToBase64String` 对拍
+        assert_eq!(b64_encode(b""), "");
+        assert_eq!(b64_encode(b"a"), "YQ==");
+        assert_eq!(b64_encode(b"ab"), "YWI=");
+        assert_eq!(b64_encode(b"abc"), "YWJj");
+        assert_eq!(b64_decode("YWJj").unwrap(), b"abc");
+        assert!(b64_decode("abc").is_none());
+
+        let info = NodeShareInfo {
+            node_id: "node-1".into(),
+            name: "n1".into(),
+            host: "1.2.3.4:1802".into(),
+            master_key: String::new(),
+        };
+        let b = info.serialize();
+        assert_eq!(b[0], 4, "对象头应为 4 个成员");
+        assert_eq!(NodeShareInfo::deserialize(&b).unwrap().unwrap(), info);
+        // shareKey：base64(AesCrypto(ser(info))) 往返
+        let sk = node_share_key(&info);
+        assert_eq!(parse_node_share_key(&sk).unwrap(), info);
+        assert!(parse_node_share_key("not-base64!!").is_none());
     }
 
     #[test]
