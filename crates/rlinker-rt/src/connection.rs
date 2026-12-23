@@ -734,7 +734,25 @@ pub async fn start_tcp(
     password: Option<String>,
 ) -> (TunnelConn, mpsc::Receiver<Vec<u8>>) {
     let remote = stream.peer_addr().unwrap_or("0.0.0.0:0".parse().unwrap());
-    let (mut rd, mut wr) = stream.into_split();
+    start_stream(stream, remote, remote_machine_id, transaction_id, transport_name, ssl, password).await
+}
+
+/// 启动一条**现成流**上的隧道分帧（`[u16 len LE][body]`）：
+/// 用于中继节点上做完 TLS 的那条流（C# `TransportRelay` 返回 `TunnelConnectionTcp{Stream = sslStream}`），
+/// 也用于测试里的 `tokio::io::duplex`。分帧/心跳/加解密的逻辑与 `start_tcp` 完全共用。
+pub async fn start_stream<S>(
+    stream: S,
+    remote: SocketAddr,
+    remote_machine_id: String,
+    transaction_id: String,
+    transport_name: String,
+    ssl: bool,
+    password: Option<String>,
+) -> (TunnelConn, mpsc::Receiver<Vec<u8>>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut rd, mut wr) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::channel::<Wire>(512);
     let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(512);
     let closed = Arc::new(AtomicBool::new(false));
@@ -998,4 +1016,40 @@ pub async fn start_relay(
         closed,
     };
     (conn, out_rx)
+}
+
+#[cfg(test)]
+mod start_stream_tests {
+    use super::*;
+
+    /// `start_stream`：任意流（这里用 duplex）都能跑隧道分帧，两个方向各收一条数据。
+    #[tokio::test]
+    async fn start_stream_roundtrip_over_duplex() {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let (ca, mut ra) = start_stream(
+            a,
+            addr,
+            "B".to_string(),
+            "t".to_string(),
+            "TcpRelay".to_string(),
+            false,
+            None,
+        )
+        .await;
+        let (cb, mut rb) = start_stream(
+            b,
+            addr,
+            "A".to_string(),
+            "t".to_string(),
+            "TcpRelay".to_string(),
+            false,
+            None,
+        )
+        .await;
+        assert!(ca.send(b"hello".to_vec()).await);
+        assert_eq!(rb.recv().await.unwrap(), b"hello".to_vec());
+        assert!(cb.send(b"world".to_vec()).await);
+        assert_eq!(ra.recv().await.unwrap(), b"world".to_vec());
+    }
 }
