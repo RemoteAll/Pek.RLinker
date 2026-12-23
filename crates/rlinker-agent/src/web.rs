@@ -500,6 +500,8 @@ impl AppState {
                 let src = vnet::ipv4_src(&pkt).map(|i| i.to_string());
                 let dst = vnet::ipv4_dest(&pkt).map(|i| i.to_string());
                 let payload_hex = vnet::ipv4_payload(&pkt).map(to_hex).unwrap_or_default();
+                // IPv4 头的 TTL（offset 8）：网对网转发时每跳 -1，记下来便于端到端验证
+                let ttl = pkt.get(8).copied();
                 {
                     let mut vn = st.vnet.lock().unwrap();
                     push_rx(
@@ -508,6 +510,7 @@ impl AppState {
                             "from": from_peer.clone(),
                             "src": src,
                             "dst": dst,
+                            "ttl": ttl,
                             "payload_hex": payload_hex,
                         }),
                     );

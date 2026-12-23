@@ -1,0 +1,70 @@
+$ErrorActionPreference = 'Continue'
+$root = 'G:\Code\Rust\Pek.RLinker'
+$bin = Join-Path $root 'target\debug'
+$art = Join-Path $root 'artifacts'
+New-Item -ItemType Directory -Force -Path $art | Out-Null
+
+function Start-Bg($exe, $argsArr, $outName, $errName) {
+    $o = Join-Path $art $outName
+    $e = Join-Path $art $errName
+    return Start-Process -FilePath (Join-Path $bin $exe) -ArgumentList $argsArr `
+        -RedirectStandardOutput $o -RedirectStandardError $e -PassThru -WindowStyle Hidden
+}
+
+# 3 节点网对网：A(vip 10.0.0.1) --route 10.9.9.0/24--> B(vip 10.0.0.2) --route 10.9.9.0/24--> C(vip 10.0.0.3)
+# 验证：前缀路由、两跳转发、TTL 递减、逐跳按需建 tuntap 通道（全程不调 /api/connect）
+$sig = Start-Bg 'rlinker-signal.exe' @('--host','127.0.0.1','--control-port','18080','--beacon-port','18081') 'svr-sig.out.txt' 'svr-sig.err.txt'
+Start-Sleep -Milliseconds 800
+$a = Start-Bg 'rlinker-agent.exe' @('--machine-id','A','--server','127.0.0.1','--control-port','18080','--beacon-port','18081','--web-port','18090','--token','test') 'svr-a.out.txt' 'svr-a.err.txt'
+$b = Start-Bg 'rlinker-agent.exe' @('--machine-id','B','--server','127.0.0.1','--control-port','18080','--beacon-port','18081','--web-port','18091','--token','test') 'svr-b.out.txt' 'svr-b.err.txt'
+$c = Start-Bg 'rlinker-agent.exe' @('--machine-id','C','--server','127.0.0.1','--control-port','18080','--beacon-port','18081','--web-port','18092','--token','test') 'svr-c.out.txt' 'svr-c.err.txt'
+Start-Sleep -Milliseconds 1800
+
+$hdr = @{'X-Token'='test'}
+try {
+    $va = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/vnet' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"vip":"10.0.0.1","peers":{"10.0.0.2":"B"},"routes":[{"cidr":"10.9.9.0/24","peer":"B"}]}' -TimeoutSec 10 -UseBasicParsing
+    Write-Output ("VNET-A: " + $va.Content)
+    $vb = Invoke-WebRequest -Uri 'http://127.0.0.1:18091/api/vnet' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"vip":"10.0.0.2","peers":{"10.0.0.1":"A","10.0.0.3":"C"},"routes":[{"cidr":"10.9.9.0/24","peer":"C"}]}' -TimeoutSec 10 -UseBasicParsing
+    Write-Output ("VNET-B: " + $vb.Content)
+    $vc = Invoke-WebRequest -Uri 'http://127.0.0.1:18092/api/vnet' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"vip":"10.0.0.3","peers":{"10.0.0.2":"B"}}' -TimeoutSec 10 -UseBasicParsing
+    Write-Output ("VNET-C: " + $vc.Content)
+} catch { Write-Output ("VNET-ERR: " + $_.Exception.Message) }
+
+try {
+    $inj = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/vnet/inject' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"dst":"10.9.9.9","payload":"vnet-route"}' -TimeoutSec 25 -UseBasicParsing
+    Write-Output ("INJECT: " + $inj.Content)
+} catch { Write-Output ("INJECT-ERR: " + $_.Exception.Message) }
+
+try {
+    $bad = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/vnet/inject' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"dst":"10.8.8.8","payload":"no-route"}' -TimeoutSec 10 -UseBasicParsing
+    Write-Output ("INJECT-NOROUTE: " + $bad.Content)
+} catch { Write-Output ("INJECT-NOROUTE-ERR: " + $_.Exception.Message) }
+
+$ok = $true
+try {
+    $rb = Invoke-WebRequest -Uri 'http://127.0.0.1:18091/api/vnet/rx' -Headers $hdr -TimeoutSec 5 -UseBasicParsing
+    Write-Output ("RX-B: " + $rb.Content)
+    if ($rb.Content -notlike '*766e65742d726f757465*') { Write-Output 'RX-B-MISS'; $ok = $false }
+} catch { Write-Output ("RX-B-ERR: " + $_.Exception.Message); $ok = $false }
+
+# B → C 需要按需打洞建 tuntap 通道（约 2 秒），轮询 C 的 rx（有上限）
+$rc = $null
+for ($i = 0; $i -lt 25; $i++) {
+    try {
+        $rc = Invoke-WebRequest -Uri 'http://127.0.0.1:18092/api/vnet/rx' -Headers $hdr -TimeoutSec 5 -UseBasicParsing
+        if ($rc.Content -like '*766e65742d726f757465*') { break }
+    } catch { Write-Output ("RX-C-ERR: " + $_.Exception.Message) }
+    Start-Sleep -Milliseconds 400
+}
+try {
+    Write-Output ("RX-C: " + $rc.Content)
+    if ($rc.Content -notlike '*766e65742d726f757465*') { Write-Output 'RX-C-MISS'; $ok = $false }
+    # A 注入默认 TTL=64，B 转发 -1 → C 收到应为 63
+    if ($rc.Content -notlike '*"ttl":63*') { Write-Output 'TTL-NOT-DECREMENTED'; $ok = $false }
+} catch { Write-Output ("RX-C-ERR: " + $_.Exception.Message); $ok = $false }
+
+if ($ok) { Write-Output 'VNET-ROUTE-OK' } else { Write-Output 'VNET-ROUTE-FAIL' }
+
+foreach ($p in @($a, $b, $c, $sig)) {
+    try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+}
