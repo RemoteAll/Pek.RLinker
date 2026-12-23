@@ -13,6 +13,7 @@ pub mod beacon;
 pub mod candidates;
 pub mod cidr;
 pub mod crypto;
+pub mod decenter_signal;
 pub mod fec_linker;
 pub mod forward;
 pub mod kcp;

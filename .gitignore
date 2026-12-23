@@ -28,3 +28,5 @@ tools/cs-tuntapmsg-vectors/bin/
 tools/cs-tuntapmsg-vectors/obj/
 tools/cs-tuntapcidr-vectors/bin/
 tools/cs-tuntapcidr-vectors/obj/
+tools/cs-decenter-vectors/bin/
+tools/cs-decenter-vectors/obj/
