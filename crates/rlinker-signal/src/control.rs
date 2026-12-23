@@ -152,6 +152,17 @@ struct NodeConn {
     manageable: bool,
     /// 连接对端地址（C# `connection.Address`；`2147 Masters` 的 `MasterConnInfo.Addr` 用它）
     addr: SocketAddr,
+    /// 该连接的发送端（节点侧 `2135 Report` 上报用；测试/桩可为 None）
+    conn: Option<MessengerConn>,
+}
+
+/// 主控→节点（拨号建立的 `ConnectionSideType.Node`）边。
+struct NodeEdge {
+    conn_id: u64,
+    conn: MessengerConn,
+    /// C# `Manageable = node.Manageable`（节点表条目上的值）
+    #[allow(dead_code)]
+    manageable: bool,
 }
 
 /// 中继许可缓存条目（C# `IRelayServerCaching.TryAdd(key, cache, 15000)`）。
@@ -189,8 +200,10 @@ struct RelayMasterInner {
     share_key_manager: String,
     /// 节点表（C# `RelayServerNodeStore`，LiteDB 语义；本项目进程内）：NodeId → 节点条目
     nodes: HashMap<String, RelayServerNodeStoreInfo>,
-    /// 节点 / Master 边连接表
+    /// 节点 / Master 边连接表（本机作为**节点**时，主控拨进来的 Master 边）
     node_conns: HashMap<u64, NodeConn>,
+    /// 本机作为**主控**时拨出去的 Node 边（C# `ConnectionSideType.Node`）：node_id → NodeEdge
+    node_edges: HashMap<String, NodeEdge>,
     /// C# `nodeMasterDenyStore`（`NodeMasterDenyStore`，LiteDB 集合 `relay_server_master_deny`；本项目进程内 Vec）
     denys: Vec<MasterDenyStoreInfo>,
     /// C# LiteDB 自增 `Id`
@@ -232,6 +245,7 @@ impl RelayMaster {
                 share_key_manager: String::new(),
                 nodes: HashMap::new(),
                 node_conns: HashMap::new(),
+                node_edges: HashMap::new(),
                 denys: Vec::new(),
                 deny_next_id: 0,
             })),
@@ -364,6 +378,7 @@ impl RelayMaster {
         share_key: &str,
         is_loopback: bool,
         addr: SocketAddr,
+        conn: Option<&MessengerConn>,
     ) -> bool {
         // C# `NodeReportTransfer.SignIn`：deny 只挡 shareKey 分支（loopback 与 masterKey 不受限）
         let denied = match addr.ip() {
@@ -393,6 +408,7 @@ impl RelayMaster {
                 server_id: server_id.to_string(),
                 manageable,
                 addr,
+                conn: conn.cloned(),
             },
         );
         log::info!("relay SignIn 成功：server_id={server_id} conn_id={conn_id} manageable={manageable} addr={addr}");
@@ -456,29 +472,115 @@ impl RelayMaster {
                 return false;
             }
         }
-        let now = tick_ms();
-        let Some(node) = g.nodes.get_mut(&info.node_id) else {
-            log::warn!(
-                "relay Report：节点表里没有 node_id={}（C# LiteDB UpdateMany 0 行 → false）",
-                info.node_id
-            );
-            return false;
+        apply_node_report(&mut g, info)
+    }
+
+    /// C# `NodeReportTransfer.Report(conn, info)`（2135，**主控侧**，Node 边版）：`conn_id` 必须是本机拨出去的
+    /// Node 边且 `conn.Id == info.NodeId`（`node_edges` 的键）；然后按 NodeId 更新 13 字段 + `LastTicks`。
+    fn node_report_edge(&self, conn_id: u64, info: &RelayServerNodeReportInfo) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        let nid = g
+            .node_edges
+            .iter()
+            .find(|(_, e)| e.conn_id == conn_id)
+            .map(|(k, _)| k.clone());
+        match nid {
+            Some(n) if n == info.node_id => {}
+            _ => {
+                log::warn!(
+                    "relay Report 被拒：conn_id={conn_id} 不是 Node 边或 conn.Id != info.NodeId（node_id={}）",
+                    info.node_id
+                );
+                return false;
+            }
+        }
+        apply_node_report(&mut g, info)
+    }
+
+    /// C# `NodeReportTransfer.SignInTask`：待拨号节点（节点表里排除本机 + 无存活 Node 边）。
+    fn dial_candidates(&self) -> Vec<(String, String, String, String, bool)> {
+        let g = self.inner.lock().unwrap();
+        g.nodes
+            .values()
+            .filter(|n| n.node_id != g.node_id)
+            .filter(|n| {
+                !g.node_edges
+                    .get(&n.node_id)
+                    .map(|e| !e.conn.is_closed())
+                    .unwrap_or(false)
+            })
+            .map(|n| {
+                (
+                    n.node_id.clone(),
+                    n.host.clone(),
+                    n.master_key.clone(),
+                    n.share_key.clone(),
+                    n.manageable,
+                )
+            })
+            .collect()
+    }
+
+    /// 记一条 Node 边（拨号 SignIn 成功后）。
+    fn record_node_edge(&self, node_id: &str, conn_id: u64, conn: MessengerConn, manageable: bool) {
+        self.inner.lock().unwrap().node_edges.insert(
+            node_id.to_string(),
+            NodeEdge {
+                conn_id,
+                conn,
+                manageable,
+            },
+        );
+    }
+
+    /// 摘掉一条 Node 边（连接断开）；只摘 `conn_id` 对得上的那条，避免把重连后的新边摘掉。
+    fn remove_node_edge(&self, node_id: &str, conn_id: u64) {
+        let mut g = self.inner.lock().unwrap();
+        if g.node_edges
+            .get(node_id)
+            .map(|e| e.conn_id == conn_id)
+            .unwrap_or(false)
+        {
+            g.node_edges.remove(node_id);
+        }
+    }
+
+    /// C# `NodeReportTransfer.ReportTask`（每 5s）：有 Master 边时给每条 Master 边 `SendOnly 2135 Report`。
+    async fn send_reports(&self) {
+        let (targets, payload) = {
+            let g = self.inner.lock().unwrap();
+            if g.node_conns.is_empty() {
+                return;
+            }
+            let info = RelayServerNodeReportInfo {
+                node_id: g.node_id.clone(),
+                name: "default".to_string(),
+                host: g.host.clone(),
+                protocol: TUNNEL_PROTOCOL_TCP,
+                connections: 0,
+                bandwidth: 0,
+                data_each_month: 0,
+                data_remain: 0,
+                url: "https://linker.snltty.com".to_string(),
+                logo: "https://linker.snltty.com/img/logo.png".to_string(),
+                master_key: String::new(),
+                version: NODE_VERSION.to_string(),
+                connections_ratio: 0,
+                bandwidth_ratio: 0.0,
+                master_count: g.node_conns.len() as i32,
+            };
+            let targets: Vec<MessengerConn> = g
+                .node_conns
+                .values()
+                .filter_map(|c| c.conn.clone())
+                .collect();
+            (targets, info.serialize())
         };
-        // C# `RelayServerNodeStore.Report`：只改这 13 个字段 + LastTicks
-        node.last_ticks = now;
-        node.bandwidth = info.bandwidth;
-        node.connections = info.connections;
-        node.version = info.version.clone();
-        node.connections_ratio = info.connections_ratio;
-        node.bandwidth_ratio = info.bandwidth_ratio;
-        node.url = info.url.clone();
-        node.logo = info.logo.clone();
-        node.data_each_month = info.data_each_month;
-        node.data_remain = info.data_remain;
-        node.name = info.name.clone();
-        node.protocol = info.protocol;
-        node.master_count = info.master_count;
-        true
+        for c in targets {
+            if !c.send_only(RELAY_REPORT, payload.clone()).await {
+                log::debug!("relay Report 发送失败（连接已断）");
+            }
+        }
     }
 
     /// C# `NodeReportTransfer.GetShareKey(conn)`（2136，**节点侧**）：连接必须是可管理 Master 边 → 回 `Config.ShareKey`；
@@ -658,6 +760,32 @@ impl RelayMaster {
     }
 }
 
+/// C# `RelayServerNodeStore.Report`：按 NodeId 更新 13 个字段 + `LastTicks`（节点表里没有 → false）。
+fn apply_node_report(g: &mut RelayMasterInner, info: &RelayServerNodeReportInfo) -> bool {
+    let now = tick_ms();
+    let Some(node) = g.nodes.get_mut(&info.node_id) else {
+        log::warn!(
+            "relay Report：节点表里没有 node_id={}（C# LiteDB UpdateMany 0 行 → false）",
+            info.node_id
+        );
+        return false;
+    };
+    node.last_ticks = now;
+    node.bandwidth = info.bandwidth;
+    node.connections = info.connections;
+    node.version = info.version.clone();
+    node.connections_ratio = info.connections_ratio;
+    node.bandwidth_ratio = info.bandwidth_ratio;
+    node.url = info.url.clone();
+    node.logo = info.logo.clone();
+    node.data_each_month = info.data_each_month;
+    node.data_remain = info.data_remain;
+    node.name = info.name.clone();
+    node.protocol = info.protocol;
+    node.master_count = info.master_count;
+    true
+}
+
 /// 共享状态（可克隆）。
 #[derive(Clone)]
 pub struct SignalState {
@@ -799,6 +927,159 @@ fn rand_u32() -> u32 {
     x ^= x << 17;
     X.store(x, Ordering::Relaxed);
     (x >> 32) as u32
+}
+
+// ---------------- 主控→节点拨号（C# SignInTask） / 节点上报（C# ReportTask） ----------------
+
+/// 节点上报的版本串（C# `VersionHelper.Version` = `v{AssemblyVersion 前 3 段}`）。
+const NODE_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+/// 主控→节点拨号间隔（C# `SignInTask`：`SetIntervalLong(..., 10000)`）。
+const SIGNIN_TASK_INTERVAL: Duration = Duration::from_secs(10);
+/// 拨号/签入超时（C# `CancellationTokenSource(2000)`）。
+const SIGNIN_DIAL_TIMEOUT: Duration = Duration::from_millis(2000);
+/// 节点上报间隔（C# `ReportTask`：5000ms）。
+const REPORT_TASK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// 主控→节点拨号任务（C# `NodeReportTransfer.SignInTask`）：每 10s 扫一次节点表。
+pub fn spawn_node_dialer(state: SignalState) {
+    tokio::spawn(async move {
+        loop {
+            dial_missing_nodes(state.clone()).await;
+            tokio::time::sleep(SIGNIN_TASK_INTERVAL).await;
+        }
+    });
+}
+
+/// 节点上报任务（C# `NodeReportTransfer.ReportTask`）：每 5s 给每条 Master 边发 `2135 Report`。
+pub fn spawn_report_task(state: SignalState) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(REPORT_TASK_INTERVAL).await;
+            state.relay_master.send_reports().await;
+        }
+    });
+}
+
+/// `SignInTask` 的一轮：对「没有存活 Node 边」的节点各起一个拨号任务。
+async fn dial_missing_nodes(state: SignalState) {
+    for (node_id, host, master_key, share_key, manageable) in state.relay_master.dial_candidates() {
+        let st = state.clone();
+        tokio::spawn(async move {
+            dial_node(st, node_id, host, master_key, share_key, manageable).await;
+        });
+    }
+}
+
+/// C# `NetworkHelper.GetEndPointAsync(host, 1802)`：`ip:port` 直接用；只给 ip → 补 1802；其它走 DNS。
+async fn resolve_node_addr(host: &str) -> Option<SocketAddr> {
+    let host = host.trim();
+    if host.is_empty() {
+        return None;
+    }
+    if let Ok(a) = host.parse::<SocketAddr>() {
+        return Some(a);
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Some(SocketAddr::new(ip, 1802));
+    }
+    let target = if host.contains(':') {
+        host.to_string()
+    } else {
+        format!("{host}:1802")
+    };
+    tokio::net::lookup_host(target).await.ok()?.next()
+}
+
+/// 拨一个节点：TCP（2s 超时）→ 首字节 9（`ResolverType.NodeConnection`）→ TLS →
+/// `2134 SignIn(本机节点 ID, node.MasterKey, node.ShareKey)`（2s）→ 成功记 Node 边并泵入站（`2135 Report` 等）。
+async fn dial_node(
+    state: SignalState,
+    node_id: String,
+    host: String,
+    master_key: String,
+    share_key: String,
+    manageable: bool,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    let Some(addr) = resolve_node_addr(&host).await else {
+        log::warn!("主控 SignIn：节点 {node_id} 的 host={host:?} 解析失败");
+        return;
+    };
+    log::debug!("主控 SignIn：拨节点 {node_id} {addr}");
+    let mut tcp = match tokio::time::timeout(SIGNIN_DIAL_TIMEOUT, TcpStream::connect(addr)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            log::debug!("主控 SignIn：连节点 {node_id} {addr} 失败: {e}");
+            return;
+        }
+        Err(_) => {
+            log::debug!("主控 SignIn：连节点 {node_id} {addr} 超时 2s");
+            return;
+        }
+    };
+    if let Err(e) = tcp.write_all(&[RESOLVER_TYPE_NODE_CONNECTION]).await {
+        log::warn!("主控 SignIn：给节点 {node_id} {addr} 发首字节 9 失败: {e}");
+        return;
+    }
+    let connector = match rlinker_rt::tls::connector() {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("主控 SignIn：TLS 客户端配置失败: {e}");
+            return;
+        }
+    };
+    let tls = match connector.connect(rlinker_rt::tls::server_name(), tcp).await {
+        Ok(s) => s,
+        Err(e) => {
+            log::warn!("主控 SignIn：与节点 {node_id} {addr} 的 TLS 握手失败: {e}");
+            return;
+        }
+    };
+    let (conn, mut inbound) = MessengerConn::start(tls);
+    let self_id = state.relay_master.node_id();
+    let resp = conn
+        .send_reply(
+            RELAY_SIGNIN,
+            rlinker_core::relay_signal::relay_signin_request(&self_id, &master_key, &share_key),
+            SIGNIN_DIAL_TIMEOUT,
+        )
+        .await;
+    if resp.code != RESPONSE_CODE_OK || resp.payload.as_slice() != &HELPER_TRUE[..] {
+        log::warn!(
+            "主控 SignIn：节点 {node_id} {addr} 拒绝（code={} 载荷 {} 字节）",
+            resp.code,
+            resp.payload.len()
+        );
+        return;
+    }
+    let conn_id = CONN_SEQ.fetch_add(1, Ordering::Relaxed);
+    state
+        .relay_master
+        .record_node_edge(&node_id, conn_id, conn.clone(), manageable);
+    log::info!("主控 SignIn 成功：节点 {node_id}（{addr}）manageable={manageable}");
+
+    // 入站：节点 → 主控（2135 Report 等）
+    let st = state.clone();
+    tokio::spawn(async move {
+        while let Some(req) = inbound.recv().await {
+            match req.wrap.messenger_id {
+                RELAY_REPORT => match RelayServerNodeReportInfo::deserialize(&req.wrap.payload) {
+                    Ok(Some(info)) => {
+                        let ok = st.relay_master.node_report_edge(conn_id, &info);
+                        log::debug!("主控收到节点 {node_id} 的 Report：更新={ok}");
+                    }
+                    _ => log::warn!(
+                        "主控收到节点 {node_id} 的 Report 载荷解析失败（{} 字节）",
+                        req.wrap.payload.len()
+                    ),
+                },
+                other => log::debug!("主控收到节点 {node_id} 的未支持消息 {other}"),
+            }
+        }
+        st.relay_master.remove_node_edge(&node_id, conn_id);
+        log::info!("主控 SignIn 连接断开：节点 {node_id}");
+    });
 }
 
 // ---------------- 入口 ----------------
@@ -1446,6 +1727,7 @@ async fn handle_messenger(
                             &share_key,
                             peer.ip().is_loopback(),
                             peer,
+                            Some(&conn),
                         ) {
                             HELPER_TRUE.to_vec()
                         } else {
@@ -1931,10 +2213,10 @@ mod tests {
         let mk = m.inner.lock().unwrap().master_key.clone();
         let a1: SocketAddr = "127.0.0.1:5000".parse().unwrap();
         let a2: SocketAddr = "127.0.0.1:5001".parse().unwrap();
-        assert!(m.node_sign_in(1, "M1", &mk, "", false, a1));
-        assert!(m.node_sign_in(2, "M2", &mk, "", false, a2));
+        assert!(m.node_sign_in(1, "M1", &mk, "", false, a1, None));
+        assert!(m.node_sign_in(2, "M2", &mk, "", false, a2, None));
         // loopback 但没给对 key -> 记了连接但 manageable=false
-        assert!(m.node_sign_in(3, "M3", "wrong", "", true, a2));
+        assert!(m.node_sign_in(3, "M3", "wrong", "", true, a2, None));
 
         let req = MastersRequestInfo {
             node_id: "N".into(),
@@ -1998,8 +2280,8 @@ mod tests {
         m.set_host("127.0.0.1:1802");
         let mk = m.inner.lock().unwrap().master_key.clone();
         let a1: SocketAddr = "127.0.0.1:5000".parse().unwrap();
-        assert!(m.node_sign_in(1, "M1", &mk, "", false, a1));
-        assert!(m.node_sign_in(2, "M2", "wrong", "", true, a1));
+        assert!(m.node_sign_in(1, "M1", &mk, "", false, a1, None));
+        assert!(m.node_sign_in(2, "M2", "wrong", "", true, a1, None));
         // conn 1 可管理 → 回本机 ShareKey；conn 2 不可管理 → 空串；未 SignIn 的 conn → 空串
         assert!(!m.share_key_for_conn(1).is_empty());
         assert_eq!(m.share_key_for_conn(2), "");
@@ -2127,11 +2409,103 @@ mod tests {
         let sk = m.inner.lock().unwrap().share_key.clone();
         let addr: SocketAddr = "127.0.0.1:5000".parse().unwrap();
         // loopback 分支 → 放行
-        assert!(m.node_sign_in(1, "M1", "", &sk, true, addr));
+        assert!(m.node_sign_in(1, "M1", "", &sk, true, addr, None));
         // 非 loopback 地址 + shareKey + 命中 deny → 拒
-        assert!(!m.node_sign_in(2, "M2", "", &sk, false, addr));
+        assert!(!m.node_sign_in(2, "M2", "", &sk, false, addr, None));
         // masterKey 分支不受 deny 影响
         let mk = m.inner.lock().unwrap().master_key.clone();
-        assert!(m.node_sign_in(3, "M3", &mk, "", false, addr));
+        assert!(m.node_sign_in(3, "M3", &mk, "", false, addr, None));
+    }
+
+    /// SignInTask 候选：节点表里排除本机；导入的节点成为候选；无 Node 边时才算候选。
+    #[test]
+    fn dial_candidates_excludes_self_and_includes_imported() {
+        let m = RelayMaster::new(Arc::new(rlinker_rt::relay_node::RelayNode::new()));
+        m.set_host("127.0.0.1:1802");
+        assert!(m.dial_candidates().is_empty(), "只有本机节点 → 无候选");
+        let info = NodeShareInfo {
+            node_id: "node-x".into(),
+            name: "nx".into(),
+            host: "1.2.3.4:1802".into(),
+            master_key: String::new(),
+        };
+        let sk = node_share_key(&info);
+        assert_eq!(m.import_share_key(&sk), "");
+        let c = m.dial_candidates();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].0, "node-x");
+        assert_eq!(c[0].1, "1.2.3.4:1802");
+        assert!(!c[0].4, "MasterKey 为空 → manageable=false");
+        // node_report_edge：conn_id 不是 Node 边 → false
+        let rep = RelayServerNodeReportInfo {
+            node_id: "node-x".into(),
+            ..Default::default()
+        };
+        assert!(!m.node_report_edge(9999, &rep));
+    }
+
+    /// 端到端（Rust↔Rust）：节点 B `serve` 在随机端口 ← 主控 A `dial_node`（首字节 9 + TLS + 2134 SignIn）
+    /// → A 记 Node 边；B 记 Master 边；B `send_reports` 发 2135 → A 的入站泵把节点表 `master_count` 更新出来。
+    #[tokio::test]
+    async fn dial_node_signs_in_and_reports() {
+        let acceptor = rlinker_rt::tls::acceptor().unwrap();
+        let node_state = SignalState::new();
+        node_state.set_relay_host("127.0.0.1:1802");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ns = node_state.clone();
+        tokio::spawn(async move {
+            serve(listener, acceptor, ns).await;
+        });
+
+        let b_id = node_state.relay_master.node_id();
+        let sk_info = NodeShareInfo {
+            node_id: b_id.clone(),
+            name: "default".into(),
+            host: format!("127.0.0.1:{port}"),
+            master_key: String::new(),
+        };
+        let share_key = node_share_key(&sk_info);
+
+        let master = SignalState::new();
+        assert_eq!(master.relay_master.import_share_key(&share_key), "");
+        assert_eq!(master.relay_master.dial_candidates().len(), 1);
+
+        dial_node(
+            master.clone(),
+            b_id.clone(),
+            format!("127.0.0.1:{port}"),
+            String::new(),
+            share_key,
+            false,
+        )
+        .await;
+
+        {
+            let g = master.relay_master.inner.lock().unwrap();
+            assert!(g.node_edges.contains_key(&b_id), "A 应记下 Node 边");
+            assert!(!g.nodes[&b_id].manageable);
+        }
+        {
+            let g = node_state.relay_master.inner.lock().unwrap();
+            assert_eq!(g.node_conns.len(), 1, "B 应记下 Master 边");
+            assert!(g.node_conns.values().next().unwrap().conn.is_some());
+        }
+        // 2135 Report：B 上报 → A 的节点表 master_count 变 1
+        node_state.relay_master.send_reports().await;
+        let mut ok = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let g = master.relay_master.inner.lock().unwrap();
+            if g.nodes
+                .get(&b_id)
+                .map(|n| n.master_count == 1)
+                .unwrap_or(false)
+            {
+                ok = true;
+                break;
+            }
+        }
+        assert!(ok, "2135 Report 应把节点表 master_count 更新成 1");
     }
 }

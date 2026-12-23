@@ -105,6 +105,10 @@ async fn main() -> anyhow::Result<()> {
     log::info!("control TCP listening on {host}:{control_port}（ResolverType 分流：1=messenger(TLS)）");
     tokio::spawn(serve(control_listener, acceptor, state.clone()));
 
+    // 主控→节点拨号（C# `NodeReportTransfer.SignInTask`，10s 一轮）+ 节点上报（C# `ReportTask`，5s 一轮）
+    control::spawn_node_dialer(state.clone());
+    control::spawn_report_task(state.clone());
+
     // 中继节点（C# `RelayServerResolver`，`ResolverType.Relay = 2`）：`--relay-port` 非 0 才启用。
     // 许可表先放进程内（C# 是主控 `AddRelay` 下发 + 节点 `2112 GetCache` 拉）；主控 2103/2105 待下一步接。
     if relay_port != 0 {
