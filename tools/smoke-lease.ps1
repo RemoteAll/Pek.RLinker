@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Continue'
+﻿$ErrorActionPreference = 'Continue'
 $root = 'G:\Code\Rust\Pek.RLinker'
 $bin = Join-Path $root 'target\debug'
 $art = Join-Path $root 'artifacts'
@@ -35,6 +35,16 @@ try {
     Write-Output ("GET-NET: " + $r.Content)
     if ($r.Content -notlike '*10.20.0.1*' -or $r.Content -notlike '*"prefix":24*') { Write-Output 'GET-NET-MISMATCH'; $ok = $false }
 } catch { Write-Output ("GET-NET-ERR: " + $_.Exception.Message); $ok = $false }
+
+# VLSM 钩子开关（C# `LinkerTunPacketHookVlsm`：`status` 取 `LeaseInfo.VlsmStatus`，
+#   `enable_sub` = `SubCount > 0` = `Subs` 里 IP 非 0.0.0.0 的条数 > 0）
+try {
+    $rv = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/vnet' -Headers $hdr -TimeoutSec 10 -UseBasicParsing
+    $vl = [regex]::Match($rv.Content, '"vlsm":\{[^}]*\}').Value
+    Write-Output ("VLSM-STATE: " + $vl)
+    if ($vl -notmatch '"enable_sub":true') { Write-Output 'VLSM-ENABLE-SUB-FALSE'; $ok = $false }
+    if ($vl -notmatch '"status":2') { Write-Output 'VLSM-STATUS-NOT-ONEWAY'; $ok = $false }
+} catch { Write-Output ("VLSM-STATE-ERR: " + $_.Exception.Message); $ok = $false }
 
 # B 动态申请 → 10.20.0.2
 try {

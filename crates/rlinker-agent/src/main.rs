@@ -399,6 +399,20 @@ async fn main() -> anyhow::Result<()> {
                 }
                 // C# `CheckData`（30s）：服务端没有本端缓存 → `PushVersion++`
                 tick = tick.wrapping_add(1);
+                // VLSM NAT 表清理（C# `LinkerTunPacketHookVlsm` 的 5s 定时器）：清掉 2 小时未用的五元组
+                if tick % 17 == 0 {
+                    let mut vn = st.vnet.lock().unwrap();
+                    let n = vn.vlsm.cleanup(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0),
+                        1,
+                    );
+                    if n > 0 {
+                        log::debug!("VLSM NAT 表清理：删除 {n} 条过期记录");
+                    }
+                }
                 if tick % 100 == 0
                     && t.signal.decenter_check(DECENTER_NAME_TUNTAP).await != Some(true)
                 {

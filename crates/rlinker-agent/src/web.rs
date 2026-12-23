@@ -90,6 +90,10 @@ pub struct VnetState {
     pub peer_infos: HashMap<String, rlinker_core::tuntap_signal::TuntapInfo>,
     /// 本机 tuntap 配置的 `Guid`（C# `TuntapConfigTransfer.Info.Guid`；`ID`/`SetID` 消息用，默认全 0）
     pub tuntap_id: [u8; 16],
+    /// 本机租约/网络配置（C# `TuntapConfigTransfer.networkInfo`）：`vlsm_status` 与 `subs` 决定 VLSM 钩子的开关
+    pub lease_info: Option<rlinker_core::tuntap_signal::LeaseInfo>,
+    /// C# `LinkerTunPacketHookVlsm`：VLSM 包钩子（第 16 步 core 1:1 移植，此处接线到收包写设备/发包读设备）
+    pub vlsm: rlinker_core::tuntap_vlsm::VlsmHook,
     /// 最近收到的 IP 包记录（诊断用，最多 256 条）
     pub rx: Vec<serde_json::Value>,
     /// 当前虚拟网卡设备（系统 TUN 或 loopback）
@@ -113,6 +117,8 @@ impl Default for VnetState {
             route_items: Vec::new(),
             peer_infos: HashMap::new(),
             tuntap_id: [0u8; 16],
+            lease_info: None,
+            vlsm: rlinker_core::tuntap_vlsm::VlsmHook::new(),
             rx: Vec::new(),
             device: None,
             bridge: None,
@@ -246,11 +252,26 @@ fn vnet_json(vn: &VnetState) -> serde_json::Value {
             .collect::<Vec<_>>(),
         // C# `TuntapCidrDecenterManager.CidrRoutes`（"IP/前缀" → 机 ID）
         "cidr_routes": vn.decenter.cidr_routes().into_iter().collect::<HashMap<String, String>>(),
+        // C# `LinkerTunPacketHookVlsm` 现状（诊断用）：开关 + 对端表条数 + NAT 表条数
+        "vlsm": {
+            "status": vn.vlsm.status,
+            "enable_sub": vn.vlsm.enable_sub,
+            "networks": vn.vlsm.networks.len(),
+            "nat": vn.vlsm.nat.len(),
+        },
         "device": vn.device_kind.as_ref().map(|k| serde_json::json!({
             "kind": k,
             "name": vn.device_name.clone().unwrap_or_default(),
         })),
     })
+}
+
+/// 当前 Unix 毫秒时间戳（VLSM 钩子 NAT 表用；C# 用 `DateTime.Now`）。
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 fn parse_cidr(s: &str) -> Option<(Ipv4Addr, u8)> {
@@ -451,6 +472,43 @@ pub fn derive_lan_routes(vn: &mut VnetState, my_id: &str) -> usize {
         if !info.available || info.exists || ip == [0, 0, 0, 0] {
             vn.decenter.remove_ip(&info.machine_id);
         }
+    }
+    // VLSM 包钩子（C# `LinkerTunPacketHookVlsm`）：
+    //   `UpdateConfig(ip, prefix, status, enableSub)` —— `status`/`enable_sub` 取本机租约配置
+    //   （`enable_sub` = `SubCount > 0` = `Subs` 里 IP 非 0.0.0.0 的条数 > 0）；
+    //   `AddRoute` —— 对端表 `networkDic` 取本轮 infos（机 ID → (虚拟 IP 值, 前缀值)）。
+    {
+        let ip_v = vn
+            .my_vip
+            .and_then(|i| match i {
+                IpAddr::V4(v4) => Some(rlinker_core::tuntap::to_value(&v4.octets())),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let prefix_v = rlinker_core::tuntap::to_prefix_value(vn.my_prefix);
+        let status = vn
+            .lease_info
+            .as_ref()
+            .map(|i| i.vlsm_status)
+            .unwrap_or(rlinker_core::tuntap_signal::VLSM_ONE_WAY);
+        let enable_sub = vn
+            .lease_info
+            .as_ref()
+            .map(|i| i.subs.iter().any(|s| s.ip != Some([0, 0, 0, 0])))
+            .unwrap_or(false);
+        vn.vlsm.update_config(ip_v, prefix_v, status, enable_sub);
+        let routes: Vec<(String, u32, u32)> = infos
+            .iter()
+            .filter(|i| !i.machine_id.is_empty() && i.machine_id != my_id)
+            .map(|i| {
+                (
+                    i.machine_id.clone(),
+                    rlinker_core::tuntap::to_value(&i.ip.unwrap_or([0, 0, 0, 0])),
+                    rlinker_core::tuntap::to_prefix_value(i.prefix_length),
+                )
+            })
+            .collect();
+        vn.vlsm.add_route(&routes);
     }
     vn.derived_routes.len()
 }
@@ -678,6 +736,11 @@ pub async fn start_vnet_device(
                 }
             };
             let pkt = buf[..n].to_vec();
+            // C# `LinkerTunPacketHookVlsm.Read`：只有 `OneWay && enable_sub` 时记录出向五元组（供回程 NAT 放行）
+            {
+                let mut vn = st.vnet.lock().unwrap();
+                let _ = vn.vlsm.read(&pkt, now_ms());
+            }
             let dst = match vnet::ipv4_dest(&pkt) {
                 Some(IpAddr::V4(v)) => v,
                 _ => {
@@ -918,6 +981,24 @@ impl AppState {
                     (vn.my_vip, vn.device.clone(), resolve_peer(&vn, dst4))
                 };
                 if Some(IpAddr::V4(dst4)) == my_vip || broadcast {
+                    // C# `LinkerTunDeviceAdapter.ExecWriteHook`：`flags = Next | Write`，逐个钩子
+                    // `flags |= add; flags &= ~del;`（`Next` 了了就 break），最后只有 `Write` 还在才真的写网卡。
+                    let allow_write = {
+                        let mut vn = st.vnet.lock().unwrap();
+                        let (add, del) = vn.vlsm.write(&pkt, &from_peer, now_ms());
+                        let flags = (rlinker_core::tuntap_vlsm::FLAG_NEXT
+                            | rlinker_core::tuntap_vlsm::FLAG_WRITE
+                            | add)
+                            & !del;
+                        flags & rlinker_core::tuntap_vlsm::FLAG_WRITE != 0
+                    };
+                    if !allow_write {
+                        log::debug!(
+                            "VLSM 钩子拦下写入网卡的包（from={from_peer}, dst={dst4}, {} 字节）",
+                            pkt.len()
+                        );
+                        continue;
+                    }
                     match device {
                         Some(dev) => {
                             if let Err(e) = dev.write_packet(&pkt).await {
@@ -1572,7 +1653,16 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
             return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
         };
         let resp = match t.signal.lease_get_network().await {
-            Some(info) => serde_json::json!({"ok": true, "network": lease_info_json(&info)}),
+            Some(info) => {
+                // C# `TuntapConfigTransfer.networkInfo`：本机租约/网络配置（VLSM 钩子的 status / enable_sub 来源）
+                let my_id = state.config.lock().unwrap().machine_id.clone();
+                {
+                    let mut vn = state.vnet.lock().unwrap();
+                    vn.lease_info = Some(info.clone());
+                    derive_lan_routes(&mut vn, &my_id);
+                }
+                serde_json::json!({"ok": true, "network": lease_info_json(&info)})
+            }
             None => serde_json::json!({"ok": false, "error": "未取到网段配置（未连接或超时）"}),
         };
         return respond_json(&mut stream, 200, &resp.to_string()).await;
@@ -1601,9 +1691,16 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
                     let mut vn = state.vnet.lock().unwrap();
                     vn.my_vip = Some(IpAddr::V4(v4));
                     vn.my_prefix = got.prefix_length;
+                    vn.lease_info = Some(got.clone());
                     derive_lan_routes(&mut vn, &my_id);
                 }
             }
+        } else {
+            // 即使不应用 vip，`VlsmStatus` / `Subs` 仍属于本机租约配置（VLSM 钩子开关）
+            let my_id = state.config.lock().unwrap().machine_id.clone();
+            let mut vn = state.vnet.lock().unwrap();
+            vn.lease_info = Some(got.clone());
+            derive_lan_routes(&mut vn, &my_id);
         }
         let resp = serde_json::json!({"ok": true, "lease": lease_info_json(&got)});
         return respond_json(&mut stream, 200, &resp.to_string()).await;
