@@ -4,8 +4,8 @@ $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 $fail = 0
-$minCore = 79
-$minRt = 10
+$minCore = 83
+$minRt = 12
 
 function Run-Tests($pkg, $minPassed, $label) {
     $out = & cargo test -p $pkg 2>&1
@@ -20,18 +20,18 @@ function Run-Tests($pkg, $minPassed, $label) {
     return 0
 }
 
-Write-Host '==== [1/8] cargo test -p rlinker-core ===='
+Write-Host '==== [1/9] cargo test -p rlinker-core ===='
 if ((Run-Tests 'rlinker-core' $minCore 'rlinker-core') -ne 0) { $fail++ }
 
-Write-Host '==== [2/8] cargo test -p rlinker-rt ===='
+Write-Host '==== [2/9] cargo test -p rlinker-rt ===='
 if ((Run-Tests 'rlinker-rt' $minRt 'rlinker-rt') -ne 0) { $fail++ }
 
-Write-Host '==== [3/8] cargo check --workspace ===='
+Write-Host '==== [3/9] cargo check --workspace ===='
 $out2 = & cargo check --workspace --message-format=short 2>&1
 $errs = $out2 | Select-String -Pattern ': error'
 if ($errs) { $errs | ForEach-Object { Write-Host $_ }; Write-Host 'FAIL: workspace check'; $fail++ } else { Write-Host 'OK: workspace check' }
 
-Write-Host '==== [4/8] Zig 对齐校验（zig build test + Rust<->Zig 向量逐行对比）===='
+Write-Host '==== [4/9] Zig 对齐校验（zig build test + Rust<->Zig 向量逐行对比）===='
 $zigCmd = Get-Command zig -ErrorAction SilentlyContinue
 if (-not $zigCmd) {
     Write-Host 'SKIP: 未找到 zig 命令，跳过 Zig 对齐校验（不计入 PASS）'
@@ -42,7 +42,7 @@ if (-not $zigCmd) {
     if ($alignCode -ne 0) { Write-Host "FAIL: zig align (exit $alignCode)"; $fail++ } else { Write-Host 'OK: zig align' }
 }
 
-Write-Host '==== [5/8] C#<->Rust FEC 对齐校验（真实 C# linker.fec 源码 vs Rust fec_linker）===='
+Write-Host '==== [5/9] C#<->Rust FEC 对齐校验（真实 C# linker.fec 源码 vs Rust fec_linker）===='
 $dotnetCmd = Get-Command dotnet -ErrorAction SilentlyContinue
 if (-not $dotnetCmd) {
     Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# 对齐校验（不计入 PASS）'
@@ -53,7 +53,7 @@ if (-not $dotnetCmd) {
     if ($csCode -ne 0) { Write-Host "FAIL: csharp fec align (exit $csCode)"; $fail++ } else { Write-Host 'OK: csharp fec align' }
 }
 
-Write-Host '==== [6/8] C#<->Rust 信令帧对齐校验（真实 C# MessengerWrap.cs vs Rust messenger）===='
+Write-Host '==== [6/9] C#<->Rust 信令帧对齐校验（真实 C# MessengerWrap.cs vs Rust messenger）===='
 if (-not $dotnetCmd) {
     Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# 信令对齐校验（不计入 PASS）'
 } else {
@@ -63,7 +63,7 @@ if (-not $dotnetCmd) {
     if ($sigCode -ne 0) { Write-Host "FAIL: csharp signal align (exit $sigCode)"; $fail++ } else { Write-Host 'OK: csharp signal align' }
 }
 
-Write-Host '==== [7/8] C#<->Rust 信令 payload 对齐校验（真 MemoryPack + TunnelSerializer.cs vs Rust tunnel_signal）===='
+Write-Host '==== [7/9] C#<->Rust 信令 payload 对齐校验（真 MemoryPack + TunnelSerializer.cs vs Rust tunnel_signal）===='
 if (-not $dotnetCmd) {
     Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# payload 对齐校验（不计入 PASS）'
 } else {
@@ -73,7 +73,7 @@ if (-not $dotnetCmd) {
     if ($payCode -ne 0) { Write-Host "FAIL: csharp payload align (exit $payCode)"; $fail++ } else { Write-Host 'OK: csharp payload align' }
 }
 
-Write-Host '==== [8/8] C#<->Rust 转发报头对齐校验（真实 C# ForwardReadPacket.cs vs Rust forward）===='
+Write-Host '==== [8/9] C#<->Rust 转发报头对齐校验（真实 C# ForwardReadPacket.cs vs Rust forward）===='
 if (-not $dotnetCmd) {
     Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# 转发报头对齐校验（不计入 PASS）'
 } else {
@@ -81,6 +81,16 @@ if (-not $dotnetCmd) {
     $fwCode = $LASTEXITCODE
     $fwOut | Select-Object -Last 5 | ForEach-Object { Write-Host $_ }
     if ($fwCode -ne 0) { Write-Host "FAIL: csharp forward align (exit $fwCode)"; $fail++ } else { Write-Host 'OK: csharp forward align' }
+}
+
+Write-Host '==== [9/9] C#<->Rust SOCKS5 协议对齐校验（真实 C# Socks5Parser.cs vs Rust socks5）===='
+if (-not $dotnetCmd) {
+    Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# SOCKS5 对齐校验（不计入 PASS）'
+} else {
+    $s5Out = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tools\align-cs-socks5.ps1') 2>&1
+    $s5Code = $LASTEXITCODE
+    $s5Out | Select-Object -Last 5 | ForEach-Object { Write-Host $_ }
+    if ($s5Code -ne 0) { Write-Host "FAIL: csharp socks5 align (exit $s5Code)"; $fail++ } else { Write-Host 'OK: csharp socks5 align' }
 }
 
 if ($fail -gt 0) { Write-Host "REGRESSION FAILED ($fail)"; exit 1 }

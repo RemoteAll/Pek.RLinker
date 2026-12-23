@@ -20,3 +20,5 @@ tools/cs-payload-vectors/bin/
 tools/cs-payload-vectors/obj/
 tools/cs-forward-vectors/bin/
 tools/cs-forward-vectors/obj/
+tools/cs-socks5-vectors/bin/
+tools/cs-socks5-vectors/obj/

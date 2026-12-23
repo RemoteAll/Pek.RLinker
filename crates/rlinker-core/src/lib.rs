@@ -24,6 +24,7 @@ pub mod portmap;
 pub mod radar;
 pub mod signin_signal;
 pub mod signaling;
+pub mod socks5;
 pub mod stun;
 pub mod tunnel_signal;
 pub mod vnet;

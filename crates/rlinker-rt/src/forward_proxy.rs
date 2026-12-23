@@ -12,9 +12,13 @@
 //!    `HndlePshAckUdp` 用 `packet.Port` 查 `udpListens` 而发起方填的是 0、回包套了 SOCKS5 UDP 头）。
 //!    Rust 侧按意图实现：发真实字节、清听端口回填到 `port` 字段、回程发裸数据报（不做 SOCKS5 包装）。
 //! 2. 流键里带上了对端机 ID（C# 是全局四元组）；线上字节不变，只防不同对端的同四元组互相串流。
+//! 3. SOCKS5/HTTP 入口：C# 在 `linker.messenger.socks5\Socks5Proxy`（独立进程/端口），用
+//!    `Socks5CidrDecenterManager` 把目标 IP 的 CIDR 映射到机 ID、再选对端；本项目把它合进本代理的
+//!    `ListenMode::Socks5`（多一个 `start_socks5` 入口），对端由 API 显式指定（不做 CIDR 重映射）。
+//!    SOCKS5 协议解析/组装全部复用 `rlinker_core::socks5`（与 C# `Socks5Parser` 逐字节对齐）。
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,6 +27,7 @@ use rlinker_core::forward::{
     ipv4_to_value, value_to_ipv4, ForwardHeader, FLAG_PSH, FLAG_PSH_ACK, FLAG_RST, FLAG_RST_ACK,
     FLAG_SYN, FLAG_SYN_ACK, HEADER_LEN, PROTOCOL_TCP, PROTOCOL_UDP,
 };
+use rlinker_core::socks5 as s5;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -41,6 +46,15 @@ const UDP_IDLE: Duration = Duration::from_secs(60);
 /// 转发层一次最多发 8KB 头+数据，远小于该上限）。
 const READ_CHUNK: usize = 8 * 1024;
 
+/// 本地监听端口的入口模式。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ListenMode {
+    /// 固定目标转发（`start_forward`）：目标写在 `ForwardCache`。
+    Forward,
+    /// SOCKS5 / HTTP 代理入口（`start_socks5`）：目标由客户端握手时给出。
+    Socks5,
+}
+
 /// 本地转发配置（C# `messenger.forward.ForwardProxy.ForwardProxyCacheInfo`）。
 #[derive(Clone)]
 struct ForwardCache {
@@ -48,6 +62,14 @@ struct ForwardCache {
     dst_port: u16,
     machine_id: String,
     buffer_size: u8,
+    mode: ListenMode,
+}
+
+/// 发起方 UDP 监听（`udp_listens` 的值）：socket + 入口模式（决定回程是否套 SOCKS5 UDP 头）。
+#[derive(Clone)]
+struct UdpListen {
+    sock: Arc<UdpSocket>,
+    mode: ListenMode,
 }
 
 /// TCP 流键：`(对端, srcAddr, srcPort, dstAddr, dstPort)`。
@@ -151,8 +173,8 @@ pub struct ForwardProxy {
     tcp_flows: Mutex<HashMap<FlowKey, Arc<TcpFlow>>>,
     /// UDP 流表（目标侧）
     udp_flows: Mutex<HashMap<UdpKey, Arc<UdpFlow>>>,
-    /// 发起方 UDP 监听 socket（`PshAck` 回程按 `port` 字段找它）
-    udp_listens: Mutex<HashMap<u16, Arc<UdpSocket>>>,
+    /// 发起方 UDP 监听 socket（`PshAck` 回程按 `port` 字段找它），带入口模式
+    udp_listens: Mutex<HashMap<u16, UdpListen>>,
     /// 监听/接收任务句柄（`stop_forward` 用）
     tasks: Mutex<HashMap<u16, Vec<tokio::task::JoinHandle<()>>>>,
     /// 单次从 socket 读取（= 一个 Psh 帧的载荷）的最大字节数
@@ -275,9 +297,80 @@ impl ForwardProxy {
                 ))
             }
         };
-        let tcp_std = std::net::TcpListener::bind(("0.0.0.0", port))?;
-        let actual = tcp_std.local_addr()?.port();
-        let udp_std = std::net::UdpSocket::bind(("0.0.0.0", actual))?;
+        self.start_listen(
+            port,
+            ListenMode::Forward,
+            ipv4_to_value(dst_v4),
+            target.port(),
+            machine_id,
+            buffer_size,
+            format!("目标 {target}"),
+        )
+    }
+
+    /// 起 SOCKS5（+HTTP 代理）监听：本地 TCP+UDP 监听 `port`（0 = 随机），
+    /// 目标地址由客户端握手给出（C# `linker.messenger.socks5\Socks5Proxy`）。返回实际监听端口。
+    pub fn start_socks5(
+        self: &Arc<Self>,
+        port: u16,
+        machine_id: String,
+        buffer_size: u8,
+    ) -> std::io::Result<u16> {
+        self.start_listen(
+            port,
+            ListenMode::Socks5,
+            0,
+            0,
+            machine_id,
+            buffer_size,
+            "SOCKS5/HTTP 入口（目标由握手决定）".to_string(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_listen(
+        self: &Arc<Self>,
+        port: u16,
+        mode: ListenMode,
+        dst_addr: u32,
+        dst_port: u16,
+        machine_id: String,
+        buffer_size: u8,
+        desc: String,
+    ) -> std::io::Result<u16> {
+        // TCP+UDP 必须绑在同一端口上（C# `StartForward` 也是）；`port == 0` 由系统挑 TCP 随机端口后，
+        // 该端口可能正被别人用作 UDP（且并发测试里更常见）→ 重挑，最多 32 次。
+        let (tcp_std, udp_std, actual) = {
+            let mut last_err: Option<std::io::Error> = None;
+            let mut chosen = None;
+            for _ in 0..32 {
+                let tcp = std::net::TcpListener::bind(("0.0.0.0", port))?;
+                let at = tcp.local_addr()?.port();
+                match std::net::UdpSocket::bind(("0.0.0.0", at)) {
+                    Ok(udp) => {
+                        chosen = Some((tcp, udp, at));
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        if port != 0 {
+                            return Err(last_err.unwrap());
+                        }
+                    }
+                }
+            }
+            match chosen {
+                Some(v) => v,
+                None => {
+                    return Err(last_err.unwrap_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::AddrInUse,
+                            format!("无法为转发监听分配 TCP+UDP 同端口（port={port}）"),
+                        )
+                    }))
+                }
+            }
+        };
         tcp_std.set_nonblocking(true)?;
         udp_std.set_nonblocking(true)?;
         let tcp = TcpListener::from_std(tcp_std)?;
@@ -286,13 +379,17 @@ impl ForwardProxy {
         self.caches.lock().unwrap().insert(
             actual,
             ForwardCache {
-                dst_addr: ipv4_to_value(dst_v4),
-                dst_port: target.port(),
+                dst_addr,
+                dst_port,
                 machine_id: machine_id.clone(),
                 buffer_size,
+                mode,
             },
         );
-        self.udp_listens.lock().unwrap().insert(actual, udp.clone());
+        self.udp_listens
+            .lock()
+            .unwrap()
+            .insert(actual, UdpListen { sock: udp.clone(), mode });
 
         // TCP 监听（C# `StartAcceptTcp` → `ProcessAcceptTcp`）
         let proxy = self.clone();
@@ -331,6 +428,24 @@ impl ForwardProxy {
                 };
                 let cache = proxy.caches.lock().unwrap().get(&actual).cloned();
                 let Some(cache) = cache else { continue };
+                let pkt = &buf[..n];
+                let (d_addr, d_port, payload): (u32, u16, Vec<u8>) = match cache.mode {
+                    ListenMode::Forward => (cache.dst_addr, cache.dst_port, pkt.to_vec()),
+                    ListenMode::Socks5 => {
+                        // C# `Socks5Proxy.Tunneling` 的 UDP 分支：目标写在报文头里
+                        // `[RSV 2][FRAG 1][ATYP][ADDR][PORT][DATA...]`；IPv6 不支持（C# 同样丢弃）。
+                        let Some(ep) = s5::get_remote_endpoint(pkt) else { continue };
+                        if ep.atyp == s5::ATYP_IPV6 {
+                            continue;
+                        }
+                        let Some((a, p)) = endpoint_ipv4(&ep).await else { continue };
+                        let data = s5::get_udp_data(pkt).unwrap_or(&[]).to_vec();
+                        if data.is_empty() {
+                            continue;
+                        }
+                        (a, p, data)
+                    }
+                };
                 let header = ForwardHeader {
                     flag: FLAG_PSH,
                     protocol: PROTOCOL_UDP,
@@ -339,10 +454,10 @@ impl ForwardProxy {
                     port: actual,
                     src_addr: ipv4_to_value(*from4.ip()),
                     src_port: from.port(),
-                    dst_addr: cache.dst_addr,
-                    dst_port: cache.dst_port,
+                    dst_addr: d_addr,
+                    dst_port: d_port,
                 };
-                proxy.send_packet(&cache.machine_id, &header, &buf[..n]).await;
+                proxy.send_packet(&cache.machine_id, &header, &payload).await;
             }
         });
 
@@ -351,7 +466,7 @@ impl ForwardProxy {
             .unwrap()
             .insert(actual, vec![tcp_task, udp_task]);
         log::info!(
-            "forward 已启动：监听 {actual}（TCP+UDP）→ 对端 {machine_id} 目标 {target}（buffer_size={buffer_size}）"
+            "forward 已启动：监听 {actual}（TCP+UDP）→ 对端 {machine_id} {desc}（buffer_size={buffer_size}）"
         );
         Ok(actual)
     }
@@ -423,7 +538,7 @@ impl ForwardProxy {
     // ---------------- 发起方（本地监听端） ----------------
 
     /// C# `ProcessAcceptTcp`：本地 accept → 发 `Syn` → 等 `SynAck`（15s）→ 双向转发。
-    async fn accept_tcp(self: Arc<Self>, stream: TcpStream, listen_port: u16) {
+    async fn accept_tcp(self: Arc<Self>, mut stream: TcpStream, listen_port: u16) {
         let Some(cache) = self.caches.lock().unwrap().get(&listen_port).cloned() else {
             log::warn!("forward 端口 {listen_port} 已停止，关闭新连接");
             return;
@@ -436,7 +551,7 @@ impl ForwardProxy {
             }
         };
         // C# `Tunneling` → `ConnectTunnel`：拿不到隧道就关掉本地连接
-        if !self.has_peer(&cache.machine_id) {
+        if cache.mode == ListenMode::Forward && !self.has_peer(&cache.machine_id) {
             log::warn!(
                 "forward 无到 {} 的隧道连接（目标 {:?}:{}），关闭本地连接",
                 cache.machine_id,
@@ -445,6 +560,18 @@ impl ForwardProxy {
             );
             return;
         }
+        // SOCKS5 / HTTP 入口：先握手得出目标（失败时无回执，直接关连接）
+        let (dst_addr, dst_port, early_data) = match cache.mode {
+            ListenMode::Forward => (cache.dst_addr, cache.dst_port, Vec::new()),
+            ListenMode::Socks5 => {
+                match socks5_tcp_tunnel(&mut stream, listen_port, self.has_peer(&cache.machine_id))
+                    .await
+                {
+                    Some(v) => v,
+                    None => return,
+                }
+            }
+        };
         let header = ForwardHeader {
             flag: FLAG_SYN,
             protocol: PROTOCOL_TCP,
@@ -452,15 +579,15 @@ impl ForwardProxy {
             port: client.port(),
             src_addr: 0,
             src_port: 0,
-            dst_addr: cache.dst_addr,
-            dst_port: cache.dst_port,
+            dst_addr,
+            dst_port,
         };
         let key = FlowKey {
             peer: cache.machine_id.clone(),
             src_addr: 0,
             src_port: client.port(),
-            dst_addr: cache.dst_addr,
-            dst_port: cache.dst_port,
+            dst_addr,
+            dst_port,
         };
         let (pipe_tx, pipe_rx) = mpsc::channel::<Vec<u8>>(64);
         let (syn_tx, syn_rx) = oneshot::channel();
@@ -473,7 +600,8 @@ impl ForwardProxy {
         self.tcp_flows.lock().unwrap().insert(key.clone(), flow.clone());
 
         // 发 Syn（Length = 0，对齐 C# `token.ReadPacket.Length = length`；`Tunneling` 返回 0）
-        self.send_with_flow(&flow, FLAG_SYN, &[]).await;
+        // SOCKS5/HTTP 非 CONNECT 请求的请求头需要当成首包数据带过去（C# `return length`）
+        self.send_with_flow(&flow, FLAG_SYN, &early_data).await;
 
         let approved = match tokio::time::timeout(SYNACK_TIMEOUT, syn_rx).await {
             Ok(Ok(v)) => Some(v),
@@ -483,8 +611,8 @@ impl ForwardProxy {
             log::warn!(
                 "forward SynAck 等待超时（对端 {}，目标 {:?}:{}，本地客户端端口 {}）",
                 cache.machine_id,
-                value_to_ipv4(cache.dst_addr),
-                cache.dst_port,
+                value_to_ipv4(dst_addr),
+                dst_port,
                 client.port()
             );
             self.finish_flow(&key, &flow, FLAG_RST).await;
@@ -779,9 +907,12 @@ impl ForwardProxy {
     }
 
     /// 处理对端 UDP `PshAck`（发起方，C# `HndlePshAckUdp`）：按 `port` 字段找本地监听 socket，回发给客户端。
+    /// SOCKS5 入口（C# `ForwardProxyUdp` 调 `Socks5Parser.MakeUdpResponse`）：回程要套上
+    /// `[RSV 2][FRAG 1][ATYP][ADDR][PORT]`（地址用原目标 = `header.dst_addr/dst_port`），
+    /// 普通转发入口发裸数据报。
     async fn handle_psh_ack_udp(&self, peer: &str, header: ForwardHeader, data: &[u8]) {
-        let sock = self.udp_listens.lock().unwrap().get(&header.port).cloned();
-        let Some(sock) = sock else {
+        let listen = self.udp_listens.lock().unwrap().get(&header.port).cloned();
+        let Some(listen) = listen else {
             log::debug!(
                 "forward UDP PshAck 找不到监听端口 {}（对端 {peer}），丢弃 {} 字节",
                 header.port,
@@ -789,10 +920,211 @@ impl ForwardProxy {
             );
             return;
         };
-        let dst = SocketAddr::new(IpAddr::V4(value_to_ipv4(header.src_addr)), header.src_port);
-        if let Err(e) = sock.send_to(data, dst).await {
-            log::debug!("forward UDP 回发客户端 {dst} 失败: {e}");
+        let src = SocketAddr::new(IpAddr::V4(value_to_ipv4(header.src_addr)), header.src_port);
+        let payload = match listen.mode {
+            ListenMode::Forward => data.to_vec(),
+            ListenMode::Socks5 => {
+                let target = SocketAddr::new(IpAddr::V4(value_to_ipv4(header.dst_addr)), header.dst_port);
+                s5::make_udp_response(target, data)
+            }
+        };
+        if let Err(e) = listen.sock.send_to(&payload, src).await {
+            log::debug!("forward UDP 回发客户端 {src} 失败: {e}");
         }
+    }
+}
+
+/// SOCKS5/HTTP 入口的握手结果：`(目标地址值, 目标端口, 随 Syn 首包带过去的数据)`。
+///
+/// C# `Socks5Proxy.Tunneling`：首包里含 `Host: ` → 当 HTTP 代代理（`ProcessHttp`），
+/// 否则当 SOCKS5（`ProcessSocks5`）。返回 `None` = 关掉本地连接。
+async fn socks5_tcp_tunnel(
+    stream: &mut TcpStream,
+    listen_port: u16,
+    peer_ok: bool,
+) -> Option<(u32, u16, Vec<u8>)> {
+    let mut buf = vec![0u8; READ_CHUNK];
+    // C# `ProcessReceiveTcp` 先收一块再分派；Rust 给 3s（对齐 `ReceiveCommandData` 的 3000ms）
+    let n = match tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf)).await {
+        Ok(Ok(n)) if n > 0 => n,
+        _ => return None,
+    };
+    let first = buf[..n].to_vec();
+    // C#：`memory.Span.IndexOf("Host: ") >= 0` → HTTP
+    if first.windows(6).any(|w| w == b"Host: ") {
+        return http_tunnel(stream, &first, peer_ok).await;
+    }
+    socks5_handshake(stream, &first, listen_port, peer_ok).await
+}
+
+/// C# `Socks5Proxy.ProcessHttp`：从 `Host: ` 取主机（无端口补 80）→ DNS，`CONNECT` 回 200/502，
+/// 其他方法把整个请求头和原始数据一起转（`Tunneling` 返回 length）。
+async fn http_tunnel(
+    stream: &mut TcpStream,
+    first: &[u8],
+    peer_ok: bool,
+) -> Option<(u32, u16, Vec<u8>)> {
+    let text = String::from_utf8_lossy(first);
+    let host = text.split("Host: ").nth(1)?.split("\r\n").next()?.trim().to_string();
+    let is_connect = first.starts_with(b"CONNECT");
+    // C# `NetworkHelper.GetEndPointAsync(host, 80)`：host 没带端口就补 80
+    let with_port = if host.contains(':') { host.clone() } else { format!("{host}:80") };
+    let resolved = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::lookup_host(with_port.as_str()),
+    )
+    .await
+    .ok()?
+    .ok()?
+    .find(|a| a.is_ipv4())?;
+    let IpAddr::V4(v4) = resolved.ip() else { return None };
+    if is_connect {
+        let resp: &[u8] = if peer_ok {
+            b"HTTP/1.1 200 Connection Established\r\n\r\n"
+        } else {
+            b"HTTP/1.1 502 Bad Gateway\r\n\r\n"
+        };
+        let _ = stream.write_all(resp).await;
+    }
+    if !peer_ok {
+        return None;
+    }
+    let early = if is_connect { Vec::new() } else { first.to_vec() };
+    Some((ipv4_to_value(v4), resolved.port(), early))
+}
+
+/// C# `Socks5Proxy.ProcessSocks5`：
+/// ① 问候（`ValidateRequestData`）→ 回 `[5, 0]`（只支持无认证，同 C#）；
+/// ② 命令（`ValidateCommandData`）：`UDP_ASSOCIATE` → 回 `REP=0` + `0.0.0.0:监听端口` 后关 TCP（UDP 走同端口）；
+/// ③ `CONNECT`：IPv6 → `REP=8`（`AddressNotAllow`）；域名 → DNS（失败 `REP=8`）；
+/// 有到该对端的隧道 → `REP=0`，否则 `REP=3`（`NetworkError`）。
+///
+/// 偏差：C# 在 21 字节小窗口里做握手（长域名/长请求头会被截断）；Rust 用增长缓冲直到校验通过。
+async fn socks5_handshake(
+    stream: &mut TcpStream,
+    first: &[u8],
+    listen_port: u16,
+    peer_ok: bool,
+) -> Option<(u32, u16, Vec<u8>)> {
+    let mut acc = first.to_vec();
+    // ---- 步骤 1：问候 ----
+    loop {
+        match s5::validate_data(s5::STEP_REQUEST, &acc) {
+            s5::VALIDATE_EQUAL => break,
+            s5::VALIDATE_TOO_SHORT => {
+                if !read_more(stream, &mut acc).await {
+                    return None;
+                }
+            }
+            v => {
+                log::debug!("socks5 问候校验失败：{v}");
+                return None;
+            }
+        }
+    }
+    // 把「问候之后多读到的那部分」当作命令的开头
+    let greet_len = 2 + acc.get(1).copied().unwrap_or(0) as usize;
+    let mut acc: Vec<u8> = if acc.len() > greet_len {
+        acc[greet_len..].to_vec()
+    } else {
+        Vec::new()
+    };
+    stream.write_all(&[5u8, 0u8]).await.ok()?;
+
+    // ---- 步骤 2：命令 ----
+    loop {
+        match s5::validate_data(s5::STEP_COMMAND, &acc) {
+            s5::VALIDATE_EQUAL => break,
+            s5::VALIDATE_TOO_SHORT => {
+                if !read_more(stream, &mut acc).await {
+                    return None;
+                }
+            }
+            v => {
+                log::debug!("socks5 命令校验失败：{v}");
+                return None;
+            }
+        }
+    }
+    let cmd = acc[1];
+    if cmd == s5::CMD_UDP_ASSOCIATE {
+        // C#：回 `MakeConnectResponse(0, 0.0.0.0:LocalEndpoint.Port)` 后返回（连接为 null → 关 TCP）
+        let resp = s5::make_connect_response(
+            s5::REP_SUCCESS,
+            SocketAddr::from(([0, 0, 0, 0], listen_port)),
+        );
+        let _ = stream.write_all(&resp).await;
+        return None;
+    }
+    // 其余命令（CONNECT / BIND）同 C#：都走「取端点 → 连隧道」路径
+    let ep = s5::get_remote_endpoint(&acc)?;
+    if ep.atyp == s5::ATYP_IPV6 {
+        let resp = s5::make_connect_response(
+            s5::REP_ADDRESS_TYPE_NOT_SUPPORTED,
+            SocketAddr::from(([0, 0, 0, 0], 0)),
+        );
+        let _ = stream.write_all(&resp).await;
+        return None;
+    }
+    let Some((dst_addr, dst_port)) = endpoint_ipv4(&ep).await else {
+        // 域名解析失败（C# `GetDomainIp == null` → `AddressNotAllow`）
+        let resp = s5::make_connect_response(
+            s5::REP_ADDRESS_TYPE_NOT_SUPPORTED,
+            SocketAddr::from(([0, 0, 0, 0], 0)),
+        );
+        let _ = stream.write_all(&resp).await;
+        return None;
+    };
+    let rep = if peer_ok {
+        s5::REP_SUCCESS
+    } else {
+        s5::REP_NETWORK_ERROR
+    };
+    let resp = s5::make_connect_response(rep, SocketAddr::from(([0, 0, 0, 0], 0)));
+    let _ = stream.write_all(&resp).await;
+    if !peer_ok {
+        return None;
+    }
+    Some((dst_addr, dst_port, Vec::new()))
+}
+
+/// 再读一块追加到 `acc`；对端关闭或 3s 超时（C# `CancellationTokenSource(3000)`）返回 false。
+async fn read_more(stream: &mut TcpStream, acc: &mut Vec<u8>) -> bool {
+    let mut tmp = [0u8; 2048];
+    match tokio::time::timeout(Duration::from_secs(3), stream.read(&mut tmp)).await {
+        Ok(Ok(n)) if n > 0 => {
+            acc.extend_from_slice(&tmp[..n]);
+            true
+        }
+        Ok(Ok(_)) => false,
+        _ => false,
+    }
+}
+
+/// `Socks5Endpoint` → `(IPv4 值, 端口)`：IPv4 直接用；域名走 DNS（同 C# `GetDomainIp`）；
+/// IPv6 / 解析失败返回 `None`。
+async fn endpoint_ipv4(ep: &s5::Socks5Endpoint) -> Option<(u32, u16)> {
+    match ep.atyp {
+        s5::ATYP_IPV4 if ep.addr.len() == 4 => {
+            let v4 = Ipv4Addr::new(ep.addr[0], ep.addr[1], ep.addr[2], ep.addr[3]);
+            Some((ipv4_to_value(v4), ep.port))
+        }
+        s5::ATYP_DOMAIN => {
+            let host = ep.domain()?;
+            let sa = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::net::lookup_host((host.as_str(), ep.port)),
+            )
+            .await
+            .ok()?
+            .ok()?
+            .find(|a| a.is_ipv4())?;
+            match sa.ip() {
+                IpAddr::V4(v4) => Some((ipv4_to_value(v4), sa.port())),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -1057,5 +1389,141 @@ mod tests {
         let parsed = ForwardHeader::parse(&pkt).unwrap();
         assert_eq!(parsed, h);
         assert_eq!(&pkt[HEADER_LEN..], b"abc");
+    }
+
+    #[tokio::test]
+    async fn socks5_tcp_connect_roundtrip() {
+        // 目标：回显服务
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = echo.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16 * 1024];
+                    loop {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if s.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let a = ForwardProxy::new("A".to_string());
+        let b = ForwardProxy::new("B".to_string());
+        let (_b_tx, mut a_rx, _a_tx, mut b_rx) = tunnel_pair(&a, &b);
+        let a_in = a.clone();
+        tokio::spawn(async move {
+            while let Some(pkt) = a_rx.recv().await {
+                a_in.input("B", pkt).await;
+            }
+        });
+        let b_in = b.clone();
+        tokio::spawn(async move {
+            while let Some(pkt) = b_rx.recv().await {
+                b_in.input("A", pkt).await;
+            }
+        });
+
+        // A 是 SOCKS5 入口（目标由客户端给），B 是出口（连目标）
+        let port = a.start_socks5(0, "B".to_string(), 3).expect("start_socks5");
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+
+        // ① 问候 → [5, 0]
+        client.write_all(&[5, 1, 0]).await.unwrap();
+        let mut greet = [0u8; 2];
+        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut greet))
+            .await
+            .expect("问候回复超时")
+            .unwrap();
+        assert_eq!(greet, [5, 0]);
+
+        // ② CONNECT 127.0.0.1:<echo> → REP=0
+        let mut req = vec![5u8, 1, 0, 1, 127, 0, 0, 1];
+        req.extend_from_slice(&echo_addr.port().to_be_bytes());
+        client.write_all(&req).await.unwrap();
+        let mut rep = [0u8; 10];
+        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut rep))
+            .await
+            .expect("CONNECT 回复超时")
+            .unwrap();
+        assert_eq!(&rep[..2], &[5, 0], "REP 应为成功，实际 {:?}", rep);
+
+        // ③ 数据往返（客户端 → A → B → echo → B → A → 客户端）
+        client.write_all(b"ping-socks5").await.unwrap();
+        let mut rbuf = vec![0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(5), client.read(&mut rbuf))
+            .await
+            .expect("echo 超时")
+            .unwrap();
+        assert_eq!(&rbuf[..n], b"ping-socks5");
+
+        a.stop_forward(port);
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_associate_roundtrip() {
+        // 目标：UDP 回显
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            loop {
+                match echo.recv_from(&mut buf).await {
+                    Ok((n, from)) => {
+                        let _ = echo.send_to(&buf[..n], from).await;
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let a = ForwardProxy::new("A".to_string());
+        let b = ForwardProxy::new("B".to_string());
+        let (_b_tx, mut a_rx, _a_tx, mut b_rx) = tunnel_pair(&a, &b);
+        let a_in = a.clone();
+        tokio::spawn(async move {
+            while let Some(pkt) = a_rx.recv().await {
+                a_in.input("B", pkt).await;
+            }
+        });
+        let b_in = b.clone();
+        tokio::spawn(async move {
+            while let Some(pkt) = b_rx.recv().await {
+                b_in.input("A", pkt).await;
+            }
+        });
+
+        let port = a.start_socks5(0, "B".to_string(), 3).expect("start_socks5");
+
+        // 客户端发 SOCKS5 UDP 报文：`[RSV 2][FRAG 1][ATYP 1][127.0.0.1][echo port][data]`
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut pkt: Vec<u8> = vec![0, 0, 0, 1, 127, 0, 0, 1];
+        pkt.extend_from_slice(&echo_addr.port().to_be_bytes());
+        pkt.extend_from_slice(b"udp-socks5");
+        client
+            .send_to(&pkt, ("127.0.0.1", port))
+            .await
+            .unwrap();
+
+        let mut buf = vec![0u8; 128];
+        let (n, from) = tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut buf))
+            .await
+            .expect("UDP 回包超时")
+            .unwrap();
+        assert_eq!(from.port(), port, "回包应来自 SOCKS5 监听端口");
+        // 回包应套上 SOCKS5 UDP 头，地址 = 原目标
+        let mut expect = vec![0u8, 0, 0, 1, 127, 0, 0, 1];
+        expect.extend_from_slice(&echo_addr.port().to_be_bytes());
+        expect.extend_from_slice(b"udp-socks5");
+        assert_eq!(&buf[..n], &expect[..]);
+
+        a.stop_forward(port);
     }
 }

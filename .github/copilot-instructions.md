@@ -21,14 +21,15 @@
 | 信令 | **已按 C# 对齐**（2026-12-23）：控制端口首字节 `ResolverType` 分流（`1`=messenger：TLS + `SignIn_V_1_3_1` 登录 + `messenger_id` 2001~2008 转发；`2`=旧中继，仍自创待重做）；细节见 `docs/协议规范.md` §6 |
 | 端口映射 | UPnP/NAT-PMP 按 `linker.upnp` 实现（SSDP/SOAP/NAT-PMP 报文逐字节对齐） |
 | 端口转发 | **已按 C# 对齐**（2026-12-23）：`core::forward` 17 字节报头 + `rt::forward_proxy` 状态机（向量 111 条、rt 单测 4 个）；agent 按 `transaction_id` 分通道（`forward` → `ForwardProxy`；`/api/forward` 走 `ensure_forward_channel` + `start_forward`）；旧 `TunnelMux` 只剩 SOCKS5 / 虚拟网卡 |
+| SOCKS5 | **第 1 步完成**（2026-12-23）：`core::socks5` 1:1 移植 C# `Socks5Parser.cs`（向量 32 条）+ `rt::forward_proxy` 新增 `ListenMode::Socks5` / `start_socks5`（SOCKS5/HTTP 握手 + UDP 中继头剥/套，rt 单测 2 个）；待 agent 接线（`socks5` 通道 + `/api/socks5`）与删旧 mux socks5 |
 | Web 配置 | `rlinker-agent` 内嵌 HTTP 配置面 + `/api/*` 令牌鉴权；前端禁止原生 `alert/confirm/prompt` |
 | 依赖镜像 | `.cargo/config.toml` 已配 rsproxy-sparse |
 
 ## 常用命令
 
 ```powershell
-cargo test -p rlinker-core           # 纯逻辑单测（当前 79 个）
-cargo test -p rlinker-rt             # 运行时单测（当前 10 个）
+cargo test -p rlinker-core           # 纯逻辑单测（当前 83 个）
+cargo test -p rlinker-rt             # 运行时单测（当前 12 个）
 cargo check --workspace              # 工作区编译
 cargo build --workspace --bins       # 出信令服务端 / agent 二进制
 .\tools\regression.ps1               # 一键回归（tests + check + Zig 对齐，退出码 0/1）
@@ -36,6 +37,7 @@ cargo build --workspace --bins       # 出信令服务端 / agent 二进制
 .\tools\smoke.ps1                    # 端到端打洞冒烟（起服务端 + 两 agent）
 .\tools\smoke-relay.ps1              # 旧中继兜底冒烟（--relay-only，RELAY-OK）
 .\tools\align-cs-forward.ps1          # C# <-> Rust 转发报头向量逐行对比（CS-FORWARD-ALIGN-OK）
+.\tools\align-cs-socks5.ps1           # C# <-> Rust SOCKS5 协议向量逐行对比（CS-SOCKS5-ALIGN-OK，32 行）
 ```
 
 ## 每轮收尾（务必）
