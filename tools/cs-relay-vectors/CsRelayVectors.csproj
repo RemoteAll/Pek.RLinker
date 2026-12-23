@@ -18,6 +18,7 @@
     <Compile Include="G:\GitHub\linker\src\linker.messenger.serializer.memorypack\RelaySerializer.cs" />
     <Compile Include="G:\GitHub\linker\src\linker.messenger.serializer.memorypack\NodeSerializer.cs" />
     <Compile Include="G:\GitHub\linker\src\linker.messenger.serializer.memorypack\IPEndPointFormatter.cs" />
+    <Compile Include="G:\GitHub\linker\src\linker.messenger.serializer.memorypack\IPAddressFormatter.cs" />
     <Compile Include="G:\GitHub\linker\src\linker.messenger.updater\Config.cs" />
     <Compile Include="G:\GitHub\linker\src\linker.messenger.serializer.memorypack\UpdaterSerializer.cs" />
     <Compile Include="G:\GitHub\linker\src\linker.messenger.serializer.memorypack\ReverseSerializer.cs" />

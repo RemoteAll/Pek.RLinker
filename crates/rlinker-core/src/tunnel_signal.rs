@@ -27,7 +27,7 @@ fn ip_bytes(addr: &IpAddr) -> Vec<u8> {
     }
 }
 
-fn write_ip_address(w: &mut MpWriter, addr: &IpAddr) {
+pub(crate) fn write_ip_address(w: &mut MpWriter, addr: &IpAddr) {
     let bytes = ip_bytes(addr);
     // C#：WriteCollectionHeader(bytesWritten + 4); WriteSpan([bytesWritten][bytes])
     w.collection_header(Some(bytes.len() + 4));
@@ -37,7 +37,7 @@ fn write_ip_address(w: &mut MpWriter, addr: &IpAddr) {
     w.span(&span);
 }
 
-fn read_ip_address(r: &mut MpReader) -> Result<Option<IpAddr>, String> {
+pub(crate) fn read_ip_address(r: &mut MpReader) -> Result<Option<IpAddr>, String> {
     let Some(_header) = r.collection_header()? else {
         return Ok(None);
     };

@@ -5,6 +5,7 @@
 //! - UDP/TCP 信标端口：回传客户端的公网 IP:端口（信标协议）；UDP 同端口兼作 STUN Binding 服务端
 
 mod control;
+mod reverse;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -108,6 +109,10 @@ async fn main() -> anyhow::Result<()> {
     // 主控→节点拨号（C# `NodeReportTransfer.SignInTask`，10s 一轮）+ 节点上报（C# `ReportTask`，5s 一轮）
     control::spawn_node_dialer(state.clone());
     control::spawn_report_task(state.clone());
+    // Reverse 模块同一套任务（C# 是第二个 `NodeReportTransfer` 实例：2336 SignIn / 2337 Report）
+    state.set_reverse_host(&format!("{host}:{control_port}"));
+    control::spawn_reverse_node_dialer(state.clone());
+    control::spawn_reverse_report_task(state.clone());
 
     // 中继节点（C# `RelayServerResolver`，`ResolverType.Relay = 2`）：`--relay-port` 非 0 才启用。
     // 许可表先放进程内（C# 是主控 `AddRelay` 下发 + 节点 `2112 GetCache` 拉）；主控 2103/2105 待下一步接。

@@ -3,7 +3,9 @@
 
 use rlinker_core::memorypack::MpWriter;
 use rlinker_core::updater_signal::{UpdaterInfo, UpdaterInfo170, UPDATER_STATUS_CHECKED};
-use rlinker_core::reverse_signal::{ReverseServerNodeReportInfo, ReverseServerNodeStoreInfo};
+use rlinker_core::reverse_signal::{
+    ReverseServerNodeReportInfo, ReverseServerNodeReportInfoOld, ReverseServerNodeStoreInfo,
+};
 use rlinker_core::relay_signal::{
     parse_relay_handshake_frame, relay_decode, relay_encode, relay_handshake_frame,
     RelayAskResultInfo, RelayMessageInfo, RelayServerNodeStoreInfo, RELAY_PASSWORD, RELAY_TYPE_ASK,
@@ -426,5 +428,25 @@ fn main() {
             master_count: 6,
         };
         emit("relay.rev.report.hex", &hex(&r.serialize()));
+        let o = ReverseServerNodeReportInfoOld {
+            id: "N2".to_string(),
+            max_bandwidth: 1.5,
+            max_bandwidth_total: 2.5,
+            max_gb_total: 3.5,
+            max_gb_total_last_bytes: 4,
+            bandwidth_ratio: 0.75,
+            name: "n2".to_string(),
+            public: true,
+            delay: 7,
+            domain: "dd".to_string(),
+            address: Some("1.2.3.4".parse().unwrap()),
+            last_ticks: 99,
+            url: "https://u2".to_string(),
+            sync2_server: true,
+            version: "v2.0.22".to_string(),
+            web_port: 8081,
+            port_range: vec![1025, 65535],
+        };
+        emit("relay.rev.old.hex", &hex(&o.serialize()));
     }
 }

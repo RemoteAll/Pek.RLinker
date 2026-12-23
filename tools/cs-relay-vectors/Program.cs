@@ -32,6 +32,8 @@ MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.
 MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.UpdaterInfo170Formatter());
 MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.ReverseServerNodeReportInfoFormatter());
 MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.ReverseServerNodeStoreInfoFormatter());
+MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.ReverseServerNodeReportInfoOldFormatter());
+MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.IPAddressFormatter());
 
 // ---- RelayMessageInfo{Type, FlowId, FromId, ToId, MasterId} ----
 {
@@ -316,4 +318,29 @@ static linker.libs.ISymmetricCrypto Core_Crypto() => CryptoFactory.CreateSymmetr
         MasterCount = 6,
     };
     Emit("relay.rev.report.hex", Hex(MemoryPackSerializer.Serialize(r)));
+}
+
+// ---- reverse 旧上报体（2321 NodeReport）：ReverseServerNodeReportInfoOld（17）----
+{
+    var o = new linker.messenger.reverse.server.ReverseServerNodeReportInfoOld
+    {
+        Id = "N2",
+        MaxBandwidth = 1.5,
+        MaxBandwidthTotal = 2.5,
+        MaxGbTotal = 3.5,
+        MaxGbTotalLastBytes = 4,
+        BandwidthRatio = 0.75,
+        Name = "n2",
+        Public = true,
+        Delay = 7,
+        Domain = "dd",
+        Address = System.Net.IPAddress.Parse("1.2.3.4"),
+        LastTicks = 99,
+        Url = "https://u2",
+        Sync2Server = true,
+        Version = "v2.0.22",
+        WebPort = 8081,
+        PortRange = new[] { 1025, 65535 },
+    };
+    Emit("relay.rev.old.hex", Hex(MemoryPackSerializer.Serialize(o)));
 }

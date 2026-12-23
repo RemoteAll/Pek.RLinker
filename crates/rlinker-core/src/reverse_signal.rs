@@ -4,7 +4,10 @@
 //! `ReverseServerNodeReportInfo` 17 成员）+ `List<...>` 的编解码。成员顺序照 `ReverseSerializer.cs` 的
 //! `WriteValue` 顺序（注意 StoreInfo 的 `Delay` / `ShareKey` **不上线**）。
 
+use std::net::IpAddr;
+
 use crate::memorypack::{MpReader, MpWriter};
+use crate::tunnel_signal::{read_ip_address, write_ip_address};
 
 /// C# `ReverseMessengerIds`（`linker.messenger.reverse\messenger\ReverseMessengerIds.cs`）。
 pub mod reverse_messenger_ids {
@@ -258,6 +261,128 @@ pub fn parse_reverse_nodes_payload(data: &[u8]) -> Result<Vec<ReverseServerNodeS
     Ok(out)
 }
 
+
+/// C# `ReverseServerNodeReportInfoOld`（17 个成员；`2321 NodeReport` 的旧上报体，
+/// 成员顺序照 `ReverseSerializer.cs` 的 `ReverseServerNodeReportInfoOldFormatter`）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReverseServerNodeReportInfoOld {
+    pub id: String,
+    pub max_bandwidth: f64,
+    pub max_bandwidth_total: f64,
+    pub max_gb_total: f64,
+    pub max_gb_total_last_bytes: i64,
+    pub bandwidth_ratio: f64,
+    pub name: String,
+    pub public: bool,
+    pub delay: i32,
+    pub domain: String,
+    pub address: Option<IpAddr>,
+    pub last_ticks: i64,
+    pub url: String,
+    pub sync2_server: bool,
+    pub version: String,
+    pub web_port: i32,
+    pub port_range: Vec<i32>,
+}
+
+impl Default for ReverseServerNodeReportInfoOld {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            max_bandwidth: 0.0,
+            max_bandwidth_total: 0.0,
+            max_gb_total: 0.0,
+            max_gb_total_last_bytes: 0,
+            bandwidth_ratio: 0.0,
+            name: String::new(),
+            public: false,
+            delay: 0,
+            domain: String::new(),
+            address: None,
+            last_ticks: 0,
+            // C# 类默认值
+            url: "https://linker-doc.snltty.com".to_string(),
+            sync2_server: false,
+            version: String::new(),
+            web_port: 0,
+            port_range: vec![1025, 65535],
+        }
+    }
+}
+
+impl ReverseServerNodeReportInfoOld {
+    pub fn serialize_into(&self, w: &mut MpWriter) {
+        w.object_header(Some(17));
+        w.string(Some(&self.id));
+        w.f64(self.max_bandwidth);
+        w.f64(self.max_bandwidth_total);
+        w.f64(self.max_gb_total);
+        w.i64(self.max_gb_total_last_bytes);
+        w.f64(self.bandwidth_ratio);
+        w.string(Some(&self.name));
+        w.boolean(self.public);
+        w.i32(self.delay);
+        w.string(Some(&self.domain));
+        match &self.address {
+            Some(a) => write_ip_address(w, a),
+            // C# `IPAddressFormatter`：null → collection header -1
+            None => w.collection_header(None),
+        }
+        w.i64(self.last_ticks);
+        w.string(Some(&self.url));
+        w.boolean(self.sync2_server);
+        w.string(Some(&self.version));
+        w.i32(self.web_port);
+        w.collection_header(Some(self.port_range.len()));
+        for v in &self.port_range {
+            w.i32(*v);
+        }
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.serialize_into(&mut w);
+        w.into_vec()
+    }
+
+    pub fn deserialize_from(r: &mut MpReader) -> Result<Option<Self>, String> {
+        let Some(_count) = r.object_header()? else {
+            return Ok(None);
+        };
+        let mut d = Self::default();
+        d.id = r.string()?.unwrap_or_default();
+        d.max_bandwidth = r.f64()?;
+        d.max_bandwidth_total = r.f64()?;
+        d.max_gb_total = r.f64()?;
+        d.max_gb_total_last_bytes = r.i64()?;
+        d.bandwidth_ratio = r.f64()?;
+        d.name = r.string()?.unwrap_or_default();
+        d.public = r.boolean()?;
+        d.delay = r.i32()?;
+        d.domain = r.string()?.unwrap_or_default();
+        d.address = read_ip_address(r)?;
+        d.last_ticks = r.i64()?;
+        d.url = r.string()?.unwrap_or_default();
+        d.sync2_server = r.boolean()?;
+        d.version = r.string()?.unwrap_or_default();
+        d.web_port = r.i32()?;
+        let mut range = Vec::new();
+        if let Some(n) = r.collection_header()? {
+            range.reserve(n);
+            for _ in 0..n {
+                range.push(r.i32()?);
+            }
+        }
+        d.port_range = range;
+        Ok(Some(d))
+    }
+
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        Self::deserialize_from(&mut r)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,5 +471,41 @@ mod tests {
         let b = r.serialize();
         assert_eq!(b[0], 17);
         assert_eq!(ReverseServerNodeReportInfo::deserialize(&b).unwrap().unwrap(), r);
+    }
+
+    /// `ReverseServerNodeReportInfoOld`（`2321 NodeReport` 的旧上报体，17 成员）：
+    /// 对象头 17 + 字段顺序 + `IPAddress`（MemoryPack `[n][addr]` span）+ `int[] PortRange`，roundtrip 一致。
+    #[test]
+    fn reverse_node_report_old_roundtrip() {
+        let mut o = ReverseServerNodeReportInfoOld {
+            id: "N2".to_string(),
+            max_bandwidth: 1.5,
+            max_bandwidth_total: 2.5,
+            max_gb_total: 3.5,
+            max_gb_total_last_bytes: 4,
+            bandwidth_ratio: 0.75,
+            name: "n2".to_string(),
+            public: true,
+            delay: 7,
+            domain: "dd".to_string(),
+            address: Some("1.2.3.4".parse().unwrap()),
+            last_ticks: 99,
+            url: "https://u2".to_string(),
+            sync2_server: true,
+            version: "v2.0.22".to_string(),
+            web_port: 8081,
+            port_range: vec![1025, 65535],
+        };
+        let b = o.serialize();
+        let h = hex(&b);
+        // 对象头 17 = 0x11；"N2" = fdffffff（= -(2+1)）+ utf16 长 2 + 4e32
+        assert!(h.starts_with("11fdffffff020000004e32"), "对象头 17 + \"N2\"");
+        let back = ReverseServerNodeReportInfoOld::deserialize(&b).unwrap().unwrap();
+        assert_eq!(back, o);
+        // 空 Address（null）也能 roundtrip；PortRange 空数组
+        o.address = None;
+        o.port_range = Vec::new();
+        let b = o.serialize();
+        assert_eq!(ReverseServerNodeReportInfoOld::deserialize(&b).unwrap().unwrap(), o);
     }
 }

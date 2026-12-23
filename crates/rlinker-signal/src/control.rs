@@ -49,12 +49,14 @@ use rlinker_core::updater_signal::{
     UpdaterConfirmServerInfo, UpdaterInfo, UpdaterInfo170, UPDATER_STATUS_CHECKED,
 };
 use rlinker_core::reverse_signal::{
-    reverse_messenger_ids as rev, reverse_nodes_payload, ReverseServerNodeStoreInfo,
+    reverse_messenger_ids as rev, reverse_nodes_payload, ReverseServerNodeReportInfo,
+    ReverseServerNodeReportInfoOld, ReverseServerNodeStoreInfo,
 };
 use rlinker_core::tunnel_signal::{
     IpEndPoint, TunnelTransportWanPortInfo, TunnelWanPortProtocolInfo,
     TunnelTransportInfo as WireTunnelTransportInfo, HELPER_TRUE,
 };
+use crate::reverse::ReverseMaster;
 use rlinker_rt::messenger_conn::{InboundRequest, MessengerConn};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -99,7 +101,7 @@ fn parse_kv_string_pair(data: &[u8]) -> (String, String) {
 }
 
 /// 解析 deny `Str`：`a.b.c.d`（无 `/` → /32）或 `a.b.c.d/N` → `(C# ToValue(ip), prefix)`。
-fn parse_deny_cidr(s: &str) -> Option<(u32, u8)> {
+pub(crate) fn parse_deny_cidr(s: &str) -> Option<(u32, u8)> {
     let (ip_s, prefix) = match s.split_once('/') {
         Some((a, b)) => (a, b.parse::<u8>().ok()?),
         None => (s, 32u8),
@@ -112,7 +114,7 @@ fn parse_deny_cidr(s: &str) -> Option<(u32, u8)> {
 }
 
 /// C# `Import` 里的 `Regex.Unescape(shareKey)`（`shareKey.Contains("\\u")` 时）：只处理 `\uXXXX`。
-fn unescape_share_key(s: &str) -> String {
+pub(crate) fn unescape_share_key(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
     let mut i = 0usize;
@@ -163,24 +165,23 @@ static CONN_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEW_ID_SEQ: AtomicU32 = AtomicU32::new(1);
 
 /// 节点/Master 边连接（C# `NodeConnectionTransfer` 的 `ConnectionInfo`；本项目按 `conn_id` 记）。
-struct NodeConn {
+pub(crate) struct NodeConn {
     /// SignIn 报上来的对端节点 ID（C# `connection.Id = serverId`）
-    server_id: String,
+    pub(crate) server_id: String,
     /// C# `Manageable = masterKey == Config.MasterKey || shareKey == Config.ShareKeyManager`
-    manageable: bool,
+    pub(crate) manageable: bool,
     /// 连接对端地址（C# `connection.Address`；`2147 Masters` 的 `MasterConnInfo.Addr` 用它）
-    addr: SocketAddr,
+    pub(crate) addr: SocketAddr,
     /// 该连接的发送端（节点侧 `2135 Report` 上报用；测试/桩可为 None）
-    conn: Option<MessengerConn>,
+    pub(crate) conn: Option<MessengerConn>,
 }
 
 /// 主控→节点（拨号建立的 `ConnectionSideType.Node`）边。
-struct NodeEdge {
-    conn_id: u64,
-    conn: MessengerConn,
+pub(crate) struct NodeEdge {
+    pub(crate) conn_id: u64,
+    pub(crate) conn: MessengerConn,
     /// C# `Manageable = node.Manageable`（节点表条目上的值）
-    #[allow(dead_code)]
-    manageable: bool,
+    pub(crate) manageable: bool,
 }
 
 /// 中继许可缓存条目（C# `IRelayServerCaching.TryAdd(key, cache, 15000)`）。
@@ -962,9 +963,9 @@ pub struct SignalState {
     offline: Arc<Mutex<HashMap<String, String>>>,
     /// C# `UpdaterServerTransfer.updateInfo`：未配更新源时 `Status = Checked`、`Version = null`。
     updater: Arc<Mutex<UpdaterState>>,
-    /// C# `IReverseNodeStore`（`ReverseServerNodeReportTransfer.GetNodes` 的节点表，`2328 Nodes` 用）。
-    /// 本轮只做**进程内**空表：节点 `2336 SignIn` / `2337 Report` 尚未接，等后续步骤填。
-    reverse_nodes: Arc<Mutex<Vec<ReverseServerNodeStoreInfo>>>,
+    /// Reverse 模块服务端状态（C# `ReverseServerNodeReportTransfer` + `ReverseServerNodeStore`，
+    /// 节点表/边/deny/分享钥匙；`2328 Nodes`、`2336 SignIn`、`2337 Report`、`2340 Import` 等都用它）。
+    reverse_master: ReverseMaster,
 }
 
 /// C# `UpdaterInfo` 的服务端状态（字段取 `UpdaterServerTransfer.updateInfo` 的四个）。
@@ -1005,7 +1006,7 @@ impl SignalState {
                 length: 0,
                 current: 0,
             })),
-            reverse_nodes: Arc::new(Mutex::new(Vec::new())),
+            reverse_master: ReverseMaster::new(),
         }
     }
 
@@ -1019,72 +1020,6 @@ impl SignalState {
             .filter(|(id, e)| e.group_id == f.group_id && id.as_str() != except)
             .map(|(id, e)| (id.clone(), e.conn.clone()))
             .collect()
-    }
-
-    /// C# `ReverseServerNodeReportTransfer.GetNodes(super, userid, machineId)`（`2328 Nodes`）。
-    ///
-    /// 逐行照抄：先按 `Environment.TickCount64 - LastTicks < 15000`（非 super）过滤，
-    /// 再按 `Public && (白名单.Contains(NodeId) || 白名单.Contains("*"))` 过滤 ——
-    /// `IReverseServerWhiteListStore` 本项目尚未移植（表恒空）→ 非 super 必为空；
-    /// 排序 `LastTicks` 降序 → `BandwidthRatio` 升 → `BandwidthEach`/`Bandwidth`/`DataEachMonth`/`DataRemain`
-    /// 各降（`0` 当最大值）；输出前清 `ShareKey`/`MasterKey`，`LastTicks = |now - LastTicks|`。
-    fn reverse_get_nodes(&self, is_super: bool) -> Vec<ReverseServerNodeStoreInfo> {
-        fn key_f(v: i32) -> f64 {
-            if v == 0 {
-                f64::MAX
-            } else {
-                v as f64
-            }
-        }
-        fn key_l(v: i64) -> i64 {
-            if v == 0 {
-                i64::MAX
-            } else {
-                v
-            }
-        }
-        let now = tick_ms();
-        let whitelist: Vec<String> = Vec::new(); // C# `ReverseServerWhiteListStore.GetNodes(userid, machineId)`
-        let mut list: Vec<ReverseServerNodeStoreInfo> = self
-            .reverse_nodes
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|c| is_super || now - c.last_ticks < 15000)
-            .filter(|c| is_super || (c.public && (whitelist.contains(&c.node_id) || whitelist.contains(&"*".to_string()))))
-            .cloned()
-            .collect();
-        list.sort_by(|a, b| {
-            b.last_ticks
-                .cmp(&a.last_ticks)
-                .then(
-                    a.bandwidth_ratio
-                        .partial_cmp(&b.bandwidth_ratio)
-                        .unwrap_or(std::cmp::Ordering::Equal),
-                )
-                .then(
-                    key_f(b.bandwidth_each)
-                        .partial_cmp(&key_f(a.bandwidth_each))
-                        .unwrap_or(std::cmp::Ordering::Equal),
-                )
-                .then(
-                    key_f(b.bandwidth)
-                        .partial_cmp(&key_f(a.bandwidth))
-                        .unwrap_or(std::cmp::Ordering::Equal),
-                )
-                .then(
-                    key_f(b.data_each_month)
-                        .partial_cmp(&key_f(a.data_each_month))
-                        .unwrap_or(std::cmp::Ordering::Equal),
-                )
-                .then(key_l(b.data_remain).cmp(&key_l(a.data_remain)))
-        });
-        for c in list.iter_mut() {
-            c.share_key.clear();
-            c.master_key.clear();
-            c.last_ticks = (now - c.last_ticks).abs();
-        }
-        list
     }
 
     /// 设定 super 密钥（C# `SignInServerStore.SetSuper`）。
@@ -1110,6 +1045,11 @@ impl SignalState {
     /// 设置中继节点对外地址（`host:port`）。
     pub fn set_relay_host(&self, host: &str) {
         self.relay_master.set_host(host);
+    }
+
+    /// 设置 Reverse 节点对外地址（`host:port`；C# `BuildShareKey`：生成 shareKey + 本机入节点表）。
+    pub fn set_reverse_host(&self, host: &str) {
+        self.reverse_master.set_host(host);
     }
 
     /// 当前在线（已登录）的机 ID 列表。
@@ -1156,7 +1096,7 @@ impl SignalState {
 }
 
 /// C# `Environment.TickCount64` 的近等价（Unix 毫秒；用于节点上报的「多久没来」判断）。
-fn tick_ms() -> i64 {
+pub(crate) fn tick_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -1171,7 +1111,7 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn rand_u32() -> u32 {
+pub(crate) fn rand_u32() -> u32 {
     // 仅用于新 ID 随机段：时间 + 地址混淆，不用于安全用途
     use std::sync::atomic::AtomicU64 as A64;
     static X: A64 = A64::new(0);
@@ -1195,7 +1135,7 @@ fn rand_u32() -> u32 {
 /// 节点上报的版本串（C# `VersionHelper.Version` = `v{AssemblyVersion 前 3 段}`）。
 /// 对外报的版本（C# `VersionHelper.Version`）：`2135 Report` 里的 `Version` 与 `7 Version` 回应。
 /// 用 `rlinker_core::signin_signal::APP_VERSION`（C# 参考版本 `v2.0.22`，见该常量注释）。
-const NODE_VERSION: &str = APP_VERSION;
+pub(crate) const NODE_VERSION: &str = APP_VERSION;
 /// 主控→节点拨号间隔（C# `SignInTask`：`SetIntervalLong(..., 10000)`）。
 const SIGNIN_TASK_INTERVAL: Duration = Duration::from_secs(10);
 /// 拨号/签入超时（C# `CancellationTokenSource(2000)`）。
@@ -1342,6 +1282,128 @@ async fn dial_node(
         }
         st.relay_master.remove_node_edge(&node_id, conn_id);
         log::info!("主控 SignIn 连接断开：节点 {node_id}");
+    });
+}
+
+
+// ---------------- Reverse：主控→节点拨号（2336） / 节点上报（2337） ----------------
+
+/// Reverse 主控→节点拨号任务（C# `ReverseServerNodeReportTransfer` 的 `SignInTask`，10s 一轮）。
+pub fn spawn_reverse_node_dialer(state: SignalState) {
+    tokio::spawn(async move {
+        loop {
+            dial_missing_reverse_nodes(state.clone()).await;
+            tokio::time::sleep(SIGNIN_TASK_INTERVAL).await;
+        }
+    });
+}
+
+/// Reverse 节点上报任务（C# `ReportTask`，5s 一轮）：给每条 Master 边发 `2337 Report`。
+pub fn spawn_reverse_report_task(state: SignalState) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(REPORT_TASK_INTERVAL).await;
+            state.reverse_master.send_reports().await;
+        }
+    });
+}
+
+async fn dial_missing_reverse_nodes(state: SignalState) {
+    for (node_id, host, master_key, share_key, manageable) in state.reverse_master.dial_candidates() {
+        let st = state.clone();
+        tokio::spawn(async move {
+            dial_reverse_node(st, node_id, host, master_key, share_key, manageable).await;
+        });
+    }
+}
+
+/// 拨一个 Reverse 节点：同中继（首字节 9 → TLS → `2336 SignIn`），成功后记 Node 边并泵入站 `2337 Report`。
+async fn dial_reverse_node(
+    state: SignalState,
+    node_id: String,
+    host: String,
+    master_key: String,
+    share_key: String,
+    manageable: bool,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    let Some(addr) = resolve_node_addr(&host).await else {
+        log::warn!("Reverse 主控 SignIn：节点 {node_id} 的 host={host:?} 解析失败");
+        return;
+    };
+    log::debug!("Reverse 主控 SignIn：拨节点 {node_id} {addr}");
+    let mut tcp = match tokio::time::timeout(SIGNIN_DIAL_TIMEOUT, TcpStream::connect(addr)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            log::debug!("Reverse 主控 SignIn：连节点 {node_id} {addr} 失败: {e}");
+            return;
+        }
+        Err(_) => {
+            log::debug!("Reverse 主控 SignIn：连节点 {node_id} {addr} 超时 2s");
+            return;
+        }
+    };
+    if let Err(e) = tcp.write_all(&[RESOLVER_TYPE_NODE_CONNECTION]).await {
+        log::warn!("Reverse 主控 SignIn：给节点 {node_id} {addr} 发首字节 9 失败: {e}");
+        return;
+    }
+    let connector = match rlinker_rt::tls::connector() {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("Reverse 主控 SignIn：TLS 客户端配置失败: {e}");
+            return;
+        }
+    };
+    let tls = match connector.connect(rlinker_rt::tls::server_name(), tcp).await {
+        Ok(s) => s,
+        Err(e) => {
+            log::warn!("Reverse 主控 SignIn：与节点 {node_id} {addr} 的 TLS 握手失败: {e}");
+            return;
+        }
+    };
+    let (conn, mut inbound) = MessengerConn::start(tls);
+    let self_id = state.reverse_master.node_id();
+    let resp = conn
+        .send_reply(
+            rev::SIGNIN,
+            rlinker_core::relay_signal::relay_signin_request(&self_id, &master_key, &share_key),
+            SIGNIN_DIAL_TIMEOUT,
+        )
+        .await;
+    if resp.code != RESPONSE_CODE_OK || resp.payload.as_slice() != &HELPER_TRUE[..] {
+        log::warn!(
+            "Reverse 主控 SignIn：节点 {node_id} {addr} 拒绝（code={} 载荷 {} 字节）",
+            resp.code,
+            resp.payload.len()
+        );
+        return;
+    }
+    let conn_id = CONN_SEQ.fetch_add(1, Ordering::Relaxed);
+    state
+        .reverse_master
+        .record_node_edge(&node_id, conn_id, conn.clone(), manageable);
+    log::info!("Reverse 主控 SignIn 成功：节点 {node_id}（{addr}）manageable={manageable}");
+
+    let st = state.clone();
+    tokio::spawn(async move {
+        while let Some(req) = inbound.recv().await {
+            match req.wrap.messenger_id {
+                rev::REPORT => match ReverseServerNodeReportInfo::deserialize(&req.wrap.payload) {
+                    Ok(Some(info)) => {
+                        let ok = st.reverse_master.node_report_edge(conn_id, &info);
+                        log::debug!("Reverse 主控收到节点 {node_id} 的 Report：更新={ok}");
+                    }
+                    _ => log::warn!(
+                        "Reverse 主控收到节点 {node_id} 的 Report 载荷解析失败（{} 字节）",
+                        req.wrap.payload.len()
+                    ),
+                },
+                other => log::debug!("Reverse 主控收到节点 {node_id} 的未支持消息 {other}"),
+            }
+        }
+        st.reverse_master.remove_node_edge(&node_id, conn_id);
+        log::info!("Reverse 主控 SignIn 连接断开：节点 {node_id}");
     });
 }
 
@@ -2717,11 +2779,471 @@ async fn handle_messenger(
                     if has { HELPER_TRUE.to_vec() } else { HELPER_FALSE.to_vec() },
                 );
             }
+            rev::SIGNIN => {
+                // C# `ReverseMessenger.SignIn`（2336，节点侧）：payload = `(serverId, masterKey, shareKey)`
+                // （C# `NodeReportTransfer.SignIn`）；成功回 `[1]`、失败回 `[0]`
+                let payload = match parse_relay_signin_request(&wrap.payload) {
+                    Ok((server_id, master_key, share_key)) => {
+                        if state.reverse_master.node_sign_in(
+                            conn_id,
+                            &server_id,
+                            &master_key,
+                            &share_key,
+                            peer.ip().is_loopback(),
+                            peer,
+                            Some(&conn),
+                        ) {
+                            HELPER_TRUE.to_vec()
+                        } else {
+                            HELPER_FALSE.to_vec()
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Reverse SignIn 载荷解析失败（conn_id={conn_id}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        HELPER_FALSE.to_vec()
+                    }
+                };
+                send_resp(reply, request_id, RESPONSE_CODE_OK, payload);
+            }
+            rev::NODE_REPORT => {
+                // C# `ReverseMessenger.NodeReport`（2321，旧上报体 `ReverseServerNodeReportInfoOld`）：
+                // Address 为 Any/Loopback（或空）时取连接地址 → `Report(id, name, host)` = `nodeStore.Add`；
+                // **无论成败**都回 `serialize(VersionHelper.Version)`（字符串）
+                match ReverseServerNodeReportInfoOld::deserialize(&wrap.payload) {
+                    Ok(Some(info)) => {
+                        let addr = match info.address {
+                            Some(a) if !a.is_unspecified() && !a.is_loopback() => a,
+                            _ => peer.ip(),
+                        };
+                        let ok = state
+                            .reverse_master
+                            .add_legacy_node(&info.id, &info.name, &addr.to_string());
+                        log::info!(
+                            "Reverse NodeReport：id={} name={} host={} 入表={ok}",
+                            info.id,
+                            info.name,
+                            addr
+                        );
+                    }
+                    Ok(None) => log::warn!("Reverse NodeReport 载荷为 null（conn_id={conn_id}）"),
+                    Err(e) => log::warn!(
+                        "Reverse NodeReport 载荷解析失败（conn_id={conn_id}，{} 字节）: {e}",
+                        wrap.payload.len()
+                    ),
+                }
+                send_resp(reply, request_id, RESPONSE_CODE_OK, string_payload(NODE_VERSION));
+            }
+            rev::HEART => {
+                // C# `ReverseMessenger.Heart`（2334）：payload = `List<string>` →
+                // 回 `ids.Except(signCaching.GetOnline())`（不在线的那些）
+                let mut r = rlinker_core::memorypack::MpReader::new(&wrap.payload);
+                let ids = r.strings().unwrap_or_default().unwrap_or_default();
+                let online: std::collections::HashSet<String> =
+                    state.online_ids().into_iter().collect();
+                let offline: Vec<String> = ids.into_iter().filter(|i| !online.contains(i)).collect();
+                let mut w = rlinker_core::memorypack::MpWriter::new();
+                w.strings(&offline);
+                send_resp(reply, request_id, RESPONSE_CODE_OK, w.into_vec());
+            }
+            rev::REPORT => {
+                // C# `ReverseMessenger.Report`（2337，主控侧）：payload = `ReverseServerNodeReportInfo`（17）；
+                // `Report(conn, info)`：Node 边 + `conn.Id == info.NodeId` → 更新节点表 15 字段；
+                // 版本不同 → `UpgradeForward(info.NodeId, VersionHelper.Version)`（SendOnly 2347）
+                let info = match ReverseServerNodeReportInfo::deserialize(&wrap.payload) {
+                    Ok(Some(i)) => i,
+                    Ok(None) => {
+                        log::warn!("Reverse Report 载荷为 null（conn_id={conn_id}）");
+                        send_resp(reply, request_id, RESPONSE_CODE_ERROR, Vec::new());
+                        continue;
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Reverse Report 载荷解析失败（conn_id={conn_id}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        send_resp(reply, request_id, RESPONSE_CODE_ERROR, Vec::new());
+                        continue;
+                    }
+                };
+                let ok = state.reverse_master.node_report_edge(conn_id, &info);
+                if info.version != NODE_VERSION {
+                    log::info!(
+                        "Reverse Report：节点 {} 版本 {} != {}，SendOnly 2347 Upgrade",
+                        info.node_id,
+                        info.version,
+                        NODE_VERSION
+                    );
+                    let ver = string_payload(NODE_VERSION);
+                    let _ = state
+                        .reverse_master
+                        .node_edge_send_only(&info.node_id, rev::UPGRADE, ver)
+                        .await;
+                }
+                log::debug!(
+                    "Reverse Report：node_id={} 版本={} 结果={ok}",
+                    info.node_id,
+                    info.version
+                );
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    if ok { HELPER_TRUE.to_vec() } else { HELPER_FALSE.to_vec() },
+                );
+            }
+            rev::SHARE => {
+                // C# `ReverseMessenger.Share`（2338，节点侧）：可管理 Master 边 → 回 `serialize(shareKey)`，否则空串
+                let sk = state.reverse_master.share_key_for_conn(conn_id);
+                send_resp(reply, request_id, RESPONSE_CODE_OK, string_payload(&sk));
+            }
+            rev::SHARE_FORWARD => {
+                // C# `ReverseMessenger.ShareForward`（2339，主控侧，需 super）：`GetShareKeyForward(nodeId)` →
+                // 节点在表里 + 可管理 Node 边 → `SendReply 2338 Share` → 解字符串；否则空串
+                let node_id = parse_string_payload(&wrap.payload).unwrap_or_default();
+                let is_super = machine_id
+                    .as_ref()
+                    .map(|m| state.is_super(m))
+                    .unwrap_or(false);
+                let payload = if !is_super {
+                    string_payload("need super key")
+                } else {
+                    let sk = match state
+                        .reverse_master
+                        .node_edge_request(&node_id, rev::SHARE, Vec::new(), SIGNAL_TIMEOUT)
+                        .await
+                    {
+                        Some(resp) if resp.code == RESPONSE_CODE_OK => {
+                            parse_string_payload(&resp.payload).unwrap_or_default()
+                        }
+                        Some(resp) => {
+                            log::warn!(
+                                "Reverse ShareForward：节点 {node_id} 回 code={}（{} 字节）",
+                                resp.code,
+                                resp.payload.len()
+                            );
+                            String::new()
+                        }
+                        None => String::new(),
+                    };
+                    string_payload(&sk)
+                };
+                send_resp(reply, request_id, RESPONSE_CODE_OK, payload);
+            }
+            rev::IMPORT => {
+                // C# `ReverseMessenger.Import`（2340，主控侧，需 super）：payload = "shareKey" → 回字符串结果
+                let share_key = parse_string_payload(&wrap.payload).unwrap_or_default();
+                let is_super = machine_id
+                    .as_ref()
+                    .map(|m| state.is_super(m))
+                    .unwrap_or(false);
+                let payload = if !is_super {
+                    log::warn!("Reverse Import 被拒：不是 super（conn_id={conn_id}）");
+                    string_payload("need super key")
+                } else {
+                    let r = state.reverse_master.import_share_key(&share_key);
+                    if r.is_empty() {
+                        log::info!("Reverse Import 成功（conn_id={conn_id}）");
+                    } else {
+                        log::warn!("Reverse Import 失败: {r}（conn_id={conn_id}）");
+                    }
+                    string_payload(&r)
+                };
+                send_resp(reply, request_id, RESPONSE_CODE_OK, payload);
+            }
+            rev::REMOVE => {
+                // C# `ReverseMessenger.Remove`（2341，主控侧，需 super）：payload = "nodeId" → `""` / `"remove fail"`
+                let node_id = parse_string_payload(&wrap.payload).unwrap_or_default();
+                let is_super = machine_id
+                    .as_ref()
+                    .map(|m| state.is_super(m))
+                    .unwrap_or(false);
+                let payload = if !is_super {
+                    string_payload("need super key")
+                } else {
+                    let ok = state.reverse_master.remove_node(&node_id);
+                    log::info!("Reverse Remove：node_id={node_id} 结果={ok}");
+                    string_payload(if ok { "" } else { "remove fail" })
+                };
+                send_resp(reply, request_id, RESPONSE_CODE_OK, payload);
+            }
+            rev::MASTER_REVERSE => {
+                // C# `ReverseMessenger.MasterReverse`（2354，主控侧，需 super）：`MastersForward(info)` →
+                // 节点在表里 + 可管理 Node 边 → `SendReply 2355 Masters` → 原样回 `MastersResponseInfo`
+                let info = MastersRequestInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let is_super = machine_id
+                    .as_ref()
+                    .map(|m| state.is_super(m))
+                    .unwrap_or(false);
+                let resp = if is_super {
+                    match state
+                        .reverse_master
+                        .node_edge_request(
+                            &info.node_id,
+                            rev::MASTERS,
+                            info.serialize(),
+                            SIGNAL_TIMEOUT,
+                        )
+                        .await
+                    {
+                        Some(r) if r.code == RESPONSE_CODE_OK => {
+                            MastersResponseInfo::deserialize(&r.payload)
+                                .unwrap_or(None)
+                                .unwrap_or_default()
+                        }
+                        _ => MastersResponseInfo::default(),
+                    }
+                } else {
+                    MastersResponseInfo::default()
+                };
+                send_resp(reply, request_id, RESPONSE_CODE_OK, resp.serialize());
+            }
+            rev::MASTERS => {
+                // C# `ReverseMessenger.Masters`（2355，节点侧）：payload = `MastersRequestInfo`；
+                // 不是可管理 Master 边 → 空响应；否则回分页的 Master 列表
+                let info = MastersRequestInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let resp = state.reverse_master.masters(conn_id, &info);
+                send_resp(reply, request_id, RESPONSE_CODE_OK, resp.serialize());
+            }
+            rev::DENY_REVERSE => {
+                // C# `ReverseMessenger.DenyReverse`（2356，主控侧，需 super）：`DenysForward(info)` →
+                // 节点在表里 + 可管理 Node 边 → `SendReply 2357 Denys` → 原样回 `MasterDenyStoreResponseInfo`
+                let info = MasterDenyStoreRequestInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let is_super = machine_id
+                    .as_ref()
+                    .map(|m| state.is_super(m))
+                    .unwrap_or(false);
+                let resp = if is_super {
+                    match state
+                        .reverse_master
+                        .node_edge_request(
+                            &info.node_id,
+                            rev::DENYS,
+                            info.serialize(),
+                            SIGNAL_TIMEOUT,
+                        )
+                        .await
+                    {
+                        Some(r) if r.code == RESPONSE_CODE_OK => {
+                            MasterDenyStoreResponseInfo::deserialize(&r.payload)
+                                .unwrap_or(None)
+                                .unwrap_or_default()
+                        }
+                        _ => MasterDenyStoreResponseInfo::default(),
+                    }
+                } else {
+                    MasterDenyStoreResponseInfo::default()
+                };
+                send_resp(reply, request_id, RESPONSE_CODE_OK, resp.serialize());
+            }
+            rev::DENYS => {
+                // C# `ReverseMessenger.Denys`（2357，节点侧）：不可管理 Master 边 → 空响应
+                let info = MasterDenyStoreRequestInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let resp = if state.reverse_master.master_conn_manageable(conn_id) {
+                    state.reverse_master.deny_get(&info)
+                } else {
+                    log::debug!("Reverse Denys：conn_id={conn_id} 不是可管理 Master 边，回空");
+                    MasterDenyStoreResponseInfo::default()
+                };
+                send_resp(reply, request_id, RESPONSE_CODE_OK, resp.serialize());
+            }
+            rev::DENYS_ADD => {
+                // C# `ReverseMessenger.DenysAdd`（2359，节点侧）：回 `[1]`/`[0]`
+                let info = MasterDenyAddInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let ok = state.reverse_master.master_conn_manageable(conn_id)
+                    && state.reverse_master.deny_add(&info);
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    if ok { HELPER_TRUE.to_vec() } else { HELPER_FALSE.to_vec() },
+                );
+            }
+            rev::DENYS_DEL => {
+                // C# `ReverseMessenger.DenysDel`（2361，节点侧）：回 `[1]`/`[0]`
+                let info = MasterDenyDelInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let ok = state.reverse_master.master_conn_manageable(conn_id)
+                    && state.reverse_master.deny_del(&info);
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    if ok { HELPER_TRUE.to_vec() } else { HELPER_FALSE.to_vec() },
+                );
+            }
+            rev::DENYS_ADD_FORWARD => {
+                // C# `ReverseMessenger.DenysAddForward`（2358，主控侧，需 super）：节点在表里 + 可管理 Node 边 →
+                // `SendReply 2359 DenysAdd` → `[1]`/`[0]`
+                let info = MasterDenyAddInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let is_super = machine_id
+                    .as_ref()
+                    .map(|m| state.is_super(m))
+                    .unwrap_or(false);
+                let ok = if is_super {
+                    match state
+                        .reverse_master
+                        .node_edge_request(
+                            &info.node_id,
+                            rev::DENYS_ADD,
+                            info.serialize(),
+                            SIGNAL_TIMEOUT,
+                        )
+                        .await
+                    {
+                        Some(r) => {
+                            r.code == RESPONSE_CODE_OK && r.payload.as_slice() == &HELPER_TRUE[..]
+                        }
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    if ok { HELPER_TRUE.to_vec() } else { HELPER_FALSE.to_vec() },
+                );
+            }
+            rev::DENYS_DEL_FORWARD => {
+                // C# `ReverseMessenger.DenysDelForward`（2360，主控侧，需 super）：同上（`SendReply 2361`）
+                let info = MasterDenyDelInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let is_super = machine_id
+                    .as_ref()
+                    .map(|m| state.is_super(m))
+                    .unwrap_or(false);
+                let ok = if is_super {
+                    match state
+                        .reverse_master
+                        .node_edge_request(
+                            &info.node_id,
+                            rev::DENYS_DEL,
+                            info.serialize(),
+                            SIGNAL_TIMEOUT,
+                        )
+                        .await
+                    {
+                        Some(r) => {
+                            r.code == RESPONSE_CODE_OK && r.payload.as_slice() == &HELPER_TRUE[..]
+                        }
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    if ok { HELPER_TRUE.to_vec() } else { HELPER_FALSE.to_vec() },
+                );
+            }
+            rev::UPDATE_FORWARD => {
+                // C# `ReverseMessenger.UpdateForward`（2342，主控侧，需 super）：payload = `ReverseServerNodeStoreInfo`
+                let info = ReverseServerNodeStoreInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let is_super = machine_id
+                    .as_ref()
+                    .map(|m| state.is_super(m))
+                    .unwrap_or(false);
+                let ok = is_super && state.reverse_master.update_forward(&info).await;
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    if ok { HELPER_TRUE.to_vec() } else { HELPER_FALSE.to_vec() },
+                );
+            }
+            rev::UPDATE => {
+                // C# `ReverseMessenger.Update`（2343，节点侧，来自主控的 SendOnly）：无回包
+                let info = ReverseServerNodeStoreInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                state.reverse_master.apply_node_config(conn_id, &info);
+            }
+            rev::EXIT_FORWARD => {
+                // C# `ReverseMessenger.ExitForward`（2344，主控侧，需 super）：payload = nodeId；
+                // 节点在表里 + 可管理 Node 边 → SendOnly 2345 Exit → `[1]`/`[0]`
+                let node_id = parse_string_payload(&wrap.payload).unwrap_or_default();
+                let is_super = machine_id
+                    .as_ref()
+                    .map(|m| state.is_super(m))
+                    .unwrap_or(false);
+                let ok = is_super
+                    && state
+                        .reverse_master
+                        .node_edge_send_only(&node_id, rev::EXIT, Vec::new())
+                        .await;
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    if ok { HELPER_TRUE.to_vec() } else { HELPER_FALSE.to_vec() },
+                );
+            }
+            rev::EXIT => {
+                // C# `ReverseMessenger.Exit`（2345，节点侧）：可管理 Master 边 → `Helper.AppExit(-1)`（进程退出）
+                if state.reverse_master.master_conn_manageable(conn_id) {
+                    log::warn!(
+                        "reverse Exit：收到可管理 Master 边的退出请求（C# Helper.AppExit(-1)），进程退出"
+                    );
+                    std::process::exit(-1);
+                }
+                log::debug!("reverse Exit：conn_id={conn_id} 不是可管理 Master 边，忽略");
+            }
+            rev::UPGRADE_FORWARD => {
+                // C# `ReverseMessenger.UpgradeForward`（2346，主控侧，需 super）：payload = `KeyValuePair<string,string>`(nodeId, version)
+                let (node_id, version) = parse_kv_string_pair(&wrap.payload);
+                let is_super = machine_id
+                    .as_ref()
+                    .map(|m| state.is_super(m))
+                    .unwrap_or(false);
+                let ok = is_super
+                    && state
+                        .reverse_master
+                        .node_edge_send_only(&node_id, rev::UPGRADE, string_payload(&version))
+                        .await;
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    if ok { HELPER_TRUE.to_vec() } else { HELPER_FALSE.to_vec() },
+                );
+            }
+            rev::UPGRADE => {
+                // C# `ReverseMessenger.Upgrade`（2347，节点侧）：可管理 Master 边 → `Helper.AppUpdate(version)`；
+                // C# `OnUpdate` 在 linker.exe 未接 → 实际空转（本项目同：只记日志）
+                let version = parse_string_payload(&wrap.payload).unwrap_or_default();
+                if state.reverse_master.master_conn_manageable(conn_id) {
+                    log::info!(
+                        "reverse Upgrade：收到可管理 Master 边的升级请求（version={version}）；C# Helper.AppUpdate 未接 OnUpdate，本项目同为空转"
+                    );
+                }
+            }
             rev::NODES => {
                 // C# `ReverseMessenger.Nodes`（2328）：未登录回空列表，否则
                 // `GetNodes(cache.Super, cache.UserId, cache.MachineId)` —— 非 super 恒空（白名单表恒空）
                 let payload = match machine_id.as_ref() {
-                    Some(m) => reverse_nodes_payload(&state.reverse_get_nodes(state.is_super(m))),
+                    Some(m) => reverse_nodes_payload(&state.reverse_master.get_nodes(state.is_super(m))),
                     None => {
                         log::warn!("Reverse Nodes 未登录（conn_id={conn_id}），回空列表");
                         reverse_nodes_payload(&[])
@@ -3513,67 +4035,119 @@ mod tests {
         assert!(all.iter().all(|n| n.share_key.is_empty() && n.master_key.is_empty()));
     }
 
-    /// `2328 Nodes` 的服务端取数：照 C# `ReverseServerNodeReportTransfer.GetNodes` ——
-    /// `LastTicks` 降序 → `BandwidthRatio` 升 → `BandwidthEach`/`Bandwidth`/`DataEachMonth`/`DataRemain` 各降
-    /// （`0` 当最大值）；清 `ShareKey`/`MasterKey`；`LastTicks` 换成 `|now - LastTicks|`；
-    /// 非 super 因白名单表恒空 → 恒空。
-    #[test]
-    fn reverse_nodes_sort_filter_and_scrub_like_csharp() {
-        let st = SignalState::new();
-        let now = tick_ms();
-        let mk = |node: &str, last: i64, ratio: f64, bw_each: i32, bw: i32, public: bool| {
-            ReverseServerNodeStoreInfo {
-                node_id: node.to_string(),
-                bandwidth_ratio: ratio,
-                bandwidth_each: bw_each,
-                bandwidth: bw,
-                data_each_month: 1,
-                data_remain: 1,
-                public,
-                last_ticks: last,
-                share_key: "SHARE".to_string(),
-                master_key: "MASTER".to_string(),
-                ..Default::default()
+    /// 端到端（Rust↔Rust，Reverse）：节点 B `serve` ← 主控 A `dial_reverse_node`
+    /// （首字节 9 + TLS + `2336 SignIn`）→ A 记 Node 边、B 记 Master 边；
+    /// B `send_reports` 发 `2337 Report` → A 的节点表 `master_count` 更新成 1。
+    #[tokio::test]
+    async fn reverse_dial_signs_in_and_reports() {
+        let acceptor = rlinker_rt::tls::acceptor().unwrap();
+        let node_state = SignalState::new();
+        node_state.set_reverse_host("127.0.0.1:1802");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ns = node_state.clone();
+        tokio::spawn(async move {
+            serve(listener, acceptor, ns).await;
+        });
+
+        let b_id = node_state.reverse_master.node_id();
+        // 节点自己的 `ShareKeyManager`（含 MasterKey）→ 节点侧 Manageable=true
+        let share_key = node_state
+            .reverse_master
+            .inner
+            .lock()
+            .unwrap()
+            .share_key_manager
+            .clone();
+        assert!(!share_key.is_empty(), "set_reverse_host 应生成 shareKeyManager");
+
+        let master = SignalState::new();
+        assert_eq!(master.reverse_master.import_share_key(&share_key), "");
+        let c = master.reverse_master.dial_candidates();
+        assert_eq!(c.len(), 1, "导入后应只有 1 个待拨节点（排除本机）");
+        assert_eq!(c[0].0, b_id);
+        assert!(c[0].4, "ShareKeyManager → manageable=true");
+
+        dial_reverse_node(
+            master.clone(),
+            b_id.clone(),
+            format!("127.0.0.1:{port}"),
+            String::new(),
+            share_key,
+            true,
+        )
+        .await;
+
+        {
+            let g = master.reverse_master.inner.lock().unwrap();
+            assert!(g.node_edges.contains_key(&b_id), "A 应记下 Node 边");
+            assert!(g.node_edges[&b_id].manageable);
+        }
+        {
+            let g = node_state.reverse_master.inner.lock().unwrap();
+            assert_eq!(g.node_conns.len(), 1, "B 应记下 Master 边");
+            assert!(g.node_conns.values().next().unwrap().conn.is_some());
+            assert!(g.node_conns.values().next().unwrap().manageable);
+        }
+        // 2337 Report：B 上报 → A 的节点表 master_count 变 1
+        node_state.reverse_master.send_reports().await;
+        let mut ok = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let g = master.reverse_master.inner.lock().unwrap();
+            if g.nodes
+                .get(&b_id)
+                .map(|n| n.master_count == 1)
+                .unwrap_or(false)
+            {
+                ok = true;
+                break;
             }
+        }
+        assert!(ok, "2337 Report 应把节点表 master_count 更新成 1");
+
+        // 经 Node 边的 2355 Masters：节点 B 上有 1 条 Master 边
+        let req = MastersRequestInfo {
+            node_id: b_id.clone(),
+            page: 1,
+            size: 10,
         };
-        {
-            let mut g = st.reverse_nodes.lock().unwrap();
-            // 3 必在 2 前：LastTicks 更大
-            *g = vec![
-                mk("A", now - 1000, 0.5, 10, 10, true),
-                mk("B", now - 2000, 0.1, 10, 10, true),
-                mk("C", now - 500, 0.9, 10, 10, true),
-            ];
+        let r = master
+            .reverse_master
+            .node_edge_request(&b_id, rev::MASTERS, req.serialize(), SIGNAL_TIMEOUT)
+            .await
+            .expect("可管理 Node 边应转发 2355");
+        assert_eq!(r.code, RESPONSE_CODE_OK);
+        let m = MastersResponseInfo::deserialize(&r.payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(m.count, 1, "节点 B 上应有 1 条 Master 边");
+
+        // 2343 Update（经 Node 边 SendOnly）：B 的 Config 被改
+        let upd = ReverseServerNodeStoreInfo {
+            node_id: b_id.clone(),
+            name: "renamed".to_string(),
+            domain: "dd".to_string(),
+            web_port: 8080,
+            tunnel_ports: "2000-3000".to_string(),
+            ..Default::default()
+        };
+        assert!(master.reverse_master.update_forward(&upd).await);
+        let mut ok = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let g = node_state.reverse_master.inner.lock().unwrap();
+            if g.name == "renamed" && g.web_port == 8080 {
+                ok = true;
+                break;
+            }
         }
-        // 非 super：白名单恒空 → 一条都不给
-        assert!(st.reverse_get_nodes(false).is_empty(), "非 super 恒空（白名单表恒空）");
-        // super：全给，LastTicks 降序
-        let all = st.reverse_get_nodes(true);
-        let ids: Vec<&str> = all.iter().map(|n| n.node_id.as_str()).collect();
-        assert_eq!(ids, vec!["C", "A", "B"], "按 LastTicks 降序");
-        assert!(all.iter().all(|n| n.share_key.is_empty() && n.master_key.is_empty()), "清 ShareKey/MasterKey");
-        // LastTicks 换成 |now - last|（≈1000 / 500 / 2000）
-        assert!((all[0].last_ticks - 500).abs() < 300, "C ≈ 500（实测 {}）", all[0].last_ticks);
-        assert!((all[2].last_ticks - 2000).abs() < 300, "B ≈ 2000（实测 {}）", all[2].last_ticks);
-        // LastTicks 相等 → BandwidthRatio 升序
+        assert!(ok, "2343 Update 应改掉节点 B 的 Config（Name/WebPort）");
+        // 主控侧节点表只改 3 个字段（BandwidthEach/Public/Host）
         {
-            let mut g = st.reverse_nodes.lock().unwrap();
-            *g = vec![
-                mk("X", now - 1000, 0.8, 10, 10, true),
-                mk("Y", now - 1000, 0.2, 10, 10, true),
-            ];
+            let g = master.reverse_master.inner.lock().unwrap();
+            let n = &g.nodes[&b_id];
+            assert_eq!(n.name, "default", "主控节点表 Update 只改 3 字段");
         }
-        let ids: Vec<String> = st.reverse_get_nodes(true).into_iter().map(|n| n.node_id).collect();
-        assert_eq!(ids, vec!["Y", "X"], "LastTicks 同 → BandwidthRatio 升序");
-        // BandwidthRatio 也同 → BandwidthEach=0 当最大值 → 降序排前
-        {
-            let mut g = st.reverse_nodes.lock().unwrap();
-            *g = vec![
-                mk("P", now - 1000, 0.5, 10, 10, true),
-                mk("Q", now - 1000, 0.5, 0, 10, true),
-            ];
-        }
-        let ids: Vec<String> = st.reverse_get_nodes(true).into_iter().map(|n| n.node_id).collect();
-        assert_eq!(ids, vec!["Q", "P"], "BandwidthEach=0 当最大值 → 降序排前");
     }
 }
