@@ -199,6 +199,105 @@ impl RelayServerNodeStoreInfo {
     }
 }
 
+// ---------------- RelayServerNodeReportInfo（15） ----------------
+
+/// C# `RelayServerNodeReportInfo`（`IRelayServerConfigStore.cs`，`INodeReportBase`）：
+/// formatter 写 **15** 个成员（= `RelayServerNodeStoreInfo` 的前 15 个字段）。`2135 Report` 的载荷。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RelayServerNodeReportInfo {
+    pub node_id: String,
+    pub name: String,
+    pub host: String,
+    /// `TunnelProtocolType`（`byte`）
+    pub protocol: u8,
+    pub connections: i32,
+    pub bandwidth: i32,
+    pub data_each_month: i32,
+    pub data_remain: i64,
+    pub url: String,
+    pub logo: String,
+    pub master_key: String,
+    pub version: String,
+    pub connections_ratio: i32,
+    pub bandwidth_ratio: f64,
+    pub master_count: i32,
+}
+
+impl RelayServerNodeReportInfo {
+    pub fn serialize_into(&self, w: &mut MpWriter) {
+        w.object_header(Some(15));
+        w.string(Some(&self.node_id));
+        w.string(Some(&self.name));
+        w.string(Some(&self.host));
+        w.u8(self.protocol);
+        w.i32(self.connections);
+        w.i32(self.bandwidth);
+        w.i32(self.data_each_month);
+        w.i64(self.data_remain);
+        w.string(Some(&self.url));
+        w.string(Some(&self.logo));
+        w.string(Some(&self.master_key));
+        w.string(Some(&self.version));
+        w.i32(self.connections_ratio);
+        w.f64(self.bandwidth_ratio);
+        w.i32(self.master_count);
+    }
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.serialize_into(&mut w);
+        w.into_vec()
+    }
+    pub fn deserialize_from(r: &mut MpReader) -> Result<Option<Self>, String> {
+        if r.object_header()?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            node_id: r.string()?.unwrap_or_default(),
+            name: r.string()?.unwrap_or_default(),
+            host: r.string()?.unwrap_or_default(),
+            protocol: r.u8()?,
+            connections: r.i32()?,
+            bandwidth: r.i32()?,
+            data_each_month: r.i32()?,
+            data_remain: r.i64()?,
+            url: r.string()?.unwrap_or_default(),
+            logo: r.string()?.unwrap_or_default(),
+            master_key: r.string()?.unwrap_or_default(),
+            version: r.string()?.unwrap_or_default(),
+            connections_ratio: r.i32()?,
+            bandwidth_ratio: r.f64()?,
+            master_count: r.i32()?,
+        }))
+    }
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        Self::deserialize_from(&mut r)
+    }
+}
+
+impl From<&RelayServerNodeReportInfo> for RelayServerNodeStoreInfo {
+    fn from(v: &RelayServerNodeReportInfo) -> Self {
+        Self {
+            node_id: v.node_id.clone(),
+            name: v.name.clone(),
+            host: v.host.clone(),
+            protocol: v.protocol,
+            connections: v.connections,
+            bandwidth: v.bandwidth,
+            data_each_month: v.data_each_month,
+            data_remain: v.data_remain,
+            url: v.url.clone(),
+            logo: v.logo.clone(),
+            master_key: v.master_key.clone(),
+            version: v.version.clone(),
+            connections_ratio: v.connections_ratio,
+            bandwidth_ratio: v.bandwidth_ratio,
+            master_count: v.master_count,
+            ..Default::default()
+        }
+    }
+}
+
 // ---------------- RelayAskResultInfo（2） ----------------
 
 /// C# `RelayAskResultInfo`（`TransportRelay.cs`；formatter 只写 `MasterId` 与 `Nodes`，`Info` 不上线）。
@@ -463,6 +562,25 @@ pub fn parse_relay_get_cache_request(data: &[u8]) -> Result<(String, String), St
     let key = r.string()?.unwrap_or_default();
     let node = r.string()?.unwrap_or_default();
     Ok((key, node))
+}
+
+/// `2134 SignIn` 请求体：C# `(string serverId, string masterKey, string shareKey)` 的 MemoryPack
+/// （ValueTuple 无对象头：3 个字符串）。节点用 `MasterKey` 或 `ShareKey` 向主控自报身份。
+pub fn relay_signin_request(server_id: &str, master_key: &str, share_key: &str) -> Vec<u8> {
+    let mut w = MpWriter::new();
+    w.string(Some(server_id));
+    w.string(Some(master_key));
+    w.string(Some(share_key));
+    w.into_vec()
+}
+
+/// 解析 `2134 SignIn` 请求体 → `(serverId, masterKey, shareKey)`。
+pub fn parse_relay_signin_request(data: &[u8]) -> Result<(String, String, String), String> {
+    let mut r = MpReader::new(data);
+    let a = r.string()?.unwrap_or_default();
+    let b = r.string()?.unwrap_or_default();
+    let c = r.string()?.unwrap_or_default();
+    Ok((a, b, c))
 }
 
 // ---------------- 握手报文加密（C# `AesCrypto(password, PaddingMode.ANSIX923)`） ----------------
@@ -753,6 +871,41 @@ mod tests {
         );
         // MemoryPack 字符串头：非空 = -(utf8字节数+1) 的 i32 + utf16 长度 + 字节
         assert_eq!(&b[..4], &(-8i32).to_le_bytes());
+    }
+
+    #[test]
+    fn relay_node_report_and_signin_roundtrip() {
+        let info = RelayServerNodeReportInfo {
+            node_id: "node-1".into(),
+            name: "n1".into(),
+            host: "1.2.3.4:1802".into(),
+            protocol: 1,
+            connections: 10,
+            bandwidth: 100,
+            data_each_month: 200,
+            data_remain: 123456789,
+            url: "https://u".into(),
+            logo: "https://l".into(),
+            master_key: "mk".into(),
+            version: "1.2.3".into(),
+            connections_ratio: 2,
+            bandwidth_ratio: 0.5,
+            master_count: 3,
+        };
+        let b = info.serialize();
+        assert_eq!(b[0], 15, "对象头应为 15 个成员");
+        let back = RelayServerNodeReportInfo::deserialize(&b).unwrap().unwrap();
+        assert_eq!(back, info);
+        // 转成 StoreInfo（前 15 个字段照抄，其余默认）
+        let store = RelayServerNodeStoreInfo::from(&info);
+        assert_eq!(store.node_id, "node-1");
+        assert_eq!(store.bandwidth_each, 0);
+
+        let s = relay_signin_request("node-1", "mk", "sk");
+        assert_eq!(
+            parse_relay_signin_request(&s).unwrap(),
+            ("node-1".to_string(), "mk".to_string(), "sk".to_string())
+        );
     }
 
     #[test]

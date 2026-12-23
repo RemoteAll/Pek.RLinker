@@ -16,6 +16,7 @@ static string Hex(byte[] b) => Convert.ToHexString(b).ToLowerInvariant();
 MemoryPackFormatterProvider.Register(new RelayMessageInfoFormatter());
 MemoryPackFormatterProvider.Register(new RelayAskResultInfoFormatter());
 MemoryPackFormatterProvider.Register(new RelayServerNodeStoreInfoFormatter());
+MemoryPackFormatterProvider.Register(new RelayServerNodeReportInfoFormatter());
 
 // ---- RelayMessageInfo{Type, FlowId, FromId, ToId, MasterId} ----
 {
@@ -145,6 +146,35 @@ MemoryPackFormatterProvider.Register(new RelayServerNodeStoreInfoFormatter());
     var t2 = ("A->B->7", "node-1");
     var bytes = MemoryPackSerializer.Serialize(t2);
     Emit("relay.getcache.tuple_hex", Hex(bytes));
+}
+
+// ---- 2135 Report 载荷：RelayServerNodeReportInfo（15 个成员） ----
+{
+    var info = new RelayServerNodeReportInfo
+    {
+        NodeId = "node-1",
+        Name = "n1",
+        Host = "1.2.3.4:1802",
+        Protocol = TunnelProtocolType.Tcp,
+        Connections = 10,
+        Bandwidth = 100,
+        DataEachMonth = 200,
+        DataRemain = 123456789,
+        Url = "https://u",
+        Logo = "https://l",
+        MasterKey = "mk",
+        Version = "1.2.3",
+        ConnectionsRatio = 2,
+        BandwidthRatio = 0.5,
+        MasterCount = 3,
+    };
+    Emit("relay.nodereport.hex", Hex(MemoryPackSerializer.Serialize(info)));
+}
+
+// ---- 2134 SignIn 请求体：`(serverId, masterKey, shareKey)` ----
+{
+    var t3 = ("node-1", "mk", "sk");
+    Emit("relay.signin.tuple_hex", Hex(MemoryPackSerializer.Serialize(t3)));
 }
 
 static linker.libs.ISymmetricCrypto Core_Crypto() => CryptoFactory.CreateSymmetric(Helper.GlobalString);

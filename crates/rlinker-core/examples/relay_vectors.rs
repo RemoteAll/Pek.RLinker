@@ -201,4 +201,37 @@ fn main() {
             "A->B->7", "node-1",
         )),
     );
+
+    // ---- 2135 Report 载荷：RelayServerNodeReportInfo（15 成员） ----
+    {
+        use rlinker_core::relay_signal::RelayServerNodeReportInfo;
+        let info = RelayServerNodeReportInfo {
+            node_id: "node-1".into(),
+            name: "n1".into(),
+            host: "1.2.3.4:1802".into(),
+            protocol: 1,
+            connections: 10,
+            bandwidth: 100,
+            data_each_month: 200,
+            data_remain: 123456789,
+            url: "https://u".into(),
+            logo: "https://l".into(),
+            master_key: "mk".into(),
+            version: "1.2.3".into(),
+            connections_ratio: 2,
+            bandwidth_ratio: 0.5,
+            master_count: 3,
+        };
+        emit("relay.nodereport.hex", &hex(&info.serialize()));
+        let back = RelayServerNodeReportInfo::deserialize(&info.serialize()).unwrap().unwrap();
+        assert_eq!(back, info);
+    }
+
+    // ---- 2134 SignIn 请求体：`(string serverId, string masterKey, string shareKey)` ----
+    emit(
+        "relay.signin.tuple_hex",
+        &hex(&rlinker_core::relay_signal::relay_signin_request(
+            "node-1", "mk", "sk",
+        )),
+    );
 }
