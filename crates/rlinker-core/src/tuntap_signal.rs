@@ -890,9 +890,146 @@ impl TuntapInfo {
     }
 }
 
+// ---------------- TuntapMessengerIds 2200~2221 的载荷 ----------------
+//
+// Payload 类型（照 C# `TuntapMessenger.cs`）：
+// - `RunForward`(2201)/`StopForward`(2203)/`RoutesForward`(2217)/`IDForward`(2219)：`string`（目标机 ID）；
+// - `Run`(2200)/`Stop`(2202)/`Routes`(2216)/`ID`(2218)：空 payload（响应由对端自己写）；
+// - `Update`(2204)/`UpdateForward`(2205)：`TuntapInfo`（`TuntapInfo::serialize` 已有）；
+// - `Routes` 的**响应**：`Dictionary<string, string>`（`CidrRoutes`：`"IP/前缀" → 机 ID`）；
+// - `ID` 的**响应** / `SetID`(2220) 的载荷：`Guid`（.NET 16 字节序，无长度头）；
+// - `SetIDForward`(2221)：`KeyValuePair<string, Guid>`（机 ID + Guid）。
+
+/// C# `Guid` 字符串（`0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0`）→ .NET 字节序 16 字节。
+/// 前 3 段小端（data1 u32 / data2 u16 / data3 u16），后 8 字节原样（与 `Guid.ToByteArray()` 一致）。
+pub fn guid_from_str(s: &str) -> Option<[u8; 16]> {
+    let hex: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut raw = [0u8; 16];
+    for i in 0..16 {
+        raw[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&[raw[3], raw[2], raw[1], raw[0]]);
+    out[4..6].copy_from_slice(&[raw[5], raw[4]]);
+    out[6..8].copy_from_slice(&[raw[7], raw[6]]);
+    out[8..16].copy_from_slice(&raw[8..16]);
+    Some(out)
+}
+
+/// C# `Guid.ToString()`（小写、带 `-`、无花括号）。
+pub fn guid_to_string(g: &[u8; 16]) -> String {
+    let mut raw = [0u8; 16];
+    raw[0..4].copy_from_slice(&[g[3], g[2], g[1], g[0]]);
+    raw[4..6].copy_from_slice(&[g[5], g[4]]);
+    raw[6..8].copy_from_slice(&[g[7], g[6]]);
+    raw[8..16].copy_from_slice(&g[8..16]);
+    let h: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
+/// 载荷：`string`（目标机 ID）。
+pub fn string_payload(s: &str) -> Vec<u8> {
+    let mut w = MpWriter::new();
+    w.string(Some(s));
+    w.into_vec()
+}
+
+/// 解析 `string` 载荷。
+pub fn parse_string_payload(data: &[u8]) -> Result<String, String> {
+    let mut r = MpReader::new(data);
+    Ok(r.string()?.unwrap_or_default())
+}
+
+/// 载荷：`Dictionary<string, string>`（`Routes` 响应 = `CidrRoutes`）。
+pub fn routes_payload(items: &[(String, String)]) -> Vec<u8> {
+    let mut w = MpWriter::new();
+    w.string_map(items);
+    w.into_vec()
+}
+
+/// 解析 `Dictionary<string, string>` 载荷。
+pub fn parse_routes_payload(data: &[u8]) -> Result<Vec<(String, String)>, String> {
+    let mut r = MpReader::new(data);
+    Ok(r.string_map()?.unwrap_or_default())
+}
+
+/// 载荷：`Guid`（`SetID` 的 payload / `ID` 的响应）。
+pub fn guid_payload(g: &[u8; 16]) -> Vec<u8> {
+    let mut w = MpWriter::new();
+    w.guid(g);
+    w.into_vec()
+}
+
+/// 解析 `Guid` 载荷。
+pub fn parse_guid_payload(data: &[u8]) -> Result<[u8; 16], String> {
+    let mut r = MpReader::new(data);
+    r.guid()
+}
+
+/// 载荷：`KeyValuePair<string, Guid>`（`SetIDForward` = 机 ID + Guid）。
+pub fn kv_string_guid_payload(name: &str, g: &[u8; 16]) -> Vec<u8> {
+    let mut w = MpWriter::new();
+    w.string(Some(name));
+    w.guid(g);
+    w.into_vec()
+}
+
+/// 解析 `KeyValuePair<string, Guid>` 载荷。
+pub fn parse_kv_string_guid_payload(data: &[u8]) -> Result<(String, [u8; 16]), String> {
+    let mut r = MpReader::new(data);
+    let name = r.string()?.unwrap_or_default();
+    let g = r.guid()?;
+    Ok((name, g))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn messenger_payloads_match_csharp() {
+        let hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
+        // Dictionary<string,string>
+        let items = vec![
+            ("10.0.0.1/32".to_string(), "A".to_string()),
+            ("192.168.50.0/24".to_string(), "B".to_string()),
+        ];
+        let b = routes_payload(&items);
+        assert_eq!(
+            hex(&b),
+            "02000000f4ffffff0b00000031302e302e302e312f3332feffffff0100000041f0ffffff0f0000003139322e3136382e35302e302f3234feffffff0100000042"
+        );
+        assert_eq!(parse_routes_payload(&b).unwrap(), items);
+        assert_eq!(hex(&routes_payload(&[])), "00000000");
+        // Guid（.NET 字节序）
+        let g = guid_from_str("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0").unwrap();
+        assert_eq!(hex(&guid_payload(&g)), "3c2d1e0f5a4b78698796a5b4c3d2e1f0");
+        assert_eq!(guid_to_string(&g), "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0");
+        assert_eq!(
+            hex(&guid_payload(&[0u8; 16])),
+            "00000000000000000000000000000000"
+        );
+        // KeyValuePair<string, Guid>
+        let kv = kv_string_guid_payload("B", &g);
+        assert_eq!(
+            hex(&kv),
+            "feffffff01000000423c2d1e0f5a4b78698796a5b4c3d2e1f0"
+        );
+        assert_eq!(parse_kv_string_guid_payload(&kv).unwrap(), ("B".to_string(), g));
+        // string 载荷
+        assert_eq!(parse_string_payload(&string_payload("B")).unwrap(), "B");
+        assert_eq!(parse_guid_payload(&guid_payload(&g)).unwrap(), g);
+    }
 
     #[test]
     fn messenger_ids_match_csharp() {

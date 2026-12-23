@@ -70,6 +70,18 @@ impl MpWriter {
     pub fn bytes(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
     }
+    /// C# `Guid`（.NET 字节序 16 字节，无长度头）。
+    pub fn guid(&mut self, bytes: &[u8; 16]) {
+        self.buf.extend_from_slice(bytes);
+    }
+    /// C# `Dictionary<string, string>` = `i32 数量` + 每项（key 字符串 + value 字符串）。
+    pub fn string_map(&mut self, items: &[(String, String)]) {
+        self.collection_header(Some(items.len()));
+        for (k, v) in items {
+            self.string(Some(k));
+            self.string(Some(v));
+        }
+    }
 }
 
 /// MemoryPack 读出器（最小子集）。
@@ -159,6 +171,27 @@ impl<'a> MpReader<'a> {
     }
     pub fn remaining(&self) -> usize {
         self.buf.len() - self.pos
+    }
+    /// C# `Guid`（16 字节，.NET 字节序）。
+    pub fn guid(&mut self) -> Result<[u8; 16], String> {
+        let b = self.take(16)?;
+        let mut out = [0u8; 16];
+        out.copy_from_slice(b);
+        Ok(out)
+    }
+    /// C# `Dictionary<string, string>`（`None` = null 集合`-1`）。
+    pub fn string_map(&mut self) -> Result<Option<Vec<(String, String)>>, String> {
+        let n = match self.collection_header()? {
+            Some(n) => n,
+            None => return Ok(None),
+        };
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            let k = self.string()?.unwrap_or_default();
+            let v = self.string()?.unwrap_or_default();
+            out.push((k, v));
+        }
+        Ok(Some(out))
     }
 }
 

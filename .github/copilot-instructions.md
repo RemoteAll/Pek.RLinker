@@ -21,8 +21,8 @@
 | 信令 | **已按 C# 对齐**（2026-12-23）：控制端口首字节 `ResolverType` 分流（`1`=messenger：TLS + `SignIn_V_1_3_1` 登录 + `messenger_id` 2001~2008 转发；`2`=旧中继，仍自创待重做）；细节见 `docs/协议规范.md` §6 |
 | 端口映射 | UPnP/NAT-PMP 按 `linker.upnp` 实现（SSDP/SOAP/NAT-PMP 报文逐字节对齐） |
 | 端口转发 | **已按 C# 对齐**（2026-12-23）：`core::forward` 17 字节报头 + `rt::forward_proxy` 状态机（向量 111 条、rt 单测 4 个）；agent 按 `transaction_id` 分通道（`forward` → `ForwardProxy`；`/api/forward` 走 `ensure_forward_channel` + `start_forward`）；旧 `TunnelMux` 已删除 |
-| 虚拟网卡 | **第 11 步完成**（2026-12-23）：`core::tuntap`（向量 97 条）+ `rt::tuntap_proxy`（rt 单测 2 个）+ agent 接线（`spawn_vnet_rx`、按需建 `tuntap` 通道、三节点网对网）；消息层 `tuntap_signal`（21 条向量）、`core::cidr::IpCidrManager`、`core::tuntap_cidr`（17 条向量，`ParseIPs` 1:1）；`/api/vnet` 的 `lans` 上报 → `parse_ips` 派生路由 + `TuntapCidrDecenter` 接入（`VnetState.decenter`、`resolve_peer` 增 `find_value` 层、响应含 `lan_routes`/`cidr_routes`）；**系统路由按 C# `routeItems` 差异同步**（`core::tuntap_cidr::route_items_diff` + `rt::tun::remove_route` + `sync_os_routes`）；旧 mux 已删；待做：`Update 2204`/`Routes 2216` 接入、VLSM |
-| decenter 同步 | **第 12~13 步完成**（2026-12-23）：`core::decenter_signal`（id 2800/2812/2813/2814/2816/2899、`DecenterSyncInfo`、`DecenterPullPageInfo`/`ResultInfo`、Pull 的 `KeyValuePair<string,bool>`、`List<Memory<byte>>`、`Helper.TrueArray/FalseArray`，**18 条 C# 向量一致**）；`rlinker-signal` 处理 2812/2813/2816 + 广播 2814（同组在线、排除自己）；agent 挂 `TuntapDecenter`（`own_tuntap_info`/`peer_infos`、300ms 变化即 Push+Pull、30s Check）→ `parse_ips` 自动拿到各端 `TuntapInfo`（`smoke-decenter.ps1` DECENTER-OK）；待做：`TuntapMessengerIds` 2200~2221、lease 2208~2213、VLSM、relay 重做 |
+| 虚拟网卡 | **第 14 步完成**（2026-12-23）：`core::tuntap`（向量 97 条）+ `rt::tuntap_proxy`（rt 单测 2 个）+ agent 接线（`spawn_vnet_rx`、按需建 `tuntap` 通道、三节点网对网）；消息层 `tuntap_signal`（21 条向量）、`core::cidr::IpCidrManager`、`core::tuntap_cidr`（17 条向量，`ParseIPs` 1:1）；`/api/vnet` 的 `lans` 上报 → `parse_ips` 派生路由 + `TuntapCidrDecenter` 接入（`VnetState.decenter`、`resolve_peer` 增 `find_value` 层、响应含 `lan_routes`/`cidr_routes`）；**系统路由按 C# `routeItems` 差异同步**（`core::tuntap_cidr::route_items_diff` + `rt::tun::remove_route` + `sync_os_routes`）；**`TuntapMessengerIds` 2200~2221 已接线**（Run/Stop/Update/Routes/ID/SetID + Forward，signal 转发 + rt 客户端 + agent 事件 + `/api/tuntap/*` 入口，`smoke-tuntapmsg.ps1` TUNTAPMSG-OK）；旧 mux 已删；待做：lease 2208~2213、SubscribeForwardTest、VLSM |
+| decenter 同步 | **第 12~13 步完成**（2026-12-23）：`core::decenter_signal`（id 2800/2812/2813/2814/2816/2899、`DecenterSyncInfo`、`DecenterPullPageInfo`/`ResultInfo`、Pull 的 `KeyValuePair<string,bool>`、`List<Memory<byte>>`、`Helper.TrueArray/FalseArray`，**18 条 C# 向量一致**）；`rlinker-signal` 处理 2812/2813/2816 + 广播 2814（同组在线、排除自己）；agent 挂 `TuntapDecenter`（`own_tuntap_info`/`peer_infos`、300ms 变化即 Push+Pull、30s Check）→ `parse_ips` 自动拿到各端 `TuntapInfo`（`smoke-decenter.ps1` DECENTER-OK） |
 | SOCKS5 | **已按 C# 对齐**（2026-12-23）：`core::socks5` 1:1 移植 C# `Socks5Parser.cs`（向量 32 条）+ `rt::forward_proxy` 的 `ListenMode::Socks5` / `start_socks5`（rt 单测 2 个）+ agent 接线（独立 `socks5_proxy`、`socks5` 通道、`/api/socks5`）；旧 mux socks5 已删（旧 `TunnelMux` 只剩虚拟网卡） |
 | Web 配置 | `rlinker-agent` 内嵌 HTTP 配置面 + `/api/*` 令牌鉴权；前端禁止原生 `alert/confirm/prompt` |
 | 依赖镜像 | `.cargo/config.toml` 已配 rsproxy-sparse |
@@ -30,7 +30,7 @@
 ## 常用命令
 
 ```powershell
-cargo test -p rlinker-core           # 纯逻辑单测（当前 103 个）
+cargo test -p rlinker-core           # 纯逻辑单测（当前 104 个）
 cargo test -p rlinker-rt             # 运行时单测（当前 14 个）
 cargo check --workspace              # 工作区编译
 cargo build --workspace --bins       # 出信令服务端 / agent 二进制
@@ -48,6 +48,7 @@ cargo build --workspace --bins       # 出信令服务端 / agent 二进制
 .\tools\smoke-vnet-route.ps1           # 3 节点网对网前缀路由 + TTL 递减冒烟（VNET-ROUTE-OK）
 .\tools\smoke-vnet-lan.ps1             # 对端 LAN 上报 → ParseIPs 派生路由冒烟（VNET-LAN-OK）
 .\tools\smoke-decenter.ps1            # decenter 互报 TuntapInfo 自动配对端冒烟（DECENTER-OK）
+.\tools\smoke-tuntapmsg.ps1           # TuntapMessenger 2200~2221 管理消息冒烟（TUNTAPMSG-OK）
 ```
 
 ## 每轮收尾（务必）

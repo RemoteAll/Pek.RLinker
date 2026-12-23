@@ -26,6 +26,12 @@ use rlinker_core::signaling::{
     RELAY_DATA_TAG,
 };
 use rlinker_core::signin_signal::{SignInResponseInfo, SignInfo, SIGNIN_V_1_3_1};
+use rlinker_core::tuntap_signal::{
+    guid_payload, kv_string_guid_payload, parse_guid_payload, parse_routes_payload,
+    string_payload, TuntapInfo, TT_ID, TT_ID_FORWARD, TT_ROUTES, TT_ROUTES_FORWARD, TT_RUN,
+    TT_RUN_FORWARD, TT_SET_ID, TT_SET_ID_FORWARD, TT_STOP, TT_STOP_FORWARD, TT_UPDATE,
+    TT_UPDATE_FORWARD,
+};
 use rlinker_core::tunnel_signal::{
     TunnelTransportInfo as WireTunnelTransportInfo, TunnelTransportWanPortInfo,
     TunnelWanPortProtocolInfo, HELPER_TRUE,
@@ -63,6 +69,18 @@ pub enum SignalEvent {
     Error { message: String },
     /// decenter `Notify`（2814）：同组某端的同步数据有变化（C# `DecenterClientMessenger.Notify`）
     DecenterNotify { name: String, data: Vec<u8> },
+    /// TuntapMessenger `Run`（2200）：重启虚拟网卡设备（C# `TuntapClientMessenger.Run`）
+    TuntapRun,
+    /// TuntapMessenger `Stop`（2202）：停止虚拟网卡设备
+    TuntapStop,
+    /// TuntapMessenger `Update`（2204）：应用下发的 `TuntapInfo` 配置
+    TuntapUpdate { info: TuntapInfo },
+    /// TuntapMessenger `Routes`（2216）：回自己的 `CidrRoutes`（`Dictionary<string,string>` MemoryPack）
+    TuntapRoutes { respond: oneshot::Sender<Vec<u8>> },
+    /// TuntapMessenger `ID`（2218）：回自己的 `Guid`
+    TuntapId { respond: oneshot::Sender<[u8; 16]> },
+    /// TuntapMessenger `SetID`（2220）：设置自己的 `Guid`
+    TuntapSetId { guid: [u8; 16] },
 }
 
 type RelayWaiters = Arc<Mutex<HashMap<String, oneshot::Sender<Option<(u64, String)>>>>>;
@@ -160,6 +178,79 @@ impl SignalClient {
                 tunnel_messenger_ids::FAIL_FORWARD,
                 WireTunnelTransportInfo::from(info).serialize(),
             )
+            .await
+    }
+
+    /// TuntapMessenger `RunForward`（2201，`SendOnly`）：让 `target` 重启虚拟网卡（C# `TuntapApiController.Run` → `RunForward`）。
+    pub async fn tuntap_run(&self, target: &str) -> bool {
+        self.messenger
+            .send_only(TT_RUN_FORWARD, string_payload(target))
+            .await
+    }
+
+    /// TuntapMessenger `StopForward`（2203，`SendOnly`）：让 `target` 停止虚拟网卡。
+    pub async fn tuntap_stop(&self, target: &str) -> bool {
+        self.messenger
+            .send_only(TT_STOP_FORWARD, string_payload(target))
+            .await
+    }
+
+    /// TuntapMessenger `UpdateForward`（2205，`SendOnly`）：把 `info` 下发到 `info.machine_id` 那台机。
+    pub async fn tuntap_update(&self, info: &TuntapInfo) -> bool {
+        self.messenger
+            .send_only(TT_UPDATE_FORWARD, info.serialize())
+            .await
+    }
+
+    /// TuntapMessenger `RoutesForward`（2217，`SendReply`）：拉 `target` 的 `CidrRoutes`（`"IP/前缀" → 机 ID`）。
+    pub async fn tuntap_routes(&self, target: &str) -> Option<Vec<(String, String)>> {
+        let resp = self
+            .messenger
+            .send_reply(TT_ROUTES_FORWARD, string_payload(target), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK || resp.payload.is_empty() {
+            log::debug!(
+                "RoutesForward 无数据：target={target} code={} 载荷 {} 字节",
+                resp.code,
+                resp.payload.len()
+            );
+            return None;
+        }
+        match parse_routes_payload(&resp.payload) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                log::warn!(
+                    "RoutesForward 响应解析失败（target={target}，{} 字节）: {e}",
+                    resp.payload.len()
+                );
+                None
+            }
+        }
+    }
+
+    /// TuntapMessenger `IDForward`（2219，`SendReply`）：拉 `target` 的 `Guid`。
+    pub async fn tuntap_id(&self, target: &str) -> Option<[u8; 16]> {
+        let resp = self
+            .messenger
+            .send_reply(TT_ID_FORWARD, string_payload(target), Duration::from_millis(3000))
+            .await;
+        if resp.code != RESPONSE_CODE_OK || resp.payload.is_empty() {
+            log::debug!("IDForward 无数据：target={target} code={}", resp.code);
+            return None;
+        }
+        match parse_guid_payload(&resp.payload) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                log::warn!("IDForward 响应解析失败（target={target}）: {e}");
+                None
+            }
+        }
+    }
+
+    /// TuntapMessenger `SetIDForward`（2221，`SendOnly`）：把 `guid` 设给 `target`。
+    pub async fn tuntap_set_id(&self, target: &str, guid: &[u8; 16]) -> bool {
+        self.messenger
+            .send_only(TT_SET_ID_FORWARD, kv_string_guid_payload(target, guid))
             .await
     }
 
@@ -602,6 +693,72 @@ async fn handle_inbound(ev_tx: &mpsc::Sender<SignalEvent>, req: InboundRequest) 
                 ),
             }
         }
+        TT_RUN => {
+            // C# `TuntapClientMessenger.Run`（2200）：重启虚拟网卡设备
+            if ev_tx.send(SignalEvent::TuntapRun).await.is_err() {
+                log::debug!("TuntapRun 事件无法送出（上层已退出）");
+            }
+        }
+        TT_STOP => {
+            // C# `TuntapClientMessenger.Stop`（2202）：停止虚拟网卡设备
+            if ev_tx.send(SignalEvent::TuntapStop).await.is_err() {
+                log::debug!("TuntapStop 事件无法送出（上层已退出）");
+            }
+        }
+        TT_UPDATE => match TuntapInfo::deserialize(&req.wrap.payload) {
+            Ok(Some(info)) => {
+                if ev_tx.send(SignalEvent::TuntapUpdate { info }).await.is_err() {
+                    log::debug!("TuntapUpdate 事件无法送出（上层已退出）");
+                }
+            }
+            Ok(None) => log::warn!("Tuntap Update 载荷为 null"),
+            Err(e) => log::warn!(
+                "Tuntap Update 载荷解析失败（{} 字节）: {e}",
+                req.wrap.payload.len()
+            ),
+        },
+        TT_ROUTES => {
+            // C# `TuntapClientMessenger.Routes`（2216）：对端要 `CidrRoutes`（`connection.Write(serialize(CidrRoutes))`）
+            let (otx, orx) = oneshot::channel();
+            if ev_tx
+                .send(SignalEvent::TuntapRoutes { respond: otx })
+                .await
+                .is_err()
+            {
+                req.respond(RESPONSE_CODE_ERROR, Vec::new());
+                return;
+            }
+            tokio::spawn(async move {
+                match orx.await {
+                    Ok(payload) => req.respond(RESPONSE_CODE_OK, payload),
+                    Err(_) => {}
+                }
+            });
+        }
+        TT_ID => {
+            // C# `TuntapClientMessenger.ID`（2218）：对端要 `Info.Guid`
+            let (otx, orx) = oneshot::channel();
+            if ev_tx.send(SignalEvent::TuntapId { respond: otx }).await.is_err() {
+                req.respond(RESPONSE_CODE_ERROR, Vec::new());
+                return;
+            }
+            tokio::spawn(async move {
+                if let Ok(g) = orx.await {
+                    req.respond(RESPONSE_CODE_OK, guid_payload(&g));
+                }
+            });
+        }
+        TT_SET_ID => match parse_guid_payload(&req.wrap.payload) {
+            Ok(guid) => {
+                if ev_tx.send(SignalEvent::TuntapSetId { guid }).await.is_err() {
+                    log::debug!("TuntapSetId 事件无法送出（上层已退出）");
+                }
+            }
+            Err(e) => log::warn!(
+                "Tuntap SetID 载荷解析失败（{} 字节）: {e}",
+                req.wrap.payload.len()
+            ),
+        },
         DECENTER_NOTIFY => {
             // C# `DecenterClientMessenger.Notify`（2814，服务端广播同组某端的新数据）
             match DecenterSyncInfo::deserialize(&req.wrap.payload) {

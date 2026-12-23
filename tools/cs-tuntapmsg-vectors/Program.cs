@@ -170,3 +170,29 @@ Emit("tuntapmsg.discovery.hex", Hex(MemoryPackSerializer.Serialize(disc)));
     var d = new TuntapInfo();
     Emit("tuntapmsg.tuntapinfo.default_fields", $"{d.IP}/{d.PrefixLength}/{d.Wan}/{(byte)d.Status}/{(int)d.Switch}");
 }
+
+// ---- TuntapMessenger 2200~2221 的载荷：Dictionary<string,string>（Routes 响应）/ Guid（ID）/ KeyValuePair<string,Guid>（SetIDForward） ----
+{
+    var d = new Dictionary<string, string>
+    {
+        ["10.0.0.1/32"] = "A",
+        ["192.168.50.0/24"] = "B",
+    };
+    Emit("tuntapmsg.dict.hex", Hex(MemoryPackSerializer.Serialize(d)));
+    var back = MemoryPackSerializer.Deserialize<Dictionary<string, string>>(MemoryPackSerializer.Serialize(d));
+    Emit("tuntapmsg.dict.roundtrip", $"{back.Count}/{back["10.0.0.1/32"]}/{back["192.168.50.0/24"]}");
+}
+Emit("tuntapmsg.dict.empty_hex", Hex(MemoryPackSerializer.Serialize(new Dictionary<string, string>())));
+{
+    var g = Guid.Parse("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0");
+    Emit("tuntapmsg.guid.hex", Hex(MemoryPackSerializer.Serialize(g)));
+    var back = MemoryPackSerializer.Deserialize<Guid>(MemoryPackSerializer.Serialize(g));
+    Emit("tuntapmsg.guid.roundtrip", back.ToString());
+    Emit("tuntapmsg.guid.empty_hex", Hex(MemoryPackSerializer.Serialize(Guid.Empty)));
+}
+{
+    var kv = new KeyValuePair<string, Guid>("B", Guid.Parse("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"));
+    Emit("tuntapmsg.kvguid.hex", Hex(MemoryPackSerializer.Serialize(kv)));
+    var back = MemoryPackSerializer.Deserialize<KeyValuePair<string, Guid>>(MemoryPackSerializer.Serialize(kv));
+    Emit("tuntapmsg.kvguid.roundtrip", $"{back.Key}/{back.Value}");
+}

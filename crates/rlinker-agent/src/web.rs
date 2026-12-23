@@ -88,6 +88,8 @@ pub struct VnetState {
     pub route_items: Vec<(Ipv4Addr, u8)>,
     /// decenter 同步来的对端 `TuntapInfo`（C# `TuntapDecenter.Infos`）：机 ID → 信息
     pub peer_infos: HashMap<String, rlinker_core::tuntap_signal::TuntapInfo>,
+    /// 本机 tuntap 配置的 `Guid`（C# `TuntapConfigTransfer.Info.Guid`；`ID`/`SetID` 消息用，默认全 0）
+    pub tuntap_id: [u8; 16],
     /// 最近收到的 IP 包记录（诊断用，最多 256 条）
     pub rx: Vec<serde_json::Value>,
     /// 当前虚拟网卡设备（系统 TUN 或 loopback）
@@ -110,6 +112,7 @@ impl Default for VnetState {
             decenter: rlinker_core::tuntap_cidr::TuntapCidrDecenter::new(),
             route_items: Vec::new(),
             peer_infos: HashMap::new(),
+            tuntap_id: [0u8; 16],
             rx: Vec::new(),
             device: None,
             bridge: None,
@@ -155,6 +158,18 @@ pub fn resolve_peer(vn: &VnetState, dst: Ipv4Addr) -> Option<String> {
         .collect();
     let idx = vnet::match_route(dst, &entries)?;
     Some(entries[idx].2.to_string())
+}
+
+/// 从 query 字符串里取一个参数（`a=1&b=2`）。本项目只需要极简形式。
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for kv in query.split('&') {
+        if let Some((k, v)) = kv.split_once('=') {
+            if k == key {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn vnet_json(vn: &VnetState) -> serde_json::Value {
@@ -451,6 +466,44 @@ pub fn own_tuntap_info(state: &AppState, my_id: &str) -> rlinker_core::tuntap_si
             .collect(),
         ..Default::default()
     }
+}
+
+/// 应用对端下发的 `TuntapInfo`（C# `TuntapConfigTransfer.Update(info)`）：
+/// 只覆盖本项目 `/api/vnet` 维护的字段（虚拟 IP / 前缀 / 自报 LAN）；`Switch`/`Mtu` 等面板字段本项目暂不维护。
+pub fn apply_remote_update(
+    vn: &mut VnetState,
+    info: &rlinker_core::tuntap_signal::TuntapInfo,
+    my_id: &str,
+) -> bool {
+    let mut changed = false;
+    if let Some([a, b, c, d]) = info.ip {
+        let v4 = Ipv4Addr::new(a, b, c, d);
+        if v4 != Ipv4Addr::UNSPECIFIED && vn.my_vip != Some(IpAddr::V4(v4)) {
+            vn.my_vip = Some(IpAddr::V4(v4));
+            changed = true;
+        }
+    }
+    if info.prefix_length != 0 && vn.my_prefix != info.prefix_length {
+        vn.my_prefix = info.prefix_length;
+        changed = true;
+    }
+    let lans: Vec<(Ipv4Addr, u8)> = info
+        .lans
+        .iter()
+        .filter_map(|l| {
+            let ip = l.ip?;
+            if l.disabled || ip == [0, 0, 0, 0] {
+                None
+            } else {
+                Some((Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]), l.prefix_length))
+            }
+        })
+        .collect();
+    if !lans.is_empty() && vn.peer_lans.get(my_id) != Some(&lans) {
+        vn.peer_lans.insert(my_id.to_string(), lans);
+        changed = true;
+    }
+    changed
 }
 
 /// 应下发给系统网卡的路由目标集：显式 `routes` + 派生 `derived_routes`（按 `(网段, 前缀)` 去重）。
@@ -1440,6 +1493,136 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
             }
             j
         };
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    // ---- TuntapMessenger 2200~2221 的管理入口（对齐 C# `TuntapApiController` 的同名操作） ----
+    if method == "GET" && path == "/api/tuntap/routes" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let Some(peer) = query_param(query, "peer") else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"缺少 peer 参数"}"#).await;
+        };
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let mut map = serde_json::Map::new();
+        if let Some(list) = t.signal.tuntap_routes(&peer).await {
+            for (k, v) in list {
+                map.insert(k, serde_json::Value::String(v));
+            }
+        }
+        let resp = serde_json::json!({"ok": true, "routes": serde_json::Value::Object(map)});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "GET" && path == "/api/tuntap/id" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let Some(peer) = query_param(query, "peer") else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"缺少 peer 参数"}"#).await;
+        };
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let resp = match t.signal.tuntap_id(&peer).await {
+            Some(g) => serde_json::json!({
+                "ok": true,
+                "id": rlinker_core::tuntap_signal::guid_to_string(&g),
+            }),
+            None => serde_json::json!({"ok": false, "error": "对端未返回 Guid（不在线或超时）"}),
+        };
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/tuntap/setid" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => return respond_json(&mut stream, 400, &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#)).await,
+        };
+        let peer = v.get("peer").and_then(|x| x.as_str()).unwrap_or("");
+        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+        let Some(guid) = rlinker_core::tuntap_signal::guid_from_str(id) else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"id 不是合法 Guid"}"#).await;
+        };
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let ok = t.signal.tuntap_set_id(peer, &guid).await;
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && (path == "/api/tuntap/run" || path == "/api/tuntap/stop") {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => return respond_json(&mut stream, 400, &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#)).await,
+        };
+        let peer = v.get("peer").and_then(|x| x.as_str()).unwrap_or("");
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let ok = if path.ends_with("run") {
+            t.signal.tuntap_run(peer).await
+        } else {
+            t.signal.tuntap_stop(peer).await
+        };
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/tuntap/update" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => return respond_json(&mut stream, 400, &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#)).await,
+        };
+        let peer = v.get("peer").and_then(|x| x.as_str()).unwrap_or("");
+        if peer.is_empty() {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"缺少 peer"}"#).await;
+        }
+        // 组装要下发的 `TuntapInfo`（只填本项目维护的字段：虚拟 IP / 前缀 / LAN）
+        let mut info = rlinker_core::tuntap_signal::TuntapInfo {
+            machine_id: peer.to_string(),
+            ..Default::default()
+        };
+        if let Some(vip) = v.get("vip").and_then(|x| x.as_str()) {
+            match vip.trim().parse::<Ipv4Addr>() {
+                Ok(v4) => info.ip = Some(v4.octets()),
+                Err(_) => {
+                    return respond_json(&mut stream, 200, r#"{"ok":false,"error":"vip 不是合法 IPv4"}"#).await
+                }
+            }
+        }
+        if let Some(p) = v.get("prefix").and_then(|x| x.as_u64()) {
+            if p > 32 {
+                return respond_json(&mut stream, 200, r#"{"ok":false,"error":"prefix 超过 32"}"#).await;
+            }
+            info.prefix_length = p as u8;
+        }
+        if let Some(lans) = v.get("lans").and_then(|x| x.as_array()) {
+            for it in lans {
+                let cidr = it.as_str().unwrap_or("");
+                let Some((net, prefix)) = parse_cidr(cidr) else {
+                    return respond_json(&mut stream, 200, &format!(r#"{{"ok":false,"error":"lans cidr 非法: {cidr}"}}"#)).await;
+                };
+                info.lans.push(rlinker_core::tuntap_signal::LanInfo {
+                    ip: Some(net.octets()),
+                    prefix_length: prefix,
+                    ..Default::default()
+                });
+            }
+        }
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let ok = t.signal.tuntap_update(&info).await;
+        let resp = serde_json::json!({"ok": ok});
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
     if method == "POST" && path == "/api/vnet/device" {

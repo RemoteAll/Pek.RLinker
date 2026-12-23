@@ -516,6 +516,74 @@ async fn main() -> anyhow::Result<()> {
             SignalEvent::RelayClosed { relay_id } => {
                 log::info!("服务端中继已关闭 relay_id={relay_id}");
             }
+            SignalEvent::TuntapRun => {
+                // C# `TuntapClientMessenger.Run`（2200）→ `tuntapAdapter.RetstartDevice()`
+                let st = state.clone();
+                tokio::spawn(async move {
+                    let (kind, name) = {
+                        let vn = st.vnet.lock().unwrap();
+                        (vn.device_kind.clone(), vn.device_name.clone())
+                    };
+                    match kind {
+                        Some(k) => {
+                            let name = name.unwrap_or_else(|| "rlinker".to_string());
+                            match web::start_vnet_device(&st, &k, &name, true).await {
+                                Ok(i) => log::info!(
+                                    "TuntapRun：已重启虚拟网卡 {} ({})",
+                                    i.name,
+                                    i.kind
+                                ),
+                                Err(e) => log::warn!("TuntapRun：重启虚拟网卡失败: {e}"),
+                            }
+                        }
+                        None => log::info!("TuntapRun：当前没有虚拟网卡设备，忽略"),
+                    }
+                });
+            }
+            SignalEvent::TuntapStop => {
+                // C# `TuntapClientMessenger.Stop`（2202）→ `tuntapAdapter.StopDevice()`
+                let closed = web::stop_vnet_device(&state);
+                log::info!("TuntapStop：stop_vnet_device={closed}");
+            }
+            SignalEvent::TuntapUpdate { info } => {
+                // C# `TuntapClientMessenger.Update`（2204）→ `tuntapConfigTransfer.Update(info)`
+                let my_id = state.config.lock().unwrap().machine_id.clone();
+                let changed = {
+                    let mut vn = state.vnet.lock().unwrap();
+                    let changed = web::apply_remote_update(&mut vn, &info, &my_id);
+                    if changed {
+                        web::derive_lan_routes(&mut vn, &my_id);
+                    }
+                    changed
+                };
+                log::info!("TuntapUpdate：已收到远端下发的 TuntapInfo（变更={changed}）");
+            }
+            SignalEvent::TuntapRoutes { respond } => {
+                // C# `TuntapClientMessenger.Routes`（2216）：`connection.Write(serialize(CidrRoutes))`
+                let payload = {
+                    let vn = state.vnet.lock().unwrap();
+                    rlinker_core::tuntap_signal::routes_payload(&vn.decenter.cidr_routes())
+                };
+                let n = {
+                    let vn = state.vnet.lock().unwrap();
+                    vn.decenter.cidr_routes().len()
+                };
+                log::debug!("TuntapRoutes：回 CidrRoutes {n} 条");
+                let _ = respond.send(payload);
+            }
+            SignalEvent::TuntapId { respond } => {
+                // C# `TuntapClientMessenger.ID`（2218）：`connection.Write(serialize(Info.Guid))`
+                let g = state.vnet.lock().unwrap().tuntap_id;
+                let _ = respond.send(g);
+            }
+            SignalEvent::TuntapSetId { guid } => {
+                // C# `TuntapClientMessenger.SetID`（2220）→ `tuntapConfigTransfer.SetID(guid)`
+                state.vnet.lock().unwrap().tuntap_id = guid;
+                log::info!(
+                    "TuntapSetId：已设为 {}",
+                    rlinker_core::tuntap_signal::guid_to_string(&guid)
+                );
+            }
             SignalEvent::DecenterNotify { name, data } => {
                 // C# `DecenterClientMessenger.Notify` → `DecenterClientTransfer.Notify` → `IDecenter.AddData`
                 if name != rlinker_core::decenter_signal::DECENTER_NAME_TUNTAP {

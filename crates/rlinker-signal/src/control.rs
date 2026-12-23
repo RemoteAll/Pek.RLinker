@@ -25,6 +25,11 @@ use rlinker_core::signaling::{
 use rlinker_core::signin_signal::{
     new_object_id, SignInResponseInfo, SignInfo, SIGNIN_V_1_3_1,
 };
+use rlinker_core::tuntap_signal::{
+    guid_payload, parse_kv_string_guid_payload, parse_string_payload, TuntapInfo,
+    TT_ID, TT_ID_FORWARD, TT_ROUTES, TT_ROUTES_FORWARD, TT_RUN, TT_RUN_FORWARD, TT_SET_ID,
+    TT_SET_ID_FORWARD, TT_STOP, TT_STOP_FORWARD, TT_UPDATE, TT_UPDATE_FORWARD,
+};
 use rlinker_core::tunnel_signal::{
     IpEndPoint, TunnelTransportWanPortInfo, TunnelWanPortProtocolInfo,
     TunnelTransportInfo as WireTunnelTransportInfo, HELPER_TRUE,
@@ -498,6 +503,152 @@ async fn handle_messenger(
                     tunnel_messenger_ids::SUCCESS
                 };
                 to.conn.send_only(target_mid, w.serialize()).await;
+            }
+            TT_RUN_FORWARD | TT_STOP_FORWARD => {
+                // C# `TuntapServerMessenger.RunForward/StopForward`（2201/2203）：payload = string(目标机 ID)
+                let is_run = wrap.messenger_id == TT_RUN_FORWARD;
+                let label = if is_run { "RunForward" } else { "StopForward" };
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("{label} 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let target = match parse_string_payload(&wrap.payload) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        log::warn!(
+                            "{label} 载荷解析失败（来自 {from}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        continue;
+                    }
+                };
+                let Some((_, _, to)) = state.lookup(&from, &target) else {
+                    log::warn!("{label} 找不到目标：{from} → {target}（不在线或不同组），忽略");
+                    continue;
+                };
+                let mid = if is_run { TT_RUN } else { TT_STOP };
+                to.conn.send_only(mid, Vec::new()).await;
+            }
+            TT_UPDATE_FORWARD => {
+                // C# `TuntapServerMessenger.UpdateForward`（2205）：payload = TuntapInfo，转给 `info.MachineId`
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("UpdateForward 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let info = match TuntapInfo::deserialize(&wrap.payload) {
+                    Ok(Some(i)) => i,
+                    Ok(None) => {
+                        log::warn!("UpdateForward 载荷为 null（来自 {from}）");
+                        continue;
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "UpdateForward 载荷解析失败（来自 {from}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        continue;
+                    }
+                };
+                let Some((_, _, to)) = state.lookup(&from, &info.machine_id) else {
+                    log::warn!(
+                        "UpdateForward 找不到目标：{from} → {}（不在线或不同组），忽略",
+                        info.machine_id
+                    );
+                    continue;
+                };
+                to.conn.send_only(TT_UPDATE, wrap.payload.clone()).await;
+            }
+            TT_ROUTES_FORWARD => {
+                // C# `TuntapServerMessenger.RoutesForward`（2217）：payload = string(目标机 ID)；
+                // 向对端 SendReply(Routes) 要 `Dictionary<string,string>`，再 ReplyOnly 回去；找不到 → 空载荷
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("RoutesForward 未登录（conn_id={conn_id}），回空");
+                    send_resp(reply, request_id, RESPONSE_CODE_OK, Vec::new());
+                    continue;
+                };
+                let target = match parse_string_payload(&wrap.payload) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        log::warn!(
+                            "RoutesForward 载荷解析失败（来自 {from}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        send_resp(reply, request_id, RESPONSE_CODE_OK, Vec::new());
+                        continue;
+                    }
+                };
+                let Some((_, _, to)) = state.lookup(&from, &target) else {
+                    log::warn!("RoutesForward 找不到目标：{from} → {target}（不在线或不同组），回空");
+                    send_resp(reply, request_id, RESPONSE_CODE_OK, Vec::new());
+                    continue;
+                };
+                tokio::spawn(async move {
+                    // C#：`messengerSender.SendReply(MessengerId = Routes)` → 对端回 `Dictionary<string,string>`
+                    let resp = to.conn.send_reply(TT_ROUTES, Vec::new(), SIGNAL_TIMEOUT).await;
+                    if resp.code != RESPONSE_CODE_OK {
+                        log::debug!(
+                            "RoutesForward：目标 {target} 未返回路由（code={}）",
+                            resp.code
+                        );
+                    }
+                    send_resp(reply, request_id, RESPONSE_CODE_OK, resp.payload);
+                });
+            }
+            TT_ID_FORWARD => {
+                // C# `TuntapServerMessenger.IDForward`（2219）：payload = string(目标机 ID)；
+                // SendReply(ID, 无 payload, timeout 1000) → 对端回 Guid；只有 OK 才 ReplyOnly
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("IDForward 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let target = match parse_string_payload(&wrap.payload) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        log::warn!(
+                            "IDForward 载荷解析失败（来自 {from}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        continue;
+                    }
+                };
+                let Some((_, _, to)) = state.lookup(&from, &target) else {
+                    log::warn!("IDForward 找不到目标：{from} → {target}（不在线或不同组），忽略");
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let resp = to
+                        .conn
+                        .send_reply(TT_ID, Vec::new(), Duration::from_millis(1000))
+                        .await;
+                    if resp.code == RESPONSE_CODE_OK {
+                        send_resp(reply, request_id, RESPONSE_CODE_OK, resp.payload);
+                    } else {
+                        log::debug!("IDForward：目标 {target} 未返回 Guid（code={}）", resp.code);
+                    }
+                });
+            }
+            TT_SET_ID_FORWARD => {
+                // C# `TuntapServerMessenger.SetIDForward`（2221）：payload = KeyValuePair<string,Guid>
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("SetIDForward 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let (target, g) = match parse_kv_string_guid_payload(&wrap.payload) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        log::warn!(
+                            "SetIDForward 载荷解析失败（来自 {from}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        continue;
+                    }
+                };
+                let Some((_, _, to)) = state.lookup(&from, &target) else {
+                    log::warn!("SetIDForward 找不到目标：{from} → {target}（不在线或不同组），忽略");
+                    continue;
+                };
+                // C#：对端 `SetID` 的 payload 只有 `info.Value`（Guid）
+                to.conn.send_only(TT_SET_ID, guid_payload(&g)).await;
             }
             DECENTER_PUSH => {
                 // C# `DecenterServerMessenger.Push`（2812，SendOnly）

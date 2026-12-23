@@ -264,4 +264,33 @@ fn main() {
             ),
         );
     }
+
+    // ---- TuntapMessenger 载荷：Dictionary<string,string>（Routes 响应）/ Guid / KeyValuePair<string,Guid> ----
+    {
+        let items = vec![
+            ("10.0.0.1/32".to_string(), "A".to_string()),
+            ("192.168.50.0/24".to_string(), "B".to_string()),
+        ];
+        let bytes = routes_payload(&items);
+        emit("tuntapmsg.dict.hex", &hex(&bytes));
+        let back = parse_routes_payload(&bytes).unwrap();
+        emit(
+            "tuntapmsg.dict.roundtrip",
+            &format!("{}/{}/{}", back.len(), back[0].1, back[1].1),
+        );
+        emit("tuntapmsg.dict.empty_hex", &hex(&routes_payload(&[])));
+
+        let g = guid_from_str("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0").unwrap();
+        emit("tuntapmsg.guid.hex", &hex(&guid_payload(&g)));
+        emit("tuntapmsg.guid.roundtrip", &guid_to_string(&parse_guid_payload(&guid_payload(&g)).unwrap()));
+        emit("tuntapmsg.guid.empty_hex", &hex(&guid_payload(&[0u8; 16])));
+
+        let kv = kv_string_guid_payload("B", &g);
+        emit("tuntapmsg.kvguid.hex", &hex(&kv));
+        let (name, g2) = parse_kv_string_guid_payload(&kv).unwrap();
+        emit(
+            "tuntapmsg.kvguid.roundtrip",
+            &format!("{}/{}", name, guid_to_string(&g2)),
+        );
+    }
 }
