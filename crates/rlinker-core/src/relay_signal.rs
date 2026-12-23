@@ -242,6 +242,70 @@ impl RelayAskResultInfo {
     }
 }
 
+// ---------------- RelayInfo（`configure["relay"]` 的 JSON） ----------------
+
+/// C# `RelayInfo`（`TransportRelay.cs` 的 partial 类）：`NodeId` / `MasterId` / `Node`(`IPEndPoint`) / `Host`。
+///
+/// 它**不走 MemoryPack**：C# 用 `ask.Info.ToJson()` 放进 `TunnelTransportInfo.Configure["relay"]`
+/// （`linker.libs\extends\SerialzeExtends.cs` 的 `jsonSerializerOptions1` 注册了 `IPEndpointJsonConverter`，
+/// 所以 `IPEndPoint` 是 `"ip:port"` 字符串；属性名 PascalCase，顺序同声明：NodeId、MasterId、Node、Host）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RelayInfo {
+    pub node_id: String,
+    pub master_id: String,
+    /// `"ip:port"`（C# `IPEndPoint` 经 `IPEndpointJsonConverter`）；未知为 `None`（JSON `null`）
+    pub node: Option<String>,
+    pub host: String,
+}
+
+impl RelayInfo {
+    /// 序列化成 C# `ToJson()` 的形状：`{"NodeId":"N1","MasterId":"M","Node":"1.2.3.4:1802","Host":"h"}`。
+    pub fn to_csharp_json(&self) -> String {
+        let mut m = serde_json::Map::new();
+        m.insert("NodeId".into(), serde_json::Value::String(self.node_id.clone()));
+        m.insert("MasterId".into(), serde_json::Value::String(self.master_id.clone()));
+        m.insert(
+            "Node".into(),
+            match &self.node {
+                Some(s) => serde_json::Value::String(s.clone()),
+                None => serde_json::Value::Null,
+            },
+        );
+        m.insert("Host".into(), serde_json::Value::String(self.host.clone()));
+        serde_json::Value::Object(m).to_string()
+    }
+
+    /// 解析 C# `ToJson()` 的输出（属性名大小写不敏感；`Node` 允许 `"ip:port"` 或 `null`）。
+    pub fn from_csharp_json(s: &str) -> Result<Self, String> {
+        let v: serde_json::Value =
+            serde_json::from_str(s).map_err(|e| format!("RelayInfo JSON 解析失败: {e}"))?;
+        let get = |k: &str| -> String {
+            for (kk, vv) in v.as_object().into_iter().flatten() {
+                if kk.eq_ignore_ascii_case(k) {
+                    return vv.as_str().unwrap_or_default().to_string();
+                }
+            }
+            String::new()
+        };
+        let mut node = None;
+        for (kk, vv) in v.as_object().into_iter().flatten() {
+            if kk.eq_ignore_ascii_case("Node") {
+                if let Some(s) = vv.as_str() {
+                    if !s.is_empty() {
+                        node = Some(s.to_string());
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            node_id: get("NodeId"),
+            master_id: get("MasterId"),
+            node,
+            host: get("Host"),
+        })
+    }
+}
+
 // ---------------- RelayCacheInfo（9） ----------------
 
 /// C# `RelayCacheInfo`（`RelayServerResolver.cs` 的 partial 类 + 基类 `CacheInfo`；formatter 写 9 个成员）。
@@ -527,6 +591,33 @@ mod tests {
         assert_eq!(relay_decode(RELAY_PASSWORD, &ct0).unwrap(), Vec::<u8>::new());
         // 非法密文
         assert!(relay_decode(RELAY_PASSWORD, &ct[..15]).is_none());
+    }
+
+    #[test]
+    fn relay_info_json_matches_csharp_shape() {
+        let info = RelayInfo {
+            node_id: "N1".to_string(),
+            master_id: "M".to_string(),
+            node: Some("1.2.3.4:1802".to_string()),
+            host: "h".to_string(),
+        };
+        let s = info.to_csharp_json();
+        assert_eq!(
+            s,
+            r#"{"Host":"h","MasterId":"M","Node":"1.2.3.4:1802","NodeId":"N1"}"#
+        );
+        assert_eq!(RelayInfo::from_csharp_json(&s).unwrap(), info);
+        // Node 为 null
+        let none = RelayInfo {
+            node: None,
+            ..info.clone()
+        };
+        let s2 = none.to_csharp_json();
+        assert!(s2.contains(r#""Node":null"#));
+        assert_eq!(RelayInfo::from_csharp_json(&s2).unwrap(), none);
+        // 属性名大小写不敏感
+        let lower = r#"{"nodeId":"N1","masterId":"M","node":"1.2.3.4:1802","host":"h"}"#;
+        assert_eq!(RelayInfo::from_csharp_json(lower).unwrap(), info);
     }
 
     #[test]
