@@ -269,19 +269,54 @@ impl RelayMaster {
         self.inner.lock().unwrap().node_id.clone()
     }
 
-    /// 节点列表项（C# `RelayServerNodeStoreInfo`；`Host` 取 `host:port`）。
-    fn node_info(&self) -> RelayServerNodeStoreInfo {
+    /// C# `RelayServerNodeReportTransfer.GetNodes(super, userid, machineId)`（`2105 Nodes` / `2103 Ask`）：
+    /// - 白名单（C# `relayServerWhiteListStore.GetNodes(userid, machineId)`）：本项目无白名单存储 → 空；
+    /// - 过滤：`super || (now - LastTicks < 15000)`，再
+    ///   `super || (Public && 白名单命中) || (Public && ConnectionsRatio < Connections && (DataEachMonth == 0 || (DataEachMonth > 0 && DataRemain > 0)))`；
+    /// - 排序：`Connections` 降序（0 当 `int.MaxValue`）→ `ConnectionsRatio` 升 → `BandwidthRatio` 升 →
+    ///   `BandwidthEach` 降（0 当 max）→ `Bandwidth` 降（0 当 max）→ `DataEachMonth` 降（0 当 max）→
+    ///   `DataRemain` 降（0 当 max）；前置 `OrderByDescending(LastTicks)` 作稳定排序的 tie-break；
+    /// - 输出前：`ShareKey`/`MasterKey` 清空，`LastTicks = |now - LastTicks|`（C# `Math.Abs`）。
+    fn get_nodes(&self, super_: bool) -> Vec<RelayServerNodeStoreInfo> {
+        let now = tick_ms();
         let g = self.inner.lock().unwrap();
-        RelayServerNodeStoreInfo {
-            node_id: g.node_id.clone(),
-            name: "default".to_string(),
-            host: g.host.clone(),
-            protocol: TUNNEL_PROTOCOL_TCP,
-            url: "https://linker.snltty.com".to_string(),
-            logo: "https://linker.snltty.com/img/logo.png".to_string(),
-            bandwidth_each: 50,
-            ..Default::default()
+        let mut list: Vec<RelayServerNodeStoreInfo> = g
+            .nodes
+            .values()
+            .filter(|c| super_ || now - c.last_ticks < 15000)
+            .filter(|c| {
+                super_
+                    || (c.public
+                        && c.connections_ratio < c.connections
+                        && (c.data_each_month == 0
+                            || (c.data_each_month > 0 && c.data_remain > 0)))
+            })
+            .cloned()
+            .collect();
+        let max_i32 = |v: i32| if v == 0 { i32::MAX } else { v };
+        let max_i64 = |v: i64| if v == 0 { i64::MAX } else { v };
+        list.sort_by(|a, b| {
+            max_i32(b.connections)
+                .cmp(&max_i32(a.connections)) // 降序
+                .then_with(|| a.connections_ratio.cmp(&b.connections_ratio))
+                .then_with(|| {
+                    a.bandwidth_ratio
+                        .partial_cmp(&b.bandwidth_ratio)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| max_i32(b.bandwidth_each).cmp(&max_i32(a.bandwidth_each)))
+                .then_with(|| max_i32(b.bandwidth).cmp(&max_i32(a.bandwidth)))
+                .then_with(|| max_i32(b.data_each_month).cmp(&max_i32(a.data_each_month)))
+                .then_with(|| max_i64(b.data_remain).cmp(&max_i64(a.data_remain)))
+                // C# 前置的 `OrderByDescending(c => c.LastTicks)`（稳定排序 → 同键时保持 LastTicks 降序）
+                .then_with(|| b.last_ticks.cmp(&a.last_ticks))
+        });
+        for c in list.iter_mut() {
+            c.share_key = String::new();
+            c.master_key = String::new();
+            c.last_ticks = (now - c.last_ticks).abs();
         }
+        list
     }
 
     /// 设置节点对外地址（`rlinker-signal --host/--relay-port` 决定），并按 C# `BuildShareKey` 构建 shareKey
@@ -318,6 +353,11 @@ impl RelayMaster {
             share_key: share_key_manager,
             master_key: g.master_key.clone(),
             manageable: true,
+            // C# `RelayServerNodeStoreInfo` / `RelayServerNodeInfo` 的类默认值
+            protocol: TUNNEL_PROTOCOL_TCP,
+            url: "https://linker.snltty.com".to_string(),
+            logo: "https://linker.snltty.com/img/logo.png".to_string(),
+            bandwidth_each: 50,
             ..Default::default()
         };
         let same = g
@@ -2277,9 +2317,9 @@ async fn handle_messenger(
                 send_resp(reply, request_id, RESPONSE_CODE_OK, payload);
             }
             RELAY_NODES => {
-                // C# `RelayServerMessenger.Nodes`（2105）：未登录回空列表，否则回 `List<RelayServerNodeStoreInfo>`
+                // C# `RelayServerMessenger.Nodes`（2105）：未登录回空列表，否则 `GetNodes(from.Super, from.UserId, from.MachineId)`
                 let payload = match machine_id.as_ref() {
-                    Some(_) => nodes_payload(&[state.relay_master.node_info()]),
+                    Some(m) => nodes_payload(&state.relay_master.get_nodes(state.is_super(m))),
                     None => {
                         log::warn!("Relay Nodes 未登录（conn_id={conn_id}），回空列表");
                         nodes_payload(&[])
@@ -2315,7 +2355,8 @@ async fn handle_messenger(
                                     );
                                     RelayAskResultInfo {
                                         master_id: state.relay_master.node_id(),
-                                        nodes: vec![state.relay_master.node_info()],
+                                        // C# `RelayMessenger.Ask`：`GetNodes(from)`（`from.Super` 决定过滤）
+                                        nodes: state.relay_master.get_nodes(state.is_super(&from)),
                                     }
                                     .serialize()
                                 } else {
@@ -2940,5 +2981,85 @@ mod tests {
             }
         }
         assert!(ok, "2141 Update 应把节点侧本机配置 connections=77 / name=renamed");
+    }
+
+    /// GetNodes（C# `RelayServerNodeReportTransfer.GetNodes`）：super → 全量；非 super → 只认
+    /// `Public + 在线 15s + 配额`；输出前清 key、`last_ticks = |now - last_ticks|`；排序 `Connections` 0 当 max。
+    #[test]
+    fn get_nodes_matches_csharp_filters_and_sorting() {
+        let m = RelayMaster::new(Arc::new(rlinker_rt::relay_node::RelayNode::new()));
+        m.set_host("127.0.0.1:1802");
+        // super 能看到本机节点；非 super 看不到（本机节点 Public=false / connections=0）
+        assert_eq!(m.get_nodes(true).len(), 1);
+        assert!(m.get_nodes(false).is_empty());
+
+        {
+            let mut g = m.inner.lock().unwrap();
+            let now = tick_ms();
+            g.nodes.insert(
+                "n-live".into(),
+                RelayServerNodeStoreInfo {
+                    node_id: "n-live".into(),
+                    name: "live".into(),
+                    host: "1.1.1.1:1802".into(),
+                    public: true,
+                    connections: 10,
+                    connections_ratio: 2,
+                    data_each_month: 0,
+                    bandwidth: 100,
+                    bandwidth_each: 50,
+                    last_ticks: now - 1000,
+                    share_key: "sk".into(),
+                    master_key: "mk".into(),
+                    ..Default::default()
+                },
+            );
+            g.nodes.insert(
+                "n-stale".into(),
+                RelayServerNodeStoreInfo {
+                    node_id: "n-stale".into(),
+                    name: "stale".into(),
+                    host: "2.2.2.2:1802".into(),
+                    public: true,
+                    connections: 10,
+                    connections_ratio: 2,
+                    last_ticks: now - 60_000,
+                    ..Default::default()
+                },
+            );
+            // 配额用尽（ConnectionsRatio >= Connections）的节点，非 super 看不到
+            g.nodes.insert(
+                "n-full".into(),
+                RelayServerNodeStoreInfo {
+                    node_id: "n-full".into(),
+                    name: "full".into(),
+                    host: "3.3.3.3:1802".into(),
+                    public: true,
+                    connections: 10,
+                    connections_ratio: 10,
+                    last_ticks: now - 500,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // 非 super：只有 n-live 过（在线 + Public + 配额 OK）
+        let v = m.get_nodes(false);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].node_id, "n-live");
+        // 输出前清空 key；last_ticks 改成 |now - last_ticks|（约 1000ms）
+        assert!(v[0].share_key.is_empty());
+        assert!(v[0].master_key.is_empty());
+        assert!(
+            (v[0].last_ticks - 1000).abs() < 2000,
+            "last_ticks 应为 |now - last_ticks|（实测 {}）",
+            v[0].last_ticks
+        );
+
+        // super：4 个全回；`Connections == 0` 当 int.MaxValue → 降序排第一（本机节点）
+        let all = m.get_nodes(true);
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0].node_id, m.node_id(), "Connections=0 当最大值 → 降序排第一");
+        assert!(all.iter().all(|n| n.share_key.is_empty() && n.master_key.is_empty()));
     }
 }

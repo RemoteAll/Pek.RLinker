@@ -32,6 +32,9 @@ fn parse_args() -> AgentConfig {
         fec: false,
         relay: false,
         relay_only: false,
+        // C# DEBUG：`SignInClientServerInfo.SuperKey/SuperPassword = Helper.GlobalString`（"snltty"）
+        super_key: "snltty".to_string(),
+        super_password: "snltty".to_string(),
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -53,6 +56,8 @@ fn parse_args() -> AgentConfig {
             "--fec" => cfg.fec = true,
             "--relay" => cfg.relay = true,
             "--relay-only" => cfg.relay_only = true,
+            "--super-key" => cfg.super_key = args.next().unwrap_or(cfg.super_key),
+            "--super-password" => cfg.super_password = args.next().unwrap_or(cfg.super_password),
             _ => {}
         }
     }
@@ -171,7 +176,11 @@ async fn main() -> anyhow::Result<()> {
         },
         group_id: config.group_id.clone(),
         version: format!("v{}", env!("CARGO_PKG_VERSION")),
-        args: Vec::new(),
+        // C# `SignInArgsSuperClient.Invoke`：`args.TryAdd("signin-key", Server.SuperKey)` + `"signin-password"`
+        args: vec![
+            ("signin-key".to_string(), config.super_key.clone()),
+            ("signin-password".to_string(), config.super_password.clone()),
+        ],
     };
     let (signal, mut events) = signaling::connect(control_addr, &sign_info).await?;
     log::info!(

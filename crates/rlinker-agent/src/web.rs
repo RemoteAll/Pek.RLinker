@@ -41,6 +41,12 @@ pub struct AgentConfig {
     /// 跳过 P2P，直接走服务端中继（仅调试/受限网络）
     #[serde(default)]
     pub relay_only: bool,
+    /// C# `SignInClientServerInfo.SuperKey`（登录 args `signin-key`；C# DEBUG 默认 `Helper.GlobalString` = "snltty"）
+    #[serde(default)]
+    pub super_key: String,
+    /// C# `SignInClientServerInfo.SuperPassword`（登录 args `signin-password`）
+    #[serde(default)]
+    pub super_password: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
