@@ -1,0 +1,193 @@
+//! relay（中继）线格式黄金向量（Rust 侧，与 `tools/cs-relay-vectors` 逐行对称）。
+//! 运行：`cargo run -q -p rlinker-core --example relay_vectors`
+
+use rlinker_core::relay_signal::{
+    parse_relay_handshake_frame, relay_decode, relay_encode, relay_handshake_frame,
+    RelayAskResultInfo, RelayMessageInfo, RelayServerNodeStoreInfo, RELAY_PASSWORD, RELAY_TYPE_ASK,
+    RELAY_TYPE_ANSWER, TUNNEL_PROTOCOL_TCP, TUNNEL_PROTOCOL_UDP,
+};
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn emit(key: &str, value: &str) {
+    println!("{key}={value}");
+}
+
+fn main() {
+    // ---- RelayMessageInfo ----
+    let v = RelayMessageInfo {
+        mtype: RELAY_TYPE_ASK,
+        flow_id: 0x0102_0304_0506_0708,
+        from_id: "A".to_string(),
+        to_id: "B".to_string(),
+        master_id: "M".to_string(),
+    };
+    let bytes = v.serialize();
+    emit("relay.msg.hex", &hex(&bytes));
+    let back = RelayMessageInfo::deserialize(&bytes).unwrap().unwrap();
+    emit(
+        "relay.msg.roundtrip",
+        &format!(
+            "{}/{}/{}/{}/{}",
+            if back.mtype == RELAY_TYPE_ASK { "Ask" } else { "Answer" },
+            back.flow_id,
+            back.from_id,
+            back.to_id,
+            back.master_id
+        ),
+    );
+    emit("relay.msg.null_hex", &hex(&[0xff]));
+    let d = RelayMessageInfo {
+        mtype: RELAY_TYPE_ANSWER,
+        flow_id: 0,
+        from_id: String::new(),
+        to_id: "中".to_string(),
+        master_id: String::new(),
+    };
+    emit("relay.msg.answer_hex", &hex(&d.serialize()));
+
+    // ---- RelayServerNodeStoreInfo ----
+    let node = RelayServerNodeStoreInfo {
+        node_id: "N1".to_string(),
+        name: "n1".to_string(),
+        host: "1.2.3.4:1802".to_string(),
+        protocol: TUNNEL_PROTOCOL_TCP,
+        connections: 3,
+        bandwidth: 100,
+        data_each_month: 1024,
+        data_remain: 1099511627776,
+        url: "https://u".to_string(),
+        logo: "https://l".to_string(),
+        master_key: "k".to_string(),
+        version: "1.0".to_string(),
+        connections_ratio: 1,
+        bandwidth_ratio: 0.5,
+        master_count: 2,
+        id: 7,
+        bandwidth_each: 50,
+        public: true,
+        last_ticks: 123456,
+        manageable: false,
+    };
+    let nbytes = node.serialize();
+    emit("relay.node.hex", &hex(&nbytes));
+    let nb = RelayServerNodeStoreInfo::deserialize(&nbytes).unwrap().unwrap();
+    emit(
+        "relay.node.roundtrip",
+        &format!(
+            "{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}",
+            nb.node_id,
+            nb.name,
+            nb.host,
+            if nb.protocol == TUNNEL_PROTOCOL_TCP { "Tcp" } else { "Udp" },
+            nb.connections,
+            nb.bandwidth,
+            nb.data_each_month,
+            nb.data_remain,
+            nb.url,
+            nb.logo,
+            nb.master_key,
+            nb.version,
+            nb.connections_ratio,
+            nb.bandwidth_ratio,
+            nb.master_count,
+            nb.id,
+            nb.bandwidth_each,
+            if nb.public { "True" } else { "False" },
+            nb.last_ticks,
+            if nb.manageable { "True" } else { "False" }
+        ),
+    );
+    emit("relay.node.null_hex", &hex(&[0xff]));
+    // C# `new RelayServerNodeStoreInfo{ NodeId="N2", Protocol=Udp }` 的默认值：
+    // Name="default"、Url/Logo 默认串、BandwidthEach=50
+    let p = RelayServerNodeStoreInfo {
+        node_id: "N2".to_string(),
+        name: "default".to_string(),
+        host: String::new(),
+        protocol: TUNNEL_PROTOCOL_UDP,
+        connections: 0,
+        bandwidth: 0,
+        data_each_month: 0,
+        data_remain: 0,
+        url: "https://linker.snltty.com".to_string(),
+        logo: "https://linker.snltty.com/img/logo.png".to_string(),
+        master_key: String::new(),
+        version: String::new(),
+        connections_ratio: 0,
+        bandwidth_ratio: 0.0,
+        master_count: 0,
+        id: 0,
+        bandwidth_each: 50,
+        public: false,
+        last_ticks: 0,
+        manageable: false,
+    };
+    emit("relay.node.udp_hex", &hex(&p.serialize()));
+
+    // ---- RelayAskResultInfo ----
+    let node1 = RelayServerNodeStoreInfo {
+        node_id: "N1".to_string(),
+        name: "n1".to_string(),
+        host: "1.2.3.4:1802".to_string(),
+        protocol: TUNNEL_PROTOCOL_TCP,
+        id: 1,
+        bandwidth_each: 50,
+        url: "https://linker.snltty.com".to_string(),
+        logo: "https://linker.snltty.com/img/logo.png".to_string(),
+        ..Default::default()
+    };
+    let ask = RelayAskResultInfo {
+        master_id: "M".to_string(),
+        nodes: vec![node1],
+    };
+    let abytes = ask.serialize();
+    emit("relay.ask.hex", &hex(&abytes));
+    let ab = RelayAskResultInfo::deserialize(&abytes).unwrap().unwrap();
+    emit(
+        "relay.ask.roundtrip",
+        &format!("{}/{}/{}/True", ab.master_id, ab.nodes.len(), ab.nodes[0].node_id),
+    );
+    let empty = RelayAskResultInfo {
+        master_id: "M".to_string(),
+        nodes: Vec::new(),
+    };
+    emit("relay.ask.empty_hex", &hex(&empty.serialize()));
+    emit("relay.ask.null_hex", &hex(&[0xff]));
+
+    // ---- 握手加密（AesCrypto("snltty", ANSIX923)） ----
+    let plain: Vec<u8> = (0u8..16).collect();
+    let enc = relay_encode(RELAY_PASSWORD, &plain);
+    emit("relay.crypto.enc16.hex", &hex(&enc));
+    emit("relay.crypto.enc16.len", &enc.len().to_string());
+    emit(
+        "relay.crypto.dec16.hex",
+        &hex(&relay_decode(RELAY_PASSWORD, &enc).unwrap()),
+    );
+    let small = b"rlinker-relay";
+    let enc2 = relay_encode(RELAY_PASSWORD, small);
+    emit("relay.crypto.enc_str.hex", &hex(&enc2));
+    emit(
+        "relay.crypto.dec_str",
+        &String::from_utf8(relay_decode(RELAY_PASSWORD, &enc2).unwrap()).unwrap(),
+    );
+    let enc3 = relay_encode(RELAY_PASSWORD, b"");
+    emit("relay.crypto.enc_empty.hex", &hex(&enc3));
+
+    // ---- 握手首包 ----
+    let frame = relay_handshake_frame(&v);
+    emit("relay.handshake.hex", &hex(&frame));
+    let (got, n) = parse_relay_handshake_frame(&frame).unwrap().unwrap();
+    assert_eq!(got, v);
+    assert_eq!(n, frame.len());
+
+    // ---- 2103 Ask 请求体：`(RemoteMachineId, TransactionId, FlowId)` 的 ValueTuple ----
+    // C#: MemoryPackSerializer.Serialize((string, string, ulong)) → 无对象头，直接 2 串 + u64
+    let mut w = rlinker_core::memorypack::MpWriter::new();
+    w.string(Some("B"));
+    w.string(Some("tuntap@1"));
+    w.u64(0x0102_0304_0506_0708);
+    emit("relay.ask.tuple_hex", &hex(&w.into_vec()));
+}

@@ -1,0 +1,143 @@
+// relay（中继）线格式黄金向量（C# 侧）：
+// 真 `RelaySerializer.cs` + 真 `Crypto.cs`（AesCrypto = AES-128-CBC + ANSIX923）+ 真 MemoryPack 1.21.3。
+// 输出 `relay.*` 行；Rust 侧 examples/relay_vectors.rs 对称输出，align 脚本逐行对比。
+using System.Text;
+using linker.libs;
+using linker.messenger.relay.messenger;
+using linker.messenger.relay.server;
+using linker.messenger.serializer.memorypack;
+using linker.tunnel.connection;
+using linker.tunnel.transport;
+using MemoryPack;
+
+static void Emit(string key, string value) => Console.WriteLine($"{key}={value}");
+static string Hex(byte[] b) => Convert.ToHexString(b).ToLowerInvariant();
+
+MemoryPackFormatterProvider.Register(new RelayMessageInfoFormatter());
+MemoryPackFormatterProvider.Register(new RelayAskResultInfoFormatter());
+MemoryPackFormatterProvider.Register(new RelayServerNodeStoreInfoFormatter());
+
+// ---- RelayMessageInfo{Type, FlowId, FromId, ToId, MasterId} ----
+{
+    var v = new RelayMessageInfo
+    {
+        Type = RelayMessengerType.Ask,
+        FlowId = 0x0102030405060708UL,
+        FromId = "A",
+        ToId = "B",
+        MasterId = "M",
+    };
+    var bytes = MemoryPackSerializer.Serialize(v);
+    Emit("relay.msg.hex", Hex(bytes));
+    var back = MemoryPackSerializer.Deserialize<RelayMessageInfo>(bytes);
+    Emit("relay.msg.roundtrip", $"{back.Type}/{back.FlowId}/{back.FromId}/{back.ToId}/{back.MasterId}");
+    Emit("relay.msg.null_hex", Hex(MemoryPackSerializer.Serialize<RelayMessageInfo>(null)));
+    var d = new RelayMessageInfo { Type = RelayMessengerType.Answer, FromId = "", ToId = "中", MasterId = "" };
+    Emit("relay.msg.answer_hex", Hex(MemoryPackSerializer.Serialize(d)));
+}
+
+// ---- RelayServerNodeStoreInfo（20 个成员） ----
+{
+    var v = new RelayServerNodeStoreInfo
+    {
+        NodeId = "N1",
+        Name = "n1",
+        Host = "1.2.3.4:1802",
+        Protocol = TunnelProtocolType.Tcp,
+        Connections = 3,
+        Bandwidth = 100,
+        DataEachMonth = 1024,
+        DataRemain = 1099511627776L,
+        Url = "https://u",
+        Logo = "https://l",
+        MasterKey = "k",
+        Version = "1.0",
+        ConnectionsRatio = 1,
+        BandwidthRatio = 0.5,
+        MasterCount = 2,
+        Id = 7,
+        BandwidthEach = 50,
+        Public = true,
+        LastTicks = 123456,
+        Manageable = false,
+    };
+    var bytes = MemoryPackSerializer.Serialize(v);
+    Emit("relay.node.hex", Hex(bytes));
+    var back = MemoryPackSerializer.Deserialize<RelayServerNodeStoreInfo>(bytes);
+    Emit("relay.node.roundtrip", $"{back.NodeId}/{back.Name}/{back.Host}/{back.Protocol}/{back.Connections}/{back.Bandwidth}/{back.DataEachMonth}/{back.DataRemain}/{back.Url}/{back.Logo}/{back.MasterKey}/{back.Version}/{back.ConnectionsRatio}/{back.BandwidthRatio}/{back.MasterCount}/{back.Id}/{back.BandwidthEach}/{back.Public}/{back.LastTicks}/{back.Manageable}");
+    Emit("relay.node.null_hex", Hex(MemoryPackSerializer.Serialize<RelayServerNodeStoreInfo>(null)));
+    var p = new RelayServerNodeStoreInfo { NodeId = "N2", Protocol = TunnelProtocolType.Udp };
+    Emit("relay.node.udp_hex", Hex(MemoryPackSerializer.Serialize(p)));
+}
+
+// ---- RelayAskResultInfo{MasterId, Nodes}（Info 不上线） ----
+{
+    var node = new RelayServerNodeStoreInfo { NodeId = "N1", Name = "n1", Host = "1.2.3.4:1802", Protocol = TunnelProtocolType.Tcp, Id = 1 };
+    var v = new RelayAskResultInfo
+    {
+        MasterId = "M",
+        Nodes = new List<RelayServerNodeStoreInfo> { node },
+        Info = new RelayInfo { NodeId = "N1", MasterId = "M", Host = "h" },
+    };
+    var bytes = MemoryPackSerializer.Serialize(v);
+    Emit("relay.ask.hex", Hex(bytes));
+    var back = MemoryPackSerializer.Deserialize<RelayAskResultInfo>(bytes);
+    Emit("relay.ask.roundtrip", $"{back.MasterId}/{back.Nodes.Count}/{back.Nodes[0].NodeId}/{back.Info == null}");
+    var empty = new RelayAskResultInfo { MasterId = "M" };
+    Emit("relay.ask.empty_hex", Hex(MemoryPackSerializer.Serialize(empty)));
+    Emit("relay.ask.null_hex", Hex(MemoryPackSerializer.Serialize<RelayAskResultInfo>(null)));
+}
+
+// ---- 握手加密：CryptoFactory.CreateSymmetric(Helper.GlobalString) = AesCrypto("snltty", ANSIX923) ----
+{
+    var crypto = CryptoFactory.CreateSymmetric(Helper.GlobalString);
+    var plain = new byte[16];
+    for (int i = 0; i < 16; i++) plain[i] = (byte)i;
+    var enc = crypto.Encode(plain);
+    Emit("relay.crypto.enc16.hex", Hex(enc));
+    Emit("relay.crypto.enc16.len", enc.Length.ToString());
+    Emit("relay.crypto.dec16.hex", Hex(crypto.Decode(enc).ToArray()));
+
+    var small = Encoding.UTF8.GetBytes("rlinker-relay");
+    var enc2 = crypto.Encode(small);
+    Emit("relay.crypto.enc_str.hex", Hex(enc2));
+    Emit("relay.crypto.dec_str", Encoding.UTF8.GetString(crypto.Decode(enc2).Span));
+
+    var enc3 = crypto.Encode(Array.Empty<byte>());
+    Emit("relay.crypto.enc_empty.hex", Hex(enc3));
+}
+
+// ---- 握手首包：`[2][len u32 LE][密文]`（TransportRelay.SendMessage） ----
+{
+    var crypto = Core_Crypto();
+    var msg = new RelayMessageInfo
+    {
+        Type = RelayMessengerType.Ask,
+        FlowId = 0x0102030405060708UL,
+        FromId = "A",
+        ToId = "B",
+        MasterId = "M",
+    };
+    var sendBytes = crypto.Encode(MemoryPackSerializer.Serialize(msg));
+    var frame = new byte[5 + sendBytes.Length];
+    frame[0] = 2; // ResolverType.Relay
+    BitConverter.GetBytes(sendBytes.Length).CopyTo(frame, 1);
+    sendBytes.CopyTo(frame, 5);
+    Emit("relay.handshake.hex", Hex(frame));
+}
+
+// ---- 2103 Ask 请求体：`serializer.Serialize((RemoteMachineId, TransactionId, FlowId))` ----
+{
+    try
+    {
+        var t = ("B", "tuntap@1", 0x0102030405060708UL);
+        var bytes = MemoryPackSerializer.Serialize(t);
+        Emit("relay.ask.tuple_hex", Hex(bytes));
+    }
+    catch (Exception ex)
+    {
+        Emit("relay.ask.tuple_err", ex.GetType().Name);
+    }
+}
+
+static linker.libs.ISymmetricCrypto Core_Crypto() => CryptoFactory.CreateSymmetric(Helper.GlobalString);

@@ -30,3 +30,5 @@ tools/cs-tuntapcidr-vectors/bin/
 tools/cs-tuntapcidr-vectors/obj/
 tools/cs-decenter-vectors/bin/
 tools/cs-decenter-vectors/obj/
+tools/cs-relay-vectors/bin/
+tools/cs-relay-vectors/obj/

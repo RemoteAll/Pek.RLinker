@@ -31,6 +31,15 @@ impl MpWriter {
     pub fn u32(&mut self, v: u32) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
+    pub fn u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    pub fn i64(&mut self, v: i64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    pub fn f64(&mut self, v: f64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
     pub fn i32(&mut self, v: i32) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
@@ -116,6 +125,30 @@ impl<'a> MpReader<'a> {
     pub fn u32(&mut self) -> Result<u32, String> {
         let b = self.take(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    pub fn u64(&mut self) -> Result<u64, String> {
+        if self.pos + 8 > self.buf.len() {
+            return Err(format!("MemoryPack 读 u64 越界（pos={}, len={}）", self.pos, self.buf.len()));
+        }
+        let v = u64::from_le_bytes(self.buf[self.pos..self.pos + 8].try_into().unwrap());
+        self.pos += 8;
+        Ok(v)
+    }
+    pub fn i64(&mut self) -> Result<i64, String> {
+        if self.pos + 8 > self.buf.len() {
+            return Err(format!("MemoryPack 读 i64 越界（pos={}, len={}）", self.pos, self.buf.len()));
+        }
+        let v = i64::from_le_bytes(self.buf[self.pos..self.pos + 8].try_into().unwrap());
+        self.pos += 8;
+        Ok(v)
+    }
+    pub fn f64(&mut self) -> Result<f64, String> {
+        if self.pos + 8 > self.buf.len() {
+            return Err(format!("MemoryPack 读 f64 越界（pos={}, len={}）", self.pos, self.buf.len()));
+        }
+        let v = f64::from_le_bytes(self.buf[self.pos..self.pos + 8].try_into().unwrap());
+        self.pos += 8;
+        Ok(v)
     }
     pub fn i32(&mut self) -> Result<i32, String> {
         let b = self.take(4)?;

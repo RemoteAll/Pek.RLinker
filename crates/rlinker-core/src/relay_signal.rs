@@ -1,0 +1,454 @@
+//! 中继（relay）线格式（对照 C# `linker.messenger.relay`）。
+//!
+//! 覆盖：
+//! - `RelayMessengerIds`（2100~2199）常量；
+//! - 数据面握手的 `RelayMessageInfo`（5 成员）、`RelayAskResultInfo`（2 成员）、`RelayServerNodeStoreInfo`（20 成员）
+//!   的 MemoryPack 编解码（C# `RelaySerializer.cs` 逐成员照抄）；
+//! - 握手报文加密：C# `CryptoFactory.CreateSymmetric(Helper.GlobalString)` = `AesCrypto("snltty", ANSIX923)`
+//!   —— **AES-128-CBC + ANSIX923 填充**，Key = SHA384(UTF8(password))[0..16]、IV = SHA384(...)[16..32]；
+//! - 握手帧：`[ResolverType.Relay(2)][enc.len u32 LE][enc]`（C# `TransportRelay.SendMessage`）。
+//!
+//! 还没做（后续步骤）：`RelayInfo`（`configure["relay"]` 的 JSON）、`RelayAsk` 的 ValueTuple 请求体、
+//! 服务端 2103/2105 与中继节点角色、客户端 `TransportRelay` 两个方向。
+
+use aes::cipher::generic_array::GenericArray;
+use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use aes::Aes128;
+use sha2::{Digest, Sha384};
+
+use crate::memorypack::{MpReader, MpWriter};
+
+// ---------------- RelayMessengerIds（C# `RelayMessengerIds`） ----------------
+
+pub const RELAY_MIN: u16 = 2100;
+pub const RELAY_ASK: u16 = 2103;
+pub const RELAY_NODES: u16 = 2105;
+pub const RELAY_GET_CACHE: u16 = 2112;
+pub const RELAY_NODE_REPORT: u16 = 2128;
+pub const RELAY_SIGNIN: u16 = 2134;
+pub const RELAY_REPORT: u16 = 2135;
+pub const RELAY_SHARE: u16 = 2136;
+pub const RELAY_SHARE_FORWARD: u16 = 2137;
+pub const RELAY_IMPORT: u16 = 2138;
+pub const RELAY_REMOVE: u16 = 2139;
+pub const RELAY_UPDATE_FORWARD: u16 = 2140;
+pub const RELAY_UPDATE: u16 = 2141;
+pub const RELAY_EXIT_FORWARD: u16 = 2142;
+pub const RELAY_EXIT: u16 = 2143;
+pub const RELAY_UPGRADE_FORWARD: u16 = 2144;
+pub const RELAY_UPGRADE: u16 = 2145;
+pub const RELAY_MASTERS_FORWARD: u16 = 2146;
+pub const RELAY_MASTERS: u16 = 2147;
+pub const RELAY_DENYS_FORWARD: u16 = 2148;
+pub const RELAY_DENYS: u16 = 2149;
+pub const RELAY_DENYS_ADD_FORWARD: u16 = 2150;
+pub const RELAY_DENYS_ADD: u16 = 2151;
+pub const RELAY_DENYS_DEL_FORWARD: u16 = 2152;
+pub const RELAY_DENYS_DEL: u16 = 2153;
+pub const RELAY_MAX: u16 = 2199;
+
+/// C# `ResolverType.Relay`（首字节）。
+pub const RESOLVER_TYPE_RELAY: u8 = 2;
+/// C# `RelayMessengerType.Ask` / `Answer`（`byte`）。
+pub const RELAY_TYPE_ASK: u8 = 0;
+pub const RELAY_TYPE_ANSWER: u8 = 1;
+
+/// C# `Helper.GlobalString`（`linker.libs\Helper.cs`）。
+pub const RELAY_PASSWORD: &str = "snltty";
+
+/// C# `TunnelProtocolType`（`[Flags] enum : byte`）：`Tcp = 1`、`Udp = 2`、`All = 255`。
+pub const TUNNEL_PROTOCOL_TCP: u8 = 1;
+pub const TUNNEL_PROTOCOL_UDP: u8 = 2;
+
+// ---------------- RelayMessageInfo（5） ----------------
+
+/// C# `RelayMessageInfo`（`TransportRelay.cs` 的 partial 类，5 个成员）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RelayMessageInfo {
+    /// `RelayMessengerType`（`byte`）：0 = Ask、1 = Answer
+    pub mtype: u8,
+    pub flow_id: u64,
+    pub from_id: String,
+    pub to_id: String,
+    pub master_id: String,
+}
+
+impl RelayMessageInfo {
+    pub fn serialize_into(&self, w: &mut MpWriter) {
+        w.object_header(Some(5));
+        w.u8(self.mtype);
+        w.u64(self.flow_id);
+        w.string(Some(&self.from_id));
+        w.string(Some(&self.to_id));
+        w.string(Some(&self.master_id));
+    }
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.serialize_into(&mut w);
+        w.into_vec()
+    }
+    pub fn deserialize_from(r: &mut MpReader) -> Result<Option<Self>, String> {
+        if r.object_header()?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            mtype: r.u8()?,
+            flow_id: r.u64()?,
+            from_id: r.string()?.unwrap_or_default(),
+            to_id: r.string()?.unwrap_or_default(),
+            master_id: r.string()?.unwrap_or_default(),
+        }))
+    }
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        Self::deserialize_from(&mut r)
+    }
+}
+
+// ---------------- RelayServerNodeStoreInfo（20） ----------------
+
+/// C# `RelayServerNodeStoreInfo`（`IRelayServerConfigStore.cs`；formatter 只写 20 个成员）。
+///
+/// 注意 C# `RelayServerNodeReportInfoOld` / `RelayCacheInfo` 等别的 relay 类型暂未移植（等接服务端时再补）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RelayServerNodeStoreInfo {
+    pub node_id: String,
+    pub name: String,
+    pub host: String,
+    /// `TunnelProtocolType`（`byte`）
+    pub protocol: u8,
+    pub connections: i32,
+    pub bandwidth: i32,
+    pub data_each_month: i32,
+    pub data_remain: i64,
+    pub url: String,
+    pub logo: String,
+    pub master_key: String,
+    pub version: String,
+    pub connections_ratio: i32,
+    pub bandwidth_ratio: f64,
+    pub master_count: i32,
+    pub id: i32,
+    pub bandwidth_each: i32,
+    pub public: bool,
+    pub last_ticks: i64,
+    pub manageable: bool,
+}
+
+impl RelayServerNodeStoreInfo {
+    pub fn serialize_into(&self, w: &mut MpWriter) {
+        w.object_header(Some(20));
+        w.string(Some(&self.node_id));
+        w.string(Some(&self.name));
+        w.string(Some(&self.host));
+        w.u8(self.protocol);
+        w.i32(self.connections);
+        w.i32(self.bandwidth);
+        w.i32(self.data_each_month);
+        w.i64(self.data_remain);
+        w.string(Some(&self.url));
+        w.string(Some(&self.logo));
+        w.string(Some(&self.master_key));
+        w.string(Some(&self.version));
+        w.i32(self.connections_ratio);
+        w.f64(self.bandwidth_ratio);
+        w.i32(self.master_count);
+        w.i32(self.id);
+        w.i32(self.bandwidth_each);
+        w.boolean(self.public);
+        w.i64(self.last_ticks);
+        w.boolean(self.manageable);
+    }
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.serialize_into(&mut w);
+        w.into_vec()
+    }
+    pub fn deserialize_from(r: &mut MpReader) -> Result<Option<Self>, String> {
+        if r.object_header()?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            node_id: r.string()?.unwrap_or_default(),
+            name: r.string()?.unwrap_or_default(),
+            host: r.string()?.unwrap_or_default(),
+            protocol: r.u8()?,
+            connections: r.i32()?,
+            bandwidth: r.i32()?,
+            data_each_month: r.i32()?,
+            data_remain: r.i64()?,
+            url: r.string()?.unwrap_or_default(),
+            logo: r.string()?.unwrap_or_default(),
+            master_key: r.string()?.unwrap_or_default(),
+            version: r.string()?.unwrap_or_default(),
+            connections_ratio: r.i32()?,
+            bandwidth_ratio: r.f64()?,
+            master_count: r.i32()?,
+            id: r.i32()?,
+            bandwidth_each: r.i32()?,
+            public: r.boolean()?,
+            last_ticks: r.i64()?,
+            manageable: r.boolean()?,
+        }))
+    }
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        Self::deserialize_from(&mut r)
+    }
+}
+
+// ---------------- RelayAskResultInfo（2） ----------------
+
+/// C# `RelayAskResultInfo`（`TransportRelay.cs`；formatter 只写 `MasterId` 与 `Nodes`，`Info` 不上线）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RelayAskResultInfo {
+    pub master_id: String,
+    pub nodes: Vec<RelayServerNodeStoreInfo>,
+}
+
+impl RelayAskResultInfo {
+    pub fn serialize_into(&self, w: &mut MpWriter) {
+        w.object_header(Some(2));
+        w.string(Some(&self.master_id));
+        w.collection_header(Some(self.nodes.len()));
+        for n in &self.nodes {
+            n.serialize_into(w);
+        }
+    }
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.serialize_into(&mut w);
+        w.into_vec()
+    }
+    pub fn deserialize_from(r: &mut MpReader) -> Result<Option<Self>, String> {
+        if r.object_header()?.is_none() {
+            return Ok(None);
+        }
+        let master_id = r.string()?.unwrap_or_default();
+        let mut nodes = Vec::new();
+        if let Some(n) = r.collection_header()? {
+            nodes.reserve(n);
+            for _ in 0..n {
+                if let Some(v) = RelayServerNodeStoreInfo::deserialize_from(r)? {
+                    nodes.push(v);
+                }
+            }
+        }
+        Ok(Some(Self { master_id, nodes }))
+    }
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        Self::deserialize_from(&mut r)
+    }
+}
+
+// ---------------- 握手报文加密（C# `AesCrypto(password, PaddingMode.ANSIX923)`） ----------------
+
+/// C# `AesCrypto.GenerateKeyAndIV`：`SHA384(UTF8(password))` 的前 16 字节作 Key、接着 16 字节作 IV。
+pub fn relay_key_iv(password: &str) -> ([u8; 16], [u8; 16]) {
+    let hash = Sha384::digest(password.as_bytes());
+    let mut key = [0u8; 16];
+    let mut iv = [0u8; 16];
+    key.copy_from_slice(&hash[0..16]);
+    iv.copy_from_slice(&hash[16..32]);
+    (key, iv)
+}
+
+/// ANSIX923 填充：末尾补 `n-1` 个 `0x00`，再补一个 `n`（`1..=16`）。
+fn ansi_x923_pad(plain: &[u8]) -> Vec<u8> {
+    let pad = 16 - (plain.len() % 16);
+    let mut buf = Vec::with_capacity(plain.len() + pad);
+    buf.extend_from_slice(plain);
+    buf.extend(std::iter::repeat(0u8).take(pad - 1));
+    buf.push(pad as u8);
+    buf
+}
+
+fn ansi_x923_unpad(buf: &[u8]) -> Option<Vec<u8>> {
+    let n = *buf.last()? as usize;
+    if n == 0 || n > 16 || n > buf.len() {
+        return None;
+    }
+    let body = &buf[..buf.len() - n];
+    if buf[buf.len() - n..buf.len() - 1].iter().any(|b| *b != 0) {
+        return None;
+    }
+    Some(body.to_vec())
+}
+
+/// C# `AesCrypto.Encode`：AES-128-CBC + ANSIX923 填充。
+pub fn relay_encode(password: &str, plain: &[u8]) -> Vec<u8> {
+    let (key, iv) = relay_key_iv(password);
+    let cipher = Aes128::new(GenericArray::from_slice(&key));
+    let buf = ansi_x923_pad(plain);
+    let mut prev = iv;
+    let mut out = Vec::with_capacity(buf.len());
+    for chunk in buf.chunks(16) {
+        let mut block = GenericArray::clone_from_slice(chunk);
+        for i in 0..16 {
+            block[i] ^= prev[i];
+        }
+        cipher.encrypt_block(&mut block);
+        prev.copy_from_slice(&block);
+        out.extend_from_slice(&block);
+    }
+    out
+}
+
+/// C# `AesCrypto.Decode`：AES-128-CBC 解密并去 ANSIX923 填充；密文长度非 16 倍数或填充非法 → `None`。
+pub fn relay_decode(password: &str, cipher_text: &[u8]) -> Option<Vec<u8>> {
+    if cipher_text.is_empty() || cipher_text.len() % 16 != 0 {
+        return None;
+    }
+    let (key, iv) = relay_key_iv(password);
+    let cipher = Aes128::new(GenericArray::from_slice(&key));
+    let mut prev = iv;
+    let mut out = Vec::with_capacity(cipher_text.len());
+    for chunk in cipher_text.chunks(16) {
+        let mut block = GenericArray::clone_from_slice(chunk);
+        let mut this_ct = [0u8; 16];
+        this_ct.copy_from_slice(chunk);
+        cipher.decrypt_block(&mut block);
+        for i in 0..16 {
+            block[i] ^= prev[i];
+        }
+        prev.copy_from_slice(&this_ct);
+        out.extend_from_slice(&block);
+    }
+    ansi_x923_unpad(&out)
+}
+
+// ---------------- 握手帧（C# `TransportRelay.SendMessage`） ----------------
+
+/// C# `TransportRelay.SendMessage` 发出的首包：`[ResolverType.Relay(2)][密文长度 u32 LE][密文]`。
+/// 密文 = `relay_encode(RELAY_PASSWORD, serialize(RelayMessageInfo))`。
+pub fn relay_handshake_frame(msg: &RelayMessageInfo) -> Vec<u8> {
+    let enc = relay_encode(RELAY_PASSWORD, &msg.serialize());
+    let mut out = Vec::with_capacity(5 + enc.len());
+    out.push(RESOLVER_TYPE_RELAY);
+    out.extend_from_slice(&(enc.len() as u32).to_le_bytes());
+    out.extend_from_slice(&enc);
+    out
+}
+
+/// 解析本端收到的握手首包（与 `relay_handshake_frame` 对称）。返回 `(RelayMessageInfo, 帧总长度)`。
+pub fn parse_relay_handshake_frame(buf: &[u8]) -> Result<Option<(RelayMessageInfo, usize)>, String> {
+    if buf.len() < 5 {
+        return Ok(None);
+    }
+    if buf[0] != RESOLVER_TYPE_RELAY {
+        return Err(format!("首字节不是 ResolverType.Relay(2)：{}", buf[0]));
+    }
+    let len = u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+    if buf.len() < 5 + len {
+        return Ok(None);
+    }
+    let plain = relay_decode(RELAY_PASSWORD, &buf[5..5 + len])
+        .ok_or_else(|| format!("中继握手报文解密/去填充失败（{len} 字节密文）"))?;
+    let msg = RelayMessageInfo::deserialize(&plain)?
+        .ok_or_else(|| "中继握手报文为 null".to_string())?;
+    Ok(Some((msg, 5 + len)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_message_roundtrip() {
+        let m = RelayMessageInfo {
+            mtype: RELAY_TYPE_ASK,
+            flow_id: 0x0102_0304_0506_0708,
+            from_id: "A".to_string(),
+            to_id: "B".to_string(),
+            master_id: "M".to_string(),
+        };
+        let b = m.serialize();
+        assert_eq!(RelayMessageInfo::deserialize(&b).unwrap(), Some(m));
+        assert_eq!(RelayMessageInfo::deserialize(&[0xff]), Ok(None));
+    }
+
+    #[test]
+    fn relay_ask_result_roundtrip() {
+        let node = RelayServerNodeStoreInfo {
+            node_id: "N1".to_string(),
+            name: "n1".to_string(),
+            host: "1.2.3.4:1802".to_string(),
+            protocol: TUNNEL_PROTOCOL_TCP,
+            connections: 3,
+            bandwidth: 100,
+            data_each_month: 1024,
+            data_remain: 1 << 40,
+            url: "https://u".to_string(),
+            logo: "https://l".to_string(),
+            master_key: "k".to_string(),
+            version: "1.0".to_string(),
+            connections_ratio: 1,
+            bandwidth_ratio: 0.5,
+            master_count: 2,
+            id: 7,
+            bandwidth_each: 50,
+            public: true,
+            last_ticks: 123456,
+            manageable: false,
+        };
+        let ask = RelayAskResultInfo {
+            master_id: "M".to_string(),
+            nodes: vec![node],
+        };
+        let b = ask.serialize();
+        assert_eq!(RelayAskResultInfo::deserialize(&b).unwrap(), Some(ask));
+        // 空列表
+        let empty = RelayAskResultInfo::default();
+        assert_eq!(
+            RelayAskResultInfo::deserialize(&empty.serialize()).unwrap(),
+            Some(empty)
+        );
+    }
+
+    #[test]
+    fn relay_crypto_matches_aes_cbc() {
+        let (key, iv) = relay_key_iv(RELAY_PASSWORD);
+        assert_eq!(key.len(), 16);
+        assert_eq!(iv.len(), 16);
+        // 明文 16 字节 → 填充整块 → 密文 32 字节
+        let plain = b"0123456789abcdef";
+        let ct = relay_encode(RELAY_PASSWORD, plain);
+        assert_eq!(ct.len(), 32);
+        assert_eq!(relay_decode(RELAY_PASSWORD, &ct).unwrap(), plain);
+        // 空明文 → 16 字节（整块填充 0x10）
+        let ct0 = relay_encode(RELAY_PASSWORD, b"");
+        assert_eq!(ct0.len(), 16);
+        assert_eq!(relay_decode(RELAY_PASSWORD, &ct0).unwrap(), Vec::<u8>::new());
+        // 非法密文
+        assert!(relay_decode(RELAY_PASSWORD, &ct[..15]).is_none());
+    }
+
+    #[test]
+    fn relay_handshake_frame_roundtrip() {
+        let m = RelayMessageInfo {
+            mtype: RELAY_TYPE_ANSWER,
+            flow_id: 9,
+            from_id: "B".to_string(),
+            to_id: "A".to_string(),
+            master_id: "M".to_string(),
+        };
+        let frame = relay_handshake_frame(&m);
+        assert_eq!(frame[0], RESOLVER_TYPE_RELAY);
+        assert_eq!(
+            u32::from_le_bytes([frame[1], frame[2], frame[3], frame[4]]) as usize,
+            frame.len() - 5
+        );
+        let (got, n) = parse_relay_handshake_frame(&frame).unwrap().unwrap();
+        assert_eq!(got, m);
+        assert_eq!(n, frame.len());
+        // 数据不够 → Ok(None)
+        assert!(parse_relay_handshake_frame(&frame[..frame.len() - 1])
+            .unwrap()
+            .is_none());
+        // 首字节不对 → Err
+        let mut bad = frame.clone();
+        bad[0] = 1;
+        assert!(parse_relay_handshake_frame(&bad).is_err());
+    }
+}

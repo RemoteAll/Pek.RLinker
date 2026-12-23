@@ -24,6 +24,7 @@ pub mod mux;
 pub mod packet;
 pub mod portmap;
 pub mod radar;
+pub mod relay_signal;
 pub mod signin_signal;
 pub mod signaling;
 pub mod socks5;
