@@ -183,6 +183,10 @@ fn lease_info_from_json(v: &serde_json::Value) -> rlinker_core::tuntap_signal::L
     if let Some(n) = v.get("name").and_then(|x| x.as_str()) {
         info.name = n.to_string();
     }
+    // C# `LeaseInfo.VlsmStatus`（VLSM 包钩子的判决模式：0 关 / 1 Drop / 2 OneWay / 4 TwoWay）
+    if let Some(s) = v.get("vlsm_status").and_then(|x| x.as_u64()) {
+        info.vlsm_status = u8::try_from(s).unwrap_or(0);
+    }
     if let Some(s) = v.get("sub_name").and_then(|x| x.as_str()) {
         info.sub_name = s.to_string();
     }
@@ -215,6 +219,7 @@ fn lease_info_json(info: &rlinker_core::tuntap_signal::LeaseInfo) -> serde_json:
         "prefix": info.prefix_length,
         "name": info.name,
         "sub_name": info.sub_name,
+        "vlsm_status": info.vlsm_status,
     })
 }
 
@@ -407,6 +412,7 @@ pub fn derive_lan_routes(vn: &mut VnetState, my_id: &str) -> usize {
         let mut info = info.clone();
         // 本项目 `/api/vnet` 手报的 `peers`（虚拟 IP）与 `lans` 优先；没有手报时才用 decenter 带回来的值
         // （decenter 快照可能滞后：对端还没配置 vip 时它的 `ip` 是 0.0.0.0）
+        let snap_had_ip = matches!(info.ip, Some(ip) if ip != [0, 0, 0, 0]);
         if let Some(IpAddr::V4(v4)) = vn
             .peer_vips
             .iter()
@@ -414,7 +420,11 @@ pub fn derive_lan_routes(vn: &mut VnetState, my_id: &str) -> usize {
             .map(|(ip, _)| *ip)
         {
             info.ip = Some(v4.octets());
-            info.prefix_length = vn.my_prefix;
+            // 前缀照 C# 用对端自己的 `TuntapInfo.PrefixLength`（decenter 快照里有虚拟 IP 时），
+            // 只有快照还是 0.0.0.0（对端尚未配置）才退回本机前缀（本项目 `peers` 接口不带前缀）
+            if !snap_had_ip || info.prefix_length == 0 {
+                info.prefix_length = vn.my_prefix;
+            }
         }
         if let Some(manual) = vn.peer_lans.get(&info.machine_id) {
             info.lans = lan_infos(manual);
