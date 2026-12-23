@@ -130,7 +130,7 @@ MemoryPackFormatterProvider.Register(new RelayServerNodeStoreInfoFormatter());
 {
     try
     {
-        var t = ("B", "tuntap@1", 0x0102030405060708UL);
+        var t = ("B", "tuntap@1", 0x05060708u);
         var bytes = MemoryPackSerializer.Serialize(t);
         Emit("relay.ask.tuple_hex", Hex(bytes));
     }

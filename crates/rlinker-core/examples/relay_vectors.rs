@@ -183,11 +183,14 @@ fn main() {
     assert_eq!(got, v);
     assert_eq!(n, frame.len());
 
-    // ---- 2103 Ask 请求体：`(RemoteMachineId, TransactionId, FlowId)` 的 ValueTuple ----
-    // C#: MemoryPackSerializer.Serialize((string, string, ulong)) → 无对象头，直接 2 串 + u64
-    let mut w = rlinker_core::memorypack::MpWriter::new();
-    w.string(Some("B"));
-    w.string(Some("tuntap@1"));
-    w.u64(0x0102_0304_0506_0708);
-    emit("relay.ask.tuple_hex", &hex(&w.into_vec()));
+    // ---- 2103 Ask 请求体：`(string toMachineId, string transactionId, uint flowId)` 的 ValueTuple ----
+    // C#: MemoryPackSerializer.Serialize((string, string, uint)) → 无对象头，直接 2 串 + u32
+    emit(
+        "relay.ask.tuple_hex",
+        &hex(&rlinker_core::relay_signal::relay_ask_request(
+            "B",
+            "tuntap@1",
+            0x0506_0708,
+        )),
+    );
 }

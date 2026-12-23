@@ -97,7 +97,7 @@ async fn main() -> anyhow::Result<()> {
     let state = SignalState::new();
     let control_listener = TcpListener::bind((host.as_str(), control_port)).await?;
     log::info!("control TCP listening on {host}:{control_port}（ResolverType 分流：1=messenger(TLS) 2=旧中继）");
-    tokio::spawn(serve(control_listener, acceptor, state));
+    tokio::spawn(serve(control_listener, acceptor, state.clone()));
 
     // 中继节点（C# `RelayServerResolver`，`ResolverType.Relay = 2`）：`--relay-port` 非 0 才启用。
     // 许可表先放进程内（C# 是主控 `AddRelay` 下发 + 节点 `2112 GetCache` 拉）；主控 2103/2105 待下一步接。
@@ -105,8 +105,9 @@ async fn main() -> anyhow::Result<()> {
         match TcpListener::bind((host.as_str(), relay_port)).await {
             Ok(l) => {
                 log::info!("relay node TCP listening on {host}:{relay_port}（ResolverType.Relay = 2）");
-                let node = std::sync::Arc::new(rlinker_rt::relay_node::RelayNode::new());
-                tokio::spawn(node.serve(l));
+                // 与信令主控的 2103 Ask / 2105 Nodes 共用同一个 `RelayNode`（许可表在进程内）
+                state.set_relay_host(&format!("{host}:{relay_port}"));
+                tokio::spawn(state.relay_node().serve(l));
             }
             Err(e) => log::error!("中继节点端口 {host}:{relay_port} 监听失败: {e}"),
         }

@@ -242,6 +242,111 @@ impl RelayAskResultInfo {
     }
 }
 
+// ---------------- RelayCacheInfo（9） ----------------
+
+/// C# `RelayCacheInfo`（`RelayServerResolver.cs` 的 partial 类 + 基类 `CacheInfo`；formatter 写 9 个成员）。
+///
+/// 主控 `AddRelay` 建、节点用 `2112 GetCache` 取（键 `{from}->{to}->{flow}`）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RelayCacheInfo {
+    pub flow_id: u64,
+    pub from_id: String,
+    pub from_name: String,
+    pub to_id: String,
+    pub to_name: String,
+    pub group_id: String,
+    pub super_: bool,
+    pub bandwidth: f64,
+    pub user_id: String,
+}
+
+impl RelayCacheInfo {
+    pub fn serialize_into(&self, w: &mut MpWriter) {
+        w.object_header(Some(9));
+        w.u64(self.flow_id);
+        w.string(Some(&self.from_id));
+        w.string(Some(&self.from_name));
+        w.string(Some(&self.to_id));
+        w.string(Some(&self.to_name));
+        w.string(Some(&self.group_id));
+        w.boolean(self.super_);
+        w.f64(self.bandwidth);
+        w.string(Some(&self.user_id));
+    }
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.serialize_into(&mut w);
+        w.into_vec()
+    }
+    pub fn deserialize_from(r: &mut MpReader) -> Result<Option<Self>, String> {
+        if r.object_header()?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            flow_id: r.u64()?,
+            from_id: r.string()?.unwrap_or_default(),
+            from_name: r.string()?.unwrap_or_default(),
+            to_id: r.string()?.unwrap_or_default(),
+            to_name: r.string()?.unwrap_or_default(),
+            group_id: r.string()?.unwrap_or_default(),
+            super_: r.boolean()?,
+            bandwidth: r.f64()?,
+            user_id: r.string()?.unwrap_or_default(),
+        }))
+    }
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        Self::deserialize_from(&mut r)
+    }
+}
+
+// ---------------- 载荷助手（列表 / Ask 请求体） ----------------
+
+/// `List<RelayServerNodeStoreInfo>`（`2105 Nodes` 响应）：i32 数量 + 每项。
+pub fn nodes_payload(nodes: &[RelayServerNodeStoreInfo]) -> Vec<u8> {
+    let mut w = MpWriter::new();
+    w.collection_header(Some(nodes.len()));
+    for n in nodes {
+        n.serialize_into(&mut w);
+    }
+    w.into_vec()
+}
+
+/// 解析 `List<RelayServerNodeStoreInfo>`。
+pub fn parse_nodes_payload(data: &[u8]) -> Result<Vec<RelayServerNodeStoreInfo>, String> {
+    let mut r = MpReader::new(data);
+    let mut out = Vec::new();
+    if let Some(n) = r.collection_header()? {
+        out.reserve(n);
+        for _ in 0..n {
+            if let Some(v) = RelayServerNodeStoreInfo::deserialize_from(&mut r)? {
+                out.push(v);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `2103 Ask` 请求体：C# `(string toMachineId, string transactionId, uint flowId)` 的 MemoryPack
+/// （ValueTuple 无对象头：2 个字符串 + u32）。注意 `FlowId` 是 **uint**（`ITunnelTransport.cs` 的
+/// `TunnelTransportInfo.FlowId`），不是 `RelayMessageInfo.FlowId` 的 `ulong`。
+pub fn relay_ask_request(remote_machine_id: &str, transaction_id: &str, flow_id: u32) -> Vec<u8> {
+    let mut w = MpWriter::new();
+    w.string(Some(remote_machine_id));
+    w.string(Some(transaction_id));
+    w.u32(flow_id);
+    w.into_vec()
+}
+
+/// 解析 `2103 Ask` 请求体。
+pub fn parse_relay_ask_request(data: &[u8]) -> Result<(String, String, u32), String> {
+    let mut r = MpReader::new(data);
+    let to = r.string()?.unwrap_or_default();
+    let transaction = r.string()?.unwrap_or_default();
+    let flow = r.u32()?;
+    Ok((to, transaction, flow))
+}
+
 // ---------------- 握手报文加密（C# `AesCrypto(password, PaddingMode.ANSIX923)`） ----------------
 
 /// C# `AesCrypto.GenerateKeyAndIV`：`SHA384(UTF8(password))` 的前 16 字节作 Key、接着 16 字节作 IV。
@@ -422,6 +527,42 @@ mod tests {
         assert_eq!(relay_decode(RELAY_PASSWORD, &ct0).unwrap(), Vec::<u8>::new());
         // 非法密文
         assert!(relay_decode(RELAY_PASSWORD, &ct[..15]).is_none());
+    }
+
+    #[test]
+    fn relay_cache_info_roundtrip() {
+        let c = RelayCacheInfo {
+            flow_id: 7,
+            from_id: "A".to_string(),
+            from_name: "na".to_string(),
+            to_id: "B".to_string(),
+            to_name: "nb".to_string(),
+            group_id: "g".to_string(),
+            super_: true,
+            bandwidth: 1.5,
+            user_id: "u".to_string(),
+        };
+        assert_eq!(RelayCacheInfo::deserialize(&c.serialize()).unwrap(), Some(c));
+    }
+
+    #[test]
+    fn nodes_payload_and_ask_request_roundtrip() {
+        let n = RelayServerNodeStoreInfo {
+            node_id: "N1".to_string(),
+            name: "n1".to_string(),
+            protocol: TUNNEL_PROTOCOL_TCP,
+            bandwidth_each: 50,
+            ..Default::default()
+        };
+        let b = nodes_payload(&[n.clone()]);
+        assert_eq!(parse_nodes_payload(&b).unwrap(), vec![n]);
+        assert!(parse_nodes_payload(&nodes_payload(&[])).unwrap().is_empty());
+
+        let req = relay_ask_request("B", "tuntap@1", 0x0506_0708);
+        assert_eq!(
+            parse_relay_ask_request(&req).unwrap(),
+            ("B".to_string(), "tuntap@1".to_string(), 0x0506_0708)
+        );
     }
 
     #[test]
