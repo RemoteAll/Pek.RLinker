@@ -17,6 +17,7 @@
     <!-- 真 C#：relay 的 MemoryPack formatter、AesCrypto、NumberExtends -->
     <Compile Include="G:\GitHub\linker\src\linker.messenger.serializer.memorypack\RelaySerializer.cs" />
     <Compile Include="G:\GitHub\linker\src\linker.messenger.serializer.memorypack\NodeSerializer.cs" />
+    <Compile Include="G:\GitHub\linker\src\linker.messenger.serializer.memorypack\IPEndPointFormatter.cs" />
     <Compile Include="G:\GitHub\linker\src\linker.libs\Crypto.cs" />
     <Compile Include="G:\GitHub\linker\src\linker.libs\extends\NumberExtends.cs" />
   </ItemGroup>

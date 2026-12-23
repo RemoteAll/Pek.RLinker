@@ -30,7 +30,7 @@ Write-Output ("rust  : exit=$rustExit lines=" + $rustLines.Count)
 
 $ok = $true
 if ($csExit -ne 0 -or $rustExit -ne 0) { $ok = $false }
-if ($csLines.Count -lt 25 -or $rustLines.Count -lt 25) { $ok = $false }
+if ($csLines.Count -lt 30 -or $rustLines.Count -lt 30) { $ok = $false }
 
 if ($csLines.Count -gt 0 -and $rustLines.Count -gt 0) {
     $diff = @(Compare-Object $csLines $rustLines -SyncWindow 0)

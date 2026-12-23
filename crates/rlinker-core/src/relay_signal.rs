@@ -19,6 +19,7 @@ use sha2::{Digest, Sha384};
 use std::net::{IpAddr, SocketAddr};
 
 use crate::memorypack::{MpReader, MpWriter};
+use crate::tunnel_signal::IpEndPoint;
 
 // ---------------- RelayMessengerIds（C# `RelayMessengerIds`） ----------------
 
@@ -51,6 +52,9 @@ pub const RELAY_MAX: u16 = 2199;
 
 /// C# `ResolverType.Relay`（首字节）。
 pub const RESOLVER_TYPE_RELAY: u8 = 2;
+
+/// C# `ResolverType.NodeConnection`（`linker.messenger/IResolver.cs`）：节点联机（主控拨节点 SignIn 用）。
+pub const RESOLVER_TYPE_NODE_CONNECTION: u8 = 9;
 /// C# `RelayMessengerType.Ask` / `Answer`（`byte`）。
 pub const RELAY_TYPE_ASK: u8 = 0;
 pub const RELAY_TYPE_ANSWER: u8 = 1;
@@ -630,6 +634,179 @@ impl RelayCacheInfo {
     }
 }
 
+// ---------------- Masters（C# `INodeMasterDenyStore.cs` + `NodeSerializer.cs`） ----------------
+
+/// C# `IPEndPointFormatter`（`linker.messenger.serializer.memorypack/IPEndPointFormatter.cs`）：
+/// `WriteCollectionHeader(index + 4)` 再 `WriteSpan([addrLen][addr][port u16 LE])`
+/// （IPv4 → 头 11 + 长 7；IPv6 → 头 23 + 长 19；null → 单个 `-1` 头）。
+fn write_ip_endpoint(w: &mut MpWriter, ep: Option<&IpEndPoint>) {
+    let Some(ep) = ep else {
+        w.collection_header(None);
+        return;
+    };
+    let addr_bytes: Vec<u8> = match ep.addr {
+        IpAddr::V4(a) => a.octets().to_vec(),
+        IpAddr::V6(a) => a.octets().to_vec(),
+    };
+    let mut span = Vec::with_capacity(1 + addr_bytes.len() + 2);
+    span.push(addr_bytes.len() as u8);
+    span.extend_from_slice(&addr_bytes);
+    span.extend_from_slice(&ep.port.to_le_bytes());
+    w.collection_header(Some(span.len() + 4));
+    w.span(&span);
+}
+
+fn read_ip_endpoint(r: &mut MpReader) -> Result<Option<IpEndPoint>, String> {
+    let Some(_h) = r.collection_header()? else {
+        return Ok(None);
+    };
+    let span = r.span()?;
+    if span.is_empty() {
+        return Err("IPEndPoint span 为空".to_string());
+    }
+    let n = span[0] as usize;
+    if span.len() < 1 + n + 2 {
+        return Err(format!(
+            "IPEndPoint 字节不足：声明 {n} 字节地址，span 共 {} 字节",
+            span.len()
+        ));
+    }
+    let addr: IpAddr = match n {
+        4 => IpAddr::V4(std::net::Ipv4Addr::new(span[1], span[2], span[3], span[4])),
+        16 => {
+            let mut b = [0u8; 16];
+            b.copy_from_slice(&span[1..17]);
+            IpAddr::V6(std::net::Ipv6Addr::from(b))
+        }
+        other => return Err(format!("IPEndPoint 地址长度非法：{other}")),
+    };
+    let port = u16::from_le_bytes([span[1 + n], span[1 + n + 1]]);
+    Ok(Some(IpEndPoint { addr, port }))
+}
+
+/// C# `linker.messenger.node.MastersRequestInfo`（`INodeMasterDenyStore.cs`；formatter 3：NodeId, Page, Size）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MastersRequestInfo {
+    pub node_id: String,
+    pub page: i32,
+    pub size: i32,
+}
+
+impl MastersRequestInfo {
+    pub fn serialize_into(&self, w: &mut MpWriter) {
+        w.object_header(Some(3));
+        w.string(Some(&self.node_id));
+        w.i32(self.page);
+        w.i32(self.size);
+    }
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.serialize_into(&mut w);
+        w.into_vec()
+    }
+    pub fn deserialize_from(r: &mut MpReader) -> Result<Option<Self>, String> {
+        if r.object_header()?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            node_id: r.string()?.unwrap_or_default(),
+            page: r.i32()?,
+            size: r.i32()?,
+        }))
+    }
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        Self::deserialize_from(&mut r)
+    }
+}
+
+/// C# `MasterConnInfo`（formatter 2：NodeId, Addr(IPEndPoint)）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MasterConnInfo {
+    pub node_id: String,
+    pub addr: Option<IpEndPoint>,
+}
+
+impl MasterConnInfo {
+    pub fn serialize_into(&self, w: &mut MpWriter) {
+        w.object_header(Some(2));
+        w.string(Some(&self.node_id));
+        write_ip_endpoint(w, self.addr.as_ref());
+    }
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.serialize_into(&mut w);
+        w.into_vec()
+    }
+    pub fn deserialize_from(r: &mut MpReader) -> Result<Option<Self>, String> {
+        if r.object_header()?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            node_id: r.string()?.unwrap_or_default(),
+            addr: read_ip_endpoint(r)?,
+        }))
+    }
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        Self::deserialize_from(&mut r)
+    }
+}
+
+/// C# `MastersResponseInfo`（formatter 4：Page, Size, Count, List<MasterConnInfo>）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MastersResponseInfo {
+    pub page: i32,
+    pub size: i32,
+    pub count: i32,
+    pub list: Vec<MasterConnInfo>,
+}
+
+impl MastersResponseInfo {
+    pub fn serialize_into(&self, w: &mut MpWriter) {
+        w.object_header(Some(4));
+        w.i32(self.page);
+        w.i32(self.size);
+        w.i32(self.count);
+        w.collection_header(Some(self.list.len()));
+        for it in &self.list {
+            it.serialize_into(w);
+        }
+    }
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.serialize_into(&mut w);
+        w.into_vec()
+    }
+    pub fn deserialize_from(r: &mut MpReader) -> Result<Option<Self>, String> {
+        if r.object_header()?.is_none() {
+            return Ok(None);
+        }
+        let page = r.i32()?;
+        let size = r.i32()?;
+        let count = r.i32()?;
+        let mut list = Vec::new();
+        if let Some(n) = r.collection_header()? {
+            list.reserve(n);
+            for _ in 0..n {
+                if let Some(v) = MasterConnInfo::deserialize_from(r)? {
+                    list.push(v);
+                }
+            }
+        }
+        Ok(Some(Self {
+            page,
+            size,
+            count,
+            list,
+        }))
+    }
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        Self::deserialize_from(&mut r)
+    }
+}
+
 // ---------------- 载荷助手（列表 / Ask 请求体） ----------------
 
 /// `List<RelayServerNodeStoreInfo>`（`2105 Nodes` 响应）：i32 数量 + 每项。
@@ -1027,6 +1204,66 @@ mod tests {
         let sk = node_share_key(&info);
         assert_eq!(parse_node_share_key(&sk).unwrap(), info);
         assert!(parse_node_share_key("not-base64!!").is_none());
+    }
+
+    #[test]
+    fn masters_dto_roundtrip() {
+        use crate::tunnel_signal::IpEndPoint;
+        // MastersRequestInfo（3 成员：NodeId, Page, Size）
+        let req = MastersRequestInfo {
+            node_id: "node-1".into(),
+            page: 1,
+            size: 10,
+        };
+        let b = req.serialize();
+        assert_eq!(b[0], 3, "对象头应为 3 个成员");
+        assert_eq!(MastersRequestInfo::deserialize(&b).unwrap().unwrap(), req);
+
+        // MasterConnInfo（2 成员：NodeId, Addr）：IPEndPoint = 两个 collection header（IPv4 11 + 7）
+        let mc = MasterConnInfo {
+            node_id: "M1".into(),
+            addr: Some(IpEndPoint {
+                addr: "127.0.0.1".parse().unwrap(),
+                port: 1802,
+            }),
+        };
+        let b = mc.serialize();
+        assert_eq!(b[0], 2, "对象头应为 2 个成员");
+        assert_eq!(MasterConnInfo::deserialize(&b).unwrap().unwrap(), mc);
+        // IPv6 往返（头 23 + 长 19）
+        let mc6 = MasterConnInfo {
+            node_id: "M1".into(),
+            addr: Some(IpEndPoint {
+                addr: "::1".parse().unwrap(),
+                port: 1802,
+            }),
+        };
+        assert_eq!(
+            MasterConnInfo::deserialize(&mc6.serialize()).unwrap().unwrap(),
+            mc6
+        );
+        // Addr = null → collection header -1
+        let mc_null = MasterConnInfo {
+            node_id: "M1".into(),
+            addr: None,
+        };
+        let b = mc_null.serialize();
+        assert_eq!(&b[b.len() - 4..], &(-1i32).to_le_bytes());
+        assert_eq!(
+            MasterConnInfo::deserialize(&b).unwrap().unwrap(),
+            mc_null
+        );
+
+        // MastersResponseInfo（4 成员：Page, Size, Count, List<MasterConnInfo>）
+        let resp = MastersResponseInfo {
+            page: 1,
+            size: 10,
+            count: 1,
+            list: vec![mc],
+        };
+        let b = resp.serialize();
+        assert_eq!(b[0], 4, "对象头应为 4 个成员");
+        assert_eq!(MastersResponseInfo::deserialize(&b).unwrap().unwrap(), resp);
     }
 
     #[test]

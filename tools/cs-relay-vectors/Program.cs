@@ -19,6 +19,10 @@ MemoryPackFormatterProvider.Register(new RelayAskResultInfoFormatter());
 MemoryPackFormatterProvider.Register(new RelayServerNodeStoreInfoFormatter());
 MemoryPackFormatterProvider.Register(new RelayServerNodeReportInfoFormatter());
 MemoryPackFormatterProvider.Register(new NodeShareInfoFormatter());
+MemoryPackFormatterProvider.Register(new IPEndPointFormatter());
+MemoryPackFormatterProvider.Register(new MastersRequestInfoFormatter());
+MemoryPackFormatterProvider.Register(new MasterConnInfoFormatter());
+MemoryPackFormatterProvider.Register(new MastersResponseInfoFormatter());
 
 // ---- RelayMessageInfo{Type, FlowId, FromId, ToId, MasterId} ----
 {
@@ -185,6 +189,24 @@ MemoryPackFormatterProvider.Register(new NodeShareInfoFormatter());
     var b = MemoryPackSerializer.Serialize(si);
     Emit("relay.shareinfo.hex", Hex(b));
     Emit("relay.sharekey", Convert.ToBase64String(Core_Crypto().Encode(b)));
+}
+
+// ---- 2147 Masters 请求体：MastersRequestInfo（3 成员：NodeId, Page, Size） ----
+{
+    var req = new MastersRequestInfo { NodeId = "node-1", Page = 1, Size = 10 };
+    Emit("relay.mastersreq.hex", Hex(MemoryPackSerializer.Serialize(req)));
+}
+
+// ---- MasterConnInfo（2 成员：NodeId, Addr=IPEndPoint） + MastersResponseInfo（4 成员） ----
+{
+    var mc = new MasterConnInfo { NodeId = "M1", Addr = new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 1802) };
+    Emit("relay.masterconn.hex", Hex(MemoryPackSerializer.Serialize(mc)));
+    var mc6 = new MasterConnInfo { NodeId = "M1", Addr = new System.Net.IPEndPoint(System.Net.IPAddress.IPv6Loopback, 1802) };
+    Emit("relay.masterconn6.hex", Hex(MemoryPackSerializer.Serialize(mc6)));
+    var mcNull = new MasterConnInfo { NodeId = "M1", Addr = null };
+    Emit("relay.masterconn_null.hex", Hex(MemoryPackSerializer.Serialize(mcNull)));
+    var resp = new MastersResponseInfo { Page = 1, Size = 10, Count = 1, List = new List<MasterConnInfo> { mc } };
+    Emit("relay.mastersresp.hex", Hex(MemoryPackSerializer.Serialize(resp)));
 }
 
 static linker.libs.ISymmetricCrypto Core_Crypto() => CryptoFactory.CreateSymmetric(Helper.GlobalString);

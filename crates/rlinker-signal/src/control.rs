@@ -29,9 +29,10 @@ use rlinker_core::tuntap_signal::{
 };
 use rlinker_core::relay_signal::{
     node_share_key, nodes_payload, parse_relay_ask_request, parse_relay_get_cache_request,
-    parse_relay_signin_request, NodeShareInfo, RelayAskResultInfo, RelayCacheInfo,
-    RelayServerNodeReportInfo, RelayServerNodeStoreInfo, RELAY_ASK, RELAY_GET_CACHE, RELAY_NODES,
-    RELAY_REPORT, RELAY_SIGNIN, TUNNEL_PROTOCOL_TCP,
+    parse_relay_signin_request, MasterConnInfo, MastersRequestInfo, MastersResponseInfo,
+    NodeShareInfo, RelayAskResultInfo, RelayCacheInfo, RelayServerNodeReportInfo,
+    RelayServerNodeStoreInfo, RELAY_ASK, RELAY_GET_CACHE, RELAY_MASTERS, RELAY_NODES, RELAY_REPORT,
+    RELAY_SIGNIN, TUNNEL_PROTOCOL_TCP,
 };
 use rlinker_core::tuntap_lease::LeaseServer;
 use rlinker_core::tuntap_signal::{
@@ -54,6 +55,9 @@ const RESOLVER_TYPE_MESSENGER: u8 = 1;
 /// C# `TcpServer` 同：`RelayServerResolver` 挂在 `ServicePort` 上；C# 客户端 `GetEndpoint` 把回环节点地址
 /// 换回「信令连接地址」，所以同机互通时 relay 握手会打到控制端口）。
 const RESOLVER_TYPE_RELAY: u8 = 2;
+/// 首字节：C# `ResolverType.NodeConnection` = 9（主控拨节点后发的 `SignIn` 等节点管理消息；
+/// C# `NodeConnectionResolver` → `messengerResolver.BeginReceiveServer`，与 messenger 同样 TLS + 同套消息）。
+const RESOLVER_TYPE_NODE_CONNECTION: u8 = 9;
 /// C# `MessengerSender.ValidateTimeout`：<= 0 → 15000ms。
 const SIGNAL_TIMEOUT: Duration = Duration::from_millis(15000);
 
@@ -93,9 +97,9 @@ struct NodeConn {
     /// SignIn 报上来的对端节点 ID（C# `connection.Id = serverId`）
     server_id: String,
     /// C# `Manageable = masterKey == Config.MasterKey || shareKey == Config.ShareKeyManager`
-    ///（待 `2136~2153` 管理消息 / `UpdateForward` 用）
-    #[allow(dead_code)]
     manageable: bool,
+    /// 连接对端地址（C# `connection.Address`；`2147 Masters` 的 `MasterConnInfo.Addr` 用它）
+    addr: SocketAddr,
 }
 
 /// 中继许可缓存条目（C# `IRelayServerCaching.TryAdd(key, cache, 15000)`）。
@@ -301,6 +305,7 @@ impl RelayMaster {
         master_key: &str,
         share_key: &str,
         is_loopback: bool,
+        addr: SocketAddr,
     ) -> bool {
         let mut g = self.inner.lock().unwrap();
         let share_ok = !share_key.is_empty()
@@ -319,10 +324,53 @@ impl RelayMaster {
             NodeConn {
                 server_id: server_id.to_string(),
                 manageable,
+                addr,
             },
         );
-        log::info!("relay SignIn 成功：server_id={server_id} conn_id={conn_id} manageable={manageable}");
+        log::info!("relay SignIn 成功：server_id={server_id} conn_id={conn_id} manageable={manageable} addr={addr}");
         true
+    }
+
+    /// C# `NodeReportTransfer.Masters`（2147，**节点侧**）：`conn_id` 必须是已 SignIn 的 Master 边连接且可管理；
+    /// 否则回空 `MastersResponseInfo`。分页：`Skip((Page - 1) * Size).Take(Size)`；`Count` = Master 边总数。
+    fn masters(&self, conn_id: u64, info: &MastersRequestInfo) -> MastersResponseInfo {
+        let g = self.inner.lock().unwrap();
+        match g.node_conns.get(&conn_id) {
+            Some(nc) if nc.manageable => {}
+            _ => {
+                log::warn!(
+                    "relay Masters 被拒：conn_id={conn_id} 不是可管理的 Master 边连接（C# 回空 MastersResponseInfo）"
+                );
+                return MastersResponseInfo::default();
+            }
+        }
+        let all: Vec<&NodeConn> = g.node_conns.values().collect();
+        let skip = ((info.page - 1) as i64 * info.size as i64).max(0) as usize;
+        let take = info.size.max(0) as usize;
+        let list = all
+            .iter()
+            .skip(skip)
+            .take(take)
+            .map(|nc| MasterConnInfo {
+                node_id: nc.server_id.clone(),
+                addr: Some(IpEndPoint {
+                    addr: nc.addr.ip(),
+                    port: nc.addr.port(),
+                }),
+            })
+            .collect();
+        log::debug!(
+            "relay Masters：conn_id={conn_id} page={} size={} 共 {} 条",
+            info.page,
+            info.size,
+            all.len()
+        );
+        MastersResponseInfo {
+            page: info.page,
+            size: info.size,
+            count: all.len() as i32,
+            list,
+        }
     }
 
     /// C# `NodeReportTransfer.Report`（**主控侧**处理，2135）：
@@ -549,6 +597,9 @@ async fn handle_client(stream: TcpStream, peer: SocketAddr, acceptor: TlsAccepto
     }
     match first[0] {
         RESOLVER_TYPE_MESSENGER => handle_messenger(stream, peer, acceptor, state).await,
+        // C# `NodeConnectionResolver.Resolve` → `messengerResolver.BeginReceiveServer(socket, EmptyArray)`：
+        // 与 messenger 同一条握手（TLS）+ 同一套消息（2134 SignIn / 2147 Masters ...）
+        RESOLVER_TYPE_NODE_CONNECTION => handle_messenger(stream, peer, acceptor, state).await,
         RESOLVER_TYPE_RELAY => {
             // 中继节点（C# `RelayServerResolver`）：与 messenger 共用监听端口，首字节 = 2
             state.relay_node().handle_after_first_byte(stream).await;
@@ -1147,6 +1198,7 @@ async fn handle_messenger(
                             &master_key,
                             &share_key,
                             peer.ip().is_loopback(),
+                            peer,
                         ) {
                             HELPER_TRUE.to_vec()
                         } else {
@@ -1196,6 +1248,23 @@ async fn handle_messenger(
                     RESPONSE_CODE_OK,
                     if ok { HELPER_TRUE.to_vec() } else { HELPER_FALSE.to_vec() },
                 );
+            }
+            RELAY_MASTERS => {
+                // C# `RelayMessenger.Masters`（2147，节点侧）：payload = `MastersRequestInfo`；
+                // 不是可管理 Master 边连接 → 空 `MastersResponseInfo`；否则回分页的 Master 列表
+                let info = match MastersRequestInfo::deserialize(&wrap.payload) {
+                    Ok(Some(i)) => i,
+                    Ok(None) => MastersRequestInfo::default(),
+                    Err(e) => {
+                        log::warn!(
+                            "Relay Masters 载荷解析失败（conn_id={conn_id}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        MastersRequestInfo::default()
+                    }
+                };
+                let resp = state.relay_master.masters(conn_id, &info);
+                send_resp(reply, request_id, RESPONSE_CODE_OK, resp.serialize());
             }
             RELAY_GET_CACHE => {
                 // C# `RelayMessenger.GetCache`（2112）：payload = `(key, nodeId)`；
@@ -1445,5 +1514,52 @@ async fn handle_messenger(
         }
     } else {
         log::debug!("messenger 连接 conn_id={conn_id}（{peer}，未登录）已断开");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 2147 Masters：只有「可管理的 Master 边」连接能查；分页按 C# `Skip((Page - 1) * Size).Take(Size)`；
+    /// `Count` = Master 边总数；不是 Master 边 → 空 `MastersResponseInfo`。
+    #[test]
+    fn masters_lists_manageable_master_edges_and_pages() {
+        let m = RelayMaster::new(Arc::new(rlinker_rt::relay_node::RelayNode::new()));
+        let mk = m.inner.lock().unwrap().master_key.clone();
+        let a1: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let a2: SocketAddr = "127.0.0.1:5001".parse().unwrap();
+        assert!(m.node_sign_in(1, "M1", &mk, "", false, a1));
+        assert!(m.node_sign_in(2, "M2", &mk, "", false, a2));
+        // loopback 但没给对 key -> 记了连接但 manageable=false
+        assert!(m.node_sign_in(3, "M3", "wrong", "", true, a2));
+
+        let req = MastersRequestInfo {
+            node_id: "N".into(),
+            page: 1,
+            size: 1,
+        };
+        let r = m.masters(1, &req);
+        assert_eq!(r.page, 1);
+        assert_eq!(r.size, 1);
+        assert_eq!(r.count, 3, "Count = Master 边总数（含不可管理的）");
+        assert_eq!(r.list.len(), 1, "Size=1 只回 1 条");
+
+        // 不可管理的 Master 边（conn 3）不能查
+        assert_eq!(m.masters(3, &req), MastersResponseInfo::default());
+        // 没 SignIn 过的连接不能查
+        assert_eq!(m.masters(99, &req), MastersResponseInfo::default());
+
+        // 第 2 页
+        let req2 = MastersRequestInfo {
+            node_id: "N".into(),
+            page: 2,
+            size: 2,
+        };
+        let r2 = m.masters(1, &req2);
+        assert_eq!(r2.list.len(), 1);
+        assert_eq!(r2.count, 3);
+        // Addr 填了连接对端地址
+        assert!(r2.list[0].addr.is_some());
     }
 }

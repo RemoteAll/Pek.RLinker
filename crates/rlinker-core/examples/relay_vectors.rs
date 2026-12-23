@@ -249,4 +249,44 @@ fn main() {
         emit("relay.shareinfo.hex", &hex(&si.serialize()));
         emit("relay.sharekey", &node_share_key(&si));
     }
+
+    // ---- Masters（2147/2146）：MastersRequestInfo / MasterConnInfo(IPEndPoint) / MastersResponseInfo ----
+    {
+        use rlinker_core::relay_signal::{MasterConnInfo, MastersRequestInfo, MastersResponseInfo};
+        use rlinker_core::tunnel_signal::IpEndPoint;
+        let req = MastersRequestInfo {
+            node_id: "node-1".into(),
+            page: 1,
+            size: 10,
+        };
+        emit("relay.mastersreq.hex", &hex(&req.serialize()));
+        let mc = MasterConnInfo {
+            node_id: "M1".into(),
+            addr: Some(IpEndPoint {
+                addr: "127.0.0.1".parse().unwrap(),
+                port: 1802,
+            }),
+        };
+        emit("relay.masterconn.hex", &hex(&mc.serialize()));
+        let mc6 = MasterConnInfo {
+            node_id: "M1".into(),
+            addr: Some(IpEndPoint {
+                addr: "::1".parse().unwrap(),
+                port: 1802,
+            }),
+        };
+        emit("relay.masterconn6.hex", &hex(&mc6.serialize()));
+        let mc_null = MasterConnInfo {
+            node_id: "M1".into(),
+            addr: None,
+        };
+        emit("relay.masterconn_null.hex", &hex(&mc_null.serialize()));
+        let resp = MastersResponseInfo {
+            page: 1,
+            size: 10,
+            count: 1,
+            list: vec![mc],
+        };
+        emit("relay.mastersresp.hex", &hex(&resp.serialize()));
+    }
 }
