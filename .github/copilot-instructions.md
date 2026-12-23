@@ -18,6 +18,7 @@
 | **与 C# 一致（铁律）** | 用户 2026-12-22：「一定要记住一点，**一定要和C#版本的功能实现一模一样**」。任何功能先在 `G:\GitHub\linker\src` 找对应 C# 实现照做（字段名/线格式/算法/参数/边界）；做不到 1:1 必须先用户确认，**禁止自创替代算法或自创协议**。现状缺口见 `docs/C#一致性审计.md`（FEC / 信令 / 转发 mux / relay / tuntap）。 |
 | 打洞逻辑来源 | 以 `G:\GitHub\linker`（C#）为准；改动前先对照原实现 |
 | 分帧/加密 | TunnelPacket 分帧；AES-128-GCM（key=SHA256(machineId)[..16]、nonce=TickCount64\|\|TickCount） |
+| messenger 心跳 | `[u32 len][body]` **裸帧** `snltty.tcp.ping` / `snltty.tcp.pong`（C# `IConnection.CallbackPacket` 先按字节比对，ping 回 pong、pong 记延迟，都不进上层）；空闲 ≥3s 发 ping（`rlinker-rt::messenger_conn` 写任务兼心跳，`rlinker-core::messenger::TCP_PING_BODY`）—— 不实现会把心跳帧当请求解成 `messenger_id=11897` |
 | 信令 | **已按 C# 对齐**（2026-12-23）：控制端口首字节 `ResolverType` 分流（`1`=messenger：TLS + `SignIn_V_1_3_1` 登录 + `messenger_id` 2001~2008 转发；**旧的 `2`=自创中继第 29 步已删**）；细节见 `docs/协议规范.md` §6 |
 | 端口映射 | UPnP/NAT-PMP 按 `linker.upnp` 实现（SSDP/SOAP/NAT-PMP 报文逐字节对齐） |
 | 中继节点对外 host | **控制端口**（不是 `--relay-port`）：control 端口按首字节 `1`/`2`/`9` 分流（= C# 一个 `ServicePort` 全角色），`--relay-port` 只是额外的 relay 监听；`set_host` 会打 C# 同格式日志 `build relay share key : <b64>` / `share key manager: <b64>` |
@@ -31,8 +32,8 @@
 ## 常用命令
 
 ```powershell
-cargo test -p rlinker-core           # 纯逻辑单测（当前 120 个）
-cargo test -p rlinker-rt             # 运行时单测（当前 23 个）
+cargo test -p rlinker-core           # 纯逻辑单测（当前 124 个）
+cargo test -p rlinker-rt             # 运行时单测（当前 26 个）
 cargo check --workspace              # 工作区编译
 cargo build --workspace --bins       # 出信令服务端 / agent 二进制
 .\tools\regression.ps1               # 一键回归（tests + check + Zig 对齐，退出码 0/1）

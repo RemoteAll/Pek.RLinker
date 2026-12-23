@@ -123,6 +123,19 @@ pub fn message_type(body: &[u8]) -> Option<u8> {
     body.first().map(|b| b & 0x0f)
 }
 
+/// C# `IConnection.cs` 的 TCP 心跳裸 body（`Encoding.UTF8.GetBytes($"{Helper.GlobalString}.tcp.ping")`，
+/// `Helper.GlobalString` = `"snltty"`）：命中 ping 回 pong、命中 pong 记延迟，两者都**不交给上层**。
+pub const TCP_PING_BODY: &[u8] = b"snltty.tcp.ping";
+pub const TCP_PONG_BODY: &[u8] = b"snltty.tcp.pong";
+
+/// 把裸 body 包成 `[u32 LE len][body]` 帧（C# `SendPingPong`：`data.Length.ToBytes(...)` + data）。
+pub fn raw_frame(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(FRAME_LENGTH_PREFIX_SIZE + body.len());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
 /// 从流缓冲里拆一个完整包（对应 C# `ReadPacket`）：返回 `(body, consumed)`；不够一包返回 `None`。
 pub fn split_frame(buf: &[u8]) -> Result<Option<(&[u8], usize)>, String> {
     if buf.len() <= FRAME_LENGTH_PREFIX_SIZE {
@@ -176,6 +189,26 @@ pub mod tunnel_messenger_ids {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 心跳裸帧：C# `SendPingPong(pingBytes)` = `0f000000` + "snltty.tcp.ping"（15 字节）。
+    #[test]
+    fn ping_pong_raw_frame_matches_csharp() {
+        assert_eq!(TCP_PING_BODY, b"snltty.tcp.ping");
+        assert_eq!(TCP_PING_BODY.len(), 15);
+        assert_eq!(TCP_PONG_BODY, b"snltty.tcp.pong");
+        let f = raw_frame(TCP_PING_BODY);
+        assert_eq!(f.len(), 4 + 15);
+        assert_eq!(&f[..4], &[15, 0, 0, 0]);
+        assert_eq!(&f[4..], TCP_PING_BODY);
+        // `split_frame` 拆出来就是裸 body（不是 MessageRequestWrap）
+        let (body, used) = split_frame(&f).unwrap().unwrap();
+        assert_eq!(body, TCP_PING_BODY);
+        assert_eq!(used, f.len());
+        // 若当真按请求帧解，会得到 0x2e79 = 11897 与 payload "tcp.ping"（日志里见过的那个未知 id）
+        let w = MessageRequestWrap::from_array(TCP_PING_BODY).unwrap();
+        assert_eq!(w.messenger_id, 0x2e79);
+        assert_eq!(w.payload, b"tcp.ping");
+    }
 
     #[test]
     fn request_frame_layout_matches_csharp() {

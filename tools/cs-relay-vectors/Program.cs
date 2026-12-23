@@ -228,4 +228,19 @@ MemoryPackFormatterProvider.Register(new MasterDenyDelInfoFormatter());
     Emit("relay.denydel.hex", Hex(MemoryPackSerializer.Serialize(del)));
 }
 
+// ---- 登录附加消息（Version 7 / PushArg 15 / Offlines 16 / Exp 17 / CheckSuper 19）----
+// CheckSuper 的载荷是 `KeyValuePair<string,string>`；PushArg 的 `SignInPushArgInfo` 形同两串但带对象头 2；
+// Offlines / Exp 载荷是 `List<string>`；Version 回单个 string。
+{
+    var kv = new KeyValuePair<string, string>("snltty", "snltty");
+    Emit("relay.signin.kv.hex", Hex(MemoryPackSerializer.Serialize(kv)));
+    Emit("relay.signin.kv.hex2", Hex(MemoryPackSerializer.Serialize(new KeyValuePair<string, string>("k", "v"))));
+    var list = new List<string> { "A", "B" };
+    Emit("relay.signin.list.hex", Hex(MemoryPackSerializer.Serialize(list)));
+    Emit("relay.signin.list_empty.hex", Hex(MemoryPackSerializer.Serialize(new List<string>())));
+    Emit("relay.signin.version.hex", Hex(MemoryPackSerializer.Serialize("v2.0.22")));
+    var arr = new string[] { "A", "B" };
+    Emit("relay.signin.arr.hex", Hex(MemoryPackSerializer.Serialize(arr)));
+}
+
 static linker.libs.ISymmetricCrypto Core_Crypto() => CryptoFactory.CreateSymmetric(Helper.GlobalString);

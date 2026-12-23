@@ -13,6 +13,42 @@ use crate::tunnel_signal::IpEndPoint;
 
 /// 对应 C# `SignInMessengerIds.SignIn_V_1_3_1`。
 pub const SIGNIN_V_1_3_1: u16 = 13;
+/// 对应 C# `SignInMessengerIds` 的其余几条（服务端 `SignInServerMessenger` 实现）：
+/// `Version = 7`（回服务端版本串）、`PushArg = 15`（`SignInPushArgInfo`，`SendOnly`）、
+/// `Offlines = 16`（`List<string>` → 同组离线 ∩ 请求）、`Exp = 17`（续期，回 `Hosts` 数组）、
+/// `CheckSuper = 19`（`KeyValuePair<string,string>` → `[1]`/`[0]`）。
+pub const SIGNIN_VERSION: u16 = 7;
+pub const SIGNIN_PUSH_ARG: u16 = 15;
+pub const SIGNIN_OFFLINES: u16 = 16;
+pub const SIGNIN_EXP: u16 = 17;
+pub const SIGNIN_CHECK_SUPER: u16 = 19;
+
+/// 对应 C# `linker.messenger.signin.SignInPushArgInfo`（`SignInPushArgInfoFormatter`：对象头 2 + Key + Value）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignInPushArgInfo {
+    pub key: String,
+    pub value: String,
+}
+
+impl SignInPushArgInfo {
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        w.object_header(Some(2));
+        w.string(Some(&self.key));
+        w.string(Some(&self.value));
+        w.into_vec()
+    }
+
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        let Some(_count) = r.object_header()? else {
+            return Ok(None);
+        };
+        let key = r.string()?.unwrap_or_default();
+        let value = r.string()?.unwrap_or_default();
+        Ok(Some(Self { key, value }))
+    }
+}
 
 /// 对应 C# `linker.messenger.signin.SignInfo`（formatter 成员数 5；`Connection` 不上线）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -312,5 +348,49 @@ mod tests {
         // 计数器只取低 24 位
         let id2 = new_object_id(1, [0xaa; 5], 0xff12_3456);
         assert_eq!(id2, "00000001aaaaaaaaaa123456");
+    }
+
+    /// 登录附加消息（7/15/16/17/19）的 MemoryPack 布局：黄金向量来自 `tools/cs-relay-vectors`。
+    #[test]
+    fn signin_extras_match_csharp_vectors() {
+        // CheckSuper：`KeyValuePair<string,string>`（两串无对象头）
+        let mut w = MpWriter::new();
+        w.string(Some("snltty"));
+        w.string(Some("snltty"));
+        assert_eq!(
+            hex(&w.into_vec()),
+            "f9ffffff06000000736e6c747479f9ffffff06000000736e6c747479"
+        );
+        // Offlines：`List<string>`（集合头 2 + 两串）
+        let mut w = MpWriter::new();
+        w.strings(&["A".to_string(), "B".to_string()]);
+        let list_bytes = w.into_vec();
+        assert_eq!(
+            hex(&list_bytes),
+            "02000000feffffff0100000041feffffff0100000042"
+        );
+        let mut r = MpReader::new(&list_bytes);
+        assert_eq!(
+            r.strings().unwrap().unwrap(),
+            vec!["A".to_string(), "B".to_string()]
+        );
+        // Exp：空 `string[]`
+        let mut w = MpWriter::new();
+        w.strings(&[]);
+        assert_eq!(hex(&w.into_vec()), "00000000");
+        // Version：单串
+        let mut w = MpWriter::new();
+        w.string(Some("v2.0.22"));
+        assert_eq!(hex(&w.into_vec()), "f8ffffff0700000076322e302e3232");
+        // PushArg：`SignInPushArgInfo`（对象头 2 + Key + Value）
+        let info = SignInPushArgInfo {
+            key: "tunnelNet".to_string(),
+            value: "{}".to_string(),
+        };
+        let b = info.serialize();
+        assert_eq!(b[0], 2);
+        assert_eq!(SignInPushArgInfo::deserialize(&b).unwrap().unwrap(), info);
+        // null 对象头 0xFF → None
+        assert!(SignInPushArgInfo::deserialize(&[0xFF]).unwrap().is_none());
     }
 }

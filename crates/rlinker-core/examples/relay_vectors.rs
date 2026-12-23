@@ -1,6 +1,7 @@
 //! relay（中继）线格式黄金向量（Rust 侧，与 `tools/cs-relay-vectors` 逐行对称）。
 //! 运行：`cargo run -q -p rlinker-core --example relay_vectors`
 
+use rlinker_core::memorypack::MpWriter;
 use rlinker_core::relay_signal::{
     parse_relay_handshake_frame, relay_decode, relay_encode, relay_handshake_frame,
     RelayAskResultInfo, RelayMessageInfo, RelayServerNodeStoreInfo, RELAY_PASSWORD, RELAY_TYPE_ASK,
@@ -330,5 +331,30 @@ fn main() {
             id: 3,
         };
         emit("relay.denydel.hex", &hex(&del.serialize()));
+    }
+
+    // ---- 登录附加消息（Version 7 / PushArg 15 / Offlines 16 / Exp 17 / CheckSuper 19）----
+    // CheckSuper 载荷 `KeyValuePair<string,string>` = 两串无对象头；Offlines/Exp = `List<string>`/`string[]`
+    {
+        let mut w = MpWriter::new();
+        w.string(Some("snltty"));
+        w.string(Some("snltty"));
+        emit("relay.signin.kv.hex", &hex(&w.into_vec()));
+        let mut w = MpWriter::new();
+        w.string(Some("k"));
+        w.string(Some("v"));
+        emit("relay.signin.kv.hex2", &hex(&w.into_vec()));
+        let mut w = MpWriter::new();
+        w.strings(&["A".to_string(), "B".to_string()]);
+        emit("relay.signin.list.hex", &hex(&w.into_vec()));
+        let mut w = MpWriter::new();
+        w.strings(&[]);
+        emit("relay.signin.list_empty.hex", &hex(&w.into_vec()));
+        let mut w = MpWriter::new();
+        w.string(Some("v2.0.22"));
+        emit("relay.signin.version.hex", &hex(&w.into_vec()));
+        let mut w = MpWriter::new();
+        w.strings(&["A".to_string(), "B".to_string()]);
+        emit("relay.signin.arr.hex", &hex(&w.into_vec()));
     }
 }

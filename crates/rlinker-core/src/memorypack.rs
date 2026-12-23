@@ -91,6 +91,13 @@ impl MpWriter {
             self.string(Some(v));
         }
     }
+    /// C# `List<string>` / `string[]` = `i32 数量` + 逐个字符串（同 `signin.list.hex` / `signin.arr.hex`）。
+    pub fn strings(&mut self, items: &[String]) {
+        self.collection_header(Some(items.len()));
+        for s in items {
+            self.string(Some(s));
+        }
+    }
 }
 
 /// MemoryPack 读出器（最小子集）。
@@ -223,6 +230,18 @@ impl<'a> MpReader<'a> {
             let k = self.string()?.unwrap_or_default();
             let v = self.string()?.unwrap_or_default();
             out.push((k, v));
+        }
+        Ok(Some(out))
+    }
+    /// C# `List<string>` / `string[]`（`None` = null 集合`-1`）。
+    pub fn strings(&mut self) -> Result<Option<Vec<String>>, String> {
+        let n = match self.collection_header()? {
+            Some(n) => n,
+            None => return Ok(None),
+        };
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(self.string()?.unwrap_or_default());
         }
         Ok(Some(out))
     }

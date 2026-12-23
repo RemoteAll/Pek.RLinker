@@ -8,16 +8,27 @@
 //! - 请求 ID：与 C# `MessengerSender` 一致（`NumberSpaceUInt32(0)` 的 `Increment()`，从 1 起、跳过 0）。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use rlinker_core::messenger::{
-    split_frame, MessageRequestWrap, MessageResponseWrap, MESSAGE_TYPE_RESPONSE,
-    RESPONSE_CODE_NOT_CONNECT, RESPONSE_CODE_TIMEOUT,
+    raw_frame, split_frame, MessageRequestWrap, MessageResponseWrap, MESSAGE_TYPE_RESPONSE,
+    RESPONSE_CODE_NOT_CONNECT, RESPONSE_CODE_TIMEOUT, TCP_PING_BODY, TCP_PONG_BODY,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, Mutex};
+
+/// 毫秒时间戳（心跳用）。
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+/// C# `IConnection.ProcessHeart`：`lastTicks.DiffGreater(3000)` 就发 ping，每 3s 检查一次。
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
+const HEARTBEAT_IDLE_MS: u64 = 3000;
 
 /// 入站请求（交给上层处理）。
 pub struct InboundRequest {
@@ -59,21 +70,44 @@ impl MessengerConn {
             Arc::new(Mutex::new(HashMap::new()));
         let next_id = Arc::new(AtomicU32::new(0));
         let (incoming_tx, incoming_rx) = mpsc::channel::<InboundRequest>(256);
+        // 最近一次读写的时间（心跳判空闲，C# `lastTicks`）。
+        let last_activity = Arc::new(AtomicU64::new(now_ms()));
 
-        // 写任务
-        tokio::spawn(async move {
-            while let Some(frame) = rx.recv().await {
-                if wr.write_all(&frame).await.is_err() {
-                    break;
+        // 写任务（兼心跳：C# `IConnection.ProcessHeart` —— 空闲 ≥ 3s 就发一条 ping 裸帧）
+        {
+            let last_w = last_activity.clone();
+            tokio::spawn(async move {
+                loop {
+                    match tokio::time::timeout(HEARTBEAT_INTERVAL, rx.recv()).await {
+                        Ok(Some(frame)) => {
+                            if wr.write_all(&frame).await.is_err() {
+                                break;
+                            }
+                            last_w.store(now_ms(), Ordering::Relaxed);
+                        }
+                        Ok(None) => break, // 所有发送端都已释放
+                        Err(_) => {
+                            // 3s 内没有要写的东西 → 看是不是空闲够久
+                            if now_ms().saturating_sub(last_w.load(Ordering::Relaxed))
+                                >= HEARTBEAT_IDLE_MS
+                            {
+                                if wr.write_all(&raw_frame(TCP_PING_BODY)).await.is_err() {
+                                    break;
+                                }
+                                last_w.store(now_ms(), Ordering::Relaxed);
+                            }
+                        }
+                    }
                 }
-            }
-            let _ = wr.shutdown().await;
-        });
+                let _ = wr.shutdown().await;
+            });
+        }
 
         // 读任务
         {
             let pending = pending.clone();
             let tx_reply = tx.clone();
+            let last_r = last_activity.clone();
             tokio::spawn(async move {
                 let mut acc: Vec<u8> = Vec::new();
                 let mut tmp = [0u8; 16 * 1024];
@@ -86,6 +120,7 @@ impl MessengerConn {
                             break;
                         }
                     };
+                    last_r.store(now_ms(), Ordering::Relaxed);
                     acc.extend_from_slice(&tmp[..n]);
                     loop {
                         let frame = match split_frame(&acc) {
@@ -100,6 +135,16 @@ impl MessengerConn {
                                 break 'outer;
                             }
                         };
+                        // C# `CallbackPacket` 先看裸 body 是不是心跳（`snltty.tcp.ping/pong`）：
+                        // 命中 ping → 回 pong；命中 pong → 记延迟（本项目不记）；都不交给上层。
+                        if frame.as_slice() == TCP_PING_BODY {
+                            let _ = tx_reply.send(raw_frame(TCP_PONG_BODY)).await;
+                            continue;
+                        }
+                        if frame.as_slice() == TCP_PONG_BODY {
+                            log::debug!("messenger 收到 pong");
+                            continue;
+                        }
                         let Some(first) = frame.first().copied() else {
                             continue;
                         };
@@ -305,5 +350,33 @@ mod tests {
         let (got, _server_conn) = server.await.unwrap();
         assert_eq!(got, vec![b"oneway".to_vec()]);
         client_inbound.abort();
+    }
+
+    /// C# `IConnection.CallbackPacket` 的心跳：对端发裸帧 `snltty.tcp.ping` → 回 `snltty.tcp.pong`，
+    /// 且**不**把这条帧当请求交给上层（以前会解析成 messenger_id=11897 / payload "tcp.ping"）。
+    #[tokio::test]
+    async fn replies_pong_to_csharp_tcp_ping_frame() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (_conn, mut inbound) = MessengerConn::start(stream);
+            let got = tokio::time::timeout(Duration::from_millis(400), inbound.recv()).await;
+            assert!(got.is_err(), "ping 不应被当成请求交给上层");
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(&raw_frame(TCP_PING_BODY)).await.unwrap();
+        let mut acc: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 64];
+        loop {
+            let n = client.read(&mut buf).await.unwrap();
+            acc.extend_from_slice(&buf[..n]);
+            if let Ok(Some((body, _))) = split_frame(&acc) {
+                assert_eq!(body, TCP_PONG_BODY);
+                break;
+            }
+        }
+        server.await.unwrap();
     }
 }

@@ -19,7 +19,8 @@ use rlinker_core::messenger::{
     RESPONSE_CODE_OK,
 };
 use rlinker_core::signin_signal::{
-    new_object_id, SignInResponseInfo, SignInfo, SIGNIN_V_1_3_1,
+    new_object_id, SignInPushArgInfo, SignInResponseInfo, SignInfo, SIGNIN_CHECK_SUPER, SIGNIN_EXP,
+    SIGNIN_OFFLINES, SIGNIN_PUSH_ARG, SIGNIN_V_1_3_1, SIGNIN_VERSION,
 };
 use rlinker_core::tuntap_signal::{
     guid_payload, parse_kv_string_guid_payload, parse_string_payload, string_payload,
@@ -79,6 +80,8 @@ struct ClientEntry {
     kick: Arc<Notify>,
     /// C# `SignCacheInfo.Super`（登录 args 的 `signin-key/signin-password` 或 `signin-secretkey` 与配置比对）。
     super_: bool,
+    /// C# `SignCacheInfo.Args`（登录时的 `SignInfo.Args`）；`15 PushArg` 会 `TryAdd` 新键值。
+    args: Vec<(String, String)>,
 }
 
 /// `KeyValuePair<string, string>` 的 MemoryPack 载荷（两串顺序写，无对象头；C# `UpgradeForward`）。
@@ -948,6 +951,9 @@ pub struct SignalState {
     id_random: [u8; 5],
     /// C# `SignInConfigServerInfo.SuperKey/SuperPassword`（`super` 判定用；C# DEBUG 默认 `Helper.GlobalString`）。
     super_cred: Arc<Mutex<(String, String)>>,
+    /// 上过线但已断开的客户端（机 ID → 分组）：C# 由 LiteDB `signs` 表持久化（`Connected = false`），
+    /// 本项目先只做**进程内**（重启丢失），供 `16 Offlines` 用。
+    offline: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl Default for SignalState {
@@ -971,6 +977,7 @@ impl SignalState {
             id_random,
             // C# DEBUG：`SignInConfigServerInfo.SuperKey/SuperPassword = Helper.GlobalString`（"snltty"）
             super_cred: Arc::new(Mutex::new(("snltty".to_string(), "snltty".to_string()))),
+            offline: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1370,6 +1377,7 @@ async fn handle_messenger(
                     super_from_args(&info.args, &sk, &sp)
                 };
                 // 挤下线（C# `cache.Connection?.Dispose(9)`）
+                state.offline.lock().unwrap().remove(&machine_id_new);
                 let old = {
                     let mut map = state.clients.lock().unwrap();
                     let entry = ClientEntry {
@@ -1379,6 +1387,7 @@ async fn handle_messenger(
                         conn: conn.clone(),
                         kick: kick.clone(),
                         super_: is_super,
+                        args: info.args.clone(),
                     };
                     map.insert(machine_id_new.clone(), entry)
                 };
@@ -1405,6 +1414,109 @@ async fn handle_messenger(
                     msg: String::new(),
                 };
                 send_resp(reply, request_id, RESPONSE_CODE_OK, resp.serialize_payload());
+            }
+            SIGNIN_VERSION => {
+                // C# `SignInServerMessenger.Version`（7）：回 `serialize(VersionHelper.Version)`（单串）
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    string_payload(NODE_VERSION),
+                );
+            }
+            SIGNIN_CHECK_SUPER => {
+                // C# `SignInServerMessenger.CheckSuper`（19）：未登录 → `[0]`；否则
+                // `cache.Super = ValidateSuper(key, value)`（两串都相等才算）并回 `[1]`/`[0]`；
+                // 载荷 `KeyValuePair<string,string>` = 两串顺序写、**无对象头**（向量 `relay.signin.kv.hex`）。
+                let Some(from) = machine_id.clone() else {
+                    send_resp(
+                        reply,
+                        request_id,
+                        RESPONSE_CODE_OK,
+                        HELPER_FALSE.to_vec(),
+                    );
+                    continue;
+                };
+                let (k, v) = parse_kv_string_pair(&wrap.payload);
+                let ok = {
+                    let (sk, sp) = state.super_cred.lock().unwrap().clone();
+                    k == sk && v == sp
+                };
+                if let Some(e) = state.clients.lock().unwrap().get_mut(&from) {
+                    e.super_ = ok;
+                }
+                log::info!("CheckSuper：{from} super={ok}");
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    if ok {
+                        HELPER_TRUE.to_vec()
+                    } else {
+                        HELPER_FALSE.to_vec()
+                    },
+                );
+            }
+            SIGNIN_PUSH_ARG => {
+                // C# `SignInServerMessenger.PushArg`（15，SendOnly）：`cache.Args.TryAdd(Key, Value)`，不回包
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("PushArg 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                match SignInPushArgInfo::deserialize(&wrap.payload) {
+                    Ok(Some(info)) => {
+                        let mut map = state.clients.lock().unwrap();
+                        if let Some(e) = map.get_mut(&from) {
+                            if !e.args.iter().any(|(k, _)| *k == info.key) {
+                                e.args.push((info.key, info.value));
+                            }
+                        }
+                    }
+                    Ok(None) => log::warn!("PushArg 载荷为 null（来自 {from}）"),
+                    Err(e) => log::warn!(
+                        "PushArg 载荷解析失败（来自 {from}，{} 字节）: {e}",
+                        wrap.payload.len()
+                    ),
+                }
+            }
+            SIGNIN_OFFLINES => {
+                // C# `SignInServerMessenger.Offlines`（16）：同组离线（`Connected == false`）∩ 请求列表；
+                // 载荷/响应都是 `List<string>`（`collection_header` + 逐个 string，向量 `relay.signin.list.hex`）。
+                let ids = {
+                    let mut r = rlinker_core::memorypack::MpReader::new(&wrap.payload);
+                    r.strings().unwrap_or(None).unwrap_or_default()
+                };
+                let out: Vec<String> = match &machine_id {
+                    Some(from) => {
+                        let group = state
+                            .clients
+                            .lock()
+                            .unwrap()
+                            .get(from)
+                            .map(|e| e.group_id.clone());
+                        match group {
+                            Some(g) => {
+                                let off = state.offline.lock().unwrap();
+                                ids.into_iter()
+                                    .filter(|id| off.get(id).map(|gg| *gg == g).unwrap_or(false))
+                                    .collect()
+                            }
+                            None => Vec::new(),
+                        }
+                    }
+                    None => Vec::new(),
+                };
+                let mut w = rlinker_core::memorypack::MpWriter::new();
+                w.strings(&out);
+                send_resp(reply, request_id, RESPONSE_CODE_OK, w.into_vec());
+            }
+            SIGNIN_EXP => {
+                // C# `SignInServerMessenger.Exp`（17）：`signCaching.Exp(conn.Id)` 刷新 LastSignIn/LastTicks
+                // （本项目不记），回 `signInStore.Hosts`（`string[]`，`server.json` 默认 `[]`）。
+                // 本项目暂无「代理/备用信令地址」配置 → 回空数组（`00000000`）。
+                let mut w = rlinker_core::memorypack::MpWriter::new();
+                w.strings(&[]);
+                send_resp(reply, request_id, RESPONSE_CODE_OK, w.into_vec());
             }
             tunnel_messenger_ids::INFO_FORWARD => {
                 let Some(from) = machine_id.clone() else {
@@ -2499,8 +2611,15 @@ async fn handle_messenger(
             }
             other => {
                 // C# `MessengerResolver.Receive`：没这个插件 → Reply=true 时回 NOT_FOUND
+                // （小载荷顺带打 hex，方便认消息）
+                let hexish: String = wrap
+                    .payload
+                    .iter()
+                    .take(48)
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
                 log::warn!(
-                    "收到未支持的 messenger_id={other}（conn_id={conn_id}，reply={}，{} 字节）",
+                    "收到未支持的 messenger_id={other}（conn_id={conn_id}，reply={}，{} 字节）载荷={hexish}",
                     wrap.reply,
                     wrap.payload.len()
                 );
@@ -2516,7 +2635,9 @@ async fn handle_messenger(
         let removed = {
             let mut map = state.clients.lock().unwrap();
             if map.get(&id).map(|e| e.conn_id) == Some(conn_id) {
-                map.remove(&id);
+                if let Some(e) = map.remove(&id) {
+                    state.offline.lock().unwrap().insert(id.clone(), e.group_id);
+                }
                 true
             } else {
                 false
