@@ -170,3 +170,105 @@ namespace linker.upnp
         public bool Deletable { get; set; }
     }
 }
+
+// 让真 C# 的 SignInSerializer.cs 能单独编译：字段逐条抄自 linker.messenger.signin\{SignInMessenger.cs,SignInServerCaching.cs,ISignInClientStore.cs}
+namespace linker.messenger.signin
+{
+    using System.Net;
+
+    public class SignInfo
+    {
+        public string MachineId { get; set; } = string.Empty;
+        public string MachineName { get; set; } = string.Empty;
+        public string GroupId { get; set; } = string.Empty;
+        public string Version { get; set; } = string.Empty;
+        public Dictionary<string, string> Args { get; set; } = new Dictionary<string, string>();
+    }
+
+    public class SignCacheInfo
+    {
+        public string Id { get; set; }
+        public string MachineId { get; set; }
+        public string MachineName { get; set; }
+        public string Version { get; set; }
+        public string GroupId { get; set; }
+        public DateTime LastSignIn { get; set; }
+        public Dictionary<string, string> Args { get; set; } = new Dictionary<string, string>();
+        public IPEndPoint IP { get; set; }
+        public bool Connected { get; set; }
+        public uint Order { get; set; }
+    }
+
+    public class SignInListRequestInfo
+    {
+        public int Page { get; set; } = 1;
+        public int Size { get; set; } = 10;
+        public string Name { get; set; } = string.Empty;
+        public string[] Ids { get; set; } = Array.Empty<string>();
+        public bool Asc { get; set; }
+        public string Prop { get; set; } = string.Empty;
+    }
+
+    public class SignInListResponseInfo
+    {
+        public SignInListRequestInfo Request { get; set; } = new SignInListRequestInfo();
+        public int Count { get; set; }
+        public List<SignCacheInfo> List { get; set; } = new List<SignCacheInfo>();
+    }
+
+    public class SignInIdsRequestInfo
+    {
+        public int Page { get; set; } = 1;
+        public int Size { get; set; } = 10;
+        public string Name { get; set; } = string.Empty;
+    }
+
+    public class SignInIdsResponseInfo
+    {
+        public SignInIdsRequestInfo Request { get; set; } = new SignInIdsRequestInfo();
+        public int Count { get; set; }
+        public List<SignInIdsResponseItemInfo> List { get; set; } = new List<SignInIdsResponseItemInfo>();
+    }
+
+    public class SignInIdsResponseItemInfo
+    {
+        public string MachineId { get; set; }
+        public string MachineName { get; set; }
+    }
+
+    public class SignInNamesResponseItemInfo
+    {
+        public string MachineId { get; set; }
+        public string MachineName { get; set; }
+        public bool Online { get; set; }
+    }
+
+    public class SignInUserIdsResponseItemInfo
+    {
+        public string MachineId { get; set; }
+        public string MachineName { get; set; }
+        public string UserId { get; set; }
+        public bool Online { get; set; }
+    }
+
+    public class SignInConfigSetNameInfo
+    {
+        public string Id { get; set; }
+        public string Name { get; set; }
+        public string Avatar { get; set; } = string.Empty;
+    }
+
+    public class SignInPushArgInfo
+    {
+        public string Key { get; set; }
+        public string Value { get; set; }
+    }
+
+    public class SignInResponseInfo
+    {
+        public bool Status { get; set; }
+        public string MachineId { get; set; }
+        public IPEndPoint IP { get; set; }
+        public string Msg { get; set; }
+    }
+}

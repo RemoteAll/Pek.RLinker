@@ -7,6 +7,7 @@ use std::net::IpAddr;
 
 use rlinker_core::memorypack::MpWriter;
 use rlinker_core::messenger::RESPONSE_CODE_OK;
+use rlinker_core::signin_signal::{signin_request, signin_response, SignInResponseInfo, SignInfo};
 use rlinker_core::tunnel_signal::{
     begin_forward_request, begin_request, fail_forward_request, fail_request,
     info_forward_request, info_request, response_frame, success_forward_request, success_request,
@@ -261,5 +262,31 @@ fn main() {
             &response_frame(0x1122_3344, RESPONSE_CODE_OK, &local.serialize()),
         );
         emit("payload.frame.helper.true", &HELPER_TRUE);
+    }
+
+    // ---- 登录（SignIn_V_1_3_1 = 13）：SignInfo + 响应（MemoryPack 的 JSON 字符串）----
+    {
+        let sign_info = SignInfo {
+            machine_id: "A".to_string(),
+            machine_name: "A-pc".to_string(),
+            group_id: "default".to_string(),
+            version: "1.0.0".to_string(),
+            args: vec![("k".to_string(), "v".to_string())],
+        };
+        emit("payload.signin.sign_info", &sign_info.serialize());
+        emit("payload.signin.request", &signin_request(0x1122_3350, &sign_info));
+
+        let resp = SignInResponseInfo {
+            status: true,
+            machine_id: "A".to_string(),
+            ip: ep("192.168.1.10", 1024),
+            msg: String::new(),
+        };
+        emit_text("payload.signin.resp.json", &resp.to_csharp_json());
+        emit("payload.signin.resp.payload", &resp.serialize_payload());
+        emit(
+            "payload.signin.resp.frame",
+            &signin_response(0x1122_3350, 0, &resp),
+        );
     }
 }

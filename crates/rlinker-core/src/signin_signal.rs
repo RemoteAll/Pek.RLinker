@@ -1,0 +1,296 @@
+//! 登录信令（对齐 C# `linker.messenger.signin\SignInMessenger.cs` 的 `SignIn_V_1_3_1`）。
+//!
+//! 流程（C# `SignInClientTransfer.SignIn2Server`）：客户端发 `messenger_id = 13` 的请求，
+//! payload = MemoryPack(`SignInfo`)；服务端 `SignInServerMessenger.SignIn_V_1_3_1` 回
+//! `MessageResponseWrap{ Code = OK, Payload = MemoryPack(string 的 SignInResponseInfo JSON) }`。
+//! 注意：响应里装的是**先 `.ToJson()` 再 MemoryPack 的字符串**（不是结构体直接 MemoryPack）。
+
+use std::net::IpAddr;
+
+use crate::memorypack::{MpReader, MpWriter};
+use crate::messenger::{MessageRequestWrap, MessageResponseWrap};
+use crate::tunnel_signal::IpEndPoint;
+
+/// 对应 C# `SignInMessengerIds.SignIn_V_1_3_1`。
+pub const SIGNIN_V_1_3_1: u16 = 13;
+
+/// 对应 C# `linker.messenger.signin.SignInfo`（formatter 成员数 5；`Connection` 不上线）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignInfo {
+    pub machine_id: String,
+    pub machine_name: String,
+    pub group_id: String,
+    pub version: String,
+    /// `Dictionary<string,string>`：按插入顺序写出。
+    pub args: Vec<(String, String)>,
+}
+
+impl SignInfo {
+    /// 对应 `SignInfoFormatter.Serialize`（成员 5：MachineId, MachineName, GroupId, Version, Args）。
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        w.object_header(Some(5));
+        w.string(Some(&self.machine_id));
+        w.string(Some(&self.machine_name));
+        w.string(Some(&self.group_id));
+        w.string(Some(&self.version));
+        w.collection_header(Some(self.args.len()));
+        for (k, v) in &self.args {
+            w.string(Some(k));
+            w.string(Some(v));
+        }
+        w.into_vec()
+    }
+
+    /// 对应 `SignInfoFormatter.Deserialize`。
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        let Some(_count) = r.object_header()? else {
+            return Ok(None);
+        };
+        let machine_id = r.string()?.unwrap_or_default();
+        let machine_name = r.string()?.unwrap_or_default();
+        let group_id = r.string()?.unwrap_or_default();
+        let version = r.string()?.unwrap_or_default();
+        let mut args = Vec::new();
+        if let Some(n) = r.collection_header()? {
+            args.reserve(n);
+            for _ in 0..n {
+                let k = r.string()?.unwrap_or_default();
+                let v = r.string()?.unwrap_or_default();
+                args.push((k, v));
+            }
+        }
+        Ok(Some(Self {
+            machine_id,
+            machine_name,
+            group_id,
+            version,
+            args,
+        }))
+    }
+}
+
+/// 对应 C# `linker.messenger.signin.SignInResponseInfo`（JSON：Status, MachineId, IP, Msg）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignInResponseInfo {
+    pub status: bool,
+    pub machine_id: String,
+    pub ip: Option<IpEndPoint>,
+    pub msg: String,
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{09}' => out.push_str("\\t"),
+            '\u{0a}' => out.push_str("\\n"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\u{0d}' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// 对应 C# `System.Net.IPEndPoint.ToString()`（IPv4 `a.b.c.d:port`，IPv6 `[addr]:port`）。
+pub fn ip_endpoint_to_string(ep: &IpEndPoint) -> String {
+    match ep.addr {
+        IpAddr::V4(_) => format!("{}:{}", ep.addr, ep.port),
+        IpAddr::V6(_) => format!("[{}]:{}", ep.addr, ep.port),
+    }
+}
+
+impl SignInResponseInfo {
+    /// 对应 C# `resp.ToJson()`（`System.Text.Json` 默认选项 + `IPEndpointJsonConverter`）：
+    /// `{"Status":true,"MachineId":"A","IP":"192.168.1.10:1024","Msg":""}`（属性顺序 Status, MachineId, IP, Msg）。
+    pub fn to_csharp_json(&self) -> String {
+        let ip = match &self.ip {
+            Some(ep) => format!("\"{}\"", json_escape(&ip_endpoint_to_string(ep))),
+            None => "null".to_string(),
+        };
+        format!(
+            "{{\"Status\":{},\"MachineId\":\"{}\",\"IP\":{},\"Msg\":\"{}\"}}",
+            if self.status { "true" } else { "false" },
+            json_escape(&self.machine_id),
+            ip,
+            json_escape(&self.msg)
+        )
+    }
+
+    /// 对应客户端 `serializer.Deserialize<string>(resp.Data).DeJson<SignInResponseInfo>()`。
+    pub fn from_csharp_json(json: &str) -> Result<Self, String> {
+        let value: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| format!("SignInResponseInfo JSON 解析失败：{e}"))?;
+        let get = |name: &str| -> Option<serde_json::Value> {
+            value
+                .as_object()?
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+        };
+        let status = get("Status").and_then(|v| v.as_bool()).unwrap_or(false);
+        let machine_id = get("MachineId")
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+        let msg = get("Msg")
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+        let ip = match get("IP") {
+            Some(serde_json::Value::String(s)) => Some(parse_ip_endpoint(&s)?),
+            _ => None,
+        };
+        Ok(Self {
+            status,
+            machine_id,
+            ip,
+            msg,
+        })
+    }
+
+    /// 对应 `serializer.Serialize(resp.ToJson())`：MemoryPack 字符串。
+    pub fn serialize_payload(&self) -> Vec<u8> {
+        let json = self.to_csharp_json();
+        let mut w = MpWriter::new();
+        w.string(Some(&json));
+        w.into_vec()
+    }
+
+    /// 对应客户端 `serializer.Deserialize<string>(resp.Data.Span).DeJson<SignInResponseInfo>()`。
+    pub fn deserialize_payload(payload: &[u8]) -> Result<Self, String> {
+        let mut r = MpReader::new(payload);
+        let json = r
+            .string()?
+            .ok_or_else(|| "SignInResponseInfo payload 是 null 字符串".to_string())?;
+        Self::from_csharp_json(&json)
+    }
+}
+
+fn parse_ip_endpoint(s: &str) -> Result<IpEndPoint, String> {
+    // "[v6]:port" 或 "v4:port"
+    if let Some(rest) = s.strip_prefix('[') {
+        let (addr, port) = rest
+            .split_once("]:")
+            .ok_or_else(|| format!("IPEndPoint 字符串非法：{s:?}"))?;
+        let addr: IpAddr = addr.parse().map_err(|e| format!("IPEndPoint 地址非法 {addr:?}：{e}"))?;
+        let port: u16 = port.parse().map_err(|e| format!("IPEndPoint 端口非法 {port:?}：{e}"))?;
+        return Ok(IpEndPoint { addr, port });
+    }
+    let (addr, port) = s
+        .rsplit_once(':')
+        .ok_or_else(|| format!("IPEndPoint 字符串非法：{s:?}"))?;
+    let addr: IpAddr = addr.parse().map_err(|e| format!("IPEndPoint 地址非法 {addr:?}：{e}"))?;
+    let port: u16 = port.parse().map_err(|e| format!("IPEndPoint 端口非法 {port:?}：{e}"))?;
+    Ok(IpEndPoint { addr, port })
+}
+
+/// 登录请求（`SignIn_V_1_3_1`=13，C# `SendReply` → `Reply=true`），整帧。
+pub fn signin_request(request_id: u32, info: &SignInfo) -> Vec<u8> {
+    MessageRequestWrap {
+        timeout: 0,
+        messenger_id: SIGNIN_V_1_3_1,
+        request_id,
+        reply: true,
+        payload: info.serialize(),
+    }
+    .to_array()
+}
+
+/// 登录响应（`Code=OK`，payload = MemoryPack 的 JSON 字符串），整帧。
+pub fn signin_response(request_id: u32, code: u8, resp: &SignInResponseInfo) -> Vec<u8> {
+    MessageResponseWrap {
+        code,
+        request_id,
+        payload: resp.serialize_payload(),
+    }
+    .to_array()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn sign_info_and_request_match_csharp_bytes() {
+        let info = SignInfo {
+            machine_id: "A".to_string(),
+            machine_name: "A-pc".to_string(),
+            group_id: "default".to_string(),
+            version: "1.0.0".to_string(),
+            args: vec![("k".to_string(), "v".to_string())],
+        };
+        let payload = info.serialize();
+        // 对象头 5；"A"=feffffff 01000000 41；"A-pc"=fbffffff 04000000 ...；"default"=f8ffffff 07000000 ...
+        assert!(hex(&payload).starts_with("05feffffff0100000041fbffffff04000000412d7063"));
+        assert!(hex(&payload).ends_with("feffffff010000006bfeffffff0100000076"));
+        assert_eq!(SignInfo::deserialize(&payload).unwrap().unwrap(), info);
+
+        let frame = signin_request(0x1122_3350, &info);
+        assert!(hex(&frame).starts_with("4f00000010503322110d0005feffffff0100000041"));
+        let wrap = MessageRequestWrap::from_array(&frame[4..]).unwrap();
+        assert_eq!(wrap.messenger_id, SIGNIN_V_1_3_1);
+        assert_eq!(wrap.request_id, 0x1122_3350);
+        assert!(wrap.reply);
+        assert_eq!(SignInfo::deserialize(&wrap.payload).unwrap().unwrap(), info);
+    }
+
+    #[test]
+    fn signin_response_json_and_frame_match_csharp() {
+        let resp = SignInResponseInfo {
+            status: true,
+            machine_id: "A".to_string(),
+            ip: Some(IpEndPoint {
+                addr: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+                port: 1024,
+            }),
+            msg: String::new(),
+        };
+        // C# 实测：{"Status":true,"MachineId":"A","IP":"192.168.1.10:1024","Msg":""}
+        assert_eq!(
+            resp.to_csharp_json(),
+            "{\"Status\":true,\"MachineId\":\"A\",\"IP\":\"192.168.1.10:1024\",\"Msg\":\"\"}"
+        );
+        let payload = resp.serialize_payload();
+        // MemoryPack 字符串：-66 = -(65+1)，随后 utf16 长 65
+        assert!(hex(&payload).starts_with("beffffff41000000"));
+        assert_eq!(
+            SignInResponseInfo::deserialize_payload(&payload).unwrap(),
+            resp
+        );
+        let frame = signin_response(0x1122_3350, 0, &resp);
+        assert!(hex(&frame).starts_with("4f000000010050332211beffffff41000000"));
+        let wrap = MessageResponseWrap::from_array(&frame[4..]).unwrap();
+        assert_eq!(wrap.code, 0);
+        assert_eq!(wrap.request_id, 0x1122_3350);
+        assert_eq!(
+            SignInResponseInfo::deserialize_payload(&wrap.payload).unwrap(),
+            resp
+        );
+        // 失败状态 + 无 IP + 中文消息
+        let failed = SignInResponseInfo {
+            status: false,
+            machine_id: "A".to_string(),
+            ip: None,
+            msg: "分组密码错误".to_string(),
+        };
+        let json = failed.to_csharp_json();
+        assert_eq!(
+            json,
+            "{\"Status\":false,\"MachineId\":\"A\",\"IP\":null,\"Msg\":\"分组密码错误\"}"
+        );
+        assert_eq!(
+            SignInResponseInfo::from_csharp_json(&json).unwrap(),
+            failed
+        );
+    }
+}

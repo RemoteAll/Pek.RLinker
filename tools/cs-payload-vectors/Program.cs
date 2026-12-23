@@ -48,6 +48,8 @@ internal static class Program
         MemoryPackFormatterProvider.Register(new TunnelSetRouteLevelInfoFormatter());
         MemoryPackFormatterProvider.Register(new TunnelTransportItemSetInfoFormatter());
         MemoryPackFormatterProvider.Register(new PortMappingInfoFormatter());
+        MemoryPackFormatterProvider.Register(new SignInfoFormatter());
+        MemoryPackFormatterProvider.Register(new SignInResponseInfoFormatter());
 
         // ---- 原始类型（先看 MemoryPack 基础编码）----
         Emit("payload.u8", MemoryPackSerializer.Serialize<byte>(0x7f));
@@ -222,6 +224,59 @@ internal static class Program
             Emit("payload.frame.resp.info", RespFrame(MessageResponeCodes.OK, 0x11223344,
                 MemoryPackSerializer.Serialize<TunnelTransportWanPortInfo>(local)));
             EmitText("payload.frame.helper.true", "01");
+        }
+
+        // ---- 登录（SignIn_V_1_3_1 = 13）：SignInfo + 响应（MemoryPack 的 JSON 字符串）----
+        {
+            var signInfo = new linker.messenger.signin.SignInfo
+            {
+                MachineId = "A",
+                MachineName = "A-pc",
+                GroupId = "default",
+                Version = "1.0.0",
+                Args = new Dictionary<string, string> { ["k"] = "v" },
+            };
+            byte[] signInfoPayload = MemoryPackSerializer.Serialize<linker.messenger.signin.SignInfo>(signInfo);
+            Emit("payload.signin.sign_info", signInfoPayload);
+            var reqWrap = new MessageRequestWrap
+            {
+                MessengerId = 13,
+                RequestId = 0x11223350,
+                Reply = true,
+                Payload = signInfoPayload,
+            };
+            var reqArr = reqWrap.ToArray(out var reqLen);
+            var reqBytes = new byte[reqLen];
+            Array.Copy(reqArr, reqBytes, reqLen);
+            Emit("payload.signin.request", reqBytes);
+
+            var resp = new linker.messenger.signin.SignInResponseInfo
+            {
+                Status = true,
+                MachineId = "A",
+                IP = new IPEndPoint(IPAddress.Parse("192.168.1.10"), 1024),
+                Msg = string.Empty,
+            };
+            // C# `resp.ToJson()`：System.Text.Json 默认（PascalCase 属性名、无空格、IPEndpoint 转 "ip:port"）
+            var jsonOptions = new System.Text.Json.JsonSerializerOptions
+            {
+                Encoder = System.Text.Encodings.Web.JavaScriptEncoder.Create(System.Text.Unicode.UnicodeRanges.All),
+                Converters = { new linker.libs.json.IPEndpointJsonConverter() },
+            };
+            string respJson = System.Text.Json.JsonSerializer.Serialize(resp, jsonOptions);
+            EmitText("payload.signin.resp.json", respJson);
+            byte[] respPayload = MemoryPackSerializer.Serialize<string>(respJson);
+            Emit("payload.signin.resp.payload", respPayload);
+            var respWrap = new MessageResponseWrap
+            {
+                Code = MessageResponeCodes.OK,
+                RequestId = 0x11223350,
+                Payload = respPayload,
+            };
+            var respArr = respWrap.ToArray(out var respLen);
+            var respBytes = new byte[respLen];
+            Array.Copy(respArr, respBytes, respLen);
+            Emit("payload.signin.resp.frame", respBytes);
         }
     }
 }

@@ -21,6 +21,7 @@ pub mod mux;
 pub mod packet;
 pub mod portmap;
 pub mod radar;
+pub mod signin_signal;
 pub mod signaling;
 pub mod stun;
 pub mod tunnel_signal;
