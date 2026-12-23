@@ -279,8 +279,14 @@ async fn main() -> anyhow::Result<()> {
         }
         {
             let mut vn = state.vnet.lock().unwrap();
-            if let Err(e) = web::apply_vnet_body(&mut vn, &body) {
-                log::error!("虚拟组网参数非法: {e}");
+            match web::apply_vnet_body(&mut vn, &body) {
+                Ok(()) => {
+                    let n = web::derive_lan_routes(&mut vn, &config.machine_id);
+                    if n > 0 {
+                        log::info!("从 --vnet-lan 派生子网路由 {n} 条");
+                    }
+                }
+                Err(e) => log::error!("虚拟组网参数非法: {e}"),
             }
         }
         let st = state.clone();

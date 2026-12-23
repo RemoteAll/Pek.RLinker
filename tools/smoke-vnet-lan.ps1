@@ -1,0 +1,76 @@
+$ErrorActionPreference = 'Continue'
+$root = 'G:\Code\Rust\Pek.RLinker'
+$bin = Join-Path $root 'target\debug'
+$art = Join-Path $root 'artifacts'
+New-Item -ItemType Directory -Force -Path $art | Out-Null
+
+function Start-Bg($exe, $argsArr, $outName, $errName) {
+    $o = Join-Path $art $outName
+    $e = Join-Path $art $errName
+    return Start-Process -FilePath (Join-Path $bin $exe) -ArgumentList $argsArr `
+        -RedirectStandardOutput $o -RedirectStandardError $e -PassThru -WindowStyle Hidden
+}
+
+# 2 节点对端 LAN 上报 → core::tuntap_cidr::parse_ips（C# ParseIPs 1:1）派生路由
+# A(vip 10.0.0.1/24) 上报 B 的 LAN：192.168.50.0/24（可用，报两次去重）
+#   + 10.0.0.0/24（与 vip 网段重复，应被剔除）
+# 期望：派生路由只有一条 192.168.50.0/24 → B；inject 到 192.168.50.7 送达；10.0.0.7 无路由
+$sig = Start-Bg 'rlinker-signal.exe' @('--host','127.0.0.1','--control-port','18080','--beacon-port','18081') 'svr-sig.out.txt' 'svr-sig.err.txt'
+Start-Sleep -Milliseconds 800
+$a = Start-Bg 'rlinker-agent.exe' @('--machine-id','A','--server','127.0.0.1','--control-port','18080','--beacon-port','18081','--web-port','18090','--token','test') 'svr-a.out.txt' 'svr-a.err.txt'
+$b = Start-Bg 'rlinker-agent.exe' @('--machine-id','B','--server','127.0.0.1','--control-port','18080','--beacon-port','18081','--web-port','18091','--token','test') 'svr-b.out.txt' 'svr-b.err.txt'
+Start-Sleep -Milliseconds 1800
+
+$hdr = @{'X-Token'='test'}
+$ok = $true
+try {
+    $vb = Invoke-WebRequest -Uri 'http://127.0.0.1:18091/api/vnet' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"vip":"10.0.0.2","peers":{"10.0.0.1":"A"}}' -TimeoutSec 10 -UseBasicParsing
+    Write-Output ("VNET-B: " + $vb.Content)
+    $bodyA = '{"vip":"10.0.0.1","peers":{"10.0.0.2":"B"},"lans":{"B":["192.168.50.0/24","192.168.50.0/24","10.0.0.0/24"]}}'
+    $va = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/vnet' -Method POST -Headers $hdr -ContentType 'application/json' -Body $bodyA -TimeoutSec 10 -UseBasicParsing
+    Write-Output ("VNET-A: " + $va.Content)
+    if ($va.Content -notlike '*192.168.50.0/24*') { Write-Output 'LAN-ROUTE-MISS'; $ok = $false }
+    if ($va.Content -like '*10.0.0.0/24*') { Write-Output 'VIP-NET-NOT-FILTERED'; $ok = $false }
+    $dupCount = ([regex]::Matches($va.Content, [regex]::Escape('192.168.50.0/24'))).Count
+    if ($dupCount -ne 1) { Write-Output ("DUP-LAN-NOT-FILTERED: " + $dupCount); $ok = $false }
+} catch { Write-Output ("VNET-ERR: " + $_.Exception.Message); $ok = $false }
+
+try {
+    $inj = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/vnet/inject' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"dst":"192.168.50.7","payload":"vnet-lan"}' -TimeoutSec 25 -UseBasicParsing
+    Write-Output ("INJECT: " + $inj.Content)
+    if ($inj.Content -notlike '*"ok":true*') { Write-Output 'INJECT-NOT-OK'; $ok = $false }
+} catch { Write-Output ("INJECT-ERR: " + $_.Exception.Message); $ok = $false }
+
+try {
+    $bad = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/vnet/inject' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"dst":"10.0.0.7","payload":"conflict-net"}' -TimeoutSec 10 -UseBasicParsing
+    Write-Output ("INJECT-CONFLICT: " + $bad.Content)
+    if ($bad.Content -like '*"ok":true*') { Write-Output 'CONFLICT-NET-ROUTABLE'; $ok = $false }
+} catch { Write-Output ("INJECT-CONFLICT-ERR: " + $_.Exception.Message) }
+
+# B 需要按需打洞建 tuntap 通道（约 2 秒），轮询 B 的 rx（有上限）
+$rb = $null
+for ($i = 0; $i -lt 25; $i++) {
+    try {
+        $rb = Invoke-WebRequest -Uri 'http://127.0.0.1:18091/api/vnet/rx' -Headers $hdr -TimeoutSec 5 -UseBasicParsing
+        if ($rb.Content -like '*766e65742d6c616e*') { break }
+    } catch { Write-Output ("RX-B-ERR: " + $_.Exception.Message) }
+    Start-Sleep -Milliseconds 400
+}
+try {
+    Write-Output ("RX-B: " + $rb.Content)
+    if ($rb.Content -notlike '*766e65742d6c616e*') { Write-Output 'RX-B-MISS'; $ok = $false }
+} catch { Write-Output ("RX-B-ERR: " + $_.Exception.Message); $ok = $false }
+
+# 再报一次：B 上报与本机 vip 网段重复的 LAN，派生路由必须被清掉
+try {
+    $bodyA2 = '{"vip":"10.0.0.1","peers":{"10.0.0.2":"B"},"lans":{"B":["10.0.0.0/24"]}}'
+    $va2 = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/vnet' -Method POST -Headers $hdr -ContentType 'application/json' -Body $bodyA2 -TimeoutSec 10 -UseBasicParsing
+    Write-Output ("VNET-A2: " + $va2.Content)
+    if ($va2.Content -notmatch '"lan_routes":\[\]') { Write-Output 'DUP-NET-NOT-FILTERED'; $ok = $false }
+} catch { Write-Output ("VNET-A2-ERR: " + $_.Exception.Message); $ok = $false }
+
+if ($ok) { Write-Output 'VNET-LAN-OK' } else { Write-Output 'VNET-LAN-FAIL' }
+
+foreach ($p in @($a, $b, $sig)) {
+    try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+}

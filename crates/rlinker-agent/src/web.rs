@@ -78,6 +78,10 @@ pub struct VnetState {
     pub peer_vips: HashMap<IpAddr, String>,
     /// 子网路由（最长前缀匹配）
     pub routes: Vec<VnetRoute>,
+    /// 对端上报的 LAN 网段（`/api/vnet` 的 `lans` 字段）：机 ID → [(网络号, 前缀)]
+    pub peer_lans: HashMap<String, Vec<(Ipv4Addr, u8)>>,
+    /// 由 `peer_lans` 经 `core::tuntap_cidr::parse_ips`（C# ParseIPs 1:1）派生出的路由
+    pub derived_routes: Vec<VnetRoute>,
     /// 最近收到的 IP 包记录（诊断用，最多 256 条）
     pub rx: Vec<serde_json::Value>,
     /// 当前虚拟网卡设备（系统 TUN 或 loopback）
@@ -95,6 +99,8 @@ impl Default for VnetState {
             my_prefix: 24,
             peer_vips: HashMap::new(),
             routes: Vec::new(),
+            peer_lans: HashMap::new(),
+            derived_routes: Vec::new(),
             rx: Vec::new(),
             device: None,
             bridge: None,
@@ -128,6 +134,7 @@ pub fn resolve_peer(vn: &VnetState, dst: Ipv4Addr) -> Option<String> {
     let entries: Vec<(Ipv4Addr, u8, &str)> = vn
         .routes
         .iter()
+        .chain(vn.derived_routes.iter())
         .map(|r| (r.network, r.prefix, r.peer.as_str()))
         .collect();
     let idx = vnet::match_route(dst, &entries)?;
@@ -146,6 +153,11 @@ fn vnet_json(vn: &VnetState) -> serde_json::Value {
             .collect::<HashMap<String, String>>(),
         "routes": vn
             .routes
+            .iter()
+            .map(|r| serde_json::json!({"cidr": format!("{}/{}", r.network, r.prefix), "peer": r.peer}))
+            .collect::<Vec<_>>(),
+        "lan_routes": vn
+            .derived_routes
             .iter()
             .map(|r| serde_json::json!({"cidr": format!("{}/{}", r.network, r.prefix), "peer": r.peer}))
             .collect::<Vec<_>>(),
@@ -225,7 +237,91 @@ pub fn apply_vnet_body(vn: &mut VnetState, v: &serde_json::Value) -> Result<(), 
         }
         vn.routes = parsed;
     }
+    if let Some(lans) = v.get("lans").and_then(|x| x.as_object()) {
+        vn.peer_lans.clear();
+        for (peer, arr) in lans {
+            let mut items = Vec::new();
+            if let Some(list) = arr.as_array() {
+                for it in list {
+                    let cidr = it.as_str().unwrap_or("");
+                    let (network, prefix) = parse_cidr(cidr)
+                        .ok_or_else(|| format!("lans[{peer}] cidr 非法: {cidr:?}"))?;
+                    items.push((network, prefix));
+                }
+            }
+            vn.peer_lans.insert(peer.clone(), items);
+        }
+    }
     Ok(())
+}
+
+/// 用 `core::tuntap_cidr::parse_ips`（C# `TuntapCidrDecenterManager.ParseIPs` 1:1 移植）从各端上报的 LAN
+/// 派生可用的子网路由：自动剔除与（本机与对端的）虚拟网段重复、或已被其它对端占用的网段。
+/// 返回派生出的路由数量。
+pub fn derive_lan_routes(vn: &mut VnetState, my_id: &str) -> usize {
+    use rlinker_core::tuntap::to_ip;
+    use rlinker_core::tuntap_cidr::parse_ips;
+    use rlinker_core::tuntap_signal::{LanInfo, TuntapInfo, STATUS_RUNNING};
+
+    let mut infos: Vec<TuntapInfo> = Vec::new();
+    // 自己：让 parse_ips 的集合先占掉本机 vip 与其网段
+    let mut me = TuntapInfo {
+        machine_id: my_id.to_string(),
+        status: STATUS_RUNNING,
+        available: true,
+        ..Default::default()
+    };
+    if let Some(IpAddr::V4(v4)) = vn.my_vip {
+        me.ip = Some(v4.octets());
+        me.prefix_length = vn.my_prefix;
+    }
+    // 注意：C# 的 hashSet 只预置「外网 IP + 各机虚拟 IP 及网段」，自己的 LAN **不**入集合
+    //（自身在 Where(MachineId != 自己) 就被剔掉了），所以本机上报的 LAN 不参与冲突判定。
+    infos.push(me);
+    for (ip, peer) in vn.peer_vips.iter() {
+        let IpAddr::V4(v4) = ip else { continue };
+        let lans = vn
+            .peer_lans
+            .get(peer)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(net, prefix)| LanInfo {
+                ip: Some(net.octets()),
+                prefix_length: prefix,
+                disabled: false,
+                exists: false,
+                error: String::new(),
+                map_ip: Some([0, 0, 0, 0]),
+                map_prefix_length: 24,
+                remark: String::new(),
+            })
+            .collect();
+        infos.push(TuntapInfo {
+            machine_id: peer.clone(),
+            status: STATUS_RUNNING,
+            ip: Some(v4.octets()),
+            prefix_length: vn.my_prefix,
+            lans,
+            available: true,
+            ..Default::default()
+        });
+    }
+    // 偏差：本项目 API 未上报各端外网 IP，`same-wan` 冲突判定用「永不相等」的 wan 占位（该项不做）；
+    // 网段重复（exists）与排除表（exclude，本 API 暂不提供）仍按 C# 规则工作。
+    let lists = parse_ips(&mut infos, my_id, u32::MAX, &[]);
+    let mut derived = Vec::new();
+    for l in lists {
+        for ip in &l.ips {
+            derived.push(VnetRoute {
+                network: to_ip(ip.network),
+                prefix: ip.prefix_length,
+                peer: l.machine_id.clone(),
+            });
+        }
+    }
+    vn.derived_routes = derived;
+    vn.derived_routes.len()
 }
 
 /// 启动虚拟网卡设备并接通桥接（设备 ↔ 隧道）；若已有设备会先关闭。
@@ -1134,6 +1230,12 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         if let Some(e) = apply_err {
             let resp = serde_json::json!({"ok": false, "error": e});
             return respond_json(&mut stream, 200, &resp.to_string()).await;
+        }
+        // 用 C# 的 ParseIPs 规则从 `lans` 派生路由（自动剔除重复网段）
+        {
+            let my_id = state.config.lock().unwrap().machine_id.clone();
+            let mut vn = state.vnet.lock().unwrap();
+            derive_lan_routes(&mut vn, &my_id);
         }
         // 系统虚拟网卡运行中：为新配置的子网路由补系统路由（尽力而为）
         let mut route_errors: Vec<String> = Vec::new();
