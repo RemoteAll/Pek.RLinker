@@ -24,6 +24,8 @@ use crate::wanport;
 pub const DEFAULT_CHANNEL: &str = "default";
 /// 端口转发通道名（对齐 C# `linker.messenger.forward.ForwardProxy.TransactionId`）。
 pub const CHANNEL_FORWARD: &str = "forward";
+/// SOCKS5 代理通道名（对齐 C# `linker.messenger.socks5.Socks5Proxy` 的独立事务/通道）。
+pub const CHANNEL_SOCKS5: &str = "socks5";
 
 /// 旧中继的 `transaction_id` 形如 `relay@{通道}@{rand}`：取回通道名。
 fn relay_channel(transaction_id: &str) -> String {

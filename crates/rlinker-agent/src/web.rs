@@ -399,6 +399,10 @@ pub struct AppState {
     pub forward_proxy: Arc<ForwardProxy>,
     /// `forward` 通道的隧道（对端机 ID → 连接句柄）
     pub forward_tunnels: Mutex<HashMap<String, rlinker_rt::connection::TunnelConn>>,
+    /// SOCKS5/HTTP 代理（对齐 C# `linker.messenger.socks5.Socks5Proxy`，走 `socks5` 通道；与转发分开实例）
+    pub socks5_proxy: Arc<ForwardProxy>,
+    /// `socks5` 通道的隧道（对端机 ID → 连接句柄）
+    pub socks5_tunnels: Mutex<HashMap<String, rlinker_rt::connection::TunnelConn>>,
     /// 已注册的端口转发规则
     pub forwards: Mutex<Vec<ForwardInfo>>,
     /// 虚拟网卡（L3 路由）状态
@@ -440,9 +444,14 @@ impl AppState {
             fec: conn.fec,
         };
         self.connections.lock().unwrap().push(info.clone());
-        // 通道分流（对齐 C# `Channel`）：`forward` 通道归 ForwardProxy；其余（default / socks5 / tuntap）走旧 mux 会话
-        if conn.transaction_id == rlinker_rt::transfer::CHANNEL_FORWARD {
-            self.attach_forward_channel(peer, conn, rx);
+        // 通道分流（对齐 C# `Channel`）：`forward` / `socks5` 通道归各自的 ForwardProxy；其余（default / tuntap）走旧 mux 会话
+        let channel = conn.transaction_id.clone();
+        if channel == rlinker_rt::transfer::CHANNEL_FORWARD {
+            self.attach_forward_channel(peer, conn, rx, false);
+            return info;
+        }
+        if channel == rlinker_rt::transfer::CHANNEL_SOCKS5 {
+            self.attach_forward_channel(peer, conn, rx, true);
             return info;
         }
         let local_id = self.config.lock().unwrap().machine_id.clone();
@@ -524,16 +533,22 @@ impl AppState {
         info
     }
 
-    /// 把一条 `forward` 通道隧道接到 `ForwardProxy`：登记对端发送端 + 泵接收端。
+    /// 把一条 `forward` / `socks5` 通道隧道接到对应的 `ForwardProxy`：登记对端发送端 + 泵接收端。
     fn attach_forward_channel(
         self: &Arc<Self>,
         peer: String,
         conn: rlinker_rt::connection::TunnelConn,
         rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        socks5: bool,
     ) {
         let transport = conn.transport_name.clone();
+        let proxy = if socks5 {
+            self.socks5_proxy.clone()
+        } else {
+            self.forward_proxy.clone()
+        };
         let (tx, mut tx_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
-        self.forward_proxy.add_peer(&peer, tx);
+        proxy.add_peer(&peer, tx);
         {
             let conn = conn.clone();
             tokio::spawn(async move {
@@ -548,17 +563,30 @@ impl AppState {
             let st = self.clone();
             let peer = peer.clone();
             let mut rx = rx;
+            let proxy = proxy.clone();
             tokio::spawn(async move {
                 while let Some(pkt) = rx.recv().await {
-                    st.forward_proxy.input(&peer, pkt).await;
+                    proxy.input(&peer, pkt).await;
                 }
-                st.forward_proxy.remove_peer(&peer);
-                st.forward_tunnels.lock().unwrap().remove(&peer);
-                log::info!("forward 通道隧道已断开：对端 {peer}");
+                proxy.remove_peer(&peer);
+                if socks5 {
+                    st.socks5_tunnels.lock().unwrap().remove(&peer);
+                } else {
+                    st.forward_tunnels.lock().unwrap().remove(&peer);
+                }
+                log::info!(
+                    "{} 通道隧道已断开：对端 {peer}",
+                    if socks5 { "socks5" } else { "forward" }
+                );
             });
         }
-        self.forward_tunnels.lock().unwrap().insert(peer.clone(), conn);
-        log::info!("forward 通道隧道已接入 ForwardProxy：对端 {peer}（{transport}）");
+        if socks5 {
+            self.socks5_tunnels.lock().unwrap().insert(peer.clone(), conn);
+            log::info!("socks5 通道隧道已接入 ForwardProxy：对端 {peer}（{transport}）");
+        } else {
+            self.forward_tunnels.lock().unwrap().insert(peer.clone(), conn);
+            log::info!("forward 通道隧道已接入 ForwardProxy：对端 {peer}（{transport}）");
+        }
     }
 
     /// 确保有到 `peer` 的 `forward` 通道隧道（对齐 C# `Channel.ConnectTunnel(machineId)`；已有则复用）。
@@ -578,6 +606,26 @@ impl AppState {
                 Ok(())
             }
             None => Err(format!("未能与对端 {peer} 建立 forward 通道隧道（打洞失败）")),
+        }
+    }
+
+    /// 确保有到 `peer` 的 `socks5` 通道隧道（对齐 C# 代理侧独立通道；已有则复用）。
+    async fn ensure_socks5_channel(self: &Arc<Self>, peer: &str) -> Result<(), String> {
+        if self.socks5_tunnels.lock().unwrap().contains_key(peer) {
+            return Ok(());
+        }
+        let Some(transfer) = self.get_transfer() else {
+            return Err("未连接信令服务".to_string());
+        };
+        match transfer
+            .connect_channel(peer, rlinker_rt::transfer::CHANNEL_SOCKS5)
+            .await
+        {
+            Some((conn, rx)) => {
+                self.register_tunnel(peer.to_string(), conn, rx);
+                Ok(())
+            }
+            None => Err(format!("未能与对端 {peer} 建立 socks5 通道隧道（打洞失败）")),
         }
     }
 }
@@ -789,6 +837,11 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
                 "listeners": state.forward_proxy.listener_ports(),
                 "peers": state.forward_tunnels.lock().unwrap().keys().cloned().collect::<Vec<_>>(),
             },
+            "socks5": {
+                "active_streams": state.socks5_proxy.active_streams(),
+                "listeners": state.socks5_proxy.listener_ports(),
+                "peers": state.socks5_tunnels.lock().unwrap().keys().cloned().collect::<Vec<_>>(),
+            },
         });
         return respond_json(&mut stream, 200, &body.to_string()).await;
     }
@@ -956,8 +1009,11 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         };
         let mut closed = false;
         if let Some(peer) = owner {
-            // `forward` 通道的监听归 ForwardProxy；socks5 仍在旧 mux 上
+            // `forward` / `socks5` 通道的监听归各自的 ForwardProxy；其余（若还有）兑底旧 mux
             closed = state.forward_proxy.stop_forward(parsed.local_port);
+            if !closed {
+                closed = state.socks5_proxy.stop_forward(parsed.local_port);
+            }
             if !closed {
                 let mux = {
                     let sessions = state.sessions.lock().unwrap();
@@ -987,19 +1043,15 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
                 return respond_json(&mut stream, 400, &msg).await;
             }
         };
-        let mux = {
-            let sessions = state.sessions.lock().unwrap();
-            sessions.get(&parsed.peer).cloned()
-        };
-        let Some(mux) = mux else {
-            return respond_json(
-                &mut stream,
-                200,
-                r#"{"ok":false,"error":"未找到到该对端的隧道，请先打洞连接"}"#,
-            )
-            .await;
-        };
-        match mux.add_socks5_listener(parsed.local_port) {
+        // SOCKS5 / HTTP 代理入口：走独立的 `socks5` 通道（对齐 C# Socks5Proxy），目标由客户端握手给出
+        if let Err(err) = state.ensure_socks5_channel(&parsed.peer).await {
+            let msg = serde_json::json!({ "ok": false, "error": err });
+            return respond_json(&mut stream, 200, &msg.to_string()).await;
+        }
+        match state
+            .socks5_proxy
+            .start_socks5(parsed.local_port, parsed.peer.clone(), 3)
+        {
             Ok(actual) => {
                 let fi = ForwardInfo {
                     peer: parsed.peer.clone(),

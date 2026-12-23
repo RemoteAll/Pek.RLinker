@@ -223,10 +223,12 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let forward_proxy = rlinker_rt::forward_proxy::ForwardProxy::new(config.machine_id.clone());
+    let socks5_proxy = rlinker_rt::forward_proxy::ForwardProxy::new(config.machine_id.clone());
     if config.fec {
         // 偏差：C# 只对 `tuntap` 通道开 FEC（虚拟网卡 MTU 1420，正好装进一个符号），本项目 `--fec` 对所有通道生效；
-        // FEC 单符号容量 1428，转发帧载荷必须降到 1200（与旧 mux 转发一致），否则大帧会被 FEC 跳过。
+        // FEC 单符号容量 1428，转发帧载 荷必须降到 1200（与旧 mux 转发一致），否则大帧会被 FEC 跳过。
         forward_proxy.set_read_chunk(1200);
+        socks5_proxy.set_read_chunk(1200);
         log::info!("FEC 已启用：转发读块降为 1200 字节（对齐 FEC 单符号容量）");
     }
     let state = Arc::new(AppState {
@@ -237,6 +239,8 @@ async fn main() -> anyhow::Result<()> {
         sessions: Mutex::new(HashMap::new()),
         forward_proxy,
         forward_tunnels: Mutex::new(HashMap::new()),
+        socks5_proxy,
+        socks5_tunnels: Mutex::new(HashMap::new()),
         forwards: Mutex::new(Vec::new()),
         vnet: Mutex::new(web::VnetState::default()),
         portmap: Mutex::new(web::PortMapState::default()),

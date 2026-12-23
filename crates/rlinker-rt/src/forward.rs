@@ -1,17 +1,17 @@
-//! 旧的自创 mux（`core::mux` 帧）：**仅剩 SOCKS5（`add_socks5_listener`）与虚拟网卡（`send_ip`）在用**。
+//! 旧的自创 mux（`core::mux` 帧）：**仅剩虚拟网卡（`send_ip` / `set_ip_sink`）在用**。
 //!
 //! 端口转发（TCP/UDP）已改走 C# 对齐的 `crate::forward_proxy::ForwardProxy`（`forward` 通道）；
-//! 本模块待 SOCKS5 / 虚拟网卡各自按 C# 重做后整体删除（协议规范 §9.2）。
+//! SOCKS5 已改走 `ForwardProxy` 的 `ListenMode::Socks5`（`socks5` 通道，对齐 C# `linker.messenger.socks5`）；
+//! 本模块待虚拟网卡按 C# `linker.messenger.tuntap` 重做后整体删除（协议规范 §9.2）。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rlinker_core::mux::{
     decode_mux, encode_mux, MuxFrame, MUX_CLOSE, MUX_DATA, MUX_IP_PACKET, MUX_OPEN, MUX_UDP_OPEN,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 
 use crate::connection::TunnelConn;
@@ -21,9 +21,7 @@ pub struct TunnelMux {
     conn: TunnelConn,
     /// stream_id → 目标 socket 写队列（收到对端 DATA 就写入）
     streams: Mutex<HashMap<u16, mpsc::Sender<Vec<u8>>>>,
-    next_sid: AtomicU16,
-    /// stream_id 最高位：按机 ID 字典序双方各占一位，避免双侧同时发起时冲突
-    side_bit: u16,
+
     /// 本地监听端口 → accept 循环任务句柄（用于关闭转发）
     listeners: Mutex<HashMap<u16, tokio::task::JoinHandle<()>>>,
     /// 收到的对端 IP 包（MUX_IP_PACKET）投递终点（虚拟网卡/路由）
@@ -39,12 +37,10 @@ impl TunnelMux {
         peer: String,
         local_id: String,
     ) -> Arc<Self> {
-        let side_bit = if local_id < peer { 0x0000 } else { 0x8000 };
+        let _ = local_id;
         let mux = Arc::new(Self {
             conn,
             streams: Mutex::new(HashMap::new()),
-            next_sid: AtomicU16::new(1),
-            side_bit,
             listeners: Mutex::new(HashMap::new()),
             ip_sink: Mutex::new(None),
             peer,
@@ -58,16 +54,6 @@ impl TunnelMux {
             }
         });
         mux
-    }
-
-    /// 分配本端发起的新 stream_id（带方向位）。
-    fn alloc_sid(&self) -> u16 {
-        loop {
-            let n = self.next_sid.fetch_add(1, Ordering::Relaxed) & 0x7fff;
-            if n != 0 {
-                return self.side_bit | n;
-            }
-        }
     }
 
     async fn handle_frame(self: Arc<Self>, frame: MuxFrame) {
@@ -195,36 +181,7 @@ impl TunnelMux {
         self.conn.send(encode_mux(0, MUX_IP_PACKET, &packet)).await
     }
 
-    /// 启动 SOCKS5 代理监听（经本隧道到对端出口），返回实际端口。
-    pub fn add_socks5_listener(self: &Arc<Self>, local_port: u16) -> std::io::Result<u16> {
-        let lst = std::net::TcpListener::bind(("0.0.0.0", local_port))?;
-        let actual = lst.local_addr()?.port();
-        lst.set_nonblocking(true)?;
-        let mux = self.clone();
-        let handle = tokio::spawn(async move {
-            let Ok(listener) = TcpListener::from_std(lst) else {
-                return;
-            };
-            loop {
-                match listener.accept().await {
-                    Ok((mut stream, _peer)) => {
-                        let mux = mux.clone();
-                        tokio::spawn(async move {
-                            if let Some(target) = crate::socks5::handshake(&mut stream).await {
-                                log::info!("socks5 -> {target}");
-                                mux.open_stream(stream, target).await;
-                            }
-                        });
-                    }
-                    Err(_) => continue,
-                }
-            }
-        });
-        self.listeners.lock().unwrap().insert(actual, handle);
-        Ok(actual)
-    }
-
-    /// 关闭一个本地监听端口（端口转发 / SOCKS5）。返回是否找到并关闭。
+    /// 关闭一个本地监听端口（旧 mux 已无监听入口，保留方法供 API 兑底）。返回是否找到并关闭。
     pub fn close_listener(&self, local_port: u16) -> bool {
         if let Some(h) = self.listeners.lock().unwrap().remove(&local_port) {
             h.abort();
@@ -246,50 +203,4 @@ impl TunnelMux {
         v
     }
 
-    /// 把一条本地 TCP 连接经隧道转发到对端 `target("host:port")`（供 SOCKS5 用）。
-    pub async fn open_stream(self: Arc<Self>, stream: TcpStream, target: String) {
-        let sid = self.alloc_sid();
-        log::info!("forward dial sid={sid} target={target}");
-        if !self.conn.send(encode_mux(sid, MUX_OPEN, target.as_bytes())).await {
-            log::warn!("forward dial sid={sid} send OPEN failed");
-            return;
-        }
-        let (mut rd, mut wr) = stream.into_split();
-        let (wtx, mut wrx) = mpsc::channel::<Vec<u8>>(64);
-        self.streams.lock().unwrap().insert(sid, wtx);
-        // 本地客户端 socket 写任务（收到对端 DATA 就写回客户端）
-        tokio::spawn(async move {
-            while let Some(d) = wrx.recv().await {
-                if wr.write_all(&d).await.is_err() {
-                    break;
-                }
-            }
-            let _ = wr.shutdown().await;
-        });
-        // 本地客户端 socket 读 → 隧道发出（读块 1200 ≤ FEC 单符号容量）
-        let mux = self.clone();
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; 1200];
-            loop {
-                match rd.read(&mut buf).await {
-                    Ok(0) => {
-                        log::info!("forward local-read EOF sid={sid}");
-                        break;
-                    }
-                    Ok(n) => {
-                        if !mux.conn.send(encode_mux(sid, MUX_DATA, &buf[..n])).await {
-                            log::warn!("forward sid={sid} send DATA failed");
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!("forward local-read err sid={sid}: {e}");
-                        break;
-                    }
-                }
-            }
-            let _ = mux.conn.send(encode_mux(sid, MUX_CLOSE, &[])).await;
-            mux.streams.lock().unwrap().remove(&sid);
-        });
-    }
 }
