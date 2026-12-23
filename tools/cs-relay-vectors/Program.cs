@@ -140,4 +140,11 @@ MemoryPackFormatterProvider.Register(new RelayServerNodeStoreInfoFormatter());
     }
 }
 
+// ---- 2112 GetCache 请求体：`serializer.Serialize((key, NodeId))` ----
+{
+    var t2 = ("A->B->7", "node-1");
+    var bytes = MemoryPackSerializer.Serialize(t2);
+    Emit("relay.getcache.tuple_hex", Hex(bytes));
+}
+
 static linker.libs.ISymmetricCrypto Core_Crypto() => CryptoFactory.CreateSymmetric(Helper.GlobalString);

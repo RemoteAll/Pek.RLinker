@@ -21,13 +21,16 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
-/// 中继节点处理 `/api`（C# `RelayServerResolver`）：等待表 + 中继许可。
+/// 中继许可 TTL（C# `RelayServerMasterTransfer.AddRelay` → `relayCaching.TryAdd(key, cache, 15000)`）。
+pub const RELAY_CACHE_TTL_MS: u64 = 15_000;
+
+/// 中继节点处理 `/api`（C# `RelayServerResolver`）：等待表 + 中继许可（键 → 过期时刻）。
 #[derive(Clone, Default)]
 pub struct RelayNode {
     /// 流程键 → 等待中的 Ask 侧 socket
     waiters: Arc<Mutex<HashMap<String, oneshot::Sender<TcpStream>>>>,
     /// 中继许可（键同上）；C# 里是 `RelayServerMasterTransfer.AddRelay` 下发、节点 `2112 GetCache` 取
-    caches: Arc<Mutex<HashMap<String, ()>>>,
+    caches: Arc<Mutex<HashMap<String, std::time::Instant>>>,
 }
 
 /// C# `RelayServerNodeTransfer.TryGetRelayCache` 的键：Ask 用 `{from}->{to}->{flow}`，Answer 反着写。
@@ -45,12 +48,20 @@ impl RelayNode {
         Self::default()
     }
 
-    /// 登记一条中继许可（C# `AddRelay`；C# 的 TTL 是 15s，由调用方清理）。
+    /// 登记一条中继许可（C# `AddRelay` + `TryGetRelayCache` 命中；TTL 15s，同 C# 缓存）。
     pub fn add_cache(&self, from_id: &str, to_id: &str, flow_id: u64) {
-        self.caches
-            .lock()
-            .unwrap()
-            .insert(relay_cache_key(RELAY_TYPE_ASK, from_id, to_id, flow_id), ());
+        self.add_cache_ttl(from_id, to_id, flow_id, Duration::from_millis(RELAY_CACHE_TTL_MS));
+    }
+
+    /// 带 TTL 登记中继许可（测试用）。
+    pub fn add_cache_ttl(&self, from_id: &str, to_id: &str, flow_id: u64, ttl: Duration) {
+        let now = std::time::Instant::now();
+        let mut map = self.caches.lock().unwrap();
+        map.retain(|_, exp| *exp > now);
+        map.insert(
+            relay_cache_key(RELAY_TYPE_ASK, from_id, to_id, flow_id),
+            now + ttl,
+        );
     }
 
     pub fn remove_cache(&self, from_id: &str, to_id: &str, flow_id: u64) {
@@ -69,8 +80,18 @@ impl RelayNode {
         self.waiters.lock().unwrap().len()
     }
 
+    /// 查许可（C# `TryGetRelayCache`：过期即视为没有）。
     fn has_cache(&self, key: &str) -> bool {
-        self.caches.lock().unwrap().contains_key(key)
+        let now = std::time::Instant::now();
+        let mut map = self.caches.lock().unwrap();
+        match map.get(key) {
+            Some(exp) if *exp > now => true,
+            Some(_) => {
+                map.remove(key);
+                false
+            }
+            None => false,
+        }
     }
 
     /// 起监听（C# `TcpServer` + `RelayServerResolver.Resolve`）：每个连接一个任务。
@@ -299,5 +320,17 @@ mod tests {
     fn relay_resolver_byte_is_two() {
         assert!(is_relay_resolver(2));
         assert!(!is_relay_resolver(1));
+    }
+
+    /// 许可 TTL：过期后按「查不到许可」处理（C# 15s）。
+    #[tokio::test]
+    async fn relay_cache_expires_after_ttl() {
+        let node = Arc::new(RelayNode::new());
+        node.add_cache_ttl("A", "B", 42, Duration::from_millis(30));
+        assert!(node.has_cache("A->B->42"));
+        assert_eq!(node.cache_len(), 1);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!node.has_cache("A->B->42"), "过期后应查不到许可");
+        assert_eq!(node.cache_len(), 0);
     }
 }

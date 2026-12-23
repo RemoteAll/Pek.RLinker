@@ -193,4 +193,12 @@ fn main() {
             0x0506_0708,
         )),
     );
+
+    // ---- 2112 GetCache 请求体：`(string key, string nodeId)` 的 ValueTuple ----
+    emit(
+        "relay.getcache.tuple_hex",
+        &hex(&rlinker_core::relay_signal::relay_get_cache_request(
+            "A->B->7", "node-1",
+        )),
+    );
 }

@@ -18,8 +18,8 @@ use rlinker_core::messenger::{tunnel_messenger_ids, RESPONSE_CODE_ERROR, RESPONS
 use rlinker_core::model::{TunnelTransportInfo, WanPortInfo};
 use rlinker_core::signin_signal::{SignInResponseInfo, SignInfo, SIGNIN_V_1_3_1};
 use rlinker_core::relay_signal::{
-    parse_nodes_payload, relay_ask_request, RelayAskResultInfo, RelayServerNodeStoreInfo, RELAY_ASK,
-    RELAY_NODES,
+    parse_nodes_payload, relay_ask_request, relay_get_cache_request, RelayAskResultInfo,
+    RelayCacheInfo, RelayServerNodeStoreInfo, RELAY_ASK, RELAY_GET_CACHE, RELAY_NODES,
 };
 use rlinker_core::tuntap_signal::{
     guid_payload, kv_string_guid_payload, parse_guid_payload, parse_routes_payload,
@@ -296,6 +296,38 @@ impl SignalClient {
             Err(e) => {
                 log::warn!(
                     "relay Ask 响应解析失败（to={to}，{} 字节）: {e}",
+                    resp.payload.len()
+                );
+                None
+            }
+        }
+    }
+
+    /// 中继主控 `GetCache`（2112，`SendReply`，C# `RelayServerNodeTransfer.TryGetRelayCache` 超时 1000ms）：
+    /// payload = `(key, NodeId)`；OK 且载荷非空 → `RelayCacheInfo`，否则 `None`。
+    pub async fn relay_get_cache(&self, key: &str, node_id: &str) -> Option<RelayCacheInfo> {
+        let resp = self
+            .messenger
+            .send_reply(
+                RELAY_GET_CACHE,
+                relay_get_cache_request(key, node_id),
+                Duration::from_millis(1000),
+            )
+            .await;
+        if resp.code != RESPONSE_CODE_OK || resp.payload.is_empty() {
+            log::debug!(
+                "relay GetCache 无数据：key={key} node={node_id} code={} 载荷 {} 字节",
+                resp.code,
+                resp.payload.len()
+            );
+            return None;
+        }
+        match RelayCacheInfo::deserialize(&resp.payload) {
+            Ok(Some(c)) => Some(c),
+            Ok(None) => None,
+            Err(e) => {
+                log::warn!(
+                    "relay GetCache 响应解析失败（key={key} node={node_id}，{} 字节）: {e}",
                     resp.payload.len()
                 );
                 None

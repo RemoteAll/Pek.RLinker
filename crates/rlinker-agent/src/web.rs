@@ -2018,6 +2018,40 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         };
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
+    if method == "POST" && path == "/api/relay/getcache" {
+        // 中继主控 `2112 GetCache`（C# `RelayServerNodeTransfer.TryGetRelayCache`）：
+        // body `{"key":"A->B->7","node":"<节点 ID>"}` → 命中回 `RelayCacheInfo`，否则 ok=false
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => return respond_json(&mut stream, 400, &format!(r#"{{"ok":false,"error":"bad json: {e}}}"#)).await,
+        };
+        let key = v.get("key").and_then(|x| x.as_str()).unwrap_or("");
+        let node = v.get("node").and_then(|x| x.as_str()).unwrap_or("");
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let resp = match t.signal.relay_get_cache(key, node).await {
+            Some(c) => serde_json::json!({
+                "ok": true,
+                "cache": {
+                    "flow_id": c.flow_id,
+                    "from_id": c.from_id,
+                    "from_name": c.from_name,
+                    "to_id": c.to_id,
+                    "to_name": c.to_name,
+                    "group_id": c.group_id,
+                    "super": c.super_,
+                    "bandwidth": c.bandwidth,
+                    "user_id": c.user_id,
+                },
+            }),
+            None => serde_json::json!({"ok": false}),
+        };
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
     if method == "GET" && path == "/api/relay/nodes" {
         if !authorized(&headers, query, &state.token) {
             return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;

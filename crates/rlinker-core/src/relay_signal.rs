@@ -448,6 +448,23 @@ pub fn parse_relay_ask_request(data: &[u8]) -> Result<(String, String, u32), Str
     Ok((to, transaction, flow))
 }
 
+/// `2112 GetCache` 请求体：C# `(string key, string nodeId)` 的 MemoryPack（ValueTuple 无对象头：2 个字符串）。
+/// 键由中继节点按握手报文算：Ask → `{FromId}->{ToId}->{FlowId}`，Answer → `{ToId}->{FromId}->{FlowId}`。
+pub fn relay_get_cache_request(key: &str, node_id: &str) -> Vec<u8> {
+    let mut w = MpWriter::new();
+    w.string(Some(key));
+    w.string(Some(node_id));
+    w.into_vec()
+}
+
+/// 解析 `2112 GetCache` 请求体 → `(key, nodeId)`。
+pub fn parse_relay_get_cache_request(data: &[u8]) -> Result<(String, String), String> {
+    let mut r = MpReader::new(data);
+    let key = r.string()?.unwrap_or_default();
+    let node = r.string()?.unwrap_or_default();
+    Ok((key, node))
+}
+
 // ---------------- 握手报文加密（C# `AesCrypto(password, PaddingMode.ANSIX923)`） ----------------
 
 /// C# `AesCrypto.GenerateKeyAndIV`：`SHA384(UTF8(password))` 的前 16 字节作 Key、接着 16 字节作 IV。
@@ -725,6 +742,17 @@ mod tests {
             parse_relay_ask_request(&req).unwrap(),
             ("B".to_string(), "tuntap@1".to_string(), 0x0506_0708)
         );
+    }
+
+    #[test]
+    fn relay_get_cache_request_roundtrip() {
+        let b = relay_get_cache_request("A->B->7", "node-1");
+        assert_eq!(
+            parse_relay_get_cache_request(&b).unwrap(),
+            ("A->B->7".to_string(), "node-1".to_string())
+        );
+        // MemoryPack 字符串头：非空 = -(utf8字节数+1) 的 i32 + utf16 长度 + 字节
+        assert_eq!(&b[..4], &(-8i32).to_le_bytes());
     }
 
     #[test]

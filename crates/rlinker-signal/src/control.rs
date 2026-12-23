@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rlinker_core::decenter_signal::{
     parse_name_payload, parse_pull_payload, write_byte_lists, DecenterSyncInfo, DECENTER_CHECK,
@@ -28,8 +28,9 @@ use rlinker_core::tuntap_signal::{
     TT_SUBSCRIBE_FORWARD_TEST_FORWARD, TT_UPDATE, TT_UPDATE_FORWARD,
 };
 use rlinker_core::relay_signal::{
-    nodes_payload, parse_relay_ask_request, RelayAskResultInfo, RelayServerNodeStoreInfo,
-    RELAY_ASK, RELAY_NODES, TUNNEL_PROTOCOL_TCP,
+    nodes_payload, parse_relay_ask_request, parse_relay_get_cache_request, RelayAskResultInfo,
+    RelayCacheInfo, RelayServerNodeStoreInfo, RELAY_ASK, RELAY_GET_CACHE, RELAY_NODES,
+    TUNNEL_PROTOCOL_TCP,
 };
 use rlinker_core::tuntap_lease::LeaseServer;
 use rlinker_core::tuntap_signal::{
@@ -82,9 +83,18 @@ type Decenters = Arc<Mutex<HashMap<String, HashMap<String, DecenterCache>>>>;
 static CONN_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEW_ID_SEQ: AtomicU32 = AtomicU32::new(1);
 
-/// 中继主控（C# `RelayServerMasterTransfer` + `RelayMessenger.Ask/Nodes`）的最小实现：
-/// 中继节点就是本进程（`--relay-port`），许可由 `RelayNode::add_cache` 登记（C# 是主控 `AddRelay` 下发、
-/// 节点用 `2112 GetCache` 拉；本项目同进程，先省掉这条 messenger 往返）。
+/// 中继许可缓存条目（C# `IRelayServerCaching.TryAdd(key, cache, 15000)`）。
+struct RelayCacheEntry {
+    cache: RelayCacheInfo,
+    expire_at: Instant,
+}
+
+/// 中继许可 TTL（C# `AddRelay` 的 `15000` ms）。
+const RELAY_CACHE_TTL: Duration = Duration::from_millis(15_000);
+
+/// 中继主控（C# `RelayServerMasterTransfer` + `RelayMessenger.Ask/Nodes/GetCache`）的最小实现：
+/// 中继节点就是本进程（`--relay-port`）：`AddRelay` 同时写主控缓存（`RelayCacheInfo`，TTL 15s）与节点许可表
+/// （C# 节点是经 `2112 GetCache` 拉；本项目同进程，省掉这条 messenger 往返，但 2112 处理端照样实现）。
 #[derive(Clone)]
 pub struct RelayMaster {
     inner: Arc<Mutex<RelayMasterInner>>,
@@ -97,6 +107,8 @@ struct RelayMasterInner {
     host: String,
     /// 与中继节点监听共享的许可表
     node: Arc<rlinker_rt::relay_node::RelayNode>,
+    /// 许可缓存（C# `relayCaching`）：键 `{from}->{to}->{flow}` → (RelayCacheInfo, 过期时刻)
+    caches: HashMap<String, RelayCacheEntry>,
 }
 
 impl RelayMaster {
@@ -120,6 +132,7 @@ impl RelayMaster {
                 node_id,
                 host: String::new(),
                 node,
+                caches: HashMap::new(),
             })),
         }
     }
@@ -150,6 +163,69 @@ impl RelayMaster {
     /// 设置节点对外地址（`rlinker-signal --host/--relay-port` 决定）。
     pub fn set_host(&self, host: &str) {
         self.inner.lock().unwrap().host = host.to_string();
+    }
+
+    /// C# `RelayServerMasterTransfer.AddRelay(from, to, flowid)`：
+    /// 建 `RelayCacheInfo`（`FlowId/FromId/FromName/ToId/ToName/GroupId/Super/UserId`）并按
+    /// `TryAdd(键, cache, 15000)` 存 15s；同键未过期已存在 → `false`（Ask 据返回 false 回空对象）。
+    fn add_relay(
+        &self,
+        from_id: &str,
+        from_name: &str,
+        to_id: &str,
+        to_name: &str,
+        group_id: &str,
+        flow: u32,
+    ) -> bool {
+        let now = Instant::now();
+        let mut g = self.inner.lock().unwrap();
+        g.caches.retain(|_, e| e.expire_at > now);
+        let key = format!("{from_id}->{to_id}->{flow}");
+        if g.caches.contains_key(&key) {
+            return false;
+        }
+        let cache = RelayCacheInfo {
+            flow_id: flow as u64,
+            from_id: from_id.to_string(),
+            from_name: from_name.to_string(),
+            to_id: to_id.to_string(),
+            to_name: to_name.to_string(),
+            group_id: group_id.to_string(),
+            // C# `SignCacheInfo.Super/UserId`：本项目登录信息里没有这两项，固定 false / 空串
+            super_: false,
+            bandwidth: 0.0,
+            user_id: String::new(),
+        };
+        g.caches.insert(
+            key,
+            RelayCacheEntry {
+                cache,
+                expire_at: now + RELAY_CACHE_TTL,
+            },
+        );
+        true
+    }
+
+    /// C# `RelayServerMasterTransfer.TryGetRelayCache(key, nodeid)`：
+    /// 1. 节点必须在连接表里（`relayServerConnectionTransfer.TryGet(Node, nodeid)`；同进程 → 只认本机节点 ID）；
+    /// 2. `relayCaching.TryGetValue(key, …)` 命中（过期视为没有）；
+    /// 3. 按白名单算 `Bandwidth`：本机没有白名单存储 = 空表 → `Super ? 0 : -1`（C# 同式）。
+    fn try_get_relay_cache(&self, key: &str, node_id: &str) -> Option<RelayCacheInfo> {
+        let now = Instant::now();
+        let mut g = self.inner.lock().unwrap();
+        if g.node_id != node_id {
+            log::debug!(
+                "Relay GetCache：node_id={node_id} 不是本机中继节点 {}（无该节点连接），回空",
+                g.node_id
+            );
+            return None;
+        }
+        if g.caches.get(key).map(|e| e.expire_at <= now).unwrap_or(false) {
+            g.caches.remove(key);
+        }
+        let mut cache = g.caches.get(key)?.cache.clone();
+        cache.bandwidth = if cache.super_ { 0.0 } else { -1.0 };
+        Some(cache)
     }
 }
 
@@ -889,6 +965,27 @@ async fn handle_messenger(
                 let _ = lease.cleanup(now);
                 lease.lease_exp(&from, &group, now);
             }
+            RELAY_GET_CACHE => {
+                // C# `RelayMessenger.GetCache`（2112）：payload = `(key, nodeId)`；
+                // 命中回 `RelayCacheInfo`（`Bandwidth` 已按白名单算好），否则回空载荷（`Helper.EmptyArray`）
+                let payload = match parse_relay_get_cache_request(&wrap.payload) {
+                    Ok((key, node_id)) => match state.relay_master.try_get_relay_cache(&key, &node_id) {
+                        Some(cache) => cache.serialize(),
+                        None => {
+                            log::debug!("Relay GetCache 未命中：key={key} node={node_id}");
+                            Vec::new()
+                        }
+                    },
+                    Err(e) => {
+                        log::warn!(
+                            "Relay GetCache 载荷解析失败（conn_id={conn_id}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        Vec::new()
+                    }
+                };
+                send_resp(reply, request_id, RESPONSE_CODE_OK, payload);
+            }
             RELAY_NODES => {
                 // C# `RelayServerMessenger.Nodes`（2105）：未登录回空列表，否则回 `List<RelayServerNodeStoreInfo>`
                 let payload = match machine_id.as_ref() {
@@ -905,22 +1002,40 @@ async fn handle_messenger(
                 // 同组在线才算数：建许可（`AddRelay`）+ 回 `RelayAskResultInfo{ MasterId, Nodes }`，否则回空对象
                 let payload = match machine_id.clone() {
                     Some(from) => match parse_relay_ask_request(&wrap.payload) {
-                        Ok((to, _transaction, flow)) => {
-                            if state.lookup(&from, &to).is_none() {
+                        Ok((to, _transaction, flow)) => match state.lookup(&from, &to) {
+                            None => {
                                 log::warn!("Relay Ask 找不到目标：{from} → {to}（不在线或不同组），回空");
                                 RelayAskResultInfo::default().serialize()
-                            } else {
-                                // C# `RelayServerMasterTransfer.AddRelay(from, to, flowId)`（TTL 15s；
-                                // 本项目许可表与节点监听同进程，过期清理暂未做）
-                                state.relay_master.node().add_cache(&from, &to, flow as u64);
-                                log::info!("Relay Ask：{from} → {to}（flow={flow}）已登记中继许可");
-                                RelayAskResultInfo {
-                                    master_id: state.relay_master.node_id(),
-                                    nodes: vec![state.relay_master.node_info()],
-                                }
-                                .serialize()
                             }
-                        }
+                            Some((from_name, group_id, to_entry)) => {
+                                // C# `RelayServerMasterTransfer.AddRelay(from, to, flowId)`（TTL 15s，
+                                // `TryAdd` 失败 → RelayMessenger.Ask 回空对象）
+                                if state.relay_master.add_relay(
+                                    &from,
+                                    &from_name,
+                                    &to,
+                                    &to_entry.machine_name,
+                                    &group_id,
+                                    flow,
+                                ) {
+                                    // 同进程：主控缓存 + 节点许可表一起写（C# 节点是经 2112 GetCache 拉）
+                                    state.relay_master.node().add_cache(&from, &to, flow as u64);
+                                    log::info!(
+                                        "Relay Ask：{from} → {to}（flow={flow}）已登记中继许可（TTL 15s）"
+                                    );
+                                    RelayAskResultInfo {
+                                        master_id: state.relay_master.node_id(),
+                                        nodes: vec![state.relay_master.node_info()],
+                                    }
+                                    .serialize()
+                                } else {
+                                    log::warn!(
+                                        "Relay Ask：{from} → {to}（flow={flow}）同键许可仍在（TryAdd 失败），回空"
+                                    );
+                                    RelayAskResultInfo::default().serialize()
+                                }
+                            }
+                        },
                         Err(e) => {
                             log::warn!(
                                 "Relay Ask 载荷解析失败（来自 {from}，{} 字节）: {e}",
