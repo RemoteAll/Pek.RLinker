@@ -152,4 +152,114 @@ fn main() {
             ),
         );
     }
+
+    // ---- ForwardInfo / ForwardTestInfo / ForwardTestWrapInfo ----
+    let fwd = ForwardInfo {
+        listen_addr: Some([0, 0, 0, 0]),
+        listen_port: 8080,
+        connect_addr: Some(parse4("192.168.1.10")),
+        connect_port: 80,
+        remark: "web".to_string(),
+        disabled: false,
+    };
+    emit("tuntapmsg.forward.hex", &hex(&fwd.serialize()));
+    let fti = ForwardTestInfo {
+        listen_port: 8080,
+        connect_addr: Some(parse4("192.168.1.10")),
+        connect_port: 80,
+        error: "ok".to_string(),
+    };
+    emit("tuntapmsg.forwardtest.hex", &hex(&fti.serialize()));
+    let ftw = ForwardTestWrapInfo {
+        machine_id: "B".to_string(),
+        list: vec![fti.clone()],
+    };
+    emit("tuntapmsg.forwardtestwrap.hex", &hex(&ftw.serialize()));
+
+    // ---- LanInfo / FecProfileInfo / DiscoveryInfo ----
+    let lan = LanInfo {
+        ip: Some(parse4("192.168.1.0")),
+        prefix_length: 24,
+        disabled: false,
+        exists: true,
+        error: String::new(),
+        map_ip: Some([0, 0, 0, 0]),
+        map_prefix_length: 24,
+        remark: "lan".to_string(),
+    };
+    emit("tuntapmsg.laninfo.hex", &hex(&lan.serialize()));
+    let fec = FecProfileInfo {
+        source_symbols: 10,
+        repair_symbols: 2,
+    };
+    emit("tuntapmsg.fecprofile.hex", &hex(&fec.serialize()));
+    let disc = DiscoveryInfo {
+        name: "mdns".to_string(),
+        disabled: false,
+        lan_ips: vec![Some(parse4("224.0.0.251"))],
+    };
+    emit("tuntapmsg.discovery.hex", &hex(&disc.serialize()));
+
+    // ---- TuntapInfo（18 成员，含全部尾部可选字段） ----
+    {
+        let info = TuntapInfo {
+            machine_id: "B".to_string(),
+            status: STATUS_RUNNING,
+            ip: Some(parse4("10.0.0.2")),
+            prefix_length: 24,
+            name: "linker".to_string(),
+            lans: vec![lan.clone()],
+            wan: Some(parse4("192.168.1.10")),
+            setup_error: String::new(),
+            nat_error: String::new(),
+            system_info: "win".to_string(),
+            forwards: vec![fwd.clone()],
+            switch: (SWITCH_GATEWAY | SWITCH_AUTO_CONNECT) as i32,
+            network_name: "net".to_string(),
+            mtu: 1420,
+            mss_fix: 1380,
+            vlsm_status: VLSM_TWO_WAY,
+            fec_profile: vec![fec.clone()],
+            discoverys: vec![disc.clone()],
+        };
+        let bytes = info.serialize();
+        emit("tuntapmsg.tuntapinfo.hex", &hex(&bytes));
+        let back = TuntapInfo::deserialize(&bytes).unwrap().unwrap();
+        emit(
+            "tuntapmsg.tuntapinfo.roundtrip",
+            &format!(
+                "{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}",
+                back.machine_id,
+                back.status,
+                fmt4(back.ip),
+                back.prefix_length,
+                back.name,
+                back.lans.len(),
+                fmt4(back.wan),
+                back.system_info,
+                back.forwards.len(),
+                back.switch,
+                back.network_name,
+                back.mtu,
+                back.mss_fix,
+                back.vlsm_status,
+                back.fec_profile.len(),
+                back.discoverys.len()
+            ),
+        );
+    }
+    {
+        let d = TuntapInfo::default();
+        emit(
+            "tuntapmsg.tuntapinfo.default_fields",
+            &format!(
+                "{}/{}/{}/{}/{}",
+                fmt4(d.ip),
+                d.prefix_length,
+                fmt4(d.wan),
+                d.status,
+                d.switch
+            ),
+        );
+    }
 }

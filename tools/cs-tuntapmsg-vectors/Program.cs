@@ -15,6 +15,13 @@ MemoryPackFormatterProvider.Register(new TuntapVeaLanIPAddressFormatter());
 MemoryPackFormatterProvider.Register(new TuntapVeaLanIPAddressListFormatter());
 MemoryPackFormatterProvider.Register(new LeaseSubInfoFormatter());
 MemoryPackFormatterProvider.Register(new LeaseInfoFormatter());
+MemoryPackFormatterProvider.Register(new TuntapForwardInfoFormatter());
+MemoryPackFormatterProvider.Register(new TuntapForwardTestInfoFormatter());
+MemoryPackFormatterProvider.Register(new TuntapForwardTestWrapInfoFormatter());
+MemoryPackFormatterProvider.Register(new TuntapLanInfoFormatter());
+MemoryPackFormatterProvider.Register(new TuntapFecProfileInfoFormatter());
+MemoryPackFormatterProvider.Register(new DiscoveryProtocolSaveInfoFormatter());
+MemoryPackFormatterProvider.Register(new TuntapInfoFormatter());
 
 // ---- LanIpAddress（TuntapVeaLanIPAddress） ----
 {
@@ -82,4 +89,84 @@ Emit("tuntapmsg.lanlist.null_hex", Hex(MemoryPackSerializer.Serialize<TuntapVeaL
     var bytes = MemoryPackSerializer.Serialize(d);
     Emit("tuntapmsg.lease.default_hex", Hex(bytes));
     Emit("tuntapmsg.lease.default_fields", $"{d.PrefixLength}/{d.Name}/{d.Mtu}/{d.MssFix}/{(byte)d.VlsmStatus}");
+}
+
+// ---- TuntapForwardInfo / TuntapForwardTestInfo / TuntapForwardTestWrapInfo ----
+var fwd = new TuntapForwardInfo
+{
+    ListenAddr = IPAddress.Any,
+    ListenPort = 8080,
+    ConnectAddr = IPAddress.Parse("192.168.1.10"),
+    ConnectPort = 80,
+    Remark = "web",
+    Disabled = false,
+};
+Emit("tuntapmsg.forward.hex", Hex(MemoryPackSerializer.Serialize(fwd)));
+var fti = new TuntapForwardTestInfo
+{
+    ListenPort = 8080,
+    ConnectAddr = IPAddress.Parse("192.168.1.10"),
+    ConnectPort = 80,
+    Error = "ok",
+};
+Emit("tuntapmsg.forwardtest.hex", Hex(MemoryPackSerializer.Serialize(fti)));
+var ftw = new TuntapForwardTestWrapInfo { MachineId = "B", List = [fti] };
+Emit("tuntapmsg.forwardtestwrap.hex", Hex(MemoryPackSerializer.Serialize(ftw)));
+
+// ---- TuntapLanInfo / TuntapFecProfileInfo / DiscoveryProtocolSaveInfo ----
+var lan = new TuntapLanInfo
+{
+    IP = IPAddress.Parse("192.168.1.0"),
+    PrefixLength = 24,
+    Disabled = false,
+    Exists = true,
+    Error = string.Empty,
+    MapIP = IPAddress.Any,
+    MapPrefixLength = 24,
+    Remark = "lan",
+};
+Emit("tuntapmsg.laninfo.hex", Hex(MemoryPackSerializer.Serialize(lan)));
+var fec = new TuntapFecProfileInfo { SourceSymbols = 10, RepairSymbols = 2, Disabled = false };
+Emit("tuntapmsg.fecprofile.hex", Hex(MemoryPackSerializer.Serialize(fec)));
+var disc = new DiscoveryProtocolSaveInfo
+{
+    Name = "mdns",
+    Disabled = false,
+    LanIps = [IPAddress.Parse("224.0.0.251")],
+};
+Emit("tuntapmsg.discovery.hex", Hex(MemoryPackSerializer.Serialize(disc)));
+
+// ---- TuntapInfo（18 成员，含全部尾部可选字段） ----
+{
+    var info = new TuntapInfo
+    {
+        MachineId = "B",
+        Status = TuntapStatus.Running,
+        IP = IPAddress.Parse("10.0.0.2"),
+        PrefixLength = 24,
+        Name = "linker",
+        Lans = [lan],
+        Wan = IPAddress.Parse("192.168.1.10"),
+        SetupError = string.Empty,
+        NatError = string.Empty,
+        SystemInfo = "win",
+        Forwards = [fwd],
+        Switch = TuntapSwitch.Gateway | TuntapSwitch.AutoConnect,
+        NetworkName = "net",
+        Mtu = 1420,
+        MssFix = 1380,
+        VlsmStatus = TuntapVlsmStatus.TwoWay,
+        FecProfile = [fec],
+        Discoverys = [disc],
+    };
+    var bytes = MemoryPackSerializer.Serialize(info);
+    Emit("tuntapmsg.tuntapinfo.hex", Hex(bytes));
+    var back = MemoryPackSerializer.Deserialize<TuntapInfo>(bytes);
+    Emit(
+        "tuntapmsg.tuntapinfo.roundtrip",
+        $"{back.MachineId}/{(byte)back.Status}/{back.IP}/{back.PrefixLength}/{back.Name}/{back.Lans.Count}/{back.Wan}/{back.SystemInfo}/{back.Forwards.Count}/{(int)back.Switch}/{back.NetworkName}/{back.Mtu}/{back.MssFix}/{(byte)back.VlsmStatus}/{back.FecProfile.Count}/{back.Discoverys.Count}");
+}
+{
+    var d = new TuntapInfo();
+    Emit("tuntapmsg.tuntapinfo.default_fields", $"{d.IP}/{d.PrefixLength}/{d.Wan}/{(byte)d.Status}/{(int)d.Switch}");
 }
