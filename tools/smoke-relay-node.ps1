@@ -1,6 +1,7 @@
 ﻿# 中继端到端冒烟（主控 2103 Ask → 中继节点握手配对 → 双向透传）：
 #   signal 开 `--relay-port 18702`（中继节点，ResolverType.Relay = 2）+ 两个 agent A/B；
-#   A 调 `POST /api/relay/ask`（to=B, flow=7）→ 主控建许可 + 回节点表（host = 127.0.0.1:18702，master_id 非空）；
+#   节点对外 `Host` = **控制端口**（18780，C# 一个 ServicePort 全角色：首字节 1/2/9 分流）；
+#   A 调 `POST /api/relay/ask`（to=B, flow=7）→ 主控建许可 + 回节点表（host = 127.0.0.1:18780，master_id 非空）；
 #   `GET /api/relay/nodes` 也看得到这个节点；
 #   A 在后台做 `mode=ask` 握手（发 "hello" 等回显），B 随后 `mode=answer` 握手（读 "hello" 写回）→ 双方都拿到 "hello"。
 $ErrorActionPreference = 'Continue'
@@ -38,7 +39,7 @@ try {
     $node = [regex]::Match($ask, '"host":"([^"]+)"').Groups[1].Value
     $master = [regex]::Match($ask, '"master_id":"([^"]+)"').Groups[1].Value
     Write-Output ("NODE=$node MASTER=$master")
-    if ($node -notlike '*18702*') { Write-Output 'ASK-NODE-HOST-WRONG'; $ok = $false }
+    if ($node -notlike '*18780*') { Write-Output 'ASK-NODE-HOST-WRONG'; $ok = $false }
     if ([string]::IsNullOrEmpty($master)) { Write-Output 'ASK-MASTER-ID-EMPTY'; $ok = $false }
 } catch { Write-Output ("ASK-ERR: " + $_.Exception.Message); $ok = $false }
 
@@ -57,7 +58,7 @@ try {
 try {
     $nodes = GetApi 18790 '/api/relay/nodes'
     Write-Output ("NODES: " + $nodes)
-    if ($nodes -notlike '*18702*') { Write-Output 'NODES-LIST-MISSING'; $ok = $false }
+    if ($nodes -notlike '*18780*') { Write-Output 'NODES-LIST-MISSING'; $ok = $false }
 } catch { Write-Output ("NODES-ERR: " + $_.Exception.Message); $ok = $false }
 
 if ($ok) {

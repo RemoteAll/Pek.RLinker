@@ -368,6 +368,9 @@ impl RelayMaster {
         if !same {
             g.nodes.insert(node_id.clone(), self_node);
         }
+        // C# `NodeReportTransfer.BuildShareKey` 同格式日志（`Name` = "relay"），方便互导 shareKey
+        log::info!("build relay share key : {}", g.share_key);
+        log::info!("build relay share key manager: {}", g.share_key_manager);
         log::info!("中继节点 shareKey 已构建：node_id={node_id} host={ip}:{port}（节点表已放本机节点）");
     }
 

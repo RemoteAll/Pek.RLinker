@@ -115,8 +115,10 @@ async fn main() -> anyhow::Result<()> {
         match TcpListener::bind((host.as_str(), relay_port)).await {
             Ok(l) => {
                 log::info!("relay node TCP listening on {host}:{relay_port}（ResolverType.Relay = 2）");
-                // 与信令主控的 2103 Ask / 2105 Nodes 共用同一个 `RelayNode`（许可表在进程内）
-                state.set_relay_host(&format!("{host}:{relay_port}"));
+                // 节点对外 `Host` 用**控制端口**：C# 一个 `ServicePort` 全角色（control 端口按首字节
+                // 1/2/9 分流：messenger / relay / node-connection），主控拨节点（首字节 9）与客户端走中继
+                // （首字节 2）都打这个端口；`--relay-port` 只是额外的只接 relay 的监听
+                state.set_relay_host(&format!("{host}:{control_port}"));
                 tokio::spawn(state.relay_node().serve(l));
             }
             Err(e) => log::error!("中继节点端口 {host}:{relay_port} 监听失败: {e}"),
