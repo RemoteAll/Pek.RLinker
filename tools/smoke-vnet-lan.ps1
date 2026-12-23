@@ -31,8 +31,13 @@ try {
     Write-Output ("VNET-A: " + $va.Content)
     if ($va.Content -notlike '*192.168.50.0/24*') { Write-Output 'LAN-ROUTE-MISS'; $ok = $false }
     if ($va.Content -like '*10.0.0.0/24*') { Write-Output 'VIP-NET-NOT-FILTERED'; $ok = $false }
-    $dupCount = ([regex]::Matches($va.Content, [regex]::Escape('192.168.50.0/24'))).Count
+    # lan_routes 里只能出现一条（cidr_routes 里也会出现一次，属正常）
+    $dupCount = ([regex]::Matches($va.Content, [regex]::Escape('"cidr":"192.168.50.0/24"'))).Count
     if ($dupCount -ne 1) { Write-Output ("DUP-LAN-NOT-FILTERED: " + $dupCount); $ok = $false }
+    # CIDR 表（C# TuntapCidrDecenterManager）：派生网段 + 各机虚拟 IP /32 都在表里
+    if ($va.Content -notmatch '"192\.168\.50\.0/24":"B"') { Write-Output 'CIDR-LAN-MISS'; $ok = $false }
+    if ($va.Content -notmatch '"10\.0\.0\.2/32":"B"') { Write-Output 'CIDR-VIP-B-MISS'; $ok = $false }
+    if ($va.Content -notmatch '"10\.0\.0\.1/32":"A"') { Write-Output 'CIDR-VIP-A-MISS'; $ok = $false }
 } catch { Write-Output ("VNET-ERR: " + $_.Exception.Message); $ok = $false }
 
 try {
@@ -67,6 +72,13 @@ try {
     $va2 = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/vnet' -Method POST -Headers $hdr -ContentType 'application/json' -Body $bodyA2 -TimeoutSec 10 -UseBasicParsing
     Write-Output ("VNET-A2: " + $va2.Content)
     if ($va2.Content -notmatch '"lan_routes":\[\]') { Write-Output 'DUP-NET-NOT-FILTERED'; $ok = $false }
+    # 旧网段从 CIDR 表也清掉了（清空重建），但两台机器的 vip /32 仍在
+    if ($va2.Content -match '192\.168\.50\.0/24') { Write-Output 'STALE-CIDR-LAN'; $ok = $false }
+    if ($va2.Content -notmatch '"10\.0\.0\.2/32":"B"') { Write-Output 'CIDR-VIP-B-LOST'; $ok = $false }
+    # 旧派生网段不得再可路由
+    $gone = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/vnet/inject' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"dst":"192.168.50.7","payload":"stale-net"}' -TimeoutSec 10 -UseBasicParsing
+    Write-Output ("INJECT-STALE: " + $gone.Content)
+    if ($gone.Content -like '*"ok":true*') { Write-Output 'STALE-NET-STILL-ROUTABLE'; $ok = $false }
 } catch { Write-Output ("VNET-A2-ERR: " + $_.Exception.Message); $ok = $false }
 
 if ($ok) { Write-Output 'VNET-LAN-OK' } else { Write-Output 'VNET-LAN-FAIL' }

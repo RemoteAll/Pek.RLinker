@@ -222,6 +222,7 @@ fn main() {
             fec_profile: vec![fec.clone()],
             discoverys: vec![disc.clone()],
             available: true,
+            exists: false,
         };
         let bytes = info.serialize();
         emit("tuntapmsg.tuntapinfo.hex", &hex(&bytes));

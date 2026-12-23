@@ -720,6 +720,9 @@ pub struct TuntapInfo {
     pub discoverys: Vec<DiscoveryInfo>,
     /// C# `TuntapInfo.Available`（默认 `true`）；**不上线**（formatter 里没有这个成员）
     pub available: bool,
+    /// C# `TuntapInfo.Exists`（冲突标志，默认 `false`）；**不上线**（formatter 里没有这个成员）；
+    /// C# 在 `TuntapDecenter` 里只置回 `false`，`TuntapCidrDecenterManager.AddRoute` 用它决定 `SetIP` / `RemoveIP`
+    pub exists: bool,
 }
 
 impl Default for TuntapInfo {
@@ -745,6 +748,7 @@ impl Default for TuntapInfo {
             fec_profile: Vec::new(),
             discoverys: Vec::new(),
             available: true,
+            exists: false,
         }
     }
 }
@@ -874,7 +878,9 @@ impl TuntapInfo {
             vlsm_status,
             fec_profile,
             discoverys,
+            // C# `Available` / `Exists` 都不上线，反序列化后取默认值（true / false）
             available: true,
+            exists: false,
         }))
     }
 
@@ -1079,6 +1085,7 @@ mod tests {
             }],
             discoverys: vec![DiscoveryInfo::default()],
             available: true,
+            exists: false,
         };
         let bytes = info.serialize();
         assert_eq!(bytes[0], 18);

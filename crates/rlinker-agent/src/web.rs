@@ -82,6 +82,8 @@ pub struct VnetState {
     pub peer_lans: HashMap<String, Vec<(Ipv4Addr, u8)>>,
     /// 由 `peer_lans` 经 `core::tuntap_cidr::parse_ips`（C# ParseIPs 1:1）派生出的路由
     pub derived_routes: Vec<VnetRoute>,
+    /// C# `TuntapCidrDecenterManager`：CIDR 表（网段/虚拟 IP → 机 ID）+ 隧道表
+    pub decenter: rlinker_core::tuntap_cidr::TuntapCidrDecenter,
     /// 最近收到的 IP 包记录（诊断用，最多 256 条）
     pub rx: Vec<serde_json::Value>,
     /// 当前虚拟网卡设备（系统 TUN 或 loopback）
@@ -101,6 +103,7 @@ impl Default for VnetState {
             routes: Vec::new(),
             peer_lans: HashMap::new(),
             derived_routes: Vec::new(),
+            decenter: rlinker_core::tuntap_cidr::TuntapCidrDecenter::new(),
             rx: Vec::new(),
             device: None,
             bridge: None,
@@ -126,10 +129,17 @@ fn push_rx(vn: &mut VnetState, v: serde_json::Value) {
     vn.rx.push(v);
 }
 
-/// 解析目标 IPv4 地址应走哪个对端：VIP 精确匹配 → 子网路由最长前缀匹配。
+/// 解析目标 IPv4 地址应走哪个对端：VIP 精确匹配 → C# `TuntapCidrDecenterManager.FindValue`
+/// （CIDR 表：LAN 网段 + 各机虚拟 IP `/32`，最长前缀）→ 显式子网路由最长前缀匹配。
 pub fn resolve_peer(vn: &VnetState, dst: Ipv4Addr) -> Option<String> {
     if let Some(peer) = vn.peer_vips.get(&IpAddr::V4(dst)) {
         return Some(peer.clone());
+    }
+    if let Some((machine, _, _)) = vn
+        .decenter
+        .find_value(rlinker_core::tuntap::to_value(&dst.octets()))
+    {
+        return Some(machine);
     }
     let entries: Vec<(Ipv4Addr, u8, &str)> = vn
         .routes
@@ -161,6 +171,8 @@ fn vnet_json(vn: &VnetState) -> serde_json::Value {
             .iter()
             .map(|r| serde_json::json!({"cidr": format!("{}/{}", r.network, r.prefix), "peer": r.peer}))
             .collect::<Vec<_>>(),
+        // C# `TuntapCidrDecenterManager.CidrRoutes`（"IP/前缀" → 机 ID）
+        "cidr_routes": vn.decenter.cidr_routes().into_iter().collect::<HashMap<String, String>>(),
         "device": vn.device_kind.as_ref().map(|k| serde_json::json!({
             "kind": k,
             "name": vn.device_name.clone().unwrap_or_default(),
@@ -311,7 +323,7 @@ pub fn derive_lan_routes(vn: &mut VnetState, my_id: &str) -> usize {
     // 网段重复（exists）与排除表（exclude，本 API 暂不提供）仍按 C# 规则工作。
     let lists = parse_ips(&mut infos, my_id, u32::MAX, &[]);
     let mut derived = Vec::new();
-    for l in lists {
+    for l in &lists {
         for ip in &l.ips {
             derived.push(VnetRoute {
                 network: to_ip(ip.network),
@@ -321,6 +333,27 @@ pub fn derive_lan_routes(vn: &mut VnetState, my_id: &str) -> usize {
         }
     }
     vn.derived_routes = derived;
+
+    // C# `TuntapCidrDecenterManager.AddRoute`（顺序照抄，决定 CIDR 表 / 隧道表的内容）：
+    //   ① SetIPs(ipsList)；② 对 `Available && Exists == false` 的机器 SetIP(vip, /32)；
+    //   ③ 对 `Available == false || Exists || IP == 0.0.0.0` 的机器 RemoveIP。
+    // 先清空再重建（等价 C# `Clear()` + `AddRoute`）：C# 的 `cidrManager.Add` 只增不删，
+    // 对端网段消失后旧条目会残留；本项目路由每轮全量重算，从空表重建才不会与 `derived_routes` 不一致。
+    vn.decenter.clear();
+    vn.decenter.set_ips(&lists);
+    for info in infos.iter() {
+        if info.available && !info.exists {
+            let ip = rlinker_core::tuntap::to_value(&info.ip.unwrap_or([0, 0, 0, 0]));
+            let pv = rlinker_core::tuntap::to_prefix_value(info.prefix_length);
+            vn.decenter.set_ip(&info.machine_id, ip, pv);
+        }
+    }
+    for info in infos.iter() {
+        let ip = info.ip.unwrap_or([0, 0, 0, 0]);
+        if !info.available || info.exists || ip == [0, 0, 0, 0] {
+            vn.decenter.remove_ip(&info.machine_id);
+        }
+    }
     vn.derived_routes.len()
 }
 
@@ -1286,6 +1319,12 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         if let Some(e) = apply_err {
             let resp = serde_json::json!({"ok": false, "error": e});
             return respond_json(&mut stream, 200, &resp.to_string()).await;
+        }
+        // 用 C# 的 ParseIPs + AddRoute 规则从 `lans` 派生路由并刷新 CIDR 表
+        {
+            let my_id = state.config.lock().unwrap().machine_id.clone();
+            let mut vn = state.vnet.lock().unwrap();
+            derive_lan_routes(&mut vn, &my_id);
         }
         let kind = v
             .get("kind")
