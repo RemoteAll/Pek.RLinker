@@ -22,3 +22,5 @@ tools/cs-forward-vectors/bin/
 tools/cs-forward-vectors/obj/
 tools/cs-socks5-vectors/bin/
 tools/cs-socks5-vectors/obj/
+tools/cs-tuntap-vectors/bin/
+tools/cs-tuntap-vectors/obj/

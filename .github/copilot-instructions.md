@@ -28,7 +28,7 @@
 ## 常用命令
 
 ```powershell
-cargo test -p rlinker-core           # 纯逻辑单测（当前 83 个）
+cargo test -p rlinker-core           # 纯逻辑单测（当前 88 个）
 cargo test -p rlinker-rt             # 运行时单测（当前 12 个）
 cargo check --workspace              # 工作区编译
 cargo build --workspace --bins       # 出信令服务端 / agent 二进制
@@ -38,6 +38,7 @@ cargo build --workspace --bins       # 出信令服务端 / agent 二进制
 .\tools\smoke-relay.ps1              # 旧中继兜底冒烟（--relay-only，RELAY-OK）
 .\tools\align-cs-forward.ps1          # C# <-> Rust 转发报头向量逐行对比（CS-FORWARD-ALIGN-OK）
 .\tools\align-cs-socks5.ps1           # C# <-> Rust SOCKS5 协议向量逐行对比（CS-SOCKS5-ALIGN-OK，32 行）
+.\tools\align-cs-tuntap.ps1           # C# <-> Rust tuntap 纯逻辑向量逐行对比（CS-TUNTAP-ALIGN-OK，87 行）
 ```
 
 ## 每轮收尾（务必）
