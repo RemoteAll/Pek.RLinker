@@ -601,7 +601,16 @@ impl ForwardProxy {
 
         // 发 Syn（Length = 0，对齐 C# `token.ReadPacket.Length = length`；`Tunneling` 返回 0）
         // SOCKS5/HTTP 非 CONNECT 请求的请求头需要当成首包数据带过去（C# `return length`）
-        self.send_with_flow(&flow, FLAG_SYN, &early_data).await;
+        log::debug!(
+            "forward 发 Syn：对端 {} 目标 {:?}:{} 客户端端口 {}（buffer_size={}）",
+            cache.machine_id,
+            value_to_ipv4(dst_addr),
+            dst_port,
+            client.port(),
+            cache.buffer_size
+        );
+        let sent = self.send_with_flow(&flow, FLAG_SYN, &early_data).await;
+        log::debug!("forward Syn 已投递：对端 {} 结果 {sent}", cache.machine_id);
 
         let approved = match tokio::time::timeout(SYNACK_TIMEOUT, syn_rx).await {
             Ok(Ok(v)) => Some(v),
@@ -637,14 +646,25 @@ impl ForwardProxy {
             dst_port: header.dst_port,
         };
         let flow = self.tcp_flows.lock().unwrap().get(&key).cloned();
-        if let Some(flow) = flow {
-            {
-                let mut h = flow.header.lock().unwrap();
-                h.src_addr = header.src_addr;
-                h.src_port = header.src_port;
+        match flow {
+            Some(flow) => {
+                {
+                    let mut h = flow.header.lock().unwrap();
+                    h.src_addr = header.src_addr;
+                    h.src_port = header.src_port;
+                }
+                if let Some(tx) = flow.synack.lock().unwrap().take() {
+                    let _ = tx.send((header.src_addr, header.src_port));
+                }
+                log::debug!(
+                    "forward 收到 SynAck：对端 {peer} 客户端端口 {} 目标端点 {:?}:{}",
+                    header.port,
+                    value_to_ipv4(header.dst_addr),
+                    header.dst_port
+                );
             }
-            if let Some(tx) = flow.synack.lock().unwrap().take() {
-                let _ = tx.send((header.src_addr, header.src_port));
+            None => {
+                log::debug!("forward SynAck 找不到流（对端 {peer}，键 {key:?}），丢弃");
             }
         }
     }
@@ -761,6 +781,7 @@ impl ForwardProxy {
             log::debug!("forward Psh 找不到流（对端 {peer}，键 {key:?}），丢弃 {} 字节", data.len());
             return;
         };
+        log::debug!("forward 收到 Psh：对端 {peer} {} 字节（客户端端口 {}）", data.len(), header.port);
         let _ = flow.state.sending_tx.send(header.buffer_size > 0);
         if !data.is_empty() {
             if flow.pipe_tx.send(data.to_vec()).await.is_err() {
@@ -793,6 +814,7 @@ impl ForwardProxy {
             );
             return;
         };
+        log::debug!("forward 收到 PshAck：对端 {peer} {} 字节（客户端端口 {}）", data.len(), header.port);
         let _ = flow.state.sending_tx.send(header.buffer_size > 0);
         if !data.is_empty() {
             if flow.pipe_tx.send(data.to_vec()).await.is_err() {

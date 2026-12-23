@@ -13,26 +13,42 @@ New-Item -ItemType Directory -Force -Path $art | Out-Null
 $csdir = 'G:\Temp\linker-cs\src\linker\bin\Debug\net8.0'
 $cfg = Join-Path $csdir 'configs'
 
-# --- 0) 本地回显服务（19500） ---
-$echoJob = Start-Job -ScriptBlock {
-    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 19500)
-    $listener.Start()
-    try {
+# --- 0) 本地回显服务（19500）：独立 powershell 进程 ---
+# 不用 Start-Job：PS 5.1 的 Stop-Job 会卡在阻塞的 Read() 上（实测会一直挂住），
+# 且脚本被杀后 job 子进程会成为孤儿继续占 19500。改成独立进程 + Stop-Process。
+$echoScript = Join-Path $art 'echo-19500.ps1'
+@'
+$listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 19500)
+$listener.Start()
+try {
+    while ($true) {
+        $client = $listener.AcceptTcpClient()
+        $s = $client.GetStream()
+        $buf = New-Object byte[] 4096
         while ($true) {
-            $client = $listener.AcceptTcpClient()
-            $s = $client.GetStream()
-            $buf = New-Object byte[] 4096
-            while ($true) {
-                $n = $s.Read($buf, 0, $buf.Length)
-                if ($n -le 0) { break }
-                $s.Write($buf, 0, $n)
-                $s.Flush()
-            }
-            $client.Close()
+            $n = $s.Read($buf, 0, $buf.Length)
+            if ($n -le 0) { break }
+            $s.Write($buf, 0, $n)
+            $s.Flush()
         }
-    } catch { }
-    finally { $listener.Stop() }
+        $client.Close()
+    }
+} catch { }
+finally { $listener.Stop() }
+'@ | Set-Content -Path $echoScript -Encoding utf8
+$echoProc = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',$echoScript) -PassThru -WindowStyle Hidden
+# 探活：确认 19500 真的在听（最多 5s），否则直接报错退出（不再黑盒跑到底）
+$echoUp = $false
+for ($i = 0; $i -lt 20 -and -not $echoUp; $i++) {
+    try {
+        $probe = New-Object System.Net.Sockets.TcpClient
+        $probe.Connect('127.0.0.1', 19500)
+        $probe.Close()
+        $echoUp = $true
+    } catch { Start-Sleep -Milliseconds 250 }
 }
+if (-not $echoUp) { Write-Output 'ECHO-LISTEN-FAIL（19500 未在监听）'; return }
+Write-Output 'ECHO-LISTEN-OK'
 
 # --- 1) C# 配置 ---
 $clientPath = Join-Path $cfg 'client.json'
@@ -107,4 +123,4 @@ if (-not $ok) {
 if ($ok) { Write-Output 'INTEROP-RELAY-DATA-OK' } else { Write-Output 'INTEROP-RELAY-DATA-FAIL' }
 
 foreach ($p in @($a, $cs, $sig)) { try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {} }
-try { Stop-Job $echoJob -ErrorAction SilentlyContinue; Remove-Job $echoJob -Force -ErrorAction SilentlyContinue } catch {}
+try { if ($echoProc -and -not $echoProc.HasExited) { Stop-Process -Id $echoProc.Id -Force -ErrorAction SilentlyContinue } } catch {}
