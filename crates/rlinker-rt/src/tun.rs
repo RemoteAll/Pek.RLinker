@@ -779,6 +779,48 @@ pub async fn add_route(device_name: &str, network: Ipv4Addr, prefix: u8) -> io::
     }
 }
 
+/// 删除系统 TUN 设备上的一条网段路由（对应 C# `AddRoute` 里的 `RemoveRoute(removeItems)`）。
+/// Windows 用 `netsh interface ipv4 delete route`（C# 用 `route delete <网段>`），Linux 用 `ip route del`。
+/// 需要 root/管理员权限。
+pub async fn remove_route(device_name: &str, network: Ipv4Addr, prefix: u8) -> io::Result<()> {
+    let prefix = prefix.min(32);
+    let what = format!("删除路由 {network}/{prefix}（设备 {device_name}）");
+    #[cfg(windows)]
+    {
+        let args = vec![
+            "interface".to_string(),
+            "ipv4".to_string(),
+            "delete".to_string(),
+            "route".to_string(),
+            format!("prefix={network}/{prefix}"),
+            format!("interface={device_name}"),
+            "store=active".to_string(),
+        ];
+        run_cmd("netsh", &args, &what).await?;
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let args = vec![
+            "route".to_string(),
+            "del".to_string(),
+            format!("{network}/{prefix}"),
+            "dev".to_string(),
+            device_name.to_string(),
+        ];
+        run_cmd("ip", &args, &what).await?;
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (network, prefix);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("当前平台不支持自动删除虚拟网卡路由（设备 {device_name}）"),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

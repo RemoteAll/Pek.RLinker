@@ -105,6 +105,21 @@ impl TuntapCidrDecenter {
     }
 }
 
+/// C# `TuntapCidrDecenterManager.AddRoute` 的系统路由差异（`LinkerTunDeviceRouteItemComparer`
+/// 比 `Address && PrefixLength`）：
+/// `remove = 上次有、这次没有`（`routeItems.Except(_routeItems)` → `RemoveRoute`）；
+/// `add = 这次有、上次没有`（C# 是 `AddRoute(_routeItems)` 整表重加，这里只加新增项，效果等价且不刷重复路由错误）。
+///
+/// 参数为 `(网段, 前缀)`（网段即 C# `ToNetworkIP(Address, PrefixLength)` 的结果）。
+pub fn route_items_diff(
+    old: &[(u32, u8)],
+    new: &[(u32, u8)],
+) -> (Vec<(u32, u8)>, Vec<(u32, u8)>) {
+    let remove: Vec<(u32, u8)> = old.iter().filter(|x| !new.contains(x)).cloned().collect();
+    let add: Vec<(u32, u8)> = new.iter().filter(|x| !old.contains(x)).cloned().collect();
+    (remove, add)
+}
+
 /// C# `TuntapCidrDecenterManager.ParseIPs(infos)`：按对端上报的 `TuntapInfo` 生成每机的 LAN 列表。
 ///
 /// 规则（逐条照抄 C#）：
@@ -326,5 +341,30 @@ mod tests {
         assert_eq!(d.tunnel_lookup(v("10.0.0.5")), None);
         d.clear();
         assert_eq!(d.find_value(v("192.168.20.9")), None);
+    }
+
+    #[test]
+    fn route_items_diff_matches_csharp_except() {
+        let a = (v("192.168.20.0"), 24u8);
+        let b = (v("192.168.30.0"), 24u8);
+        let c = (v("172.16.5.0"), 16u8);
+        // 上次 a+b，这次 b+c：删 a（旧有新无），加 c（新有旧无）；b 不变
+        let (remove, add) = route_items_diff(&[a, b], &[b, c]);
+        assert_eq!(remove, vec![a]);
+        assert_eq!(add, vec![c]);
+        // 完全相同 → 无增无删
+        let (remove, add) = route_items_diff(&[a, b], &[a, b]);
+        assert!(remove.is_empty() && add.is_empty());
+        // 空 → 有；有 → 空
+        let (remove, add) = route_items_diff(&[], &[a]);
+        assert!(remove.is_empty());
+        assert_eq!(add, vec![a]);
+        let (remove, add) = route_items_diff(&[a], &[]);
+        assert_eq!(remove, vec![a]);
+        assert!(add.is_empty());
+        // 同网段不同前缀视为不同条目（C# `LinkerTunDeviceRouteItemComparer` 比 Address && PrefixLength）
+        let (remove, add) = route_items_diff(&[(a.0, 24)], &[(a.0, 16)]);
+        assert_eq!(remove, vec![(a.0, 24)]);
+        assert_eq!(add, vec![(a.0, 16)]);
     }
 }

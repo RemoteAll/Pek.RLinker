@@ -84,6 +84,8 @@ pub struct VnetState {
     pub derived_routes: Vec<VnetRoute>,
     /// C# `TuntapCidrDecenterManager`：CIDR 表（网段/虚拟 IP → 机 ID）+ 隧道表
     pub decenter: rlinker_core::tuntap_cidr::TuntapCidrDecenter,
+    /// C# `TuntapCidrDecenterManager.routeItems`：已下发给系统网卡的路由项（`(网段, 前缀)`）
+    pub route_items: Vec<(Ipv4Addr, u8)>,
     /// 最近收到的 IP 包记录（诊断用，最多 256 条）
     pub rx: Vec<serde_json::Value>,
     /// 当前虚拟网卡设备（系统 TUN 或 loopback）
@@ -104,6 +106,7 @@ impl Default for VnetState {
             peer_lans: HashMap::new(),
             derived_routes: Vec::new(),
             decenter: rlinker_core::tuntap_cidr::TuntapCidrDecenter::new(),
+            route_items: Vec::new(),
             rx: Vec::new(),
             device: None,
             bridge: None,
@@ -357,6 +360,66 @@ pub fn derive_lan_routes(vn: &mut VnetState, my_id: &str) -> usize {
     vn.derived_routes.len()
 }
 
+/// 应下发给系统网卡的路由目标集：显式 `routes` + 派生 `derived_routes`（按 `(网段, 前缀)` 去重）。
+/// 对应 C# `AddRoute` 里由 `ParseIPs` 结果构造的 `_routeItems`（C# 没有显式 `routes` 这一层）。
+pub fn os_route_targets(vn: &VnetState) -> Vec<(Ipv4Addr, u8)> {
+    let mut out: Vec<(Ipv4Addr, u8)> = Vec::new();
+    for r in vn.routes.iter().chain(vn.derived_routes.iter()) {
+        let item = (r.network, r.prefix);
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// C# `TuntapCidrDecenterManager.AddRoute` 的系统路由部分（`RemoveRoute(removeItems)` + `AddRoute(_routeItems)`）：
+/// 算差异 → `remove_route` 删旧的、`add_route` 加新的 → 把 `routeItems` 置为本次目标集（C# 同样无条件置位）。
+/// 只对系统虚拟网卡（`kind == "os"`）下发；返回错误列表（调用方可回给前端）。
+pub async fn sync_os_routes(state: &Arc<AppState>) -> Vec<String> {
+    let (dev_kind, dev_name, old, new) = {
+        let vn = state.vnet.lock().unwrap();
+        (
+            vn.device_kind.clone(),
+            vn.device_name.clone(),
+            vn.route_items.clone(),
+            os_route_targets(&vn),
+        )
+    };
+    let mut errors: Vec<String> = Vec::new();
+    if dev_kind.as_deref() != Some("os") {
+        return errors;
+    }
+    let Some(dev_name) = dev_name else {
+        return errors;
+    };
+    let old_v: Vec<(u32, u8)> = old
+        .iter()
+        .map(|(n, p)| (rlinker_core::tuntap::to_value(&n.octets()), *p))
+        .collect();
+    let new_v: Vec<(u32, u8)> = new
+        .iter()
+        .map(|(n, p)| (rlinker_core::tuntap::to_value(&n.octets()), *p))
+        .collect();
+    let (remove, add) = rlinker_core::tuntap_cidr::route_items_diff(&old_v, &new_v);
+    for (net, prefix) in remove {
+        let net_ip = rlinker_core::tuntap::to_ip(net);
+        if let Err(e) = rlinker_rt::tun::remove_route(&dev_name, net_ip, prefix).await {
+            log::warn!("{e}");
+            errors.push(e.to_string());
+        }
+    }
+    for (net, prefix) in add {
+        let net_ip = rlinker_core::tuntap::to_ip(net);
+        if let Err(e) = rlinker_rt::tun::add_route(&dev_name, net_ip, prefix).await {
+            log::warn!("{e}");
+            errors.push(e.to_string());
+        }
+    }
+    state.vnet.lock().unwrap().route_items = new;
+    errors
+}
+
 /// 启动虚拟网卡设备并接通桥接（设备 ↔ 隧道）；若已有设备会先关闭。
 pub async fn start_vnet_device(
     state: &Arc<AppState>,
@@ -374,9 +437,9 @@ pub async fn start_vnet_device(
 
     let mut config_errors: Vec<String> = Vec::new();
     if dev_kind == "os" && auto_config {
-        let (my_vip, prefix, routes) = {
+        let (my_vip, prefix, targets) = {
             let vn = state.vnet.lock().unwrap();
-            (vn.my_vip, vn.my_prefix, vn.routes.clone())
+            (vn.my_vip, vn.my_prefix, os_route_targets(&vn))
         };
         match my_vip {
             Some(IpAddr::V4(v4)) => {
@@ -388,12 +451,14 @@ pub async fn start_vnet_device(
             Some(other) => config_errors.push(format!("vip {other} 不是 IPv4，跳过自动地址配置")),
             None => config_errors.push("未设置 vip，跳过自动地址配置".to_string()),
         }
-        for r in &routes {
-            if let Err(e) = rlinker_rt::tun::add_route(&dev_name, r.network, r.prefix).await {
-                log::warn!("虚拟网卡路由配置失败（{dev_name} {}/{}）: {e}", r.network, r.prefix);
+        for r in &targets {
+            if let Err(e) = rlinker_rt::tun::add_route(&dev_name, r.0, r.1).await {
+                log::warn!("虚拟网卡路由配置失败（{dev_name} {}/{}）: {e}", r.0, r.1);
                 config_errors.push(e.to_string());
             }
         }
+        // 记录已下发的路由集（C# `routeItems`）
+        state.vnet.lock().unwrap().route_items = targets;
     }
 
     // 桥接：设备侧读包 → 按路由经隧道发往对端
@@ -469,6 +534,8 @@ pub fn stop_vnet_device(state: &AppState) -> bool {
         let h = vn.bridge.take();
         vn.device_name = None;
         vn.device_kind = None;
+        // 设备已关，系统网卡上的路由跟着设备消失；清空记录（C# 同样由设备重建时重新下发）
+        vn.route_items.clear();
         (d, h)
     };
     if let Some(h) = handle {
@@ -1270,26 +1337,8 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
             let mut vn = state.vnet.lock().unwrap();
             derive_lan_routes(&mut vn, &my_id);
         }
-        // 系统虚拟网卡运行中：为新配置的子网路由补系统路由（尽力而为）
-        let mut route_errors: Vec<String> = Vec::new();
-        {
-            let (dev_kind, dev_name, routes) = {
-                let vn = state.vnet.lock().unwrap();
-                (vn.device_kind.clone(), vn.device_name.clone(), vn.routes.clone())
-            };
-            if dev_kind.as_deref() == Some("os") {
-                if let Some(dev_name) = dev_name {
-                    for r in routes {
-                        if let Err(e) =
-                            rlinker_rt::tun::add_route(&dev_name, r.network, r.prefix).await
-                        {
-                            log::warn!("{e}");
-                            route_errors.push(e.to_string());
-                        }
-                    }
-                }
-            }
-        }
+        // 系统虚拟网卡运行中：按 C# `AddRoute` 的差异语义同步系统路由（尽力而为）
+        let route_errors = sync_os_routes(&state).await;
         let resp = {
             let vn = state.vnet.lock().unwrap();
             let mut j = vnet_json(&vn);
