@@ -1,5 +1,5 @@
 //! C# `linker.messenger.updater\UpdaterHelper.cs` + `IUpdaterInstaller.cs`（`UpdaterInstaller`）：
-//! 「检查版本 → 下载 `updater.zip` → 解压覆盖 → 退出进程」全流程（信号服务端本机更新）。
+//! 「检查版本 → 下载 `updater.zip` → 解压覆盖 → 退出进程」全流程（**signal（服务端）与 agent（客户端）共用**）。
 //!
 //! 对应关系：
 //! - `UpdaterHelper.GetUpdateInfo` → [`UpdaterHelper::get_update_info`]（状态机 `Checking → Checked`）；
@@ -17,29 +17,98 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rlinker_core::updater_signal::{
-    UPDATER_STATUS_CHECKED, UPDATER_STATUS_CHECKING, UPDATER_STATUS_DOWNLOADED, UPDATER_STATUS_DOWNLOADING,
-    UPDATER_STATUS_EXTRACTED, UPDATER_STATUS_EXTRACTING,
+    UpdaterInfo, UpdaterInfo170, UPDATER_STATUS_CHECKED, UPDATER_STATUS_CHECKING,
+    UPDATER_STATUS_DOWNLOADED, UPDATER_STATUS_DOWNLOADING, UPDATER_STATUS_EXTRACTED,
+    UPDATER_STATUS_EXTRACTING,
 };
 
 /// C# `ConfigCommonInfo.UpdateUrl` 默认值。
-pub(crate) const DEFAULT_UPDATE_URL: &str = "https://static.snltty.com/downloads/linker";
+pub const DEFAULT_UPDATE_URL: &str = "https://static.snltty.com/downloads/linker";
 /// C# `ConfigCommonInfo.UpdateIntervalSeconds` 默认值。
-pub(crate) const DEFAULT_UPDATE_INTERVAL_SECONDS: u64 = 60;
+pub const DEFAULT_UPDATE_INTERVAL_SECONDS: u64 = 60;
 
-/// C# `UpdaterInfo`（`UpdaterServerTransfer.updateInfo`）的服务端状态。
+/// C# `UpdaterInfo`（`UpdaterServerTransfer.updateInfo` / `UpdaterClientTransfer.updateInfo`）的本地状态。
 #[derive(Clone, Debug, Default)]
-pub(crate) struct UpdaterState {
+pub struct UpdaterState {
     pub version: Option<String>,
     pub msg: Option<Vec<String>>,
     pub date_time: Option<String>,
+    pub machine_id: Option<String>,
     pub status: u8,
     pub length: i64,
     pub current: i64,
+    /// C# `UpdaterInfo.counter`：`Status`/`Length`/`Current` 的 setter 与 `Update()` 各 +1，
+    /// `Updated`（`Interlocked.And(ref counter, 0) > 0`）原子取走并判「是否有变化」。
+    counter: u64,
+}
+
+impl UpdaterState {
+    /// C# `UpdaterInfo.Status` setter：写值并 `counter++`。
+    pub fn set_status(&mut self, v: u8) {
+        self.status = v;
+        self.counter = self.counter.wrapping_add(1);
+    }
+
+    /// C# `UpdaterInfo.Length` setter。
+    pub fn set_length(&mut self, v: i64) {
+        self.length = v;
+        self.counter = self.counter.wrapping_add(1);
+    }
+
+    /// C# `UpdaterInfo.Current` setter。
+    pub fn set_current(&mut self, v: i64) {
+        self.current = v;
+        self.counter = self.counter.wrapping_add(1);
+    }
+
+    /// C# `updateInfo.Current += n`（走 setter → `counter++`）。
+    pub fn add_current(&mut self, n: i64) {
+        self.current += n;
+        self.counter = self.counter.wrapping_add(1);
+    }
+
+    /// C# `UpdaterInfo.Update()`：`counter++`。
+    pub fn touch(&mut self) {
+        self.counter = self.counter.wrapping_add(1);
+    }
+
+    /// C# `UpdaterInfo.Updated`：`Interlocked.And(ref counter, 0) > 0`（取走并返回「有过变化」）。
+    pub fn take_updated(&mut self) -> bool {
+        let v = self.counter;
+        self.counter = 0;
+        v > 0
+    }
+
+    /// 转线上 DTO `UpdaterInfo`（7 成员；`MachineId` 取本地 `machine_id`）。
+    pub fn to_info(&self) -> UpdaterInfo {
+        UpdaterInfo {
+            version: self.version.clone(),
+            msg: self.msg.clone(),
+            date_time: self.date_time.clone(),
+            machine_id: self.machine_id.clone(),
+            status: self.status,
+            length: self.length,
+            current: self.current,
+        }
+    }
+
+    /// 转 `UpdaterInfo170`（`ServerVersion` / `Sync2Server` 由调用方补）。
+    pub fn to_info170(&self) -> UpdaterInfo170 {
+        UpdaterInfo170 {
+            machine_id: self.machine_id.clone(),
+            version: self.version.clone(),
+            status: self.status,
+            length: self.length,
+            current: self.current,
+            server_version: None,
+            sync2_server: false,
+        }
+    }
 }
 
 /// C# `IUpdaterCommonStore`（`ConfigCommonInfo` 的三个字段）。
 #[derive(Clone, Debug)]
-pub(crate) struct UpdaterConfig {
+pub struct UpdaterConfig {
     pub update_url: String,
     pub interval_seconds: u64,
     pub check_update: bool,
@@ -57,7 +126,7 @@ impl Default for UpdaterConfig {
 
 /// C# `UpdaterHelper`：持有 `updateInfo`（这里是与 `SignalState` 共享的 `Arc<Mutex<UpdaterState>>`）+ 配置。
 #[derive(Clone)]
-pub(crate) struct UpdaterHelper {
+pub struct UpdaterHelper {
     state: Arc<Mutex<UpdaterState>>,
     cfg: Arc<Mutex<UpdaterConfig>>,
     /// C# `UpdaterHelper.updateInfo != null`（第一次 `Confirm` 之后才置 true）
@@ -68,7 +137,7 @@ pub(crate) struct UpdaterHelper {
 
 impl UpdaterHelper {
     /// C# `UpdaterHelper` 构造函数（`updaterInstaller.Clear()` 一起做）+ 配置。
-    pub(crate) fn new(
+    pub fn new(
         state: Arc<Mutex<UpdaterState>>,
         cfg: Arc<Mutex<UpdaterConfig>>,
         dir: PathBuf,
@@ -83,18 +152,18 @@ impl UpdaterHelper {
         me
     }
 
-    pub(crate) fn set_config(&self, cfg: UpdaterConfig) {
+    pub fn set_config(&self, cfg: UpdaterConfig) {
         *self.cfg.lock().unwrap() = cfg;
     }
 
     /// C# `UpdaterInstaller.Clear()`：递归删 `./**/*.temp`（上次更新留下的备份）。
-    pub(crate) fn clear(&self) {
+    pub fn clear(&self) {
         clear_files_with_ext(&self.dir, ".temp");
     }
 
     /// C# `UpdaterHelper.GetUpdateInfo(updateInfo)`：`Checking` 或 `> Checked` 时不动；
     /// 否则置 `Checking` → `Check()` → 空时间 = 没查到（还原状态）→ 写 `DateTime`/`Msg`/`Version` + `Checked`。
-    pub(crate) async fn get_update_info(&self) {
+    pub async fn get_update_info(&self) {
         {
             let s = self.state.lock().unwrap();
             // C# `if (updateInfo.Status == Checking || updateInfo.Status > Checked) return;`
@@ -103,22 +172,22 @@ impl UpdaterHelper {
             }
         }
         let status = self.state.lock().unwrap().status;
-        self.state.lock().unwrap().status = UPDATER_STATUS_CHECKING;
+        self.state.lock().unwrap().set_status(UPDATER_STATUS_CHECKING);
         let (datetime, msg, version) = self.check().await;
         if datetime.trim().is_empty() {
-            self.state.lock().unwrap().status = status;
+            self.state.lock().unwrap().set_status(status);
             return;
         }
         let mut s = self.state.lock().unwrap();
         s.date_time = Some(datetime);
         s.msg = Some(msg);
         s.version = Some(version);
-        s.status = UPDATER_STATUS_CHECKED;
+        s.set_status(UPDATER_STATUS_CHECKED);
     }
 
     /// C# `UpdaterInstaller.Check()`：`GET {UpdateUrl}/version.txt`（15s 超时、忽略证书校验）→
     /// `(datetime, msg, version)`；任何失败 → `("", [], "")`。
-    pub(crate) async fn check(&self) -> (String, Vec<String>, String) {
+    pub async fn check(&self) -> (String, Vec<String>, String) {
         let url = format!("{}/version.txt", self.cfg.lock().unwrap().update_url);
         match self.check_inner(&url).await {
             Ok(v) => v,
@@ -151,7 +220,7 @@ impl UpdaterHelper {
 
     /// C# `UpdaterInstaller.DownloadUrlAndSavePath(version)`：`linker.dll` 在 → `linker-any.zip`；
     /// 桌面系统 → `linker-{win|linux|osx}-[musl-]{arch}.zip`；其它 → `("", "")`。保存名恒 `updater.zip`。
-    pub(crate) fn download_url_and_save_path(&self, version: &str) -> (String, String) {
+    pub fn download_url_and_save_path(&self, version: &str) -> (String, String) {
         let base = self.cfg.lock().unwrap().update_url.clone();
         if self.dir.join("linker.dll").exists() || Path::new("linker.dll").exists() {
             return (
@@ -190,7 +259,7 @@ impl UpdaterHelper {
 
     /// C# `UpdaterHelper.Confirm(updateInfo, version)`：版本空 → 不管；已在下载/解压 → 不管；
     /// 否则后台「`Download` → `Install`」。
-    pub(crate) fn confirm(&self, version: &str) {
+    pub fn confirm(&self, version: &str) {
         if version.trim().is_empty() {
             return;
         }
@@ -219,12 +288,12 @@ impl UpdaterHelper {
         let (url, save_path) = self.download_url_and_save_path(version);
         {
             let mut s = self.state.lock().unwrap();
-            s.status = UPDATER_STATUS_DOWNLOADING;
-            s.current = 0;
-            s.length = 0;
+            s.set_status(UPDATER_STATUS_DOWNLOADING);
+            s.set_current(0);
+            s.set_length(0);
         }
         if url.trim().is_empty() {
-            self.state.lock().unwrap().status = status;
+            self.state.lock().unwrap().set_status(status);
             return;
         }
         let path = self.dir.join(&save_path);
@@ -233,7 +302,7 @@ impl UpdaterHelper {
         if let Err(e) = self.download_inner(&url, &path, status).await {
             log::error!("updater 下载失败（{url} → {}）: {e}", path.display());
             let _ = std::fs::remove_file(&path);
-            self.state.lock().unwrap().status = status;
+            self.state.lock().unwrap().set_status(status);
         }
     }
 
@@ -249,13 +318,13 @@ impl UpdaterHelper {
         }
         // C# `updateInfo.Length = response.Content.Headers.ContentLength ?? 0`
         let length = resp.content_length().unwrap_or(0) as i64;
-        self.state.lock().unwrap().length = length;
+        self.state.lock().unwrap().set_length(length);
         // C# 磁盘剩余空间检查（Android 跳过）：`DriveInfo(Path.GetPathRoot(savePath)).AvailableFreeSpace < Length`
         if length > 0 {
             if let Some(free) = free_space_of(path) {
                 if free < length as u64 {
                     log::error!("updater 文件 {length} 字节，磁盘剩余 {free} 字节，放弃下载");
-                    self.state.lock().unwrap().status = status;
+                    self.state.lock().unwrap().set_status(status);
                     return Ok(());
                 }
             }
@@ -270,14 +339,14 @@ impl UpdaterHelper {
             use std::io::Write;
             out.write_all(&chunk)
                 .map_err(|e| format!("写 {} 失败: {e}", path.display()))?;
-            self.state.lock().unwrap().current += chunk.len() as i64;
+            self.state.lock().unwrap().add_current(chunk.len() as i64);
         }
         {
             use std::io::Write;
             out.flush()
                 .map_err(|e| format!("刷 {} 失败: {e}", path.display()))?;
         }
-        self.state.lock().unwrap().status = UPDATER_STATUS_DOWNLOADED;
+        self.state.lock().unwrap().set_status(UPDATER_STATUS_DOWNLOADED);
         Ok(())
     }
 
@@ -290,13 +359,13 @@ impl UpdaterHelper {
         let status = self.state.lock().unwrap().status;
         {
             let mut s = self.state.lock().unwrap();
-            s.status = UPDATER_STATUS_EXTRACTING;
-            s.current = 0;
-            s.length = 0;
+            s.set_status(UPDATER_STATUS_EXTRACTING);
+            s.set_current(0);
+            s.set_length(0);
         }
         match self.install_inner().await {
             Ok(exit) => {
-                self.state.lock().unwrap().status = UPDATER_STATUS_EXTRACTED;
+                self.state.lock().unwrap().set_status(UPDATER_STATUS_EXTRACTED);
                 if exit {
                     log::info!("updater 解压完成 → 退出进程（C# Helper.AppExit(1)）");
                     std::process::exit(1);
@@ -304,7 +373,7 @@ impl UpdaterHelper {
             }
             Err(e) => {
                 log::error!("updater 解压安装失败: {e}");
-                self.state.lock().unwrap().status = status;
+                self.state.lock().unwrap().set_status(status);
             }
         }
     }
@@ -316,12 +385,12 @@ impl UpdaterHelper {
     /// 3. 每个 entry：目标路径 = `FullName.Substring(IndexOf('/'))` 拼到当前目录（**去掉第一段** zip 顶层目录）；
     ///    目录 entry 跳过；目标已存在 → 先改名 `{path}.temp`（失败就跳过该 entry）；
     /// 4. 解压完删 `updater.zip`，Linux/macOS 给 `./linker` 加可执行位，删 `linker.service.exe` / `linker.ics.exe`。
-    pub(crate) async fn install_inner(&self) -> Result<bool, String> {
+    pub async fn install_inner(&self) -> Result<bool, String> {
         if !(cfg!(windows) || cfg!(target_os = "linux") || cfg!(target_os = "macos")) {
             // C#：非 Windows/Linux/macOS 只 `processs(100, 100)` 就返回（不动文件、不退出）
             let mut s = self.state.lock().unwrap();
-            s.length = 100;
-            s.current += 100;
+            s.set_length(100);
+            s.add_current(100);
             return Ok(false);
         }
         let dir = self.dir.clone();
@@ -340,7 +409,7 @@ impl UpdaterHelper {
                 .map_err(|e| format!("读第 {i} 个 entry 失败: {e}"))?;
             total += e.size();
         }
-        self.state.lock().unwrap().length = total as i64;
+        self.state.lock().unwrap().set_length(total as i64);
 
         for i in 0..archive.len() {
             let mut e = archive
@@ -392,7 +461,7 @@ impl UpdaterHelper {
                 use std::io::Write;
                 out.write_all(&buf[..n])
                     .map_err(|err| format!("写 {} 失败: {err}", entry_path.display()))?;
-                self.state.lock().unwrap().current += n as i64;
+                self.state.lock().unwrap().add_current(n as i64);
             }
             {
                 use std::io::Write;
@@ -420,7 +489,7 @@ impl UpdaterHelper {
 
     /// C# `UpdaterServerTransfer.CheckTask()`（`TimerHelper.SetIntervalLong(action, () => ms)`：
     /// **先跑一次**再按 `UpdateIntervalSeconds * 1000` 定时）：`CheckUpdate` 才 `GetUpdateInfo`。
-    pub(crate) fn spawn_check_task(&self) {
+    pub fn spawn_check_task(&self) {
         let me = self.clone();
         tokio::spawn(async move {
             loop {
@@ -765,12 +834,8 @@ mod tests {
         let (port, _h) = spawn_http(vtxt, make_zip()).await;
 
         let state = Arc::new(Mutex::new(UpdaterState {
-            version: None,
-            msg: None,
-            date_time: None,
             status: UPDATER_STATUS_CHECKED,
-            length: 0,
-            current: 0,
+            ..Default::default()
         }));
         let cfg = Arc::new(Mutex::new(UpdaterConfig {
             update_url: format!("http://127.0.0.1:{port}"),
@@ -820,12 +885,8 @@ mod tests {
             check_update: false,
         }));
         let state2 = Arc::new(Mutex::new(UpdaterState {
-            version: None,
-            msg: None,
-            date_time: None,
             status: UPDATER_STATUS_CHECKED,
-            length: 0,
-            current: 0,
+            ..Default::default()
         }));
         let h2 = UpdaterHelper::new(state2.clone(), cfg2, tmp.clone());
         h2.get_update_info().await;
@@ -835,5 +896,41 @@ mod tests {
         assert!(s2.date_time.is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// C# `UpdaterInfo` 的 `counter` / `Updated` / `Update()`：
+    /// `Status`/`Length`/`Current` 的 setter 与 `Update()` 各 +1；`Updated` 是
+    /// `Interlocked.And(ref counter, 0) > 0`（取走后再看 = false）；`to_info`/`to_info170` 字段对齐。
+    #[test]
+    fn updater_state_counter_and_dto_match_csharp() {
+        let mut st = UpdaterState::default();
+        assert!(!st.take_updated(), "初始没变化");
+        st.set_status(UPDATER_STATUS_CHECKING);
+        assert!(st.take_updated(), "set_status 应计一次变化");
+        assert!(!st.take_updated(), "取走后清零");
+        st.set_length(100);
+        st.set_current(0);
+        assert!(st.take_updated());
+        st.add_current(30);
+        assert_eq!(st.current, 30);
+        assert!(st.take_updated(), "add_current 也计一次");
+        st.touch();
+        assert!(st.take_updated(), "Update() = touch()");
+        // 直接写字段不计（C# 只有 setter 才 `Interlocked.Increment`）
+        st.version = Some("1.2.3".to_string());
+        st.date_time = Some("2026-12-24 10:00:00".to_string());
+        st.machine_id = Some("M1".to_string());
+        assert!(!st.take_updated(), "普通字段赋值不计数（C# 同）");
+        let i = st.to_info();
+        assert_eq!(i.version.as_deref(), Some("1.2.3"));
+        assert_eq!(i.machine_id.as_deref(), Some("M1"));
+        assert_eq!(i.status, UPDATER_STATUS_CHECKING);
+        assert_eq!(i.length, 100);
+        assert_eq!(i.current, 30);
+        let i170 = st.to_info170();
+        assert_eq!(i170.machine_id.as_deref(), Some("M1"));
+        assert_eq!(i170.status, UPDATER_STATUS_CHECKING);
+        assert_eq!(i170.server_version, None);
+        assert!(!i170.sync2_server);
     }
 }

@@ -688,6 +688,33 @@ async fn main() -> anyhow::Result<()> {
                     ),
                 }
             }
+            // Updater 客户端事件（C# `UpdaterClientMessenger`：2604/2602/2616/2606/2610/2612）——
+            // 落到 agent 的 `UpdaterClient`（第 62 步接），现在先记日志不丢事件。
+            SignalEvent::UpdaterConfirm { info } => log::info!(
+                "UpdaterConfirm：version={:?} machine_id={:?}（UpdaterClient 未接，忽略）",
+                info.version,
+                info.machine_id
+            ),
+            SignalEvent::UpdaterUpdate { info } => log::debug!(
+                "UpdaterUpdate：machine_id={:?} status={}",
+                info.machine_id,
+                info.status
+            ),
+            SignalEvent::UpdaterUpdate170 { info } => log::debug!(
+                "UpdaterUpdate170：machine_id={:?} status={}",
+                info.machine_id,
+                info.status
+            ),
+            SignalEvent::UpdaterExit => {
+                log::warn!("UpdaterExit：收到重启指令（C# `Helper.AppExit(1)`）");
+                std::process::exit(1);
+            }
+            SignalEvent::UpdaterSubscribe { machine_id } => {
+                log::debug!("UpdaterSubscribe：{machine_id} 订阅了本机更新状态");
+            }
+            SignalEvent::UpdaterCheck => {
+                log::debug!("UpdaterCheck：服务端让本机马上查更新");
+            }
         }
     }
 

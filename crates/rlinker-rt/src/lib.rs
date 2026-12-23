@@ -17,4 +17,5 @@ pub mod transfer;
 pub mod transport;
 pub mod tun;
 pub mod tuntap_proxy;
+pub mod updater;
 pub mod wanport;

@@ -25,6 +25,10 @@ use rlinker_core::relay_signal::{
     RelayCacheInfo, RelayServerNodeStoreInfo, RELAY_ASK, RELAY_GET_CACHE, RELAY_IMPORT,
     RELAY_NODES, RELAY_REMOVE, RELAY_SHARE_FORWARD,
 };
+use rlinker_core::updater_signal::{
+    updater_messenger_ids as upd, UpdaterClientInfo, UpdaterClientInfo170, UpdaterConfirmInfo,
+    UpdaterConfirmServerInfo, UpdaterInfo, UpdaterInfo170,
+};
 use rlinker_core::tuntap_signal::{
     guid_payload, kv_string_guid_payload, parse_guid_payload, parse_routes_payload,
     parse_string_payload, string_payload, ForwardTestWrapInfo, LeaseInfo, TuntapInfo, TT_ID,
@@ -83,6 +87,18 @@ pub enum SignalEvent {
     },
     /// TuntapMessenger `LeaseChange`（2211）：同组网段变了，需要重新申请 IP（C# `tuntapConfigTransfer.RefreshIP()`）
     LeaseChange,
+    /// Updater `Confirm`（2604）：让我升级到该版本（C# `UpdaterClientMessenger.Confirm` → `updaterTransfer.Confirm`）
+    UpdaterConfirm { info: UpdaterConfirmInfo },
+    /// Updater `Update`（2602）：同组某端的更新状态（C# `UpdaterClientMessenger.Update`）
+    UpdaterUpdate { info: UpdaterInfo },
+    /// Updater `Update170`（2616）：同组某端的更新状态（C# `UpdaterClientMessenger.Update170`）
+    UpdaterUpdate170 { info: UpdaterInfo170 },
+    /// Updater `Exit`（2606）：重启本机（C# `UpdaterClientMessenger.Exit` → `Helper.AppExit(1)`）
+    UpdaterExit,
+    /// Updater `Subscribe`（2610）：`machine_id` 那台机订阅我的更新状态（C# `UpdaterClientMessenger.Subscribe`）
+    UpdaterSubscribe { machine_id: String },
+    /// Updater `Check`（2612）：马上查一次服务端更新（C# `UpdaterClientMessenger.Check`）
+    UpdaterCheck,
 }
 
 /// 信令客户端句柄。
@@ -566,6 +582,143 @@ impl SignalClient {
             None
         }
     }
+    /// Updater `UpdateServer170`（2617，`SendReply`）：查服务端更新状态（`UpdaterInfo170`）。
+    /// C# `UpdaterApiController.GetServer` 用的是 2617；`UpdaterClientTransfer.GetUpdateInfo` 用 2620。
+    pub async fn updater_update_server170(&self) -> Option<UpdaterInfo170> {
+        self.updater_server(upd::UPDATE_SERVER170).await
+    }
+
+    /// Updater `UpdateServer186`（2620，`SendReply`）：同 2617，再带 `ServerVersion` + `Sync2Server`。
+    pub async fn updater_update_server186(&self) -> Option<UpdaterInfo170> {
+        self.updater_server(upd::UPDATE_SERVER186).await
+    }
+
+    async fn updater_server(&self, id: u16) -> Option<UpdaterInfo170> {
+        let resp = self.messenger.send_reply(id, Vec::new(), SIGNAL_TIMEOUT).await;
+        if resp.code != RESPONSE_CODE_OK || resp.payload.is_empty() {
+            log::debug!(
+                "updater 查询服务端状态无数据：id={id} code={} 载荷 {} 字节",
+                resp.code,
+                resp.payload.len()
+            );
+            return None;
+        }
+        match UpdaterInfo170::deserialize(&resp.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!(
+                    "updater 服务端状态解析失败（id={id}，{} 字节）: {e}",
+                    resp.payload.len()
+                );
+                None
+            }
+        }
+    }
+
+    /// Updater `Msg`（2614，`SendReply`）：服务端 `UpdaterInfo` 全量（含 `Msg` / `DateTime`）。
+    /// C# `UpdaterApiController.GetMsg`。
+    pub async fn updater_msg(&self) -> Option<UpdaterInfo> {
+        let resp = self
+            .messenger
+            .send_reply(upd::MSG, Vec::new(), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK || resp.payload.is_empty() {
+            log::debug!(
+                "updater Msg 无数据：code={} 载荷 {} 字节",
+                resp.code,
+                resp.payload.len()
+            );
+            return None;
+        }
+        match UpdaterInfo::deserialize(&resp.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("updater Msg 解析失败（{} 字节）: {e}", resp.payload.len());
+                None
+            }
+        }
+    }
+
+    /// Updater `ConfirmServer`（2608，`SendOnly`）：让服务端升级到 `version`（`UpdaterConfirmServerInfo`）。
+    pub async fn updater_confirm_server(&self, version: &str) -> bool {
+        self.messenger
+            .send_only(
+                upd::CONFIRM_SERVER,
+                UpdaterConfirmServerInfo {
+                    version: Some(version.to_string()),
+                }
+                .serialize(),
+            )
+            .await
+    }
+
+    /// Updater `ExitServer`（2609，`SendOnly`）：重启服务端（C# `UpdaterApiController.ExitServer`：`Version = ""`）。
+    pub async fn updater_exit_server(&self) -> bool {
+        self.messenger
+            .send_only(
+                upd::EXIT_SERVER,
+                UpdaterConfirmServerInfo {
+                    version: Some(String::new()),
+                }
+                .serialize(),
+            )
+            .await
+    }
+
+    /// Updater `ConfirmForward`（2603，`SendReply` → 回 `[1]`/`[0]`）：让别人（或本组/全部）升级。
+    /// C# `UpdaterApiController.Confirm`：`OK` 且载荷 `== [1]` 才算成功。
+    pub async fn updater_confirm_forward(&self, confirm: &UpdaterConfirmInfo) -> bool {
+        let resp = self
+            .messenger
+            .send_reply(upd::CONFIRM_FORWARD, confirm.serialize(), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK || resp.payload.as_slice() != [1u8] {
+            log::debug!(
+                "updater ConfirmForward 被拒：code={} 载荷 {:?}",
+                resp.code,
+                resp.payload.first()
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Updater `UpdateForward170`（2615，`SendOnly`）：把自己的更新状态发给 `to_machines` 里的订阅者。
+    pub async fn updater_update_forward170(&self, info: &UpdaterClientInfo170) -> bool {
+        self.messenger
+            .send_only(upd::UPDATE_FORWARD170, info.serialize())
+            .await
+    }
+
+    /// Updater `UpdateForward`（2601，`SendOnly`）：同 2615，载荷是 170 之前的 `UpdaterInfo`。
+    pub async fn updater_update_forward(&self, info: &UpdaterClientInfo) -> bool {
+        self.messenger
+            .send_only(upd::UPDATE_FORWARD, info.serialize())
+            .await
+    }
+
+    /// Updater `ExitForward`（2605，`SendOnly`）：让 `machine_id` 那台机重启（载荷 = string 机 ID）。
+    pub async fn updater_exit_forward(&self, machine_id: &str) -> bool {
+        self.messenger
+            .send_only(upd::EXIT_FORWARD, string_payload(machine_id))
+            .await
+    }
+
+    /// Updater `SubscribeForward`（2611，`SendOnly`，无载荷）：让同组其它机器把状态推给我。
+    pub async fn updater_subscribe_forward(&self) -> bool {
+        self.messenger.send_only(upd::SUBSCRIBE_FORWARD, Vec::new()).await
+    }
+
+    /// Updater `CheckForward`（2613，`SendOnly`）：让同组（或指定机）马上查更新；
+    /// `machine_id` 空 → 空载荷（C# `Helper.EmptyArray`）。
+    pub async fn updater_check_forward(&self, machine_id: &str) -> bool {
+        let payload = if machine_id.trim().is_empty() {
+            Vec::new()
+        } else {
+            string_payload(machine_id)
+        };
+        self.messenger.send_only(upd::CHECK_FORWARD, payload).await
+    }
 }
 
 /// 连接信令服务（C# 对齐的 messenger 通道）：
@@ -963,6 +1116,89 @@ async fn handle_inbound(
                 ),
             }
             req.respond(RESPONSE_CODE_OK, vec![1]);
+        }
+        upd::CONFIRM => {
+            // C# `UpdaterClientMessenger.Confirm`（2604）：`UpdaterConfirmInfo` → `updaterTransfer.Confirm(confirm.Version)`
+            match UpdaterConfirmInfo::deserialize(&req.wrap.payload) {
+                Ok(Some(info)) => {
+                    log::info!(
+                        "updater Confirm：machine_id={:?} version={:?}（→ 通知上层）",
+                        info.machine_id,
+                        info.version
+                    );
+                    if ev_tx.send(SignalEvent::UpdaterConfirm { info }).await.is_err() {
+                        log::debug!("UpdaterConfirm 事件无法送出（上层已退出）");
+                    }
+                }
+                Ok(None) => log::warn!("updater Confirm 载荷为 null"),
+                Err(e) => log::warn!(
+                    "updater Confirm 载荷解析失败（{} 字节）: {e}",
+                    req.wrap.payload.len()
+                ),
+            }
+        }
+        upd::UPDATE => {
+            // C# `UpdaterClientMessenger.Update`（2602）：`UpdaterInfo` → `updaterTransfer.Update(info)`
+            match UpdaterInfo::deserialize(&req.wrap.payload) {
+                Ok(Some(info)) => {
+                    if ev_tx.send(SignalEvent::UpdaterUpdate { info }).await.is_err() {
+                        log::debug!("UpdaterUpdate 事件无法送出（上层已退出）");
+                    }
+                }
+                Ok(None) => log::warn!("updater Update 载荷为 null"),
+                Err(e) => log::warn!(
+                    "updater Update 载荷解析失败（{} 字节）: {e}",
+                    req.wrap.payload.len()
+                ),
+            }
+        }
+        upd::UPDATE170 => {
+            // C# `UpdaterClientMessenger.Update170`（2616）：`UpdaterInfo170` → `updaterTransfer.Update(info)`
+            match UpdaterInfo170::deserialize(&req.wrap.payload) {
+                Ok(Some(info)) => {
+                    if ev_tx.send(SignalEvent::UpdaterUpdate170 { info }).await.is_err() {
+                        log::debug!("UpdaterUpdate170 事件无法送出（上层已退出）");
+                    }
+                }
+                Ok(None) => log::warn!("updater Update170 载荷为 null"),
+                Err(e) => log::warn!(
+                    "updater Update170 载荷解析失败（{} 字节）: {e}",
+                    req.wrap.payload.len()
+                ),
+            }
+        }
+        upd::EXIT => {
+            // C# `UpdaterClientMessenger.Exit`（2606）：`Helper.AppExit(1)`
+            log::warn!("updater Exit：收到重启指令（→ 通知上层退出进程）");
+            if ev_tx.send(SignalEvent::UpdaterExit).await.is_err() {
+                log::debug!("UpdaterExit 事件无法送出（上层已退出）");
+            }
+        }
+        upd::SUBSCRIBE => {
+            // C# `UpdaterClientMessenger.Subscribe`（2610）：载荷 = 订阅者机 ID（string）
+            let mut r = rlinker_core::memorypack::MpReader::new(&req.wrap.payload);
+            match r.string() {
+                Ok(machine_id) => {
+                    let machine_id = machine_id.unwrap_or_default();
+                    if ev_tx
+                        .send(SignalEvent::UpdaterSubscribe { machine_id })
+                        .await
+                        .is_err()
+                    {
+                        log::debug!("UpdaterSubscribe 事件无法送出（上层已退出）");
+                    }
+                }
+                Err(e) => log::warn!(
+                    "updater Subscribe 载荷解析失败（{} 字节）: {e}",
+                    req.wrap.payload.len()
+                ),
+            }
+        }
+        upd::CHECK => {
+            // C# `UpdaterClientMessenger.Check`（2612）：`updaterTransfer.Check()`（无载荷）
+            if ev_tx.send(SignalEvent::UpdaterCheck).await.is_err() {
+                log::debug!("UpdaterCheck 事件无法送出（上层已退出）");
+            }
         }
         other => {
             log::warn!(

@@ -7,7 +7,6 @@
 mod control;
 mod reverse;
 mod reverse_proxy;
-mod updater;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -40,8 +39,8 @@ fn parse_args() -> Args {
     // Reverse HTTP Host 路由端口（C# `ReverseServerNodeInfo.WebPort`）；0 = 不启用
     let mut reverse_web_port = 0u16;
     // C# `ConfigCommonInfo`：Updater 的更新源 / 检查间隔 / 是否自动检查
-    let mut update_url = updater::DEFAULT_UPDATE_URL.to_string();
-    let mut update_interval = updater::DEFAULT_UPDATE_INTERVAL_SECONDS;
+    let mut update_url = rlinker_rt::updater::DEFAULT_UPDATE_URL.to_string();
+    let mut update_interval = rlinker_rt::updater::DEFAULT_UPDATE_INTERVAL_SECONDS;
     let mut update_check = true;
     // C# `SignInConfigServerInfo.SuperKey/SuperPassword`（DEBUG 默认 `Helper.GlobalString` = "snltty"）
     let mut super_key = "snltty".to_string();
@@ -173,7 +172,7 @@ async fn main() -> anyhow::Result<()> {
     control::spawn_report_task(state.clone());
     // Reverse 模块同一套任务（C# 是第二个 `NodeReportTransfer` 实例：2336 SignIn / 2337 Report）
     // Updater（C# `UpdaterServerTransfer.CheckTask`：`CheckUpdate` 时每 `UpdateIntervalSeconds` 秒查一次版本）
-    state.set_updater_config(updater::UpdaterConfig {
+    state.set_updater_config(rlinker_rt::updater::UpdaterConfig {
         update_url,
         interval_seconds: update_interval,
         check_update: update_check,

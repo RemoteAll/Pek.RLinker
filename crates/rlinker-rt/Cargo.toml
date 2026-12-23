@@ -13,6 +13,9 @@ log = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 rcgen = { workspace = true }
+# C# `UpdaterHelper`：`HttpClient`（检查/下载）+ `ZipFile.OpenRead`（解压 updater.zip）
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 # Linux /dev/net/tun 用（ioctl / open）；其他平台不引入
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -58,7 +58,7 @@ use rlinker_core::tunnel_signal::{
     TunnelTransportInfo as WireTunnelTransportInfo, HELPER_TRUE,
 };
 use crate::reverse::ReverseMaster;
-use crate::updater::{UpdaterConfig, UpdaterHelper, UpdaterState};
+use rlinker_rt::updater::{UpdaterConfig, UpdaterHelper, UpdaterState};
 use rlinker_rt::messenger_conn::{InboundRequest, MessengerConn};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -997,14 +997,9 @@ impl SignalState {
             offline: Arc::new(Mutex::new(HashMap::new())),
             // C# `UpdaterServerTransfer`：`new UpdaterInfo { Status = UpdaterStatus.Checked }`
             updater: {
-                let u = Arc::new(Mutex::new(UpdaterState {
-                    version: None,
-                    msg: None,
-                    date_time: None,
-                    status: UPDATER_STATUS_CHECKED,
-                    length: 0,
-                    current: 0,
-                }));
+                let mut st = UpdaterState::default();
+                st.set_status(UPDATER_STATUS_CHECKED);
+                let u = Arc::new(Mutex::new(st));
                 updater_helper = UpdaterHelper::new(
                     u.clone(),
                     Arc::new(Mutex::new(UpdaterConfig::default())),
