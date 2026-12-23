@@ -17,5 +17,7 @@
     <Compile Include="G:\GitHub\linker\src\linker.libs\NetworkHelper.cs" />
     <!-- C# 原源码：虚拟网卡数据包解包（LinkerTunDevicPacket.Unpacket） -->
     <Compile Include="G:\GitHub\linker\src\linker.tun\device\ILinkerTunDevice.cs" />
+    <!-- C# 原源码：CIDR 表（IPAddessCidrManager） -->
+    <Compile Include="G:\GitHub\linker\src\linker.libs\IPAddessCidrManager.cs" />
   </ItemGroup>
 </Project>

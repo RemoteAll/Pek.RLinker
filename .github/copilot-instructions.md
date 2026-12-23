@@ -29,7 +29,7 @@
 ## 常用命令
 
 ```powershell
-cargo test -p rlinker-core           # 纯逻辑单测（当前 95 个）
+cargo test -p rlinker-core           # 纯逻辑单测（当前 97 个）
 cargo test -p rlinker-rt             # 运行时单测（当前 14 个）
 cargo check --workspace              # 工作区编译
 cargo build --workspace --bins       # 出信令服务端 / agent 二进制
@@ -39,7 +39,7 @@ cargo build --workspace --bins       # 出信令服务端 / agent 二进制
 .\tools\smoke-relay.ps1              # 旧中继兜底冒烟（--relay-only，RELAY-OK）
 .\tools\align-cs-forward.ps1          # C# <-> Rust 转发报头向量逐行对比（CS-FORWARD-ALIGN-OK）
 .\tools\align-cs-socks5.ps1           # C# <-> Rust SOCKS5 协议向量逐行对比（CS-SOCKS5-ALIGN-OK，32 行）
-.\tools\align-cs-tuntap.ps1           # C# <-> Rust tuntap 纯逻辑向量逐行对比（CS-TUNTAP-ALIGN-OK，87 行）
+.\tools\align-cs-tuntap.ps1           # C# <-> Rust tuntap 纯逻辑向量逐行对比（CS-TUNTAP-ALIGN-OK，97 行）
 .\tools\align-cs-tuntapmsg.ps1        # C# <-> Rust tuntap 消息体 MemoryPack 向量对比（CS-TUNTAPMSG-ALIGN-OK，21 行）
 .\tools\smoke-vnet-auto.ps1            # 虚拟网卡按需建 tuntap 通道冒烟（VNET-AUTO-OK）
 .\tools\smoke-vnet-route.ps1           # 3 节点网对网前缀路由 + TTL 递减冒烟（VNET-ROUTE-OK）

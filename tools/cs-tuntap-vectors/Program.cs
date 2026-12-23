@@ -90,3 +90,34 @@ Unpack("normal", BuildIpv4("10.0.0.1", "10.0.0.2", 6), 4);
 Unpack("broadcast", BuildIpv4("10.0.0.1", "10.0.0.255", 17), 4);
 Unpack("multicast", BuildIpv4("10.0.0.1", "224.0.0.251", 17), 4);
 Unpack("pad0", BuildIpv4("192.168.1.130", "172.16.5.9", 1), 0);
+
+// ---- IPAddessCidrManager：网段→值 的表 ----
+{
+    var cidr = new IPAddessCidrManager<string>();
+    uint Ip(string s) => NetworkHelper.ToValue(IPAddress.Parse(s));
+    CidrAddInfo<string> Mk(string s, byte prefix, string value) => new CidrAddInfo<string>
+    {
+        IPAddress = Ip(s),
+        PrefixLength = prefix,
+        DstIp = Ip("10.0.0.2"),
+        DstPrefixValue = NetworkHelper.ToPrefixValue(24),
+        Value = value,
+    };
+    cidr.Add(Mk("192.168.1.0", 24, "B"));
+    cidr.Add(Mk("10.0.5.0", 24, "C"));
+    cidr.Add(Mk("10.0.0.2", 32, "D"));
+    Emit("tuntap.cidr.count", cidr.Routes.Count.ToString());
+    Emit("tuntap.cidr.routes", string.Join(",", cidr.Routes.Keys.OrderBy(k => k, StringComparer.Ordinal)));
+    foreach (string probe in new[] { "10.0.0.2", "192.168.1.99", "10.0.5.7", "10.0.6.7" })
+    {
+        var tree = cidr.Routes;
+        bool found = cidr.FindValue(IPAddress.Parse(probe), out CidrAddInfo<string> hit);
+        Emit($"tuntap.cidr.find.{probe}", found ? hit.Value : "-");
+    }
+    cidr.Delete("B", (a, b) => a == b);
+    Emit("tuntap.cidr.after_delete.count", cidr.Routes.Count.ToString());
+    Emit("tuntap.cidr.after_delete.routes", string.Join(",", cidr.Routes.Keys.OrderBy(k => k, StringComparer.Ordinal)));
+    Emit("tuntap.cidr.after_delete.find.192.168.1.99", cidr.FindValue(IPAddress.Parse("192.168.1.99"), out CidrAddInfo<string> hit2) ? hit2.Value : "-");
+    cidr.Clear();
+    Emit("tuntap.cidr.after_clear.count", cidr.Routes.Count.ToString());
+}

@@ -138,4 +138,47 @@ fn main() {
         &build_ipv4([192, 168, 1, 130], [172, 16, 5, 9], 1),
         0,
     );
+
+    // ---- IPAddessCidrManager：网段→值 的表 ----
+    {
+        use rlinker_core::cidr::{CidrAddInfo, IpCidrManager};
+        let mut cidr: IpCidrManager<String> = IpCidrManager::new();
+        let mk = |s: &str, prefix: u8, value: &str| CidrAddInfo {
+            ip_address: to_value(&parse4(s)),
+            prefix_length: prefix,
+            dst_ip: to_value(&parse4("10.0.0.2")),
+            dst_prefix_value: to_prefix_value(24),
+            value: value.to_string(),
+        };
+        cidr.add(mk("192.168.1.0", 24, "B"));
+        cidr.add(mk("10.0.5.0", 24, "C"));
+        cidr.add(mk("10.0.0.2", 32, "D"));
+        emit("tuntap.cidr.count", &cidr.routes().len().to_string());
+        let keys: Vec<&str> = cidr.routes().keys().map(|s| s.as_str()).collect();
+        emit("tuntap.cidr.routes", &keys.join(","));
+        for probe in ["10.0.0.2", "192.168.1.99", "10.0.5.7", "10.0.6.7"] {
+            let hit = cidr.find_value(to_value(&parse4(probe)));
+            emit(
+                &format!("tuntap.cidr.find.{probe}"),
+                hit.map(|h| h.value.as_str()).unwrap_or("-"),
+            );
+        }
+        cidr.delete(&"B".to_string(), |a, b| a == b);
+        emit(
+            "tuntap.cidr.after_delete.count",
+            &cidr.routes().len().to_string(),
+        );
+        let keys: Vec<&str> = cidr.routes().keys().map(|s| s.as_str()).collect();
+        emit("tuntap.cidr.after_delete.routes", &keys.join(","));
+        let hit = cidr.find_value(to_value(&parse4("192.168.1.99")));
+        emit(
+            "tuntap.cidr.after_delete.find.192.168.1.99",
+            hit.map(|h| h.value.as_str()).unwrap_or("-"),
+        );
+        cidr.clear();
+        emit(
+            "tuntap.cidr.after_clear.count",
+            &cidr.routes().len().to_string(),
+        );
+    }
 }
