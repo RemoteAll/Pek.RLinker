@@ -3,6 +3,7 @@
 
 pub mod connection;
 pub mod forward_proxy;
+pub mod icmp;
 pub mod messenger_conn;
 pub mod net;
 pub mod portmap;

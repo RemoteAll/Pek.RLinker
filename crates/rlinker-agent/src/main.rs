@@ -481,7 +481,23 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
-
+    // 对端延迟（C# `TuntapPingTransfer.PingTask`：`TimerHelper.SetIntervalLong(..., 30000)`，
+    // 只在 `tuntapTransfer.Status == TuntapStatus.Running` 时跑；本项目 Running = 虚拟网卡设备已启动）
+    {
+        let st = state.clone();
+        let my_id = config.machine_id.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let running = { st.vnet.lock().unwrap().device.is_some() };
+                if !running {
+                    continue;
+                }
+                let n = web::ping_peers(&st, &my_id).await;
+                log::debug!("PingTask（30s）：ping 了 {n} 个端");
+            }
+        });
+    }
     // 主循环：处理服务端推送 / 对端信令（messenger 事件 + 旧中继事件）
     while let Some(ev) = events.recv().await {
         match ev {

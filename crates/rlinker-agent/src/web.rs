@@ -94,6 +94,11 @@ pub struct VnetState {
     pub lease_info: Option<rlinker_core::tuntap_signal::LeaseInfo>,
     /// C# `LinkerTunPacketHookVlsm`：VLSM 包钩子（第 16 步 core 1:1 移植，此处接线到收包写设备/发包读设备）
     pub vlsm: rlinker_core::tuntap_vlsm::VlsmHook,
+    /// C# `TuntapInfo.Delay`（本地字段、不上线）：各端的 ICMP 往返毫秒（-1 = 不通）；机 ID → 毫秒。
+    /// 由 `ping_peers`（C# `TuntapPingTransfer.Ping`）写、`/api/vnet` 暴露
+    pub delays: HashMap<String, i32>,
+    /// C# `TuntapInfo.Switch` 的位（`SWITCH_AUTO_CONNECT = 8`，默认 0 = 不开自动连接）
+    pub tuntap_switch: i32,
     /// 最近收到的 IP 包记录（诊断用，最多 256 条）
     pub rx: Vec<serde_json::Value>,
     /// 当前虚拟网卡设备（系统 TUN 或 loopback）
@@ -119,6 +124,8 @@ impl Default for VnetState {
             tuntap_id: [0u8; 16],
             lease_info: None,
             vlsm: rlinker_core::tuntap_vlsm::VlsmHook::new(),
+            delays: HashMap::new(),
+            tuntap_switch: 0,
             rx: Vec::new(),
             device: None,
             bridge: None,
@@ -210,6 +217,105 @@ fn lease_info_from_json(v: &serde_json::Value) -> rlinker_core::tuntap_signal::L
         }
     }
     info
+}
+
+/// C# `TuntapPingTransfer.Ping()`：对每个「有虚拟 IP 且 `Status` 含 `Running`」的端（含自己）发一次 ICMP Echo
+/// （500ms 超时），把往返毫秒写进 `VnetState.delays`（不通写 `-1`）。
+///
+/// C# 的过滤：
+/// 1. `Infos.Values.Where(c => c.IP != null && c.IP.Equals(IPAddress.Any) == false && (c.Status & TuntapStatus.Running) == TuntapStatus.Running)`；
+/// 2. 若 `Info.Switch` 没开 `AutoConnect` → 只留「已有已连接隧道（`tuntapProxy.Connections`）」或「自己」的项。
+///
+/// 返回 ping 的端数。
+pub async fn ping_peers(state: &Arc<AppState>, my_id: &str) -> usize {
+    use rlinker_core::tuntap_signal::{STATUS_RUNNING, SWITCH_AUTO_CONNECT};
+    let (targets, auto_connect) = {
+        let vn = state.vnet.lock().unwrap();
+        let mut list: Vec<(String, Ipv4Addr)> = Vec::new();
+        for info in vn.peer_infos.values() {
+            if info.machine_id.is_empty() || info.machine_id == my_id {
+                continue;
+            }
+            let Some([a, b, c, d]) = info.ip else { continue };
+            let ip = Ipv4Addr::new(a, b, c, d);
+            if ip == Ipv4Addr::UNSPECIFIED {
+                continue;
+            }
+            if info.status & STATUS_RUNNING != STATUS_RUNNING {
+                continue;
+            }
+            list.push((info.machine_id.clone(), ip));
+        }
+        // 自己（C# 的 `tuntapDecenter.Infos` 里含本机）
+        if let Some(IpAddr::V4(v)) = vn.my_vip {
+            list.push((my_id.to_string(), v));
+        }
+        let auto_connect = (vn.tuntap_switch as u32) & SWITCH_AUTO_CONNECT == SWITCH_AUTO_CONNECT;
+        let list = if auto_connect {
+            list
+        } else {
+            list.into_iter()
+                .filter(|(id, _)| id == my_id || state.tuntap.has_peer(id))
+                .collect()
+        };
+        (list, auto_connect)
+    };
+    let n = targets.len();
+    if n == 0 {
+        log::debug!("Ping：没有可 ping 的端（auto_connect={auto_connect}）");
+        return 0;
+    }
+    let mut handles = Vec::with_capacity(n);
+    for (id, ip) in targets {
+        handles.push((id, tokio::spawn(async move { rlinker_rt::icmp::ping(ip, 500).await })));
+    }
+    let mut results: Vec<(String, i32)> = Vec::with_capacity(n);
+    for (id, h) in handles {
+        let d = match h.await {
+            Ok(Some(ms)) => ms as i32,
+            Ok(None) => -1,
+            Err(e) => {
+                log::warn!("Ping 任务异常（{id}）: {e}");
+                -1
+            }
+        };
+        results.push((id, d));
+    }
+    let mut vn = state.vnet.lock().unwrap();
+    for (id, d) in &results {
+        vn.delays.insert(id.clone(), *d);
+    }
+    log::debug!(
+        "Ping：{n} 个端 → {}",
+        results
+            .iter()
+            .map(|(k, v)| format!("{k}={v}ms"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    n
+}
+
+/// C# `TuntapPingTransfer.SubscribePing` 的节流/防重入状态：
+/// `LastTicksManager.DiffGreater(3000)` + `OperatingManager.StartOperation()`。
+static PING_LAST_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static PING_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `SubscribePing`：满足「网卡 Running + 距上次 > 3000ms + 没在跑」才 ping 一次；返回是否真的跑了。
+pub async fn subscribe_ping(state: &Arc<AppState>, my_id: &str) -> bool {
+    use std::sync::atomic::Ordering;
+    let now = now_ms();
+    let last = PING_LAST_MS.load(Ordering::Relaxed);
+    if now - last <= 3000 {
+        return false;
+    }
+    if PING_BUSY.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    PING_LAST_MS.store(now, Ordering::Relaxed);
+    ping_peers(state, my_id).await;
+    PING_BUSY.store(false, Ordering::SeqCst);
+    true
 }
 
 /// 把 JSON 解析成 `TuntapForwardTestWrapInfo`（C# `TuntapForwardTestWrapInfo`）：
@@ -358,6 +464,9 @@ fn vnet_json(vn: &VnetState) -> serde_json::Value {
             "networks": vn.vlsm.networks.len(),
             "nat": vn.vlsm.nat.len(),
         },
+        // C# `TuntapInfo.Delay`（本地字段、不上线）：ICMP 往返毫秒（-1 = 不通）
+        "delays": vn.delays.iter().map(|(k, v)| (k.clone(), *v)).collect::<HashMap<String, i32>>(),
+        "switch": vn.tuntap_switch,
         "device": vn.device_kind.as_ref().map(|k| serde_json::json!({
             "kind": k,
             "name": vn.device_name.clone().unwrap_or_default(),
@@ -413,6 +522,9 @@ pub fn apply_vnet_body(vn: &mut VnetState, v: &serde_json::Value) -> Result<(), 
             return Err(format!("prefix 超过 32: {p}"));
         }
         vn.my_prefix = p as u8;
+    }
+    if let Some(sw) = v.get("switch").and_then(|x| x.as_i64()) {
+        vn.tuntap_switch = sw as i32;
     }
     if let Some(peers) = v.get("peers").and_then(|x| x.as_object()) {
         vn.peer_vips.clear();
@@ -1868,6 +1980,22 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
             }),
             None => serde_json::json!({"ok": false, "error": "对端未返回 Guid（不在线或超时）"}),
         };
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/tuntap/subscribeping" {
+        // C# `TuntapApiController.SubscribePing` → `TuntapPingTransfer.SubscribePing()`：
+        // 网卡 Running && 距上次 > 3000ms && 没在跑 → ping 一次各端
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let running = { state.vnet.lock().unwrap().device.is_some() };
+        if !running {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"虚拟网卡未运行（先 POST /api/vnet/device）"}"#).await;
+        }
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let ran = subscribe_ping(&state, &my_id).await;
+        let delays = state.vnet.lock().unwrap().delays.clone();
+        let resp = serde_json::json!({"ok": true, "ran": ran, "delays": delays});
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
     if method == "POST" && path == "/api/tuntap/forwardtest" {

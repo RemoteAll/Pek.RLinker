@@ -1,0 +1,202 @@
+//! ICMP Echo（对齐 C# `System.Net.NetworkInformation.Ping.SendPingAsync(ip, timeout)`）。
+//!
+//! 用途：`TuntapPingTransfer.Ping()` —— 对每个在线对端发一次 ICMP Echo，把往返毫秒写进 `TuntapInfo.Delay`
+//! （超时/失败写 `-1`）。
+//!
+//! 平台实现：
+//! - Windows：`iphlpapi.dll` 的 `IcmpSendEcho`（.NET `Ping` 走的同一条路，**不需要管理员权限**）；
+//! - Unix：`SOCK_DGRAM` ICMP（Linux/macOS 的非特权 ping）；建不出来再退回 `SOCK_RAW`（需要 root / `CAP_NET_RAW`）。
+
+use std::net::Ipv4Addr;
+
+/// 发一次 ICMP Echo（`timeout_ms` 毫秒超时）。成功返回往返毫秒，超时/失败返回 `None`。
+///
+/// C# 对应：`PingReply.Status == IPStatus.Success ? (int)pingReply.RoundtripTime : -1`。
+pub async fn ping(ip: Ipv4Addr, timeout_ms: u64) -> Option<u32> {
+    match tokio::task::spawn_blocking(move || ping_blocking(ip, timeout_ms)).await {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("ICMP ping 任务异常（{ip}）: {e}");
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn ping_blocking(ip: Ipv4Addr, timeout_ms: u64) -> Option<u32> {
+    use std::ffi::c_void;
+    type Handle = *mut c_void;
+
+    #[repr(C)]
+    struct IpOptionInformation {
+        ttl: u8,
+        tos: u8,
+        flags: u8,
+        options_size: u8,
+        options_data: *mut u8,
+    }
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn IcmpCreateFile() -> Handle;
+        fn IcmpSendEcho(
+            icmp_handle: Handle,
+            destination_address: u32,
+            request_data: *mut c_void,
+            request_size: u16,
+            request_options: *mut IpOptionInformation,
+            reply_buffer: *mut c_void,
+            reply_size: u32,
+            timeout: u32,
+        ) -> u32;
+        fn IcmpCloseHandle(icmp_handle: Handle) -> i32;
+    }
+
+    let handle = unsafe { IcmpCreateFile() };
+    if handle.is_null() || handle as isize == -1 {
+        log::warn!("ICMP ping {ip}：IcmpCreateFile 失败");
+        return None;
+    }
+
+    let mut data = *b"rlinker-ping";
+    // 8 字节对齐的回包缓冲：ICMP_ECHO_REPLY(40) + 数据 + 8
+    #[repr(C, align(8))]
+    struct Aligned([u8; 256]);
+    let mut reply = Aligned([0u8; 256]);
+    // `IcmpSendEcho` 的目的地址是网络字节序（`inet_addr` 的 u32）
+    let dest = u32::from_ne_bytes(ip.octets());
+    let n = unsafe {
+        IcmpSendEcho(
+            handle,
+            dest,
+            data.as_mut_ptr() as *mut c_void,
+            data.len() as u16,
+            std::ptr::null_mut(),
+            reply.0.as_mut_ptr() as *mut c_void,
+            reply.0.len() as u32,
+            timeout_ms.min(u32::MAX as u64) as u32,
+        )
+    };
+    unsafe {
+        IcmpCloseHandle(handle);
+    }
+    if n == 0 {
+        log::debug!("ICMP ping {ip}：超时或无回包（{}ms）", timeout_ms);
+        return None;
+    }
+    // ICMP_ECHO_REPLY 布局（小端）：Address@0、Status@4、RoundTripTime@8
+    let status = u32::from_ne_bytes([reply.0[4], reply.0[5], reply.0[6], reply.0[7]]);
+    let rtt = u32::from_ne_bytes([reply.0[8], reply.0[9], reply.0[10], reply.0[11]]);
+    if status == 0 {
+        Some(rtt)
+    } else {
+        log::debug!("ICMP ping {ip} 失败：status={status}");
+        None
+    }
+}
+
+#[cfg(unix)]
+fn ping_blocking(ip: Ipv4Addr, timeout_ms: u64) -> Option<u32> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    use std::net::SocketAddrV4;
+    use std::time::{Duration, Instant};
+
+    let sock = match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4)) {
+        Ok(s) => s,
+        Err(e) => {
+            // 非特权 ping 不可用时退回 RAW（需要 root / CAP_NET_RAW）
+            log::debug!("SOCK_DGRAM ICMP 不可用（{e}），改用 SOCK_RAW");
+            match Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4)) {
+                Ok(s) => s,
+                Err(e) => {
+                    log::warn!("ICMP ping {ip}：建套接字失败（{e}）");
+                    return None;
+                }
+            }
+        }
+    };
+
+    let id = (std::process::id() & 0xffff) as u16;
+    let mut pkt = vec![8u8, 0, 0, 0];
+    pkt.extend_from_slice(&id.to_be_bytes());
+    pkt.extend_from_slice(&1u16.to_be_bytes());
+    pkt.extend_from_slice(b"rlinker-ping");
+    let sum = checksum(&pkt);
+    pkt[2..4].copy_from_slice(&sum.to_be_bytes());
+
+    let dest: std::net::SocketAddr = SocketAddrV4::new(ip, 0).into();
+    let t0 = Instant::now();
+    if let Err(e) = sock.send_to(&pkt, &dest) {
+        log::debug!("ICMP ping {ip}：发送失败（{e}）");
+        return None;
+    }
+    if let Err(e) = sock.set_read_timeout(Some(Duration::from_millis(timeout_ms))) {
+        log::debug!("ICMP ping {ip}：设置超时失败（{e}）");
+        return None;
+    }
+    let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 256];
+    let n = match sock.recv_from(&mut buf) {
+        Ok((n, _)) => n,
+        Err(e) => {
+            log::debug!("ICMP ping {ip}：收包超时/失败（{e}）");
+            return None;
+        }
+    };
+    let data = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, n) };
+    // RAW 套接字收到的是「IPv4 头 + ICMP」；DGRAM 收到的是纯 ICMP
+    let icmp = if data.first().map(|b| b >> 4) == Some(4) && n >= 20 {
+        let ihl = (data[0] & 0x0f) as usize * 4;
+        if ihl >= 20 && ihl <= n {
+            &data[ihl..]
+        } else {
+            return None;
+        }
+    } else {
+        data
+    };
+    if icmp.len() >= 8 && icmp[0] == 0 {
+        Some(t0.elapsed().as_millis() as u32)
+    } else {
+        log::debug!("ICMP ping {ip}：收到非 Echo Reply（{} 字节）", icmp.len());
+        None
+    }
+}
+
+/// ICMP 头校验和（反码和）。
+pub fn checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut i = 0;
+    while i + 1 < data.len() {
+        sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < data.len() {
+        sum += (data[i] as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checksum_matches_reference() {
+        // RFC 1071 例子：Echo 请求 `08 00 00 00 00 01 00 00` 的校验和为 0xF7FE（补码）
+        let pkt = [8u8, 0, 0, 0, 0, 1, 0, 0];
+        let sum = checksum(&pkt);
+        // 把校验和填回后整体再算一次应为 0xFFFF 的补码结果 0
+        let mut full = pkt;
+        full[2..4].copy_from_slice(&sum.to_be_bytes());
+        assert_eq!(checksum(&full), 0);
+    }
+
+    #[tokio::test]
+    async fn ping_loopback_returns_rtt() {
+        let r = ping(Ipv4Addr::new(127, 0, 0, 1), 500).await;
+        assert!(r.is_some(), "回环地址 127.0.0.1 应能 ping 通（拿到往返毫秒）");
+    }
+}
