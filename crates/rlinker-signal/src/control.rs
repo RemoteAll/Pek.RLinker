@@ -40,10 +40,13 @@ use rlinker_core::relay_signal::{
     RELAY_SHARE, RELAY_SHARE_FORWARD, RELAY_SIGNIN, RELAY_UPDATE, RELAY_UPDATE_FORWARD,
     RELAY_UPGRADE, RELAY_UPGRADE_FORWARD, TUNNEL_PROTOCOL_TCP,
 };
-use rlinker_core::tuntap_lease::LeaseServer;
-use rlinker_core::tuntap_signal::{
+use rlinker_core::tuntap_lease::LeaseServer;use rlinker_core::tuntap_signal::{
     LeaseInfo, TT_LEASE_ADD_NETWORK, TT_LEASE_CHANGE, TT_LEASE_CHANGE_FORWARD, TT_LEASE_EXP,
     TT_LEASE_GET_NETWORK, TT_LEASE_IP,
+};
+use rlinker_core::updater_signal::{
+    updater_messenger_ids as upd, UpdaterClientInfo, UpdaterClientInfo170, UpdaterConfirmInfo,
+    UpdaterConfirmServerInfo, UpdaterInfo, UpdaterInfo170, UPDATER_STATUS_CHECKED,
 };
 use rlinker_core::tunnel_signal::{
     IpEndPoint, TunnelTransportWanPortInfo, TunnelWanPortProtocolInfo,
@@ -954,6 +957,17 @@ pub struct SignalState {
     /// 上过线但已断开的客户端（机 ID → 分组）：C# 由 LiteDB `signs` 表持久化（`Connected = false`），
     /// 本项目先只做**进程内**（重启丢失），供 `16 Offlines` 用。
     offline: Arc<Mutex<HashMap<String, String>>>,
+    /// C# `UpdaterServerTransfer.updateInfo`：未配更新源时 `Status = Checked`、`Version = null`。
+    updater: Arc<Mutex<UpdaterState>>,
+}
+
+/// C# `UpdaterInfo` 的服务端状态（字段取 `UpdaterServerTransfer.updateInfo` 的四个）。
+#[derive(Clone, Debug, Default)]
+struct UpdaterState {
+    version: Option<String>,
+    status: u8,
+    length: i64,
+    current: i64,
 }
 
 impl Default for SignalState {
@@ -978,7 +992,26 @@ impl SignalState {
             // C# DEBUG：`SignInConfigServerInfo.SuperKey/SuperPassword = Helper.GlobalString`（"snltty"）
             super_cred: Arc::new(Mutex::new(("snltty".to_string(), "snltty".to_string()))),
             offline: Arc::new(Mutex::new(HashMap::new())),
+            // C# `UpdaterServerTransfer`：`new UpdaterInfo { Status = UpdaterStatus.Checked }`
+            updater: Arc::new(Mutex::new(UpdaterState {
+                version: None,
+                status: UPDATER_STATUS_CHECKED,
+                length: 0,
+                current: 0,
+            })),
         }
+    }
+
+    /// C# `signCaching.Get(cache)`：同组的所有已登录客户端（除 `except` 自己），返回 (机 ID, 连接)。
+    fn group_peers(&self, from: &str, except: &str) -> Vec<(String, MessengerConn)> {
+        let map = self.clients.lock().unwrap();
+        let Some(f) = map.get(from) else {
+            return Vec::new();
+        };
+        map.iter()
+            .filter(|(id, e)| e.group_id == f.group_id && id.as_str() != except)
+            .map(|(id, e)| (id.clone(), e.conn.clone()))
+            .collect()
     }
 
     /// 设定 super 密钥（C# `SignInServerStore.SetSuper`）。
@@ -2610,6 +2643,221 @@ async fn handle_messenger(
                     RESPONSE_CODE_OK,
                     if has { HELPER_TRUE.to_vec() } else { HELPER_FALSE.to_vec() },
                 );
+            }
+            upd::UPDATE_SERVER | upd::UPDATE_SERVER170 | upd::UPDATE_SERVER184 | upd::UPDATE_SERVER186 => {
+                // C# `UpdaterServerMessenger.UpdateServer / UpdateServer170 / UpdateServer184 / UpdateServer186`：
+                // 四个都是「回当前服务器更新状态」的查询，字段取自 `updaterServerTransfer.Get()`；
+                // 170 起是 `UpdaterInfo170`，184 起补 `ServerVersion = VersionHelper.Version`，186 再补 `Sync2Server`。
+                let u = state.updater.lock().unwrap().clone();
+                let payload = if wrap.messenger_id == upd::UPDATE_SERVER {
+                    UpdaterInfo {
+                        version: u.version,
+                        msg: None,
+                        date_time: None,
+                        machine_id: Some(String::new()),
+                        status: u.status,
+                        length: u.length,
+                        current: u.current,
+                    }
+                    .serialize()
+                } else {
+                    let with_server = wrap.messenger_id != upd::UPDATE_SERVER170;
+                    UpdaterInfo170 {
+                        machine_id: Some(String::new()),
+                        version: u.version,
+                        status: u.status,
+                        length: u.length,
+                        current: u.current,
+                        server_version: if with_server {
+                            Some(APP_VERSION.to_string())
+                        } else {
+                            None
+                        },
+                        // C# `updaterServerStore.Sync2Server`：`server.json` 默认 false
+                        sync2_server: false,
+                    }
+                    .serialize()
+                };
+                send_resp(reply, request_id, RESPONSE_CODE_OK, payload);
+            }
+            upd::MSG => {
+                // C# `UpdaterServerMessenger.Msg`（2614）：`serialize(updaterServerTransfer.Get())`（完整 `UpdaterInfo`；
+                // `MachineId`/`Msg`/`DateTime` 未赋值 → null）
+                let u = state.updater.lock().unwrap().clone();
+                let info = UpdaterInfo {
+                    version: u.version,
+                    msg: None,
+                    date_time: None,
+                    machine_id: None,
+                    status: u.status,
+                    length: u.length,
+                    current: u.current,
+                };
+                send_resp(reply, request_id, RESPONSE_CODE_OK, info.serialize());
+            }
+            upd::CONFIRM_SERVER => {
+                // C# `UpdaterServerMessenger.ConfirmServer`（2608，super）：Version 空 → 用当前 Version；
+                // 还空 → 直接 return（不回包）；否则 `updaterServerTransfer.Confirm(version)`（→ `UpdaterHelper` 下载/安装）
+                let info = UpdaterConfirmServerInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let is_super = machine_id
+                    .as_ref()
+                    .map(|m| state.is_super(m))
+                    .unwrap_or(false);
+                if !is_super {
+                    log::warn!("updater ConfirmServer 被拒：不是 super（conn_id={conn_id}）");
+                    continue;
+                }
+                let mut version = info.version.unwrap_or_default();
+                if version.trim().is_empty() {
+                    version = state.updater.lock().unwrap().version.clone().unwrap_or_default();
+                }
+                if version.trim().is_empty() {
+                    continue;
+                }
+                log::info!(
+                    "updater ConfirmServer：super 请求服务器更新到 {version}（UpdaterHelper 下载/安装未移植，仅记日志）"
+                );
+            }
+            upd::EXIT_SERVER => {
+                // C# `UpdaterServerMessenger.ExitServer`（2609，super）：`Helper.AppExit(1)`
+                if machine_id
+                    .as_ref()
+                    .map(|m| state.is_super(m))
+                    .unwrap_or(false)
+                {
+                    log::info!("updater ExitServer：super 请求关闭服务器进程 → exit(1)");
+                    std::process::exit(1);
+                }
+                log::warn!("updater ExitServer 被拒：不是 super（conn_id={conn_id}）");
+            }
+            upd::CONFIRM_FORWARD => {
+                // C# `UpdaterServerMessenger.ConfirmForward`（2603）：把「确认更新」转给客户端（SendOnly `Confirm` 2604）
+                let confirm = UpdaterConfirmInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let Some(from) = machine_id.clone() else {
+                    send_resp(reply, request_id, RESPONSE_CODE_OK, HELPER_FALSE.to_vec());
+                    continue;
+                };
+                if confirm.all && !state.is_super(&from) {
+                    send_resp(reply, request_id, RESPONSE_CODE_OK, HELPER_FALSE.to_vec());
+                    continue;
+                }
+                // C#：`All` → 全体（不限组）；`GroupAll` → 同组；否则同组指定机
+                let peers = if confirm.all {
+                    let map = state.clients.lock().unwrap();
+                    map.iter()
+                        .filter(|(id, _)| id.as_str() != from)
+                        .map(|(id, e)| (id.clone(), e.conn.clone()))
+                        .collect::<Vec<_>>()
+                } else if confirm.group_all {
+                    state.group_peers(&from, &from)
+                } else {
+                    let target = confirm.machine_id.clone().unwrap_or_default();
+                    state
+                        .group_peers(&from, &from)
+                        .into_iter()
+                        .filter(|(id, _)| *id == target)
+                        .collect()
+                };
+                let mut version = confirm.version.clone().unwrap_or_default();
+                if version.trim().is_empty() {
+                    version = state.updater.lock().unwrap().version.clone().unwrap_or_default();
+                }
+                if version.trim().is_empty() {
+                    continue; // C# 直接 return，不回包
+                }
+                let payload = UpdaterConfirmInfo {
+                    version: Some(version),
+                    ..confirm
+                }
+                .serialize();
+                for (id, conn) in peers {
+                    if !conn.send_only(upd::CONFIRM, payload.clone()).await {
+                        log::debug!("updater Confirm 发往 {id} 失败（连接已断）");
+                    }
+                }
+                send_resp(reply, request_id, RESPONSE_CODE_OK, HELPER_TRUE.to_vec());
+            }
+            upd::UPDATE_FORWARD | upd::UPDATE_FORWARD170 => {
+                // C# `UpdateForward`（2601）/`UpdateForward170`（2615）：同组 + `ToMachines` 命中 + 非自己 → SendOnly
+                let (targets, payload) = if wrap.messenger_id == upd::UPDATE_FORWARD170 {
+                    match UpdaterClientInfo170::deserialize(&wrap.payload) {
+                        Ok(Some(info)) => (
+                            info.to_machines.clone(),
+                            info.info.serialize(),
+                        ),
+                        _ => {
+                            log::warn!("updater UpdateForward170 载荷解析失败（{} 字节）", wrap.payload.len());
+                            continue;
+                        }
+                    }
+                } else {
+                    match UpdaterClientInfo::deserialize(&wrap.payload) {
+                        Ok(Some(info)) => (info.to_machines.clone(), info.info.serialize()),
+                        _ => {
+                            log::warn!("updater UpdateForward 载荷解析失败（{} 字节）", wrap.payload.len());
+                            continue;
+                        }
+                    }
+                };
+                let Some(from) = machine_id.clone() else {
+                    continue;
+                };
+                let mid = if wrap.messenger_id == upd::UPDATE_FORWARD170 {
+                    upd::UPDATE170
+                } else {
+                    upd::UPDATE
+                };
+                for (id, conn) in state.group_peers(&from, &from) {
+                    if targets.iter().any(|t| *t == id) {
+                        if !conn.send_only(mid, payload.clone()).await {
+                            log::debug!("updater Update 发往 {id} 失败（连接已断）");
+                        }
+                    }
+                }
+            }
+            upd::EXIT_FORWARD => {
+                // C# `ExitForward`（2605）：同组指定机 → SendOnly `Exit`（2606）
+                let target = parse_string_payload(&wrap.payload).unwrap_or_default();
+                let Some(from) = machine_id.clone() else {
+                    continue;
+                };
+                for (id, conn) in state.group_peers(&from, &from) {
+                    if id == target {
+                        let _ = conn.send_only(upd::EXIT, Vec::new()).await;
+                    }
+                }
+            }
+            upd::SUBSCRIBE_FORWARD => {
+                // C# `SubscribeForward`（2611）：把自己的机 ID 发给同组其他端（SendOnly `Subscribe` 2610）
+                let Some(from) = machine_id.clone() else {
+                    continue;
+                };
+                let payload = string_payload(&from);
+                for (id, conn) in state.group_peers(&from, &from) {
+                    if !conn.send_only(upd::SUBSCRIBE, payload.clone()).await {
+                        log::debug!("updater Subscribe 发往 {id} 失败（连接已断）");
+                    }
+                }
+            }
+            upd::CHECK_FORWARD => {
+                // C# `CheckForward`（2613）：载荷可为空（→ 同组其他全部）或一个机 ID（→ 只发那台）→ SendOnly `Check`（2612）
+                let to_machine = if wrap.payload.is_empty() {
+                    String::new()
+                } else {
+                    parse_string_payload(&wrap.payload).unwrap_or_default()
+                };
+                let Some(from) = machine_id.clone() else {
+                    continue;
+                };
+                for (id, conn) in state.group_peers(&from, &from) {
+                    if to_machine.trim().is_empty() || id == to_machine {
+                        let _ = conn.send_only(upd::CHECK, Vec::new()).await;
+                    }
+                }
             }
             other => {
                 // C# `MessengerResolver.Receive`：没这个插件 → Reply=true 时回 NOT_FOUND

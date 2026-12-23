@@ -2,6 +2,7 @@
 //! 运行：`cargo run -q -p rlinker-core --example relay_vectors`
 
 use rlinker_core::memorypack::MpWriter;
+use rlinker_core::updater_signal::{UpdaterInfo, UpdaterInfo170, UPDATER_STATUS_CHECKED};
 use rlinker_core::relay_signal::{
     parse_relay_handshake_frame, relay_decode, relay_encode, relay_handshake_frame,
     RelayAskResultInfo, RelayMessageInfo, RelayServerNodeStoreInfo, RELAY_PASSWORD, RELAY_TYPE_ASK,
@@ -356,5 +357,23 @@ fn main() {
         let mut w = MpWriter::new();
         w.strings(&["A".to_string(), "B".to_string()]);
         emit("relay.signin.arr.hex", &hex(&w.into_vec()));
+    }
+    // ---- updater（2601~2620）：UpdateServer186 的 UpdaterInfo170 / Msg 的 UpdaterInfo ----
+    {
+        let u170 = UpdaterInfo170 {
+            machine_id: Some(String::new()),
+            version: None,
+            status: UPDATER_STATUS_CHECKED,
+            length: 0,
+            current: 0,
+            server_version: Some("v2.0.22".to_string()),
+            sync2_server: false,
+        };
+        emit("relay.upd.186.hex", &hex(&u170.serialize()));
+        let u = UpdaterInfo {
+            status: UPDATER_STATUS_CHECKED,
+            ..Default::default()
+        };
+        emit("relay.upd.info.hex", &hex(&u.serialize()));
     }
 }

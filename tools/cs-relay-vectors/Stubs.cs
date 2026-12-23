@@ -217,3 +217,12 @@ namespace linker.libs
         public static byte[] FalseArray => falseArray;
     }
 }
+
+namespace linker.messenger.updater
+{
+    /// <summary>向量程序用最小定义（真类型在 UpdaterConfigSync.cs，依赖太多不编进来）。</summary>
+    public sealed class UpdaterSyncInfo
+    {
+        public bool Sync2Server { get; set; }
+    }
+}

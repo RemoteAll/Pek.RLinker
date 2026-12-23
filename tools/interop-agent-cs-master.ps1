@@ -20,6 +20,8 @@ $csdir = 'G:\Temp\linker-cs\src\linker\bin\Debug\net8.0'
 $cfg = Join-Path $csdir 'configs'
 
 # --- 1) C# 配置 ---
+# 清掉上次运行残留的 LiteDB（`configs/db.db`：节点表 + 登录缓存），否则 C# 主控会拿历次的旧节点反复拨号
+Remove-Item (Join-Path $cfg 'db.db') -Force -ErrorAction SilentlyContinue
 $clientPath = Join-Path $cfg 'client.json'
 $c = Get-Content $clientPath -Encoding UTF8 -Raw
 $c = $c -replace '"Host": "[^"]*"', '"Host": "127.0.0.1:18080"'

@@ -28,6 +28,8 @@ MemoryPackFormatterProvider.Register(new MasterDenyStoreResponseInfoFormatter())
 MemoryPackFormatterProvider.Register(new MasterDenyStoreInfoFormatter());
 MemoryPackFormatterProvider.Register(new MasterDenyAddInfoFormatter());
 MemoryPackFormatterProvider.Register(new MasterDenyDelInfoFormatter());
+MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.UpdaterInfoFormatter());
+MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.UpdaterInfo170Formatter());
 
 // ---- RelayMessageInfo{Type, FlowId, FromId, ToId, MasterId} ----
 {
@@ -241,6 +243,23 @@ MemoryPackFormatterProvider.Register(new MasterDenyDelInfoFormatter());
     Emit("relay.signin.version.hex", Hex(MemoryPackSerializer.Serialize("v2.0.22")));
     var arr = new string[] { "A", "B" };
     Emit("relay.signin.arr.hex", Hex(MemoryPackSerializer.Serialize(arr)));
+}
+
+// ---- updater（2601~2620）：UpdateServer186 的 UpdaterInfo170 / Msg 的 UpdaterInfo ----
+{
+    var u170 = new linker.messenger.updater.UpdaterInfo170
+    {
+        MachineId = string.Empty,
+        Version = null,
+        Status = linker.messenger.updater.UpdaterStatus.Checked,
+        Length = 0,
+        Current = 0,
+        ServerVersion = "v2.0.22",
+        Sync2Server = false,
+    };
+    Emit("relay.upd.186.hex", Hex(MemoryPackSerializer.Serialize(u170)));
+    var u = new linker.messenger.updater.UpdaterInfo { Status = linker.messenger.updater.UpdaterStatus.Checked };
+    Emit("relay.upd.info.hex", Hex(MemoryPackSerializer.Serialize(u)));
 }
 
 static linker.libs.ISymmetricCrypto Core_Crypto() => CryptoFactory.CreateSymmetric(Helper.GlobalString);

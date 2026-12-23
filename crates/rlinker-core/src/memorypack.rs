@@ -212,6 +212,10 @@ impl<'a> MpReader<'a> {
     pub fn remaining(&self) -> usize {
         self.buf.len() - self.pos
     }
+    /// 尚未读的剩余字节（内嵌子对象用，如 `UpdaterClientInfo.Info`）。
+    pub fn remaining_bytes(&self) -> &'a [u8] {
+        &self.buf[self.pos..]
+    }
     /// C# `Guid`（16 字节，.NET 字节序）。
     pub fn guid(&mut self) -> Result<[u8; 16], String> {
         let b = self.take(16)?;

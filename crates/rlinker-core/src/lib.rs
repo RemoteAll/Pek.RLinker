@@ -29,6 +29,7 @@ pub mod signin_signal;
 pub mod socks5;
 pub mod stun;
 pub mod tunnel_signal;
+pub mod updater_signal;
 pub mod tuntap;
 pub mod tuntap_cidr;
 pub mod tuntap_lease;
