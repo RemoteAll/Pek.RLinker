@@ -35,8 +35,9 @@ use rlinker_core::relay_signal::{
     RelayAskResultInfo, RelayCacheInfo, RelayServerNodeReportInfo, RelayServerNodeStoreInfo,
     RELAY_ASK, RELAY_DENYS, RELAY_DENYS_ADD, RELAY_DENYS_ADD_FORWARD, RELAY_DENYS_DEL,
     RELAY_DENYS_DEL_FORWARD, RELAY_DENYS_FORWARD, RELAY_GET_CACHE, RELAY_IMPORT, RELAY_MASTERS,
-    RELAY_MASTERS_FORWARD, RELAY_NODES, RELAY_REMOVE, RELAY_REPORT, RELAY_SHARE,
-    RELAY_SHARE_FORWARD, RELAY_SIGNIN, TUNNEL_PROTOCOL_TCP,
+    RELAY_EXIT, RELAY_EXIT_FORWARD, RELAY_MASTERS_FORWARD, RELAY_NODES, RELAY_REMOVE, RELAY_REPORT,
+    RELAY_SHARE, RELAY_SHARE_FORWARD, RELAY_SIGNIN, RELAY_UPDATE, RELAY_UPDATE_FORWARD,
+    RELAY_UPGRADE, RELAY_UPGRADE_FORWARD, TUNNEL_PROTOCOL_TCP,
 };
 use rlinker_core::tuntap_lease::LeaseServer;
 use rlinker_core::tuntap_signal::{
@@ -78,6 +79,14 @@ struct ClientEntry {
     kick: Arc<Notify>,
     /// C# `SignCacheInfo.Super`（登录 args 的 `signin-key/signin-password` 或 `signin-secretkey` 与配置比对）。
     super_: bool,
+}
+
+/// `KeyValuePair<string, string>` 的 MemoryPack 载荷（两串顺序写，无对象头；C# `UpgradeForward`）。
+fn parse_kv_string_pair(data: &[u8]) -> (String, String) {
+    let mut r = rlinker_core::memorypack::MpReader::new(data);
+    let k = r.string().unwrap_or(None).unwrap_or_default();
+    let v = r.string().unwrap_or(None).unwrap_or_default();
+    (k, v)
 }
 
 /// 解析 deny `Str`：`a.b.c.d`（无 `/` → /32）或 `a.b.c.d/N` → `(C# ToValue(ip), prefix)`。
@@ -495,6 +504,120 @@ impl RelayMaster {
             }
         }
         apply_node_report(&mut g, info)
+    }
+
+    /// 主控侧「Forward」类消息的公共取连接：节点在表里 + 有 Node 边 + `manageable`（C# 三连判断）。
+    fn node_edge_conn_manageable(&self, node_id: &str) -> Option<MessengerConn> {
+        let g = self.inner.lock().unwrap();
+        if !g.nodes.contains_key(node_id) {
+            return None;
+        }
+        match g.node_edges.get(node_id) {
+            Some(e) if e.manageable => Some(e.conn.clone()),
+            _ => None,
+        }
+    }
+
+    /// 通过 Node 边发一条要求回执的请求（C# `messengerSender.SendReply(Connection = connection.Connection, ...)`）。
+    async fn node_edge_request(
+        &self,
+        node_id: &str,
+        messenger_id: u16,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Option<MessageResponseWrap> {
+        let Some(conn) = self.node_edge_conn_manageable(node_id) else {
+            log::debug!("Node 边请求 {messenger_id}：节点 {node_id} 不在表里或无可用 Node 边，不转发");
+            return None;
+        };
+        Some(conn.send_reply(messenger_id, payload, timeout).await)
+    }
+
+    /// 通过 Node 边发一条 SendOnly（C# `messengerSender.SendOnly(Connection = connection.Connection, ...)`）。
+    async fn node_edge_send_only(&self, node_id: &str, messenger_id: u16, payload: Vec<u8>) -> bool {
+        let Some(conn) = self.node_edge_conn_manageable(node_id) else {
+            log::debug!("Node 边 SendOnly {messenger_id}：节点 {node_id} 不在表里或无可用 Node 边，不转发");
+            return false;
+        };
+        conn.send_only(messenger_id, payload).await
+    }
+
+    /// C# `NodeReportTransfer.UpdateForward(info)`（2140，主控侧）：节点在表里 + 可管理 Node 边 → SendOnly 2141；
+    /// 无论是否转发，都更新主控节点表（C# `nodeStore.Update(info)`；节点不在表里 → false）。
+    async fn update_forward(&self, info: &RelayServerNodeStoreInfo) -> bool {
+        let payload = info.serialize();
+        let _ = self
+            .node_edge_send_only(&info.node_id, RELAY_UPDATE, payload)
+            .await;
+        let mut g = self.inner.lock().unwrap();
+        let Some(n) = g.nodes.get_mut(&info.node_id) else {
+            log::warn!(
+                "relay UpdateForward：节点表里没有 node_id={}（C# nodeStore.Update → false）",
+                info.node_id
+            );
+            return false;
+        };
+        n.name = info.name.clone();
+        n.host = info.host.clone();
+        n.protocol = info.protocol;
+        n.connections = info.connections;
+        n.bandwidth = info.bandwidth;
+        n.data_each_month = info.data_each_month;
+        n.data_remain = info.data_remain;
+        n.url = info.url.clone();
+        n.logo = info.logo.clone();
+        n.version = info.version.clone();
+        n.connections_ratio = info.connections_ratio;
+        n.bandwidth_ratio = info.bandwidth_ratio;
+        n.master_count = info.master_count;
+        n.id = info.id;
+        n.bandwidth_each = info.bandwidth_each;
+        n.public = info.public;
+        n.last_ticks = info.last_ticks;
+        n.manageable = info.manageable;
+        if !info.master_key.is_empty() {
+            n.master_key = info.master_key.clone();
+        }
+        // `ShareKey` 不上线（C# MemoryPack formatter 只写 20 个成员）→ 传入恒空，保留原值
+        true
+    }
+
+    /// C# `RelayServerNodeReportTransfer.Update(conn, info)`（2141，**节点侧**，来自主控的 SendOnly）：
+    /// 可管理 Master 边才生效；写 9 个配置字段（Host 只取 `ip` 部分，端口保留本机）。
+    fn apply_node_config(&self, conn_id: u64, info: &RelayServerNodeStoreInfo) -> bool {
+        if !self.master_conn_manageable(conn_id) {
+            log::warn!("relay Update 被拒：conn_id={conn_id} 不是可管理 Master 边");
+            return false;
+        }
+        let mut g = self.inner.lock().unwrap();
+        // C# `Config.Host = info.Host.Split(':')[0]`（只要 IP，端口用本机 ServicePort）
+        let ip = info.host.split(':').next().unwrap_or("").to_string();
+        let port = g
+            .host
+            .rsplit_once(':')
+            .map(|(_, p)| p.to_string())
+            .unwrap_or_default();
+        if !ip.is_empty() && !port.is_empty() {
+            g.host = format!("{ip}:{port}");
+        }
+        let id = g.node_id.clone();
+        let entry = g.nodes.entry(id).or_default();
+        entry.connections = info.connections;
+        entry.bandwidth = info.bandwidth;
+        entry.protocol = info.protocol;
+        entry.data_each_month = info.data_each_month;
+        entry.data_remain = info.data_remain;
+        entry.logo = info.logo.clone();
+        entry.name = info.name.clone();
+        entry.url = info.url.clone();
+        log::info!(
+            "relay Update：本机节点配置已更新（Name={} Connections={} Bandwidth={} Protocol={}）",
+            info.name,
+            info.connections,
+            info.bandwidth,
+            info.protocol
+        );
+        true
     }
 
     /// C# `NodeReportTransfer.SignInTask`：待拨号节点（节点表里排除本机 + 无存活 Node 边）。
@@ -1784,8 +1907,8 @@ async fn handle_messenger(
                 send_resp(reply, request_id, RESPONSE_CODE_OK, string_payload(&sk));
             }
             RELAY_SHARE_FORWARD => {
-                // C# `RelayMessenger.ShareForward`（2137，主控侧，需 super）：向节点取 shareKey；
-                // 本项目尚无「主控→节点」的 Node 边（SignInTask 未做）→ 一律回空串
+                // C# `RelayMessenger.ShareForward`（2137，主控侧，需 super）：`GetShareKeyForward(nodeId)`
+                // → 节点在表里 + 可管理 Node 边 → `SendReply 2136 Share` → 解字符串；否则空串
                 let node_id = parse_string_payload(&wrap.payload).unwrap_or_default();
                 let is_super = machine_id
                     .as_ref()
@@ -1794,8 +1917,25 @@ async fn handle_messenger(
                 let payload = if !is_super {
                     string_payload("need super key")
                 } else {
-                    log::debug!("Relay ShareForward：node_id={node_id} 无 Node 边（拨号未实现），回空");
-                    string_payload("")
+                    let sk = match state
+                        .relay_master
+                        .node_edge_request(&node_id, RELAY_SHARE, Vec::new(), SIGNAL_TIMEOUT)
+                        .await
+                    {
+                        Some(resp) if resp.code == RESPONSE_CODE_OK => {
+                            parse_string_payload(&resp.payload).unwrap_or_default()
+                        }
+                        Some(resp) => {
+                            log::warn!(
+                                "Relay ShareForward：节点 {node_id} 回 code={}（{} 字节）",
+                                resp.code,
+                                resp.payload.len()
+                            );
+                            String::new()
+                        }
+                        None => String::new(),
+                    };
+                    string_payload(&sk)
                 };
                 send_resp(reply, request_id, RESPONSE_CODE_OK, payload);
             }
@@ -1837,8 +1977,8 @@ async fn handle_messenger(
                 send_resp(reply, request_id, RESPONSE_CODE_OK, payload);
             }
             RELAY_MASTERS_FORWARD => {
-                // C# `RelayMessenger.MastersForward`（2146，主控侧，需 super）：向节点查 master 列表；
-                // 本项目尚无主控→节点 Node 边（SignInTask 未做）→ 空 `MastersResponseInfo`
+                // C# `RelayMessenger.MastersForward`（2146，主控侧，需 super）：`MastersForward(info)` →
+                // 节点在表里 + 可管理 Node 边 → `SendReply 2147 Masters` → 原样回 `MastersResponseInfo`
                 let info = MastersRequestInfo::deserialize(&wrap.payload)
                     .unwrap_or(None)
                     .unwrap_or_default();
@@ -1846,18 +1986,28 @@ async fn handle_messenger(
                     .as_ref()
                     .map(|m| state.is_super(m))
                     .unwrap_or(false);
-                if is_super {
-                    log::debug!(
-                        "Relay MastersForward：node_id={} 无 Node 边（拨号未实现），回空",
-                        info.node_id
-                    );
-                }
-                send_resp(
-                    reply,
-                    request_id,
-                    RESPONSE_CODE_OK,
-                    MastersResponseInfo::default().serialize(),
-                );
+                let resp = if is_super {
+                    match state
+                        .relay_master
+                        .node_edge_request(
+                            &info.node_id,
+                            RELAY_MASTERS,
+                            info.serialize(),
+                            SIGNAL_TIMEOUT,
+                        )
+                        .await
+                    {
+                        Some(r) if r.code == RESPONSE_CODE_OK => {
+                            MastersResponseInfo::deserialize(&r.payload)
+                                .unwrap_or(None)
+                                .unwrap_or_default()
+                        }
+                        _ => MastersResponseInfo::default(),
+                    }
+                } else {
+                    MastersResponseInfo::default()
+                };
+                send_resp(reply, request_id, RESPONSE_CODE_OK, resp.serialize());
             }
             RELAY_DENYS => {
                 // C# `RelayMessenger.Denys`（2149，节点侧）：不可管理 Master 边 → 空响应
@@ -1901,37 +2051,192 @@ async fn handle_messenger(
                 );
             }
             RELAY_DENYS_FORWARD => {
-                // C# `RelayMessenger.DenysForward`（2148，主控侧，需 super）：无 Node 边 → 空响应
-                let _info = MasterDenyStoreRequestInfo::deserialize(&wrap.payload)
+                // C# `RelayMessenger.DenysForward`（2148，主控侧，需 super）：`DenysForward(info)` →
+                // 节点在表里 + 可管理 Node 边 → `SendReply 2149 Denys` → 原样回 `MasterDenyStoreResponseInfo`
+                let info = MasterDenyStoreRequestInfo::deserialize(&wrap.payload)
                     .unwrap_or(None)
                     .unwrap_or_default();
                 let is_super = machine_id
                     .as_ref()
                     .map(|m| state.is_super(m))
                     .unwrap_or(false);
-                if is_super {
-                    log::debug!("Relay DenysForward：无 Node 边（拨号未实现），回空");
-                }
+                let resp = if is_super {
+                    match state
+                        .relay_master
+                        .node_edge_request(
+                            &info.node_id,
+                            RELAY_DENYS,
+                            info.serialize(),
+                            SIGNAL_TIMEOUT,
+                        )
+                        .await
+                    {
+                        Some(r) if r.code == RESPONSE_CODE_OK => {
+                            MasterDenyStoreResponseInfo::deserialize(&r.payload)
+                                .unwrap_or(None)
+                                .unwrap_or_default()
+                        }
+                        _ => MasterDenyStoreResponseInfo::default(),
+                    }
+                } else {
+                    MasterDenyStoreResponseInfo::default()
+                };
+                send_resp(reply, request_id, RESPONSE_CODE_OK, resp.serialize());
+            }
+            RELAY_DENYS_ADD_FORWARD => {
+                // C# `RelayMessenger.DenysAddForward`（2150，主控侧，需 super）：节点在表里 + 可管理 Node 边 →
+                // `SendReply 2151 DenysAdd` → `[1]`/`[0]`
+                let info = MasterDenyAddInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let is_super = machine_id
+                    .as_ref()
+                    .map(|m| state.is_super(m))
+                    .unwrap_or(false);
+                let ok = if is_super {
+                    match state
+                        .relay_master
+                        .node_edge_request(
+                            &info.node_id,
+                            RELAY_DENYS_ADD,
+                            info.serialize(),
+                            SIGNAL_TIMEOUT,
+                        )
+                        .await
+                    {
+                        Some(r) => {
+                            r.code == RESPONSE_CODE_OK && r.payload.as_slice() == &HELPER_TRUE[..]
+                        }
+                        None => false,
+                    }
+                } else {
+                    false
+                };
                 send_resp(
                     reply,
                     request_id,
                     RESPONSE_CODE_OK,
-                    MasterDenyStoreResponseInfo::default().serialize(),
+                    if ok { HELPER_TRUE.to_vec() } else { HELPER_FALSE.to_vec() },
                 );
             }
-            RELAY_DENYS_ADD_FORWARD => {
-                // C# `RelayMessenger.DenysAddForward`（2150，主控侧，需 super）：无 Node 边 → `[0]`
-                let _info = MasterDenyAddInfo::deserialize(&wrap.payload)
-                    .unwrap_or(None)
-                    .unwrap_or_default();
-                send_resp(reply, request_id, RESPONSE_CODE_OK, HELPER_FALSE.to_vec());
-            }
             RELAY_DENYS_DEL_FORWARD => {
-                // C# `RelayMessenger.DenysDelForward`（2152，主控侧，需 super）：无 Node 边 → `[0]`
-                let _info = MasterDenyDelInfo::deserialize(&wrap.payload)
+                // C# `RelayMessenger.DenysDelForward`（2152，主控侧，需 super）：节点在表里 + 可管理 Node 边 →
+                // `SendReply 2153 DenysDel` → `[1]`/`[0]`
+                let info = MasterDenyDelInfo::deserialize(&wrap.payload)
                     .unwrap_or(None)
                     .unwrap_or_default();
-                send_resp(reply, request_id, RESPONSE_CODE_OK, HELPER_FALSE.to_vec());
+                let is_super = machine_id
+                    .as_ref()
+                    .map(|m| state.is_super(m))
+                    .unwrap_or(false);
+                let ok = if is_super {
+                    match state
+                        .relay_master
+                        .node_edge_request(
+                            &info.node_id,
+                            RELAY_DENYS_DEL,
+                            info.serialize(),
+                            SIGNAL_TIMEOUT,
+                        )
+                        .await
+                    {
+                        Some(r) => {
+                            r.code == RESPONSE_CODE_OK && r.payload.as_slice() == &HELPER_TRUE[..]
+                        }
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    if ok { HELPER_TRUE.to_vec() } else { HELPER_FALSE.to_vec() },
+                );
+            }
+            RELAY_UPDATE_FORWARD => {
+                // C# `RelayMessenger.UpdateForward`（2140，主控侧，需 super）：payload = `RelayServerNodeStoreInfo`
+                let info = RelayServerNodeStoreInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let is_super = machine_id
+                    .as_ref()
+                    .map(|m| state.is_super(m))
+                    .unwrap_or(false);
+                let ok = is_super && state.relay_master.update_forward(&info).await;
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    if ok { HELPER_TRUE.to_vec() } else { HELPER_FALSE.to_vec() },
+                );
+            }
+            RELAY_UPDATE => {
+                // C# `RelayMessenger.Update`（2141，节点侧，来自主控的 SendOnly）：无回包
+                let info = RelayServerNodeStoreInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                state.relay_master.apply_node_config(conn_id, &info);
+            }
+            RELAY_EXIT_FORWARD => {
+                // C# `RelayMessenger.ExitForward`（2142，主控侧，需 super）：payload = nodeId；
+                // 节点在表里 + 可管理 Node 边 → SendOnly 2143 Exit → `[1]`/`[0]`
+                let node_id = parse_string_payload(&wrap.payload).unwrap_or_default();
+                let is_super = machine_id
+                    .as_ref()
+                    .map(|m| state.is_super(m))
+                    .unwrap_or(false);
+                let ok = is_super
+                    && state
+                        .relay_master
+                        .node_edge_send_only(&node_id, RELAY_EXIT, Vec::new())
+                        .await;
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    if ok { HELPER_TRUE.to_vec() } else { HELPER_FALSE.to_vec() },
+                );
+            }
+            RELAY_EXIT => {
+                // C# `RelayMessenger.Exit`（2143，节点侧）：可管理 Master 边 → `Helper.AppExit(-1)`（进程退出）
+                if state.relay_master.master_conn_manageable(conn_id) {
+                    log::warn!(
+                        "relay Exit：收到可管理 Master 边的退出请求（C# Helper.AppExit(-1)），进程退出"
+                    );
+                    std::process::exit(-1);
+                }
+                log::debug!("relay Exit：conn_id={conn_id} 不是可管理 Master 边，忽略");
+            }
+            RELAY_UPGRADE_FORWARD => {
+                // C# `RelayMessenger.UpgradeForward`（2144，主控侧，需 super）：payload = `KeyValuePair<string,string>`(nodeId, version)
+                let (node_id, version) = parse_kv_string_pair(&wrap.payload);
+                let is_super = machine_id
+                    .as_ref()
+                    .map(|m| state.is_super(m))
+                    .unwrap_or(false);
+                let ok = is_super
+                    && state
+                        .relay_master
+                        .node_edge_send_only(&node_id, RELAY_UPGRADE, string_payload(&version))
+                        .await;
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    if ok { HELPER_TRUE.to_vec() } else { HELPER_FALSE.to_vec() },
+                );
+            }
+            RELAY_UPGRADE => {
+                // C# `RelayMessenger.Upgrade`（2145，节点侧）：可管理 Master 边 → `Helper.AppUpdate(version)`；
+                // C# 里 `OnUpdate` 在 linker.exe 未接 → 实际空转（本项目同：只记日志）
+                let version = parse_string_payload(&wrap.payload).unwrap_or_default();
+                if state.relay_master.master_conn_manageable(conn_id) {
+                    log::info!(
+                        "relay Upgrade：收到可管理 Master 边的升级请求（version={version}）；C# Helper.AppUpdate 未接 OnUpdate，本项目同为空转"
+                    );
+                }
             }
             RELAY_MASTERS => {
                 // C# `RelayMessenger.Masters`（2147，节点侧）：payload = `MastersRequestInfo`；
@@ -2507,5 +2812,133 @@ mod tests {
             }
         }
         assert!(ok, "2135 Report 应把节点表 master_count 更新成 1");
+    }
+
+    /// 端到端：可管理 Node 边的 Forward（2146/2148~2152 的转发内核）+ 2140 UpdateForward → 节点侧 2141 Update。
+    /// 主控 A 拨节点 B（用 ShareKeyManager → 节点侧 Manageable=true）→ 经 Node 边查 2147 / 2151 / 2149 / 2153 / 2140。
+    #[tokio::test]
+    async fn node_edge_forward_masters_and_denys() {
+        let acceptor = rlinker_rt::tls::acceptor().unwrap();
+        let node_state = SignalState::new();
+        node_state.set_relay_host("127.0.0.1:1802");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ns = node_state.clone();
+        tokio::spawn(async move {
+            serve(listener, acceptor, ns).await;
+        });
+
+        let b_id = node_state.relay_master.node_id();
+        // 节点自己的 `ShareKeyManager`（含 MasterKey）→ 节点侧 Manageable = true
+        let share_key = node_state
+            .relay_master
+            .inner
+            .lock()
+            .unwrap()
+            .share_key_manager
+            .clone();
+
+        let master = SignalState::new();
+        assert_eq!(master.relay_master.import_share_key(&share_key), "");
+        dial_node(
+            master.clone(),
+            b_id.clone(),
+            format!("127.0.0.1:{port}"),
+            String::new(),
+            share_key,
+            true,
+        )
+        .await;
+
+        // 2147 Masters（经 Node 边）：节点上有 1 条 Master 边
+        let req = MastersRequestInfo {
+            node_id: b_id.clone(),
+            page: 1,
+            size: 10,
+        };
+        let r = master
+            .relay_master
+            .node_edge_request(&b_id, RELAY_MASTERS, req.serialize(), SIGNAL_TIMEOUT)
+            .await
+            .expect("可管理 Node 边应转发");
+        assert_eq!(r.code, RESPONSE_CODE_OK);
+        let m = MastersResponseInfo::deserialize(&r.payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(m.count, 1, "节点上应有 1 条 Master 边");
+
+        // 2151 DenysAdd → [1]
+        let add = MasterDenyAddInfo {
+            node_id: b_id.clone(),
+            id: 0,
+            str_: "10.0.0.0/24".into(),
+            remark: "t".into(),
+        };
+        let r = master
+            .relay_master
+            .node_edge_request(&b_id, RELAY_DENYS_ADD, add.serialize(), SIGNAL_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(r.payload.as_slice(), &HELPER_TRUE[..]);
+        // 2149 Denys → count 1
+        let q = MasterDenyStoreRequestInfo {
+            node_id: b_id.clone(),
+            page: 1,
+            size: 10,
+            str_: String::new(),
+        };
+        let r = master
+            .relay_master
+            .node_edge_request(&b_id, RELAY_DENYS, q.serialize(), SIGNAL_TIMEOUT)
+            .await
+            .unwrap();
+        let d = MasterDenyStoreResponseInfo::deserialize(&r.payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.count, 1);
+        // 2153 DenysDel → [1]
+        let del = MasterDenyDelInfo {
+            node_id: b_id.clone(),
+            id: 1,
+        };
+        let r = master
+            .relay_master
+            .node_edge_request(&b_id, RELAY_DENYS_DEL, del.serialize(), SIGNAL_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(r.payload.as_slice(), &HELPER_TRUE[..]);
+
+        // 2140 UpdateForward：改主控节点表 + SendOnly 2141 给节点
+        let mut info = master
+            .relay_master
+            .inner
+            .lock()
+            .unwrap()
+            .nodes
+            .get(&b_id)
+            .cloned()
+            .unwrap();
+        info.name = "renamed".into();
+        info.connections = 77;
+        assert!(master.relay_master.update_forward(&info).await);
+        assert_eq!(
+            master.relay_master.inner.lock().unwrap().nodes[&b_id].name,
+            "renamed"
+        );
+        // 节点侧 2141 Update 是 SendOnly → 等一会儿看节点自己的本机配置被更新
+        let mut ok = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let g = node_state.relay_master.inner.lock().unwrap();
+            if g.nodes
+                .get(&b_id)
+                .map(|n| n.connections == 77 && n.name == "renamed")
+                .unwrap_or(false)
+            {
+                ok = true;
+                break;
+            }
+        }
+        assert!(ok, "2141 Update 应把节点侧本机配置 connections=77 / name=renamed");
     }
 }
