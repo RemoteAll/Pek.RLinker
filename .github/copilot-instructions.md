@@ -29,13 +29,14 @@
 | 更新（updater） | **第 50 步**：`core::updater_signal`（2601~2620 常量 + 6 个 DTO，向量 `relay.upd.*`）+ signal 按 C# `UpdaterServerMessenger` 实现服务端侧（查询 2607/2617/2619/2620、2614 Msg、2608 ConfirmServer、2609 ExitServer、2603/2601/2615/2605/2611/2613 转发）；`UpdaterHelper` 下载/安装未移植（`SignalState.updater`：Status=Checked、Version=null） |
 | 内网穿透（reverse） | **第 51 步**：`core::reverse_signal`（2305~2361 全部 41 个 id + `ReverseServerNodeReportInfo`(17) / `ReverseServerNodeStoreInfo`(22；`Delay`/`ShareKey` 不上线) + `reverse_nodes_payload`/`parse_reverse_nodes_payload`，向量 `relay.rev.*`）+ signal `2328 Nodes` （`SignalState.reverse_nodes` + `reverse_get_nodes`：过滤/排序/清 ShareKey·MasterKey/`LastTicks=|now-last|`，白名单表未移植→非 super 恒空）|
 | 内网穿透（reverse）· 节点表 | **第 52 步**：`crates/rlinker-signal/src/reverse.rs` 的 `ReverseMaster`（照 C# `NodeReportTransfer` 基类：BuildShareKey / get_nodes / SignIn / Report / Masters / Update / Import / Remove / deny 一份独立表）；signal 接 **20 个 id**（2321 NodeReport、2334 Heart、2328 Nodes、2336~2347、2354~2361）+ reverse 拨号（10s `2336`）与上报（5s `2337`）；`main.rs` `set_reverse_host`；vector `relay.rev.old.hex` → relay align **46** 行；signal 单测 **14**（含 Rust↔Rust 端到端）|
+| 内网穿透（reverse）· 控制面 | **第 53 步**：6 个控制面 DTO（Add/Result/Info/AddForward/RemoveForward/Proxy，向量 `relay.rev.{add,result,info,addfwd,removefwd,proxy}.hex` → align **52** 行）+ `ReverseServerCahing` 1:1 + `node_start/node_stop`（2348/2350，逐字文案）/`master_start/master_stop`（2349/2351，`node not found` 等）+ signal 接 11 个 id（2305/2308/2310/2312/2314/2316 六转发 + 2348/2350 + 2349/2351 + 2353 ProxyForward→2352）；signal 单测 **15**；**数据面 `ReverseProxyTcp/Udp` 与客户端 `ReverseClientMessenger` 未接（第 54 步）** |
 | Web 配置 | `rlinker-agent` 内嵌 HTTP 配置面 + `/api/*` 令牌鉴权；前端禁止原生 `alert/confirm/prompt` |
 | 依赖镜像 | `.cargo/config.toml` 已配 rsproxy-sparse |
 
 ## 常用命令
 
 ```powershell
-cargo test -p rlinker-core           # 纯逻辑单测（当前 131 个）
+cargo test -p rlinker-core           # 纯逻辑单测（当前 132 个）
 cargo test -p rlinker-rt             # 运行时单测（当前 26 个）
 cargo check --workspace              # 工作区编译
 cargo build --workspace --bins       # 出信令服务端 / agent 二进制
@@ -50,7 +51,7 @@ cargo build --workspace --bins       # 出信令服务端 / agent 二进制
 .\tools\align-cs-tuntapmsg.ps1        # C# <-> Rust tuntap 消息体 MemoryPack 向量对比（CS-TUNTAPMSG-ALIGN-OK，21 行）
 .\tools\align-cs-tuntapcidr.ps1       # C# <-> Rust tuntap CIDR 分发向量对比（CS-TUNTAPCIDR-ALIGN-OK，17 行）
 .\tools\align-cs-decenter.ps1        # C# <-> Rust decenter 同步消息向量对比（CS-DECENTER-ALIGN-OK，18 行）
-.\tools\align-cs-relay.ps1           # C# <-> Rust relay 线格式向量逐行对比（CS-RELAY-ALIGN-OK，46 行）
+.\tools\align-cs-relay.ps1           # C# <-> Rust relay 线格式向量逐行对比（CS-RELAY-ALIGN-OK，52 行）
 .\tools\smoke-vnet-auto.ps1            # 虚拟网卡按需建 tuntap 通道冒烟（VNET-AUTO-OK）
 .\tools\smoke-vnet-route.ps1           # 3 节点网对网前缀路由 + TTL 递减冒烟（VNET-ROUTE-OK）
 .\tools\smoke-vnet-lan.ps1             # 对端 LAN 上报 → ParseIPs 派生路由冒烟（VNET-LAN-OK）

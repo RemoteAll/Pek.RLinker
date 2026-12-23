@@ -7,7 +7,9 @@
 use std::net::IpAddr;
 
 use crate::memorypack::{MpReader, MpWriter};
-use crate::tunnel_signal::{read_ip_address, write_ip_address};
+use crate::tunnel_signal::{
+    read_ip_address, read_ip_endpoint, write_ip_address, write_ip_endpoint, IpEndPoint,
+};
 
 /// C# `ReverseMessengerIds`（`linker.messenger.reverse\messenger\ReverseMessengerIds.cs`）。
 pub mod reverse_messenger_ids {
@@ -383,6 +385,278 @@ impl ReverseServerNodeReportInfoOld {
     }
 }
 
+
+/// C# `System.Net.Sockets.ProtocolType`（`ReverseProxyInfo.ProtocolType`；MemoryPack 按 int32 写枚举）。
+pub const PROTOCOL_TYPE_TCP: i32 = 6;
+pub const PROTOCOL_TYPE_UDP: i32 = 17;
+
+/// C# `ReverseAddInfo`（7 成员；`2308 StartForward` / `2310 StopForward` / `2348 Start` / `2350 Stop`）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReverseAddInfo {
+    pub domain: String,
+    pub remote_port: i32,
+    pub node_id: String,
+    pub machine_id: String,
+    pub group_id: String,
+    pub super_: bool,
+    pub bandwidth: f64,
+}
+
+impl ReverseAddInfo {
+    pub fn serialize_into(&self, w: &mut MpWriter) {
+        w.object_header(Some(7));
+        w.string(Some(&self.domain));
+        w.i32(self.remote_port);
+        w.string(Some(&self.node_id));
+        w.string(Some(&self.machine_id));
+        w.string(Some(&self.group_id));
+        w.boolean(self.super_);
+        w.f64(self.bandwidth);
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.serialize_into(&mut w);
+        w.into_vec()
+    }
+
+    pub fn deserialize_from(r: &mut MpReader) -> Result<Option<Self>, String> {
+        let Some(_c) = r.object_header()? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            domain: r.string()?.unwrap_or_default(),
+            remote_port: r.i32()?,
+            node_id: r.string()?.unwrap_or_default(),
+            machine_id: r.string()?.unwrap_or_default(),
+            group_id: r.string()?.unwrap_or_default(),
+            super_: r.boolean()?,
+            bandwidth: r.f64()?,
+        }))
+    }
+
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        Self::deserialize_from(&mut r)
+    }
+}
+
+/// C# `ReverseAddResultInfo`（3 成员；`Start/Stop` 的回执）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReverseAddResultInfo {
+    pub success: bool,
+    pub message: String,
+    pub buffer_size: u8,
+}
+
+impl ReverseAddResultInfo {
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        w.object_header(Some(3));
+        w.boolean(self.success);
+        w.string(Some(&self.message));
+        w.u8(self.buffer_size);
+        w.into_vec()
+    }
+
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        let Some(_c) = r.object_header()? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            success: r.boolean()?,
+            message: r.string()?.unwrap_or_default(),
+            buffer_size: r.u8()?,
+        }))
+    }
+}
+
+/// C# `ReverseInfo`（12 成员；客户端侧的穿透条目，`2306 Get` 回 `List<ReverseInfo>`）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReverseInfo {
+    pub id: i64,
+    pub name: String,
+    pub domain: String,
+    pub remote_port: i32,
+    pub buffer_size: u8,
+    pub local_ep: Option<IpEndPoint>,
+    pub started: bool,
+    pub msg: String,
+    pub local_msg: String,
+    pub remote_port_min: i32,
+    pub remote_port_max: i32,
+    pub node_id: String,
+}
+
+impl ReverseInfo {
+    pub fn serialize_into(&self, w: &mut MpWriter) {
+        w.object_header(Some(12));
+        w.i64(self.id);
+        w.string(Some(&self.name));
+        w.string(Some(&self.domain));
+        w.i32(self.remote_port);
+        w.u8(self.buffer_size);
+        write_ip_endpoint(w, self.local_ep.as_ref());
+        w.boolean(self.started);
+        w.string(Some(&self.msg));
+        w.string(Some(&self.local_msg));
+        w.i32(self.remote_port_min);
+        w.i32(self.remote_port_max);
+        w.string(Some(&self.node_id));
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.serialize_into(&mut w);
+        w.into_vec()
+    }
+
+    pub fn deserialize_from(r: &mut MpReader) -> Result<Option<Self>, String> {
+        let Some(_c) = r.object_header()? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            id: r.i64()?,
+            name: r.string()?.unwrap_or_default(),
+            domain: r.string()?.unwrap_or_default(),
+            remote_port: r.i32()?,
+            buffer_size: r.u8()?,
+            local_ep: read_ip_endpoint(r)?,
+            started: r.boolean()?,
+            msg: r.string()?.unwrap_or_default(),
+            local_msg: r.string()?.unwrap_or_default(),
+            remote_port_min: r.i32()?,
+            remote_port_max: r.i32()?,
+            node_id: r.string()?.unwrap_or_default(),
+        }))
+    }
+
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        Self::deserialize_from(&mut r)
+    }
+}
+
+/// `List<ReverseInfo>`（`2306 Get` 的回应）。
+pub fn reverse_infos_payload(list: &[ReverseInfo]) -> Vec<u8> {
+    let mut w = MpWriter::new();
+    w.collection_header(Some(list.len()));
+    for i in list {
+        i.serialize_into(&mut w);
+    }
+    w.into_vec()
+}
+
+/// C# `ReverseAddForwardInfo`（2 成员；`2308 AddClientForward`：MachineId + 嵌套 `ReverseInfo`）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReverseAddForwardInfo {
+    pub machine_id: String,
+    pub data: Option<ReverseInfo>,
+}
+
+impl ReverseAddForwardInfo {
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        w.object_header(Some(2));
+        w.string(Some(&self.machine_id));
+        match &self.data {
+            Some(d) => d.serialize_into(&mut w),
+            None => w.object_header(None),
+        }
+        w.into_vec()
+    }
+
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        let Some(_c) = r.object_header()? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            machine_id: r.string()?.unwrap_or_default(),
+            data: ReverseInfo::deserialize_from(&mut r)?,
+        }))
+    }
+}
+
+/// C# `ReverseRemoveForwardInfo`（2 成员；`2310/2314/2316`：MachineId + Id）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReverseRemoveForwardInfo {
+    pub machine_id: String,
+    pub id: i32,
+}
+
+impl ReverseRemoveForwardInfo {
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        w.object_header(Some(2));
+        w.string(Some(&self.machine_id));
+        w.i32(self.id);
+        w.into_vec()
+    }
+
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        let Some(_c) = r.object_header()? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            machine_id: r.string()?.unwrap_or_default(),
+            id: r.i32()?,
+        }))
+    }
+}
+
+/// C# `ReverseProxyInfo`（8 成员；`2352 Proxy` / `2353 ProxyForward`）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReverseProxyInfo {
+    pub id: u64,
+    pub domain: String,
+    pub remote_port: i32,
+    pub buffer_size: u8,
+    pub machine_id: String,
+    pub node_id: String,
+    /// C# `ProtocolType`（枚举按 int32 写：`Tcp` = 6、`Udp` = 17）
+    pub protocol_type: i32,
+    pub addr: Option<IpAddr>,
+}
+
+impl ReverseProxyInfo {
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        w.object_header(Some(8));
+        w.u64(self.id);
+        w.string(Some(&self.domain));
+        w.i32(self.remote_port);
+        w.u8(self.buffer_size);
+        w.string(Some(&self.machine_id));
+        w.string(Some(&self.node_id));
+        w.i32(self.protocol_type);
+        match &self.addr {
+            Some(a) => write_ip_address(&mut w, a),
+            None => w.collection_header(None),
+        }
+        w.into_vec()
+    }
+
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        let Some(_c) = r.object_header()? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            id: r.u64()?,
+            domain: r.string()?.unwrap_or_default(),
+            remote_port: r.i32()?,
+            buffer_size: r.u8()?,
+            machine_id: r.string()?.unwrap_or_default(),
+            node_id: r.string()?.unwrap_or_default(),
+            protocol_type: r.i32()?,
+            addr: read_ip_address(&mut r)?,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,5 +781,105 @@ mod tests {
         o.port_range = Vec::new();
         let b = o.serialize();
         assert_eq!(ReverseServerNodeReportInfoOld::deserialize(&b).unwrap().unwrap(), o);
+    }
+
+    /// 控制面 6 个 DTO（`ReverseAddInfo`7 / `ReverseAddResultInfo`3 / `ReverseInfo`12 /
+    /// `ReverseAddForwardInfo`2 / `ReverseRemoveForwardInfo`2 / `ReverseProxyInfo`8）roundtrip +
+    /// 对象头（黄金向量见 `relay.rev.{add,result,info,addfwd,removefwd,proxy}.hex`）。
+    #[test]
+    fn reverse_control_dtos_roundtrip() {
+        let add = ReverseAddInfo {
+            domain: "d.example".to_string(),
+            remote_port: 8080,
+            node_id: "N1".to_string(),
+            machine_id: "M1".to_string(),
+            group_id: "default".to_string(),
+            super_: true,
+            bandwidth: 12.5,
+        };
+        let b = add.serialize();
+        assert_eq!(b[0], 7, "ReverseAddInfo 对象头 7");
+        assert_eq!(ReverseAddInfo::deserialize(&b).unwrap().unwrap(), add);
+
+        let res = ReverseAddResultInfo {
+            success: true,
+            message: "ok".to_string(),
+            buffer_size: 3,
+        };
+        let b = res.serialize();
+        assert_eq!(b[0], 3);
+        assert_eq!(ReverseAddResultInfo::deserialize(&b).unwrap().unwrap(), res);
+
+        let info = ReverseInfo {
+            id: 9,
+            name: "r1".to_string(),
+            domain: "d2".to_string(),
+            remote_port: 8081,
+            buffer_size: 3,
+            local_ep: Some(IpEndPoint {
+                addr: "127.0.0.1".parse().unwrap(),
+                port: 22,
+            }),
+            started: true,
+            msg: "m".to_string(),
+            local_msg: "lm".to_string(),
+            remote_port_min: 1025,
+            remote_port_max: 65535,
+            node_id: "N1".to_string(),
+        };
+        let b = info.serialize();
+        assert_eq!(b[0], 12);
+        assert_eq!(ReverseInfo::deserialize(&b).unwrap().unwrap(), info);
+        // LocalEP = null 也能 roundtrip
+        let mut info2 = info.clone();
+        info2.local_ep = None;
+        let b = info2.serialize();
+        assert_eq!(ReverseInfo::deserialize(&b).unwrap().unwrap(), info2);
+
+        let addf = ReverseAddForwardInfo {
+            machine_id: "M1".to_string(),
+            data: Some(info.clone()),
+        };
+        let b = addf.serialize();
+        assert_eq!(b[0], 2);
+        assert_eq!(ReverseAddForwardInfo::deserialize(&b).unwrap().unwrap(), addf);
+        // data = null（C# `serialize(info.Data)` 写 0xFF）
+        let addf2 = ReverseAddForwardInfo {
+            machine_id: "M1".to_string(),
+            data: None,
+        };
+        let b = addf2.serialize();
+        assert_eq!(b[0], 2);
+        assert_eq!(ReverseAddForwardInfo::deserialize(&b).unwrap().unwrap(), addf2);
+
+        let rmf = ReverseRemoveForwardInfo {
+            machine_id: "M1".to_string(),
+            id: 9,
+        };
+        let b = rmf.serialize();
+        assert_eq!(b[0], 2);
+        assert_eq!(ReverseRemoveForwardInfo::deserialize(&b).unwrap().unwrap(), rmf);
+
+        let px = ReverseProxyInfo {
+            id: 7,
+            domain: "dd".to_string(),
+            remote_port: 8080,
+            buffer_size: 3,
+            machine_id: "M1".to_string(),
+            node_id: "N1".to_string(),
+            protocol_type: PROTOCOL_TYPE_TCP,
+            addr: Some("1.2.3.4".parse().unwrap()),
+        };
+        let b = px.serialize();
+        assert_eq!(b[0], 8);
+        assert_eq!(ReverseProxyInfo::deserialize(&b).unwrap().unwrap(), px);
+        // ProtocolType 是 int32（C# 枚举按 int32 写：Tcp=6/Udp=17）
+        assert_eq!(PROTOCOL_TYPE_TCP, 6);
+        assert_eq!(PROTOCOL_TYPE_UDP, 17);
+        // List<ReverseInfo>
+        let list = reverse_infos_payload(&[info.clone(), info2]);
+        let mut r = MpReader::new(&list);
+        let n = r.collection_header().unwrap().unwrap();
+        assert_eq!(n, 2);
     }
 }

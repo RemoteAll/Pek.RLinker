@@ -34,6 +34,12 @@ MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.
 MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.ReverseServerNodeStoreInfoFormatter());
 MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.ReverseServerNodeReportInfoOldFormatter());
 MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.IPAddressFormatter());
+MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.ReverseAddInfoFormatter());
+MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.ReverseAddResultInfoFormatter());
+MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.ReverseAddForwardInfoFormatter());
+MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.ReverseRemoveForwardInfoFormatter());
+MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.ReverseProxyInfoFormatter());
+MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.ReverseInfoFormatter());
 
 // ---- RelayMessageInfo{Type, FlowId, FromId, ToId, MasterId} ----
 {
@@ -343,4 +349,53 @@ static linker.libs.ISymmetricCrypto Core_Crypto() => CryptoFactory.CreateSymmetr
         PortRange = new[] { 1025, 65535 },
     };
     Emit("relay.rev.old.hex", Hex(MemoryPackSerializer.Serialize(o)));
+}
+
+// ---- reverse 控制面（2305~2316 / 2348~2353）：Add / Result / AddForward / RemoveForward / Proxy / Info ----
+{
+    var add = new linker.messenger.reverse.ReverseAddInfo
+    {
+        Domain = "d.example",
+        RemotePort = 8080,
+        NodeId = "N1",
+        MachineId = "M1",
+        GroupId = "default",
+        Super = true,
+        Bandwidth = 12.5,
+    };
+    Emit("relay.rev.add.hex", Hex(MemoryPackSerializer.Serialize(add)));
+    var res = new linker.messenger.reverse.ReverseAddResultInfo { Success = true, Message = "ok", BufferSize = 3 };
+    Emit("relay.rev.result.hex", Hex(MemoryPackSerializer.Serialize(res)));
+    var info = new linker.messenger.reverse.ReverseInfo
+    {
+        Id = 9,
+        Name = "r1",
+        Domain = "d2",
+        RemotePort = 8081,
+        BufferSize = 3,
+        LocalEP = new System.Net.IPEndPoint(System.Net.IPAddress.Parse("127.0.0.1"), 22),
+        Started = true,
+        Msg = "m",
+        LocalMsg = "lm",
+        RemotePortMin = 1025,
+        RemotePortMax = 65535,
+        NodeId = "N1",
+    };
+    Emit("relay.rev.info.hex", Hex(MemoryPackSerializer.Serialize(info)));
+    var addf = new linker.messenger.reverse.ReverseAddForwardInfo { MachineId = "M1", Data = info };
+    Emit("relay.rev.addfwd.hex", Hex(MemoryPackSerializer.Serialize(addf)));
+    var rmf = new linker.messenger.reverse.ReverseRemoveForwardInfo { MachineId = "M1", Id = 9 };
+    Emit("relay.rev.removefwd.hex", Hex(MemoryPackSerializer.Serialize(rmf)));
+    var px = new linker.messenger.reverse.ReverseProxyInfo
+    {
+        Id = 7UL,
+        Domain = "dd",
+        RemotePort = 8080,
+        BufferSize = 3,
+        MachineId = "M1",
+        NodeId = "N1",
+        ProtocolType = System.Net.Sockets.ProtocolType.Tcp,
+        Addr = System.Net.IPAddress.Parse("1.2.3.4"),
+    };
+    Emit("relay.rev.proxy.hex", Hex(MemoryPackSerializer.Serialize(px)));
 }

@@ -4,8 +4,11 @@
 use rlinker_core::memorypack::MpWriter;
 use rlinker_core::updater_signal::{UpdaterInfo, UpdaterInfo170, UPDATER_STATUS_CHECKED};
 use rlinker_core::reverse_signal::{
-    ReverseServerNodeReportInfo, ReverseServerNodeReportInfoOld, ReverseServerNodeStoreInfo,
+    ReverseAddForwardInfo, ReverseAddInfo, ReverseAddResultInfo, ReverseInfo, ReverseProxyInfo,
+    ReverseRemoveForwardInfo, ReverseServerNodeReportInfo, ReverseServerNodeReportInfoOld,
+    ReverseServerNodeStoreInfo, PROTOCOL_TYPE_TCP,
 };
+use rlinker_core::tunnel_signal::IpEndPoint;
 use rlinker_core::relay_signal::{
     parse_relay_handshake_frame, relay_decode, relay_encode, relay_handshake_frame,
     RelayAskResultInfo, RelayMessageInfo, RelayServerNodeStoreInfo, RELAY_PASSWORD, RELAY_TYPE_ASK,
@@ -448,5 +451,61 @@ fn main() {
             port_range: vec![1025, 65535],
         };
         emit("relay.rev.old.hex", &hex(&o.serialize()));
+        // ---- reverse 控制面：Add / Result / Info / AddForward / RemoveForward / Proxy ----
+        let add = ReverseAddInfo {
+            domain: "d.example".to_string(),
+            remote_port: 8080,
+            node_id: "N1".to_string(),
+            machine_id: "M1".to_string(),
+            group_id: "default".to_string(),
+            super_: true,
+            bandwidth: 12.5,
+        };
+        emit("relay.rev.add.hex", &hex(&add.serialize()));
+        let res = ReverseAddResultInfo {
+            success: true,
+            message: "ok".to_string(),
+            buffer_size: 3,
+        };
+        emit("relay.rev.result.hex", &hex(&res.serialize()));
+        let info = ReverseInfo {
+            id: 9,
+            name: "r1".to_string(),
+            domain: "d2".to_string(),
+            remote_port: 8081,
+            buffer_size: 3,
+            local_ep: Some(IpEndPoint {
+                addr: "127.0.0.1".parse().unwrap(),
+                port: 22,
+            }),
+            started: true,
+            msg: "m".to_string(),
+            local_msg: "lm".to_string(),
+            remote_port_min: 1025,
+            remote_port_max: 65535,
+            node_id: "N1".to_string(),
+        };
+        emit("relay.rev.info.hex", &hex(&info.serialize()));
+        let addf = ReverseAddForwardInfo {
+            machine_id: "M1".to_string(),
+            data: Some(info.clone()),
+        };
+        emit("relay.rev.addfwd.hex", &hex(&addf.serialize()));
+        let rmf = ReverseRemoveForwardInfo {
+            machine_id: "M1".to_string(),
+            id: 9,
+        };
+        emit("relay.rev.removefwd.hex", &hex(&rmf.serialize()));
+        let px = ReverseProxyInfo {
+            id: 7,
+            domain: "dd".to_string(),
+            remote_port: 8080,
+            buffer_size: 3,
+            machine_id: "M1".to_string(),
+            node_id: "N1".to_string(),
+            protocol_type: PROTOCOL_TYPE_TCP,
+            addr: Some("1.2.3.4".parse().unwrap()),
+        };
+        emit("relay.rev.proxy.hex", &hex(&px.serialize()));
     }
 }

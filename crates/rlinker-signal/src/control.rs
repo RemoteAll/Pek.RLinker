@@ -49,7 +49,8 @@ use rlinker_core::updater_signal::{
     UpdaterConfirmServerInfo, UpdaterInfo, UpdaterInfo170, UPDATER_STATUS_CHECKED,
 };
 use rlinker_core::reverse_signal::{
-    reverse_messenger_ids as rev, reverse_nodes_payload, ReverseServerNodeReportInfo,
+    reverse_messenger_ids as rev, reverse_nodes_payload, ReverseAddForwardInfo, ReverseAddInfo,
+    ReverseAddResultInfo, ReverseProxyInfo, ReverseRemoveForwardInfo, ReverseServerNodeReportInfo,
     ReverseServerNodeReportInfoOld, ReverseServerNodeStoreInfo,
 };
 use rlinker_core::tunnel_signal::{
@@ -73,7 +74,7 @@ const RESOLVER_TYPE_RELAY: u8 = 2;
 /// C# `NodeConnectionResolver` → `messengerResolver.BeginReceiveServer`，与 messenger 同样 TLS + 同套消息）。
 const RESOLVER_TYPE_NODE_CONNECTION: u8 = 9;
 /// C# `MessengerSender.ValidateTimeout`：<= 0 → 15000ms。
-const SIGNAL_TIMEOUT: Duration = Duration::from_millis(15000);
+pub(crate) const SIGNAL_TIMEOUT: Duration = Duration::from_millis(15000);
 
 // ---------------- 服务端状态 ----------------
 
@@ -3239,6 +3240,244 @@ async fn handle_messenger(
                     );
                 }
             }
+            rev::START_FORWARD => {
+                // C# `ReverseMessenger.StartForward`（2349，主控侧）：`ReverseAddInfo` → 校验端口 →
+                // `ReverseServerMasterTransfer.Start`（`2348` 转发到节点）→ 回 `ReverseAddResultInfo`
+                let mut info = ReverseAddInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let mut result = ReverseAddResultInfo {
+                    success: true,
+                    message: String::new(),
+                    buffer_size: 3,
+                };
+                match machine_id.as_ref() {
+                    None => {
+                        result.success = false;
+                        result.message = "need sign in".to_string();
+                    }
+                    Some(m) => {
+                        let err = state.reverse_master.validate_start(&info);
+                        if !err.trim().is_empty() {
+                            result.success = false;
+                            result.message = err;
+                        } else {
+                            info.group_id = state.group_of(m).unwrap_or_default();
+                            info.machine_id = m.clone();
+                            result = state
+                                .reverse_master
+                                .master_start(info, state.is_super(m))
+                                .await;
+                        }
+                    }
+                }
+                send_resp(reply, request_id, RESPONSE_CODE_OK, result.serialize());
+            }
+            rev::STOP_FORWARD => {
+                // C# `ReverseMessenger.StopForward`（2351，主控侧）：`ReverseAddInfo` → `ReverseServerMasterTransfer.Stop`
+                // （`2350` 转发到节点）→ 回 `ReverseAddResultInfo`（`Success=true`、`BufferSize` 0）
+                let mut info = ReverseAddInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let mut result = ReverseAddResultInfo {
+                    success: true,
+                    message: String::new(),
+                    buffer_size: 0,
+                };
+                match machine_id.as_ref() {
+                    None => {
+                        result.success = false;
+                        result.message = "need sign in".to_string();
+                    }
+                    Some(m) => {
+                        info.group_id = state.group_of(m).unwrap_or_default();
+                        info.machine_id = m.clone();
+                        result = state.reverse_master.master_stop(info).await;
+                    }
+                }
+                send_resp(reply, request_id, RESPONSE_CODE_OK, result.serialize());
+            }
+            rev::START => {
+                // C# `ReverseMessenger.Start`（2348，**节点侧**）：`Add` → 回 `ReverseAddResultInfo`（BufferSize=3）
+                let info = ReverseAddInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let result = state.reverse_master.node_start(&info);
+                log::info!(
+                    "reverse Start：port={} domain={} → success={} msg={}",
+                    info.remote_port,
+                    info.domain,
+                    result.success,
+                    result.message
+                );
+                send_resp(reply, request_id, RESPONSE_CODE_OK, result.serialize());
+            }
+            rev::STOP => {
+                // C# `ReverseMessenger.Stop`（2350，**节点侧**）：`Remove` → 回 `ReverseAddResultInfo`
+                let info = ReverseAddInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let result = state.reverse_master.node_stop(&info);
+                log::info!(
+                    "reverse Stop：port={} domain={} → success={} msg={}",
+                    info.remote_port,
+                    info.domain,
+                    result.success,
+                    result.message
+                );
+                send_resp(reply, request_id, RESPONSE_CODE_OK, result.serialize());
+            }
+            rev::GET_FORWARD => {
+                // C# `ReverseMessenger.GetForward`（2305，主控侧）：payload = machineId →
+                // 同组在线目标 → SendReply `2306 Get`（原载荷）→ OK 就把载荷原样回给请求方；找不到目标 → 不回包（同 C#）
+                let target = parse_string_payload(&wrap.payload).unwrap_or_default();
+                let from = machine_id.clone().unwrap_or_default();
+                let Some((_, _, to)) = state.lookup(&from, &target) else {
+                    log::debug!("reverse GetForward：找不到同组目标 {target}（from={from}），不回包（C# 同）");
+                    continue;
+                };
+                let resp = to
+                    .conn
+                    .send_reply(rev::GET, wrap.payload.clone(), SIGNAL_TIMEOUT)
+                    .await;
+                if resp.code == RESPONSE_CODE_OK {
+                    send_resp(reply, request_id, RESPONSE_CODE_OK, resp.payload);
+                } else {
+                    log::warn!(
+                        "reverse GetForward：目标 {target} 回 code={}（{} 字节），不回包",
+                        resp.code,
+                        resp.payload.len()
+                    );
+                }
+            }
+            rev::ADD_CLIENT_FORWARD => {
+                // C# `ReverseMessenger.AddClientForward`（2308）：`ReverseAddForwardInfo` →
+                // 目标机 `2307 AddClient`（载荷 = `serialize(info.Data)`）→ OK 原样回
+                let info = ReverseAddForwardInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let from = machine_id.clone().unwrap_or_default();
+                let Some((_, _, to)) = state.lookup(&from, &info.machine_id) else {
+                    log::debug!("reverse AddClientForward：找不到同组目标 {}，不回包（C# 同）", info.machine_id);
+                    continue;
+                };
+                let data = match &info.data {
+                    Some(d) => d.serialize(),
+                    None => {
+                        let mut w = rlinker_core::memorypack::MpWriter::new();
+                        w.object_header(None);
+                        w.into_vec()
+                    }
+                };
+                let resp = to
+                    .conn
+                    .send_reply(rev::ADD_CLIENT, data, SIGNAL_TIMEOUT)
+                    .await;
+                if resp.code == RESPONSE_CODE_OK {
+                    send_resp(reply, request_id, RESPONSE_CODE_OK, resp.payload);
+                }
+            }
+            rev::REMOVE_CLIENT_FORWARD => {
+                // C# `ReverseMessenger.RemoveClientForward`（2310）：`ReverseRemoveForwardInfo` →
+                // 目标机 `2309 RemoveClient`（载荷 = `serialize(Id)`，int32）→ OK 原样回
+                let info = ReverseRemoveForwardInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let from = machine_id.clone().unwrap_or_default();
+                let Some((_, _, to)) = state.lookup(&from, &info.machine_id) else {
+                    log::debug!("reverse RemoveClientForward：找不到同组目标 {}，不回包（C# 同）", info.machine_id);
+                    continue;
+                };
+                let mut w = rlinker_core::memorypack::MpWriter::new();
+                w.i32(info.id);
+                let resp = to
+                    .conn
+                    .send_reply(rev::REMOVE_CLIENT, w.into_vec(), SIGNAL_TIMEOUT)
+                    .await;
+                if resp.code == RESPONSE_CODE_OK {
+                    send_resp(reply, request_id, RESPONSE_CODE_OK, resp.payload);
+                }
+            }
+            rev::START_CLIENT_FORWARD => {
+                // C# `ReverseMessenger.StartClientForward`（2314）：SendOnly 目标机 `2313 StartClient`（载荷 = int32 Id）
+                let info = ReverseRemoveForwardInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let from = machine_id.clone().unwrap_or_default();
+                if let Some((_, _, to)) = state.lookup(&from, &info.machine_id) {
+                    let mut w = rlinker_core::memorypack::MpWriter::new();
+                    w.i32(info.id);
+                    let _ = to.conn.send_only(rev::START_CLIENT, w.into_vec()).await;
+                } else {
+                    log::debug!("reverse StartClientForward：找不到同组目标 {}", info.machine_id);
+                }
+            }
+            rev::STOP_CLIENT_FORWARD => {
+                // C# `ReverseMessenger.StopClientForward`（2316）：SendOnly 目标机 `2315 StopClient`（载荷 = int32 Id）
+                let info = ReverseRemoveForwardInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let from = machine_id.clone().unwrap_or_default();
+                if let Some((_, _, to)) = state.lookup(&from, &info.machine_id) {
+                    let mut w = rlinker_core::memorypack::MpWriter::new();
+                    w.i32(info.id);
+                    let _ = to.conn.send_only(rev::STOP_CLIENT, w.into_vec()).await;
+                } else {
+                    log::debug!("reverse StopClientForward：找不到同组目标 {}", info.machine_id);
+                }
+            }
+            rev::TEST_CLIENT_FORWARD => {
+                // C# `ReverseMessenger.TestClientForward`（2312）：payload = machineId →
+                // SendOnly 目标机 `2311 TestClient`（空载荷）
+                let target = parse_string_payload(&wrap.payload).unwrap_or_default();
+                let from = machine_id.clone().unwrap_or_default();
+                if let Some((_, _, to)) = state.lookup(&from, &target) {
+                    let _ = to.conn.send_only(rev::TEST_CLIENT, Vec::new()).await;
+                } else {
+                    log::debug!("reverse TestClientForward：找不到同组目标 {target}");
+                }
+            }
+            rev::PROXY_FORWARD => {
+                // C# `ReverseMessenger.ProxyForward`（2353，**主控侧**，来自节点）：`ReverseProxyInfo` →
+                // 节点在表里 + MachineId 非空 + 该机在线 → `info.Addr = 连接地址` → SendReply `2352 Proxy`（5s，忽略结果）
+                let mut info = ReverseProxyInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let node_ok = state.reverse_master.get_node(&info.node_id).is_some();
+                if !node_ok || info.machine_id.trim().is_empty() {
+                    log::debug!(
+                        "reverse ProxyForward：节点 {} 不在表里或 machine_id 为空（node_ok={node_ok}）",
+                        info.node_id
+                    );
+                    continue;
+                }
+                let target = state
+                    .clients
+                    .lock()
+                    .unwrap()
+                    .get(&info.machine_id)
+                    .map(|e| e.conn.clone());
+                let Some(conn) = target else {
+                    log::debug!("reverse ProxyForward：目标机 {} 不在线", info.machine_id);
+                    continue;
+                };
+                // C# `info.Addr = connection.Address.Address`（这是**节点侧连接**的对端地址，即节点自己的地址）
+                info.addr = Some(peer.ip());
+                let resp = conn
+                    .send_reply(
+                        rev::PROXY,
+                        info.serialize(),
+                        Duration::from_millis(5000),
+                    )
+                    .await;
+                log::debug!(
+                    "reverse ProxyForward：已转给 {}（id={} port={}），回 code={}",
+                    info.machine_id,
+                    info.id,
+                    info.remote_port,
+                    resp.code
+                );
+            }
             rev::NODES => {
                 // C# `ReverseMessenger.Nodes`（2328）：未登录回空列表，否则
                 // `GetNodes(cache.Super, cache.UserId, cache.MachineId)` —— 非 super 恒空（白名单表恒空）
@@ -4143,6 +4382,49 @@ mod tests {
             }
         }
         assert!(ok, "2343 Update 应改掉节点 B 的 Config（Name/WebPort）");
+
+        // 2349 StartForward 内核：master_start → Node 边 2348 Start → 节点 B 登记端口 + 回文案（BufferSize=3）
+        let add = ReverseAddInfo {
+            domain: String::new(),
+            remote_port: 12345,
+            node_id: b_id.clone(),
+            machine_id: "M1".to_string(),
+            group_id: "default".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(master.reverse_master.validate_start(&add), "", "config.TunnelPorts 默认 1024-65535");
+        let r = master.reverse_master.master_start(add.clone(), true).await;
+        assert!(r.success, "master_start 应把 2348 Start 转发到节点（实测 msg={}）", r.message);
+        assert_eq!(r.message, "port 【12345】 add success");
+        assert_eq!(r.buffer_size, 3, "Start 回执 BufferSize 固定 3");
+        {
+            let g = node_state.reverse_master.inner.lock().unwrap();
+            let hit = g.cahing.try_get_port(12345).expect("节点 B 的 cahing 应登记 12345");
+            assert_eq!(hit.0, "M1", "machineId 来自调用方");
+            assert_eq!(hit.1, master.reverse_master.node_id(), "NodeId 被主控换成本机 node_id");
+        }
+        // 换个 machine 再 Start → `already exists`（C# `TryAdd` 返回 false，但会改写归属）
+        let mut other = add.clone();
+        other.machine_id = "M2".to_string();
+        let r2 = master.reverse_master.master_start(other.clone(), true).await;
+        assert!(!r2.success);
+        assert_eq!(r2.message, "port 【12345】 already exists");
+        // 2351 StopForward 内核：master_stop → 2350 Stop → 节点摘掉登记（归属已是 M2 → 要用 M2 的 machineId）
+        let r = master.reverse_master.master_stop(other.clone()).await;
+        assert!(r.success);
+        assert_eq!(r.message, "port 【12345】 remove success");
+        assert_eq!(r.buffer_size, 0, "Stop 回执 BufferSize 保持 0");
+        {
+            let g = node_state.reverse_master.inner.lock().unwrap();
+            assert!(g.cahing.try_get_port(12345).is_none(), "Stop 后应摘掉登记");
+        }
+        // 节点不在表里 → "node not found"（C# `ReverseServerMasterTransfer.Start`）
+        let mut bad = add.clone();
+        bad.node_id = "NO-SUCH-NODE".to_string();
+        let r = master.reverse_master.master_start(bad, true).await;
+        assert!(!r.success);
+        assert_eq!(r.message, "node not found");
+        assert_eq!(r.buffer_size, 1);
         // 主控侧节点表只改 3 个字段（BandwidthEach/Public/Host）
         {
             let g = master.reverse_master.inner.lock().unwrap();

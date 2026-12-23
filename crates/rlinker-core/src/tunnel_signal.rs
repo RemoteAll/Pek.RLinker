@@ -68,7 +68,7 @@ fn parse_ip(bytes: &[u8]) -> Result<IpAddr, String> {
     }
 }
 
-fn write_ip_endpoint(w: &mut MpWriter, ep: Option<&IpEndPoint>) {
+pub(crate) fn write_ip_endpoint(w: &mut MpWriter, ep: Option<&IpEndPoint>) {
     let Some(ep) = ep else {
         w.collection_header(None);
         return;
@@ -85,7 +85,7 @@ fn write_ip_endpoint(w: &mut MpWriter, ep: Option<&IpEndPoint>) {
     w.span(&span);
 }
 
-fn read_ip_endpoint(r: &mut MpReader) -> Result<Option<IpEndPoint>, String> {
+pub(crate) fn read_ip_endpoint(r: &mut MpReader) -> Result<Option<IpEndPoint>, String> {
     let Some(_header) = r.collection_header()? else {
         return Ok(None);
     };

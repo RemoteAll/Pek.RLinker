@@ -21,13 +21,16 @@ use rlinker_core::relay_signal::{
     MastersResponseInfo, NodeShareInfo,
 };
 use rlinker_core::reverse_signal::{
-    reverse_messenger_ids as rev, ReverseServerNodeReportInfo, ReverseServerNodeStoreInfo,
+    reverse_messenger_ids as rev, ReverseAddInfo, ReverseAddResultInfo, ReverseServerNodeReportInfo,
+    ReverseServerNodeStoreInfo,
 };
+use rlinker_core::messenger::{RESPONSE_CODE_OK};
 use rlinker_core::tunnel_signal::IpEndPoint;
 use rlinker_rt::messenger_conn::MessengerConn;
 
 use crate::control::{
     parse_deny_cidr, rand_u32, tick_ms, unescape_share_key, NodeConn, NodeEdge, NODE_VERSION,
+    SIGNAL_TIMEOUT,
 };
 
 /// C# `ReverseServerNodeInfo` / `ReverseServerConfigInfo` 的类默认值。
@@ -77,6 +80,8 @@ pub(crate) struct Inner {
     pub(crate) denys: Vec<MasterDenyStoreInfo>,
     /// C# LiteDB 自增 `Id`
     pub(crate) deny_next_id: i32,
+    /// C# `ReverseServerCahing`：端口/域名 → (machineId, masterNodeId)
+    pub(crate) cahing: ReverseServerCahing,
 }
 
 impl Default for ReverseMaster {
@@ -132,6 +137,7 @@ impl ReverseMaster {
                 node_edges: HashMap::new(),
                 denys: Vec::new(),
                 deny_next_id: 0,
+                cahing: ReverseServerCahing::default(),
             })),
         }
     }
@@ -729,6 +735,336 @@ impl ReverseMaster {
     }
 }
 
+/// C# `CacheInfo`（`IReverseServerCahing.cs`）：端口/域名归属。
+#[derive(Clone, Debug)]
+pub(crate) struct CacheInfo {
+    pub(crate) machine_id: String,
+    pub(crate) master_node_id: String,
+    pub(crate) last_time: i64,
+}
+
+/// C# `ReverseServerCahing`：端口 / 域名 → (machineId, masterNodeId)；
+/// `TryAdd` 遇到已存在：`同一 machineId || 超过 60s` 视为可接管（返回 true，并刷新归属）。
+#[derive(Default)]
+pub(crate) struct ReverseServerCahing {
+    domains: HashMap<String, CacheInfo>,
+    ports: HashMap<i32, CacheInfo>,
+}
+
+impl ReverseServerCahing {
+    fn try_add_domain(&mut self, domain: &str, machine_id: &str, master_node_id: &str) -> bool {
+        let now = tick_ms();
+        if let Some(c) = self.domains.get_mut(domain) {
+            let result = c.machine_id == machine_id || now - c.last_time > 60000;
+            c.machine_id = machine_id.to_string();
+            c.master_node_id = master_node_id.to_string();
+            c.last_time = now;
+            return result;
+        }
+        self.domains.insert(
+            domain.to_string(),
+            CacheInfo {
+                machine_id: machine_id.to_string(),
+                master_node_id: master_node_id.to_string(),
+                last_time: now,
+            },
+        );
+        true
+    }
+
+    fn try_add_port(&mut self, port: i32, machine_id: &str, master_node_id: &str) -> bool {
+        let now = tick_ms();
+        if let Some(c) = self.ports.get_mut(&port) {
+            let result = c.machine_id == machine_id || now - c.last_time > 60000;
+            c.machine_id = machine_id.to_string();
+            c.master_node_id = master_node_id.to_string();
+            c.last_time = now;
+            return result;
+        }
+        self.ports.insert(
+            port,
+            CacheInfo {
+                machine_id: machine_id.to_string(),
+                master_node_id: master_node_id.to_string(),
+                last_time: now,
+            },
+        );
+        true
+    }
+
+    /// C# `TryRemove(port/domain, operMachineId, masterNodeId, out _)`（4 参）：两字段都匹配才摘。
+    fn try_remove_port(&mut self, port: i32, oper_machine_id: &str, master_node_id: &str) -> bool {
+        match self.ports.get(&port) {
+            Some(c) if c.machine_id == oper_machine_id && c.master_node_id == master_node_id => {
+                self.ports.remove(&port).is_some()
+            }
+            _ => false,
+        }
+    }
+
+    fn try_remove_domain(&mut self, domain: &str, oper_machine_id: &str, master_node_id: &str) -> bool {
+        match self.domains.get(domain) {
+            Some(c) if c.machine_id == oper_machine_id && c.master_node_id == master_node_id => {
+                self.domains.remove(domain).is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// C# `TryRemove(port/domain, masterNodeId, out _)`（3 参）：只比 `MasterNodeId`。
+    fn try_remove_port_by_master(&mut self, port: i32, master_node_id: &str) -> bool {
+        match self.ports.get(&port) {
+            Some(c) if c.master_node_id == master_node_id => self.ports.remove(&port).is_some(),
+            _ => false,
+        }
+    }
+
+    /// 数据面（第 54 步）与单测用；当前只在测试里被调用。
+    #[allow(dead_code)]
+    pub(crate) fn try_get_port(&self, port: i32) -> Option<(String, String)> {
+        self.ports.get(&port).map(|c| (c.machine_id.clone(), c.master_node_id.clone()))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn try_get_domain(&self, domain: &str) -> Option<(String, String)> {
+        self.domains.get(domain).map(|c| (c.machine_id.clone(), c.master_node_id.clone()))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn len(&self) -> usize {
+        self.ports.len() + self.domains.len()
+    }
+}
+
+/// C# `ReverseMessenger.PortRange`：`域名` 字段可能是 `"min/max"` 端口范围（两段都能解析成 int 才算）。
+fn port_range(s: &str) -> Option<(i32, i32)> {
+    let mut it = s.split('/');
+    let a = it.next()?;
+    let b = it.next()?;
+    if it.next().is_some() {
+        return None;
+    }
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
+/// C# `ReverseValidator.ValidatePort`：端口在 `Config.TunnelPorts`（逗号分隔，支持 `a-b` 区间）里才算合法。
+fn validate_port(tunnel_ports: &str, port: i32) -> bool {
+    if port <= 0 {
+        return true;
+    }
+    let ports = tunnel_ports.trim();
+    if ports.is_empty() {
+        return true;
+    }
+    if format!(",{ports},").contains(&format!(",{port},")) {
+        return true;
+    }
+    ports.split(',').filter(|c| c.contains('-')).any(|c| {
+        let mut it = c.split('-');
+        match (
+            it.next().and_then(|v| v.trim().parse::<i32>().ok()),
+            it.next().and_then(|v| v.trim().parse::<i32>().ok()),
+            it.next(),
+        ) {
+            (Some(a), Some(b), None) => port >= a && port <= b,
+            _ => false,
+        }
+    })
+}
+
+impl ReverseMaster {
+    /// C# `ReverseServerNodeReportTransfer.GetNode(nodeId)`：节点表里取一条。
+    pub fn get_node(&self, node_id: &str) -> Option<ReverseServerNodeStoreInfo> {
+        self.inner.lock().unwrap().nodes.get(node_id).cloned()
+    }
+
+    /// C# `nodeConnectionTransfer.TryGet(Node, nodeId)`（**不看** `Manageable`）：
+    /// Start/Stop 的转发就是用它（`ReverseServerMasterTransfer.Start/Stop`）。
+    fn edge_conn_any(&self, node_id: &str) -> Option<MessengerConn> {
+        self.inner
+            .lock()
+            .unwrap()
+            .node_edges
+            .get(node_id)
+            .map(|e| e.conn.clone())
+    }
+
+    /// C# `ReverseServerMasterTransfer.Start`（`2349 StartForward`，主控侧）：
+    /// `NodeId` 空 → `GetNodes()[0]`；节点不在表 → `"node not found"`；
+    /// 白名单（本项目空表）→ `Bandwidth = Super ? 0 : node.Bandwidth`；
+    /// 有 Node 边 → `info.NodeId = Config.NodeId` 后 SendReply `2348 Start` → 原样回 `ReverseAddResultInfo`；
+    /// 否则 `"node connection not found"`。
+    pub async fn master_start(&self, mut info: ReverseAddInfo, from_super: bool) -> ReverseAddResultInfo {
+        if info.node_id.trim().is_empty() {
+            if let Some(n) = self.get_nodes(from_super).first() {
+                info.node_id = n.node_id.clone();
+            }
+        }
+        let Some(node) = self.get_node(&info.node_id) else {
+            return ReverseAddResultInfo {
+                success: false,
+                message: "node not found".to_string(),
+                buffer_size: 1,
+            };
+        };
+        // C# `bandwidth.Count > 0 ? (含 0 → 0 : Max) : info.Super ? 0 : node.Bandwidth`；白名单表空 → 走后一支
+        info.super_ = from_super;
+        info.bandwidth = if from_super { 0.0 } else { node.bandwidth as f64 };
+        if let Some(conn) = self.edge_conn_any(&info.node_id) {
+            info.node_id = self.node_id();
+            let resp = conn
+                .send_reply(rev::START, info.serialize(), SIGNAL_TIMEOUT)
+                .await;
+            if resp.code == RESPONSE_CODE_OK {
+                if let Ok(Some(r)) = ReverseAddResultInfo::deserialize(&resp.payload) {
+                    return r;
+                }
+            }
+        }
+        ReverseAddResultInfo {
+            success: false,
+            message: "node connection not found".to_string(),
+            buffer_size: 1,
+        }
+    }
+
+    /// C# `ReverseServerMasterTransfer.Stop`（`2351 StopForward`，主控侧）：有 Node 边 → SendReply `2350 Stop`。
+    pub async fn master_stop(&self, mut info: ReverseAddInfo) -> ReverseAddResultInfo {
+        if let Some(conn) = self.edge_conn_any(&info.node_id) {
+            info.node_id = self.node_id();
+            let resp = conn
+                .send_reply(rev::STOP, info.serialize(), SIGNAL_TIMEOUT)
+                .await;
+            if resp.code == RESPONSE_CODE_OK {
+                if let Ok(Some(r)) = ReverseAddResultInfo::deserialize(&resp.payload) {
+                    return r;
+                }
+            }
+        }
+        ReverseAddResultInfo {
+            success: false,
+            message: "node connection not found".to_string(),
+            buffer_size: 1,
+        }
+    }
+
+    /// C# `ReverseValidator.Validate`（`ReverseValidator.ValidatePort`）：端口不在 `Config.TunnelPorts` → `"port out of range"`。
+    pub fn validate_start(&self, info: &ReverseAddInfo) -> String {
+        let ports = self.inner.lock().unwrap().tunnel_ports.clone();
+        if !validate_port(&ports, info.remote_port) {
+            return "port out of range".to_string();
+        }
+        String::new()
+    }
+
+    /// C# `ReverseMessenger.Start`（`2348 Start`，**节点侧**）→ `Add`：
+    /// - `Domain` 非空：`"min/max"` 端口范围（逐个 `TryAdd` + 起监听）或域名（`TryAdd` 失败 → `already exists`）；
+    /// - `RemotePort > 0`：`TryAdd` 失败 → `port 【x】 already exists`；起监听失败 → `add fail : <msg>`。
+    ///
+    /// 说明：`proxy.Start/Stop/AddHttp/RemoveHttp`（`ReverseProxyTcp/Udp` 监听与回连）第 54 步才接，
+    /// 这里只做 `ReverseServerCahing` 登记，`start` 恒返回空串（成功）+ WARN 日志。
+    pub fn node_start(&self, info: &ReverseAddInfo) -> ReverseAddResultInfo {
+        let mut result = ReverseAddResultInfo {
+            success: true,
+            message: String::new(),
+            buffer_size: 3,
+        };
+        let mut g = self.inner.lock().unwrap();
+        let machine_id = info.machine_id.clone();
+        let node_id = info.node_id.clone();
+        if !info.domain.trim().is_empty() {
+            if let Some((min, max)) = port_range(&info.domain) {
+                for port in min..=max {
+                    if g.cahing.try_add_port(port, &machine_id, &node_id) {
+                        // C# `proxy.Stop(port); result.Message = proxy.Start(port, 3, groupid, super, bandwidth);`
+                        let msg = proxy_start_stub(port, &machine_id);
+                        result.message = msg.clone();
+                        if !msg.trim().is_empty() {
+                            log::error!("reverse {msg}");
+                            // C# 这里是 3 参 `TryRemove(port, machineId, out _)`（只比 MasterNodeId）
+                            g.cahing.try_remove_port_by_master(port, &machine_id);
+                        }
+                    }
+                }
+            } else if !g.cahing.try_add_domain(&info.domain, &machine_id, &node_id) {
+                result.success = false;
+                result.message = format!("domain 【{}】 already exists", info.domain);
+                log::error!("reverse {}", result.message);
+            } else {
+                log::warn!(
+                    "reverse proxy：域名 {} 已登记（ReverseProxyTcp/Udp 数据面第 54 步接入）",
+                    info.domain
+                );
+                result.message = format!("domain 【{}】 add success", info.domain);
+            }
+            return result;
+        }
+        if info.remote_port > 0 {
+            if !g.cahing.try_add_port(info.remote_port, &machine_id, &node_id) {
+                result.success = false;
+                result.message = format!("port 【{}】 already exists", info.remote_port);
+                log::error!("reverse {}", result.message);
+            } else {
+                // C# `proxy.Stop(port)` 然后 `proxy.Start(...)`
+                let msg = proxy_start_stub(info.remote_port, &machine_id);
+                if !msg.trim().is_empty() {
+                    result.success = false;
+                    result.message = format!("port 【{}】 add fail : {msg}", info.remote_port);
+                    // C# 3 参 `TryRemove(port, machineId, out _)`
+                    g.cahing.try_remove_port_by_master(info.remote_port, &machine_id);
+                    log::error!("reverse {}", result.message);
+                } else {
+                    result.message = format!("port 【{}】 add success", info.remote_port);
+                }
+            }
+            return result;
+        }
+        result
+    }
+
+    /// C# `ReverseMessenger.Stop`（`2350 Stop`，**节点侧**）→ `Remove`（`BufferSize` 保持 0）。
+    pub fn node_stop(&self, info: &ReverseAddInfo) -> ReverseAddResultInfo {
+        let mut result = ReverseAddResultInfo {
+            success: true,
+            message: String::new(),
+            buffer_size: 0,
+        };
+        let mut g = self.inner.lock().unwrap();
+        let machine_id = info.machine_id.clone();
+        let node_id = info.node_id.clone();
+        if !info.domain.trim().is_empty() {
+            if let Some((min, max)) = port_range(&info.domain) {
+                for port in min..=max {
+                    // C# 4 参 `TryRemove(port, machineId, nodeId, out _)`
+                    if g.cahing.try_remove_port(port, &machine_id, &node_id) {
+                        log::debug!("reverse proxy：端口 {port} 已停止监听（数据面第 54 步接入）");
+                    }
+                }
+            } else {
+                g.cahing.try_remove_domain(&info.domain, &machine_id, &node_id);
+                result.message = format!("domain 【{}】 remove success", info.domain);
+            }
+            return result;
+        }
+        if info.remote_port > 0 {
+            g.cahing
+                .try_remove_port(info.remote_port, &machine_id, &node_id);
+            result.message = format!("port 【{}】 remove success", info.remote_port);
+            return result;
+        }
+        result
+    }
+}
+
+/// `proxy.Start(port, bufferSize, groupid, super, bandwidth)` 的占位：C# 会起 TCP+UDP 监听，
+/// 本项目**第 54 步**才接 `ReverseProxyTcp/Udp`；这里返回空串（= 成功）并打 WARN。
+fn proxy_start_stub(port: i32, machine_id: &str) -> String {
+    log::warn!(
+        "reverse proxy：端口 {port} 已登记（machine={machine_id}），ReverseProxyTcp/Udp 监听与回连第 54 步接入"
+    );
+    String::new()
+}
+
 /// C# `ReverseServerNodeStore.Report`：按 `NodeId` 更新 15 个字段 + `LastTicks`（节点表里没有 → false）。
 fn apply_report(g: &mut Inner, info: &ReverseServerNodeReportInfo) -> bool {
     let now = tick_ms();
@@ -972,5 +1308,88 @@ mod tests {
         assert!(st.deny_del(&MasterDenyDelInfo { node_id: String::new(), id: 1 }));
         assert!(!st.deny_del(&MasterDenyDelInfo { node_id: String::new(), id: 1 }));
         assert!(!st.deny_contains(u32::from_be_bytes([1, 2, 3, 4])));
+    }
+
+    /// C# `ReverseMessenger.Add`/`Remove`（`2348 Start` / `2350 Stop`）+ `PortRange` + `ReverseServerCahing`：
+    /// 端口/域名登记、重复 → `already exists`、端口范围 `"min/max"`、移除文案、`ValidatePort` 范围校验。
+    #[test]
+    fn reverse_node_start_stop_matches_csharp() {
+        let st = ReverseMaster::new();
+        let mk = |domain: &str, port: i32| ReverseAddInfo {
+            domain: domain.to_string(),
+            remote_port: port,
+            node_id: "MN".to_string(),
+            machine_id: "C1".to_string(),
+            group_id: "default".to_string(),
+            ..Default::default()
+        };
+        // 端口：第一次成功；同一个 machine 再 Start 仍成功（C# `TryAdd`：`machineId == cache.MachineId` → true）
+        let r = st.node_start(&mk("", 8080));
+        assert!(r.success);
+        assert_eq!(r.buffer_size, 3, "Start 的 BufferSize 固定 3");
+        assert_eq!(r.message, "port 【8080】 add success");
+        let r = st.node_start(&mk("", 8080));
+        assert!(r.success, "同一 machineId 重新 Start 应成功");
+        assert_eq!(r.message, "port 【8080】 add success");
+        // 另一个 machine 60s 内抢不到 → `already exists`（注意：C# `TryAdd` 即使返回 false 也会改写归属）
+        let mut other = mk("", 8080);
+        other.machine_id = "C2".to_string();
+        let r = st.node_start(&other);
+        assert!(!r.success);
+        assert_eq!(r.message, "port 【8080】 already exists");
+        // 归属已被改写成 C2 → C1 的 4 参 `TryRemove` 摘不掉（C# 语义）
+        let r = st.node_stop(&mk("", 8080));
+        assert_eq!(r.message, "port 【8080】 remove success");
+        assert_eq!(st.inner.lock().unwrap().cahing.len(), 1, "C1 的 Stop 摘不掉 C2 的登记");
+        // C2 自己 Stop 才行（BufferSize 0）
+        let r = st.node_stop(&other);
+        assert!(r.success);
+        assert_eq!(r.buffer_size, 0);
+        assert_eq!(r.message, "port 【8080】 remove success");
+        assert_eq!(st.inner.lock().unwrap().cahing.len(), 0);
+        // 另一个 machine 现在可以占用
+        let r = st.node_start(&other);
+        assert!(r.success);
+        // 域名：成功 / already exists / remove
+        let r = st.node_start(&mk("a.example", 0));
+        assert_eq!(r.message, "domain 【a.example】 add success");
+        // 同一个 machine 再登记 → `TryAdd` 返回 true → 仍 add success
+        let r = st.node_start(&mk("a.example", 0));
+        assert!(r.success);
+        assert_eq!(r.message, "domain 【a.example】 add success");
+        // 别的 machine 抢 → domain 已存在
+        let mut other_dom = mk("a.example", 0);
+        other_dom.machine_id = "C9".to_string();
+        let r = st.node_start(&other_dom);
+        assert!(!r.success);
+        assert_eq!(r.message, "domain 【a.example】 already exists");
+        // 归属已变成 C9 → 用 C9 摘
+        let r = st.node_stop(&other_dom);
+        assert_eq!(r.message, "domain 【a.example】 remove success");
+        // `"min/max"` 端口范围：逐个登记
+        let r = st.node_start(&mk("19000/19002", 0));
+        assert!(r.success);
+        {
+            let g = st.inner.lock().unwrap();
+            for p in 19000..=19002 {
+                assert!(g.cahing.try_get_port(p).is_some(), "端口 {p} 应已登记");
+            }
+        }
+        let r = st.node_stop(&mk("19000/19002", 0));
+        assert!(r.success);
+        {
+            let g = st.inner.lock().unwrap();
+            for p in 19000..=19002 {
+                assert!(g.cahing.try_get_port(p).is_none(), "端口 {p} 应已摘掉");
+            }
+        }
+        // `ValidatePort`：`Config.TunnelPorts` 默认 "1024-65535"
+        let v = |port: i32| ReverseAddInfo {
+            remote_port: port,
+            ..Default::default()
+        };
+        assert_eq!(st.validate_start(&v(8080)), "", "区间内合法");
+        assert_eq!(st.validate_start(&v(80)), "port out of range");
+        assert_eq!(st.validate_start(&v(0)), "", "port<=0 视为合法（C# 同）");
     }
 }
