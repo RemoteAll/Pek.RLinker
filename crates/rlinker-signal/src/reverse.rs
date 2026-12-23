@@ -1106,6 +1106,11 @@ impl ReverseMaster {
         result
     }
 
+    /// UDP 过期清理任务（C# `UdpTask`）：由 `main.rs` 起一次。
+    pub fn spawn_proxy_udp_cleanup(&self) {
+        self.proxy.spawn_udp_cleanup();
+    }
+
     /// `ReverseServerCahing.TryGet(port)`（数据面查归属用）。
     pub(crate) fn cahing_get_port(&self, port: i32) -> Option<(String, String)> {
         self.inner.lock().unwrap().cahing.try_get_port(port)

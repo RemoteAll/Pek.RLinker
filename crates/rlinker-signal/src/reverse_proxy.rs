@@ -54,8 +54,9 @@ struct ProxyInner {
     udp_listens: Mutex<HashMap<i32, tokio::task::AbortHandle>>,
     /// 等回连的 UDP 等待者：id → 交出「回连源地址」的 oneshot（C# `udptcss`）
     udp_pending: Mutex<HashMap<u64, oneshot::Sender<SocketAddr>>>,
-    /// 已配对的 UDP 双向映射（C# `udpConnections`）：source ↔ remote（两侧各一条）
-    udp_conns: Mutex<HashMap<SocketAddr, SocketAddr>>,
+    /// 已配对的 UDP 双向映射（C# `udpConnections`）：source ↔ (remote, last_ticks)（两侧各一条）
+    /// `last_ticks` = 最后一次转发时刻（C# `UdpTargetCache.LastTicks`，5 分钟超时）
+    udp_conns: Mutex<HashMap<SocketAddr, (SocketAddr, i64)>>,
     /// 正在等回连的源地址（C# `udpConnections.TryAdd(sourceKey, null)` 占位）
     udp_waiting: Mutex<HashSet<SocketAddr>>,
 }
@@ -232,6 +233,31 @@ impl ReverseProxy {
         Ok(())
     }
 
+    /// C# `ReverseProxyUdp.UdpTask`（60s 一轮）：`UdpTargetCache.Timeout` = `LastTicks.DiffGreater(5 * 60 * 1000)`
+    /// 的条目摘掉。返回摘掉的条数。
+    #[allow(dead_code)]
+    pub fn udp_cleanup_at(&self, now_ms: i64) -> usize {
+        let mut c = self.inner.udp_conns.lock().unwrap();
+        let before = c.len();
+        c.retain(|_, (_, last)| now_ms - *last <= 5 * 60 * 1000);
+        before - c.len()
+    }
+
+    /// 本进程内起的 UDP 过期清理任务（C# `UdpTask` 的 `TimerHelper.SetIntervalLong(..., 60000)`）。
+    /// 说明：C# 还会清客户端侧的 `udpConnecteds`（本项目客户端在 rt，未作期限，见文档）。
+    pub fn spawn_udp_cleanup(&self) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let n = me.udp_cleanup_at(crate::control::tick_ms());
+                if n > 0 {
+                    log::info!("reverse proxy：UDP 过期映射清理 {n} 条（5 分钟无流量）");
+                }
+            }
+        });
+    }
+
     /// C# `ReverseProxy.StopUdp(port)`。
     pub fn stop_udp(&self, port: i32) {
         if let Some(h) = self.inner.udp_listens.lock().unwrap().remove(&port) {
@@ -256,7 +282,15 @@ impl ReverseProxy {
                 continue;
             }
             // 1) 已配对：直接转给对端（C# `udpConnections.TryGetValue(sourceKey, out cache)` → `SendTo`)
-            let mapped = self.inner.udp_conns.lock().unwrap().get(&from).copied();
+            //    顺手刷新 `LastTicks`（C# `cache.LastTicks.Update()`）
+            let mapped = {
+                let mut c = self.inner.udp_conns.lock().unwrap();
+                let now = crate::control::tick_ms();
+                c.get_mut(&from).map(|v| {
+                    v.1 = now;
+                    v.0
+                })
+            };
             if let Some(target) = mapped {
                 if let Err(e) = sock.send_to(&buf[..n], target).await {
                     log::debug!("reverse proxy UDP 端口 {port}：转发给 {target} 失败: {e}");
@@ -334,9 +368,10 @@ impl ReverseProxy {
         };
         {
             // C#：`udpConnections.AddOrUpdate(sourceKey, remote)` + `AddOrUpdate(remoteKey, source)`
+            let now = crate::control::tick_ms();
             let mut c = self.inner.udp_conns.lock().unwrap();
-            c.insert(source, remote);
-            c.insert(remote, source);
+            c.insert(source, (remote, now));
+            c.insert(remote, (source, now));
         }
         self.inner.udp_waiting.lock().unwrap().remove(&source);
         if let Err(e) = sock.send_to(&first, remote).await {
@@ -483,4 +518,41 @@ async fn bind_dual(port: u16) -> std::io::Result<TcpListener> {
     }
     let addr = SocketAddr::from(([0u8, 0, 0, 0], port));
     TcpListener::bind(addr).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// C# `UdpTargetCache.Timeout`（`DiffGreater(5 * 60 * 1000)`）/ `UdpTask`：
+    /// 超过 5 分钟没流量的映射被摘掉，新鲜的保留；正好 5 分钟不算过期。
+    #[test]
+    fn udp_cleanup_drops_entries_older_than_5_minutes() {
+        let proxy = ReverseProxy::new();
+        let now = 1_000_000_000i64;
+        let a: SocketAddr = "127.0.0.1:1001".parse().unwrap();
+        let b: SocketAddr = "127.0.0.1:1002".parse().unwrap();
+        let stale: SocketAddr = "127.0.0.1:1003".parse().unwrap();
+        {
+            let mut c = proxy.inner.udp_conns.lock().unwrap();
+            c.insert(a, (b, now - 60_000)); // 1 分钟前：新鲜
+            c.insert(b, (a, now - 60_000));
+            c.insert(stale, (b, now - 301_000)); // 5 分钟 1 秒前：过期
+        }
+        assert_eq!(proxy.udp_cleanup_at(now), 1, "只摘 1 条过期的");
+        {
+            let c = proxy.inner.udp_conns.lock().unwrap();
+            assert_eq!(c.len(), 2);
+            assert!(c.contains_key(&a) && c.contains_key(&b), "新鲜的保留");
+            assert!(!c.contains_key(&stale), "过期的摘掉");
+        }
+        // 边界：正好 5 分钟（300000 ms）不算过期（C# `DiffGreater` 是严格大于）
+        proxy
+            .inner
+            .udp_conns
+            .lock()
+            .unwrap()
+            .insert(stale, (b, now - 300_000));
+        assert_eq!(proxy.udp_cleanup_at(now), 0, "正好 5 分钟不算过期");
+    }
 }

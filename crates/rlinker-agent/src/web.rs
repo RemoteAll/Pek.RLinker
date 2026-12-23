@@ -429,6 +429,63 @@ fn relay_node_json(n: &rlinker_core::relay_signal::RelayServerNodeStoreInfo) -> 
     })
 }
 
+/// `ReverseInfo` → JSON（`/api/reverse/*` 用）。
+fn reverse_info_json(i: &rlinker_core::reverse_signal::ReverseInfo) -> serde_json::Value {
+    serde_json::json!({
+        "id": i.id,
+        "name": i.name,
+        "domain": i.domain,
+        "remote_port": i.remote_port,
+        "buffer_size": i.buffer_size,
+        "local_ep": i.local_ep.as_ref().map(|e| format!("{}:{}", e.addr, e.port)).unwrap_or_default(),
+        "started": i.started,
+        "msg": i.msg,
+        "local_msg": i.local_msg,
+        "remote_port_min": i.remote_port_min,
+        "remote_port_max": i.remote_port_max,
+        "node_id": i.node_id,
+        "node_id1": i.node_id1,
+    })
+}
+
+/// JSON → `ReverseInfo`（`/api/reverse/add` 用；`local_ep` 写 `"ip:port"`）。
+fn reverse_info_from_json(
+    v: &serde_json::Value,
+) -> Result<rlinker_core::reverse_signal::ReverseInfo, String> {
+    let mut info = rlinker_core::reverse_signal::ReverseInfo::default();
+    info.id = v.get("id").and_then(|x| x.as_i64()).unwrap_or(0);
+    info.name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    info.domain = v.get("domain").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    info.remote_port = v.get("remote_port").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+    info.buffer_size = v.get("buffer_size").and_then(|x| x.as_u64()).unwrap_or(3) as u8;
+    if let Some(sv) = v.get("local_ep").and_then(|x| x.as_str()) {
+        let sv = sv.trim();
+        if !sv.is_empty() {
+            let (ip, port) = sv
+                .rsplit_once(':')
+                .ok_or_else(|| format!("local_ep {sv:?} 不是 ip:port"))?;
+            let addr = ip
+                .parse::<std::net::IpAddr>()
+                .map_err(|e| format!("local_ep 的 ip 非法: {e}"))?;
+            let port: u16 = port
+                .parse()
+                .map_err(|e| format!("local_ep 的端口非法: {e}"))?;
+            info.local_ep = Some(rlinker_core::tunnel_signal::IpEndPoint { addr, port });
+        }
+    }
+    info.remote_port_min = v
+        .get("remote_port_min")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(0) as i32;
+    info.remote_port_max = v
+        .get("remote_port_max")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(0) as i32;
+    info.node_id = v.get("node_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    info.started = v.get("started").and_then(|x| x.as_bool()).unwrap_or(false);
+    Ok(info)
+}
+
 /// `LeaseInfo` → JSON。
 fn lease_info_json(info: &rlinker_core::tuntap_signal::LeaseInfo) -> serde_json::Value {
     serde_json::json!({
@@ -2215,6 +2272,136 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
             Ok(Err(e)) => serde_json::json!({"ok": false, "error": e}),
             Err(_) => serde_json::json!({"ok": false, "error": "中继握手/回显超时（12s）"}),
         };
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "GET" && path == "/api/reverse/list" {
+        // 本机穿透列表（C# `ReverseApiController.Get` 本机分支 → `ReverseClientStore.Get()`）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let list = t.signal.reverse().get_all();
+        let resp = serde_json::json!({
+            "ok": true,
+            "list": list.iter().map(reverse_info_json).collect::<Vec<_>>(),
+        });
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/reverse/add" {
+        // 加一条穿透（C# `ReverseApiController.AddClient` 本机分支 → `ReverseClientTransfer.Add`）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                let resp = serde_json::json!({"ok": false, "error": format!("bad json: {e}")});
+                return respond_json(&mut stream, 400, &resp.to_string()).await;
+            }
+        };
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        match reverse_info_from_json(&v) {
+            Ok(info) => {
+                let id = info.id;
+                t.signal.reverse().add(info);
+                let resp = serde_json::json!({"ok": true, "id": id});
+                return respond_json(&mut stream, 200, &resp.to_string()).await;
+            }
+            Err(e) => {
+                let resp = serde_json::json!({"ok": false, "error": e});
+                return respond_json(&mut stream, 400, &resp.to_string()).await;
+            }
+        }
+    }
+    if method == "POST" && path == "/api/reverse/remove" {
+        // 删一条穿透（C# `ReverseApiController.RemoveClient` 本机分支 → `ReverseClientTransfer.Remove`）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                let resp = serde_json::json!({"ok": false, "error": format!("bad json: {e}")});
+                return respond_json(&mut stream, 400, &resp.to_string()).await;
+            }
+        };
+        let id = v.get("id").and_then(|x| x.as_i64()).unwrap_or(-1) as i32;
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let removed = t.signal.reverse().remove(id);
+        let resp = serde_json::json!({"ok": true, "removed": removed});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/reverse/start" {
+        // 启动穿透（C# `ReverseApiController.Start` 本机分支 → `ReverseClientTransfer.Start(id)` → 2349 StartForward）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                let resp = serde_json::json!({"ok": false, "error": format!("bad json: {e}")});
+                return respond_json(&mut stream, 400, &resp.to_string()).await;
+            }
+        };
+        let id = v.get("id").and_then(|x| x.as_i64()).unwrap_or(-1) as i32;
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let rev = t.signal.reverse();
+        rev.start(&t.signal.messenger(), id).await;
+        let info = rev.get_all().into_iter().find(|c| c.id == id as i64);
+        let resp = serde_json::json!({
+            "ok": true,
+            "info": info.as_ref().map(reverse_info_json),
+        });
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/reverse/stop" {
+        // 停止穿透（C# `ReverseApiController.Stop` 本机分支 → `ReverseClientTransfer.Stop(id)` → 2351 StopForward）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                let resp = serde_json::json!({"ok": false, "error": format!("bad json: {e}")});
+                return respond_json(&mut stream, 400, &resp.to_string()).await;
+            }
+        };
+        let id = v.get("id").and_then(|x| x.as_i64()).unwrap_or(-1) as i32;
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let rev = t.signal.reverse();
+        rev.stop(&t.signal.messenger(), id).await;
+        let info = rev.get_all().into_iter().find(|c| c.id == id as i64);
+        let resp = serde_json::json!({
+            "ok": true,
+            "info": info.as_ref().map(reverse_info_json),
+        });
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/reverse/test" {
+        // 测试本机服务连通（C# `ReverseApiController.TestLocal` 本机分支 → `SubscribeTest`）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let rev = t.signal.reverse();
+        rev.test_local().await;
+        let list = rev.get_all();
+        let resp = serde_json::json!({
+            "ok": true,
+            "list": list.iter().map(reverse_info_json).collect::<Vec<_>>(),
+        });
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
     if method == "POST" && path == "/api/tuntap/subscribeping" {

@@ -114,6 +114,7 @@ async fn main() -> anyhow::Result<()> {
     state.set_reverse_host(&format!("{host}:{control_port}"));
     control::spawn_reverse_node_dialer(state.clone());
     control::spawn_reverse_report_task(state.clone());
+    state.spawn_reverse_udp_cleanup();
 
     // 中继节点（C# `RelayServerResolver`，`ResolverType.Relay = 2`）：`--relay-port` 非 0 才启用。
     // 许可表先放进程内（C# 是主控 `AddRelay` 下发 + 节点 `2112 GetCache` 拉）；主控 2103/2105 待下一步接。

@@ -1048,6 +1048,11 @@ impl SignalState {
         self.relay_master.set_host(host);
     }
 
+    /// Reverse UDP 过期清理任务（C# `UdpTask`，60s 一轮）。
+    pub fn spawn_reverse_udp_cleanup(&self) {
+        self.reverse_master.spawn_proxy_udp_cleanup();
+    }
+
     /// 设置 Reverse 节点对外地址（`host:port`；C# `BuildShareKey`：生成 shareKey + 本机入节点表）。
     pub fn set_reverse_host(&self, host: &str) {
         self.reverse_master.set_host(host);
