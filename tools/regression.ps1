@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 $fail = 0
-$minCore = 97
+$minCore = 99
 $minRt = 14
 
 function Run-Tests($pkg, $minPassed, $label) {
@@ -20,18 +20,18 @@ function Run-Tests($pkg, $minPassed, $label) {
     return 0
 }
 
-Write-Host '==== [1/11] cargo test -p rlinker-core ===='
+Write-Host '==== [1/12] cargo test -p rlinker-core ===='
 if ((Run-Tests 'rlinker-core' $minCore 'rlinker-core') -ne 0) { $fail++ }
 
-Write-Host '==== [2/11] cargo test -p rlinker-rt ===='
+Write-Host '==== [2/12] cargo test -p rlinker-rt ===='
 if ((Run-Tests 'rlinker-rt' $minRt 'rlinker-rt') -ne 0) { $fail++ }
 
-Write-Host '==== [3/11] cargo check --workspace ===='
+Write-Host '==== [3/12] cargo check --workspace ===='
 $out2 = & cargo check --workspace --message-format=short 2>&1
 $errs = $out2 | Select-String -Pattern ': error'
 if ($errs) { $errs | ForEach-Object { Write-Host $_ }; Write-Host 'FAIL: workspace check'; $fail++ } else { Write-Host 'OK: workspace check' }
 
-Write-Host '==== [4/11] Zig 对齐校验（zig build test + Rust<->Zig 向量逐行对比）===='
+Write-Host '==== [4/12] Zig 对齐校验（zig build test + Rust<->Zig 向量逐行对比）===='
 $zigCmd = Get-Command zig -ErrorAction SilentlyContinue
 if (-not $zigCmd) {
     Write-Host 'SKIP: 未找到 zig 命令，跳过 Zig 对齐校验（不计入 PASS）'
@@ -42,7 +42,7 @@ if (-not $zigCmd) {
     if ($alignCode -ne 0) { Write-Host "FAIL: zig align (exit $alignCode)"; $fail++ } else { Write-Host 'OK: zig align' }
 }
 
-Write-Host '==== [5/11] C#<->Rust FEC 对齐校验（真实 C# linker.fec 源码 vs Rust fec_linker）===='
+Write-Host '==== [5/12] C#<->Rust FEC 对齐校验（真实 C# linker.fec 源码 vs Rust fec_linker）===='
 $dotnetCmd = Get-Command dotnet -ErrorAction SilentlyContinue
 if (-not $dotnetCmd) {
     Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# 对齐校验（不计入 PASS）'
@@ -53,7 +53,7 @@ if (-not $dotnetCmd) {
     if ($csCode -ne 0) { Write-Host "FAIL: csharp fec align (exit $csCode)"; $fail++ } else { Write-Host 'OK: csharp fec align' }
 }
 
-Write-Host '==== [6/11] C#<->Rust 信令帧对齐校验（真实 C# MessengerWrap.cs vs Rust messenger）===='
+Write-Host '==== [6/12] C#<->Rust 信令帧对齐校验（真实 C# MessengerWrap.cs vs Rust messenger）===='
 if (-not $dotnetCmd) {
     Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# 信令对齐校验（不计入 PASS）'
 } else {
@@ -63,7 +63,7 @@ if (-not $dotnetCmd) {
     if ($sigCode -ne 0) { Write-Host "FAIL: csharp signal align (exit $sigCode)"; $fail++ } else { Write-Host 'OK: csharp signal align' }
 }
 
-Write-Host '==== [7/11] C#<->Rust 信令 payload 对齐校验（真 MemoryPack + TunnelSerializer.cs vs Rust tunnel_signal）===='
+Write-Host '==== [7/12] C#<->Rust 信令 payload 对齐校验（真 MemoryPack + TunnelSerializer.cs vs Rust tunnel_signal）===='
 if (-not $dotnetCmd) {
     Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# payload 对齐校验（不计入 PASS）'
 } else {
@@ -73,7 +73,7 @@ if (-not $dotnetCmd) {
     if ($payCode -ne 0) { Write-Host "FAIL: csharp payload align (exit $payCode)"; $fail++ } else { Write-Host 'OK: csharp payload align' }
 }
 
-Write-Host '==== [8/11] C#<->Rust 转发报头对齐校验（真实 C# ForwardReadPacket.cs vs Rust forward）===='
+Write-Host '==== [8/12] C#<->Rust 转发报头对齐校验（真实 C# ForwardReadPacket.cs vs Rust forward）===='
 if (-not $dotnetCmd) {
     Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# 转发报头对齐校验（不计入 PASS）'
 } else {
@@ -83,7 +83,7 @@ if (-not $dotnetCmd) {
     if ($fwCode -ne 0) { Write-Host "FAIL: csharp forward align (exit $fwCode)"; $fail++ } else { Write-Host 'OK: csharp forward align' }
 }
 
-Write-Host '==== [9/11] C#<->Rust SOCKS5 协议对齐校验（真实 C# Socks5Parser.cs vs Rust socks5）===='
+Write-Host '==== [9/12] C#<->Rust SOCKS5 协议对齐校验（真实 C# Socks5Parser.cs vs Rust socks5）===='
 if (-not $dotnetCmd) {
     Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# SOCKS5 对齐校验（不计入 PASS）'
 } else {
@@ -93,7 +93,7 @@ if (-not $dotnetCmd) {
     if ($s5Code -ne 0) { Write-Host "FAIL: csharp socks5 align (exit $s5Code)"; $fail++ } else { Write-Host 'OK: csharp socks5 align' }
 }
 
-Write-Host '==== [10/11] C#<->Rust tuntap 纯逻辑对齐校验（真 NetworkHelper.cs / ILinkerTunDevice.cs vs Rust tuntap）===='
+Write-Host '==== [10/12] C#<->Rust tuntap 纯逻辑对齐校验（真 NetworkHelper.cs / ILinkerTunDevice.cs vs Rust tuntap）===='
 if (-not $dotnetCmd) {
     Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# tuntap 对齐校验（不计入 PASS）'
 } else {
@@ -103,7 +103,7 @@ if (-not $dotnetCmd) {
     if ($tpCode -ne 0) { Write-Host "FAIL: csharp tuntap align (exit $tpCode)"; $fail++ } else { Write-Host 'OK: csharp tuntap align' }
 }
 
-Write-Host '==== [11/11] C#<->Rust tuntap 消息体对齐校验（真 TuntapSerializer.cs + MemoryPack vs Rust tuntap_signal）===='
+Write-Host '==== [11/12] C#<->Rust tuntap 消息体对齐校验（真 TuntapSerializer.cs + MemoryPack vs Rust tuntap_signal）===='
 if (-not $dotnetCmd) {
     Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# tuntapmsg 对齐校验（不计入 PASS）'
 } else {
@@ -111,6 +111,16 @@ if (-not $dotnetCmd) {
     $tmCode = $LASTEXITCODE
     $tmOut | Select-Object -Last 5 | ForEach-Object { Write-Host $_ }
     if ($tmCode -ne 0) { Write-Host "FAIL: csharp tuntapmsg align (exit $tmCode)"; $fail++ } else { Write-Host 'OK: csharp tuntapmsg align' }
+}
+
+Write-Host '==== [12/12] C#<->Rust tuntap CIDR 分发对齐校验（真 TuntapCidrDecenterManager.cs vs Rust tuntap_cidr）===='
+if (-not $dotnetCmd) {
+    Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# tuntapcidr 对齐校验（不计入 PASS）'
+} else {
+    $tcOut = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tools\align-cs-tuntapcidr.ps1') 2>&1
+    $tcCode = $LASTEXITCODE
+    $tcOut | Select-Object -Last 5 | ForEach-Object { Write-Host $_ }
+    if ($tcCode -ne 0) { Write-Host "FAIL: csharp tuntapcidr align (exit $tcCode)"; $fail++ } else { Write-Host 'OK: csharp tuntapcidr align' }
 }
 
 if ($fail -gt 0) { Write-Host "REGRESSION FAILED ($fail)"; exit 1 }

@@ -718,6 +718,8 @@ pub struct TuntapInfo {
     pub vlsm_status: u8,
     pub fec_profile: Vec<FecProfileInfo>,
     pub discoverys: Vec<DiscoveryInfo>,
+    /// C# `TuntapInfo.Available`（默认 `true`）；**不上线**（formatter 里没有这个成员）
+    pub available: bool,
 }
 
 impl Default for TuntapInfo {
@@ -742,6 +744,7 @@ impl Default for TuntapInfo {
             vlsm_status: VLSM_NONE,
             fec_profile: Vec::new(),
             discoverys: Vec::new(),
+            available: true,
         }
     }
 }
@@ -871,6 +874,7 @@ impl TuntapInfo {
             vlsm_status,
             fec_profile,
             discoverys,
+            available: true,
         }))
     }
 
@@ -1074,6 +1078,7 @@ mod tests {
                 repair_symbols: 2,
             }],
             discoverys: vec![DiscoveryInfo::default()],
+            available: true,
         };
         let bytes = info.serialize();
         assert_eq!(bytes[0], 18);

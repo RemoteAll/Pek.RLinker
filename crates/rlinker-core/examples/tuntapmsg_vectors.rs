@@ -221,6 +221,7 @@ fn main() {
             vlsm_status: VLSM_TWO_WAY,
             fec_profile: vec![fec.clone()],
             discoverys: vec![disc.clone()],
+            available: true,
         };
         let bytes = info.serialize();
         emit("tuntapmsg.tuntapinfo.hex", &hex(&bytes));

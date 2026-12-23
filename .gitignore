@@ -26,3 +26,5 @@ tools/cs-tuntap-vectors/bin/
 tools/cs-tuntap-vectors/obj/
 tools/cs-tuntapmsg-vectors/bin/
 tools/cs-tuntapmsg-vectors/obj/
+tools/cs-tuntapcidr-vectors/bin/
+tools/cs-tuntapcidr-vectors/obj/

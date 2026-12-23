@@ -29,5 +29,6 @@ pub mod socks5;
 pub mod stun;
 pub mod tunnel_signal;
 pub mod tuntap;
+pub mod tuntap_cidr;
 pub mod tuntap_signal;
 pub mod vnet;
