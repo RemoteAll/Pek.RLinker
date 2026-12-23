@@ -984,7 +984,7 @@ impl ReverseMaster {
                     if added {
                         // C# `proxy.Stop(port); result.Message = proxy.Start(port, 3, groupid, super, bandwidth);`
                         self.proxy.stop(port);
-                        match self.proxy.start_tcp(self.clone(), port).await {
+                        match self.proxy.start_port(self.clone(), port).await {
                             Ok(()) => result.message = String::new(),
                             Err(msg) => {
                                 result.message = msg.clone();
@@ -1035,7 +1035,7 @@ impl ReverseMaster {
             } else {
                 // C# `proxy.Stop(port)` 然后 `proxy.Start(...)`
                 self.proxy.stop(info.remote_port);
-                match self.proxy.start_tcp(self.clone(), info.remote_port).await {
+                match self.proxy.start_port(self.clone(), info.remote_port).await {
                     Ok(()) => {
                         result.message = format!("port 【{}】 add success", info.remote_port);
                     }
@@ -1564,5 +1564,103 @@ mod tests {
         let r = node.node_stop(&add).await;
         assert_eq!(r.message, format!("port 【{PORT}】 remove success"));
         assert!(!node.proxy.is_listening(PORT), "Stop 后监听应已停");
+    }
+
+    /// Reverse **UDP 数据面**端到端（Rust↔Rust，无真主控/客户端）：
+    /// 节点 UDP 监听（+ TCP 同端口）→ 客户端 UDP 包 `ping` → 2353 ProxyForward（ProtocolType=Udp、新 id）→
+    /// 模拟客户端 UDP 回连（`snltty.Reverse` + id）→ 首包 `ping` 补发过去 →
+    /// 回连端发 `pong` 客户端收到（双向映射）→ 客户端再发 `ping2` 回连端收到 → Stop 后监听全停。
+    #[tokio::test]
+    async fn udp_proxy_forwards_after_flag_pairing() {
+        use rlinker_rt::messenger_conn::MessengerConn;
+        use tokio::net::UdpSocket;
+
+        const PORT: i32 = 39602;
+        let node = ReverseMaster::new();
+        node.set_host("127.0.0.1:18080");
+        let (a, b) = tokio::io::duplex(256 * 1024);
+        let (node_side_conn, _node_inbound) = MessengerConn::start(a);
+        let (_master_conn, mut master_inbound) = MessengerConn::start(b);
+        const MASTER_ID: &str = "MASTER-NODE-ID";
+        node.inner.lock().unwrap().node_conns.insert(
+            1,
+            NodeConn {
+                server_id: MASTER_ID.to_string(),
+                manageable: true,
+                addr: "127.0.0.1:5000".parse().unwrap(),
+                conn: Some(node_side_conn),
+            },
+        );
+        let add = ReverseAddInfo {
+            domain: String::new(),
+            remote_port: PORT,
+            node_id: MASTER_ID.to_string(),
+            machine_id: "M1".to_string(),
+            group_id: "default".to_string(),
+            ..Default::default()
+        };
+        let r = node.node_start(&add).await;
+        assert!(r.success, "node_start 应成功（msg={}）", r.message);
+        assert!(node.proxy.is_listening(PORT), "TCP 监听应已起");
+        assert!(node.proxy.is_listening_udp(PORT), "UDP 监听应已起（C# Start = StartTcp + StartUdp）");
+
+        // 1) 「外部客户端」UDP 包
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let node_addr: std::net::SocketAddr = format!("127.0.0.1:{PORT}").parse().unwrap();
+        client.send_to(b"ping", node_addr).await.unwrap();
+
+        // 2) 节点应发 2353 ProxyForward（ProtocolType = Udp）
+        let req = tokio::time::timeout(std::time::Duration::from_secs(3), master_inbound.recv())
+            .await
+            .expect("3s 内应收到 2353")
+            .expect("inbound 不应关闭");
+        assert_eq!(req.wrap.messenger_id, rev::PROXY_FORWARD);
+        let info = rlinker_core::reverse_signal::ReverseProxyInfo::deserialize(&req.wrap.payload)
+            .unwrap()
+            .expect("ReverseProxyInfo 应能解析");
+        assert_eq!(
+            info.protocol_type,
+            rlinker_core::reverse_signal::PROTOCOL_TYPE_UDP,
+            "应标 Udp"
+        );
+        assert_eq!(info.remote_port, PORT);
+        assert_eq!(info.machine_id, "M1");
+        assert!(info.id >= 65537, "id 从 65537 起（实测 {}）", info.id);
+
+        // 3) 模拟客户端 UDP 回连：flag + id
+        let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut flag = Vec::from(crate::reverse_proxy::FLAG);
+        flag.extend_from_slice(&info.id.to_le_bytes());
+        back.send_to(&flag, node_addr).await.unwrap();
+
+        // 4) 配对后：首包 ping 应补发给回连端
+        let mut buf = [0u8; 64];
+        let (n, _) = tokio::time::timeout(std::time::Duration::from_secs(3), back.recv_from(&mut buf))
+            .await
+            .expect("3s 内应收到补发的首包 UDP 数据")
+            .unwrap();
+        assert_eq!(&buf[..n], b"ping", "首包应原样补发给回连端");
+
+        // 5) 反向：回连端 → 节点 → 客户端
+        back.send_to(b"pong", node_addr).await.unwrap();
+        let (n, _) = tokio::time::timeout(std::time::Duration::from_secs(3), client.recv_from(&mut buf))
+            .await
+            .expect("3s 内客户端应收到 pong")
+            .unwrap();
+        assert_eq!(&buf[..n], b"pong", "回连端 → 客户端 应透传");
+
+        // 6) 正向（已建映射）：客户端 → 节点 → 回连端
+        client.send_to(b"ping2", node_addr).await.unwrap();
+        let (n, _) = tokio::time::timeout(std::time::Duration::from_secs(3), back.recv_from(&mut buf))
+            .await
+            .expect("3s 内回连端应收到 ping2")
+            .unwrap();
+        assert_eq!(&buf[..n], b"ping2", "客户端 → 回连端 应透传");
+
+        // 7) Stop：TCP 与 UDP 监听都停
+        let r = node.node_stop(&add).await;
+        assert_eq!(r.message, format!("port 【{PORT}】 remove success"));
+        assert!(!node.proxy.is_listening(PORT), "Stop 后 TCP 监听应已停");
+        assert!(!node.proxy.is_listening_udp(PORT), "Stop 后 UDP 监听应已停");
     }
 }

@@ -17,9 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rlinker_core::reverse_signal::{ReverseProxyInfo, PROTOCOL_TYPE_TCP};
+use rlinker_core::reverse_signal::{ReverseProxyInfo, PROTOCOL_TYPE_TCP, PROTOCOL_TYPE_UDP};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::oneshot;
 
 use crate::reverse::ReverseMaster;
@@ -50,6 +50,14 @@ struct ProxyInner {
     listens: Mutex<HashMap<i32, tokio::task::AbortHandle>>,
     /// 已登记的 HTTP 域名（C# `httpCaches`；Host 路由下一步接，这里只记归属）
     http_caches: Mutex<HashSet<String>>,
+    /// 已起的 UDP 端口监听（C# `udpListens`）：port → AbortHandle
+    udp_listens: Mutex<HashMap<i32, tokio::task::AbortHandle>>,
+    /// 等回连的 UDP 等待者：id → 交出「回连源地址」的 oneshot（C# `udptcss`）
+    udp_pending: Mutex<HashMap<u64, oneshot::Sender<SocketAddr>>>,
+    /// 已配对的 UDP 双向映射（C# `udpConnections`）：source ↔ remote（两侧各一条）
+    udp_conns: Mutex<HashMap<SocketAddr, SocketAddr>>,
+    /// 正在等回连的源地址（C# `udpConnections.TryAdd(sourceKey, null)` 占位）
+    udp_waiting: Mutex<HashSet<SocketAddr>>,
 }
 
 impl Default for ReverseProxy {
@@ -66,6 +74,10 @@ impl ReverseProxy {
                 pending: Mutex::new(HashMap::new()),
                 listens: Mutex::new(HashMap::new()),
                 http_caches: Mutex::new(HashSet::new()),
+                udp_listens: Mutex::new(HashMap::new()),
+                udp_pending: Mutex::new(HashMap::new()),
+                udp_conns: Mutex::new(HashMap::new()),
+                udp_waiting: Mutex::new(HashSet::new()),
             }),
         }
     }
@@ -106,8 +118,8 @@ impl ReverseProxy {
         if port <= 0 || port > 65535 {
             return Err(format!("port {port} out of range"));
         }
-        self.stop(port);
-        // `stop` 是 abort（旧任务在下一个调度点才释放监听 socket）；紧接着重绑可能 EADDRINUSE →
+        self.stop_tcp(port);
+        // `stop_tcp` 是 abort（旧任务在下一个调度点才释放监听 socket）；紧接着重绑可能 EADDRINUSE →
         // 最多等 500ms（25 × 20ms）再放弃
         let mut listener = match bind_dual(port as u16).await {
             Ok(l) => l,
@@ -145,11 +157,190 @@ impl ReverseProxy {
         Ok(())
     }
 
-    /// C# `ReverseProxy.Stop(port)`（`StopTcp`）：摘掉监听并中止任务。
+    /// C# `ReverseProxy.Stop(port)` = `StopTcp(port)` + `StopUdp(port)`。
     pub fn stop(&self, port: i32) {
+        self.stop_tcp(port);
+        self.stop_udp(port);
+    }
+
+    /// C# `ReverseProxy.StopTcp(port)`：摘掉 TCP 监听并中止任务。
+    pub fn stop_tcp(&self, port: i32) {
         if let Some(h) = self.inner.listens.lock().unwrap().remove(&port) {
             h.abort();
             log::info!("reverse proxy：TCP 监听已停 {port}");
+        }
+    }
+
+    /// 该端口当前是否有 UDP 监听（C# `udpListens.ContainsKey(port)`；当前只在测试里断言）。
+    #[allow(dead_code)]
+    pub fn is_listening_udp(&self, port: i32) -> bool {
+        self.inner.udp_listens.lock().unwrap().contains_key(&port)
+    }
+
+    /// C# `ReverseProxy.Start(port, bufferSize, groupid, super, bandwidth)`：
+    /// `StartTcp(port, …)` 然后 `StartUdp(port, …)`；任一失败 → 清掉已起的监听并回 `Err(msg)`（C# catch 后返回 `ex.Message`）。
+    pub async fn start_port(&self, master: ReverseMaster, port: i32) -> Result<(), String> {
+        self.start_tcp(master.clone(), port).await?;
+        if let Err(e) = self.start_udp(master, port).await {
+            self.stop_tcp(port);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// C# `ReverseProxy.StartUdp(port, bufferSize, groupid, cache)`：`0.0.0.0:port` UDP 监听（`EnableBroadcast` 同开）。
+    pub async fn start_udp(&self, master: ReverseMaster, port: i32) -> Result<(), String> {
+        if port <= 0 || port > 65535 {
+            return Err(format!("port {port} out of range"));
+        }
+        self.stop_udp(port);
+        // 与 TCP 同理：`stop_udp` 是 abort，旧 socket 释放晚一拍 → EADDRINUSE 时重试 25×20ms
+        let sock = match UdpSocket::bind(("0.0.0.0", port as u16)).await {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                let mut last = e;
+                let mut ok = None;
+                for _ in 0..25 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    match UdpSocket::bind(("0.0.0.0", port as u16)).await {
+                        Ok(s) => {
+                            ok = Some(s);
+                            break;
+                        }
+                        Err(e2) => last = e2,
+                    }
+                }
+                match ok {
+                    Some(s) => s,
+                    None => return Err(last.to_string()),
+                }
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        let _ = sock.set_broadcast(true);
+        let sock = Arc::new(sock);
+        let me = self.clone();
+        let handle = tokio::spawn(async move {
+            me.udp_loop(master, port, sock).await;
+        });
+        self.inner
+            .udp_listens
+            .lock()
+            .unwrap()
+            .insert(port, handle.abort_handle());
+        log::info!("reverse proxy：UDP 监听已起 0.0.0.0:{port}");
+        Ok(())
+    }
+
+    /// C# `ReverseProxy.StopUdp(port)`。
+    pub fn stop_udp(&self, port: i32) {
+        if let Some(h) = self.inner.udp_listens.lock().unwrap().remove(&port) {
+            h.abort();
+            log::info!("reverse proxy：UDP 监听已停 {port}");
+        }
+    }
+
+    /// C# `ReverseProxyUdp.BindReceive` 的收包循环。
+    async fn udp_loop(&self, master: ReverseMaster, port: i32, sock: Arc<UdpSocket>) {
+        let mut buf = vec![0u8; 65535];
+        loop {
+            let (n, from) = match sock.recv_from(&mut buf).await {
+                Ok(v) => v,
+                Err(e) => {
+                    log::warn!("reverse proxy UDP 端口 {port} recv 失败: {e}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            if n == 0 {
+                continue;
+            }
+            // 1) 已配对：直接转给对端（C# `udpConnections.TryGetValue(sourceKey, out cache)` → `SendTo`)
+            let mapped = self.inner.udp_conns.lock().unwrap().get(&from).copied();
+            if let Some(target) = mapped {
+                if let Err(e) = sock.send_to(&buf[..n], target).await {
+                    log::debug!("reverse proxy UDP 端口 {port}：转发给 {target} 失败: {e}");
+                }
+                continue;
+            }
+            // 2) 回连包：`flag + id(LE)` → 交给等待者（C# 同分支）
+            if n > FLAG.len() && buf[..FLAG.len()] == *FLAG {
+                if n < FLAG.len() + 8 {
+                    continue;
+                }
+                let mut b = [0u8; 8];
+                b.copy_from_slice(&buf[FLAG.len()..FLAG.len() + 8]);
+                let id = u64::from_le_bytes(b);
+                if let Some(tx) = self.inner.udp_pending.lock().unwrap().remove(&id) {
+                    let _ = tx.send(from);
+                }
+                continue;
+            }
+            // 3) 新源地址：占位防重入（C# `udpConnections.TryAdd(sourceKey, null)`）→ 发 2353 → 等回连
+            if !self.inner.udp_waiting.lock().unwrap().insert(from) {
+                continue;
+            }
+            let me = self.clone();
+            let m = master.clone();
+            let s = sock.clone();
+            let first = buf[..n].to_vec();
+            tokio::spawn(async move {
+                me.udp_connect(m, port, from, first, s).await;
+            });
+        }
+    }
+
+    /// 新 UDP 源：分配 id → `2353 ProxyForward`（ProtocolType=Udp）→ 等回连（5s）→ 建双向映射 → 补发首包。
+    async fn udp_connect(
+        &self,
+        master: ReverseMaster,
+        port: i32,
+        source: SocketAddr,
+        first: Vec<u8>,
+        sock: Arc<UdpSocket>,
+    ) {
+        let Some((machine_id, node_id)) = master.cahing_get_port(port) else {
+            self.inner.udp_waiting.lock().unwrap().remove(&source);
+            log::warn!("reverse proxy UDP 端口 {port}：ReverseServerCahing 没有归属（{source}），丢弃");
+            return;
+        };
+        let id = self.next_id();
+        let info = ReverseProxyInfo {
+            id,
+            domain: String::new(),
+            remote_port: port,
+            buffer_size: 3,
+            machine_id: machine_id.clone(),
+            node_id: node_id.clone(),
+            protocol_type: PROTOCOL_TYPE_UDP,
+            addr: None,
+        };
+        let (tx, rx) = oneshot::channel::<SocketAddr>();
+        self.inner.udp_pending.lock().unwrap().insert(id, tx);
+        if !master.proxy_forward(&info).await {
+            self.inner.udp_pending.lock().unwrap().remove(&id);
+            self.inner.udp_waiting.lock().unwrap().remove(&source);
+            log::warn!("reverse proxy UDP 端口 {port}：2353 ProxyForward 发不出去，丢弃 {source}");
+            return;
+        }
+        let remote = match tokio::time::timeout(PAIR_TIMEOUT, rx).await {
+            Ok(Ok(a)) => a,
+            _ => {
+                self.inner.udp_pending.lock().unwrap().remove(&id);
+                self.inner.udp_waiting.lock().unwrap().remove(&source);
+                log::debug!("reverse proxy UDP 端口 {port}：id={id} 5s 内无回连（{source}）");
+                return;
+            }
+        };
+        {
+            // C#：`udpConnections.AddOrUpdate(sourceKey, remote)` + `AddOrUpdate(remoteKey, source)`
+            let mut c = self.inner.udp_conns.lock().unwrap();
+            c.insert(source, remote);
+            c.insert(remote, source);
+        }
+        self.inner.udp_waiting.lock().unwrap().remove(&source);
+        if let Err(e) = sock.send_to(&first, remote).await {
+            log::debug!("reverse proxy UDP 端口 {port}：首包补发给 {remote} 失败: {e}");
         }
     }
 
