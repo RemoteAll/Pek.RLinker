@@ -57,6 +57,12 @@ cargo build --workspace --bins       # 出信令服务端 / agent 二进制
 .\tools\smoke-ping.ps1                # 对端延迟 ICMP + SubscribePing 节流冒烟（PING-OK）
 ```
 
+## 互通验证（用户 2026-12-23 口径）
+
+- 用户原话：「zig的后面再弄，先把Rust版本和C#对齐弄好，而且同样也需要验证相互之间对接是接做为多节点中继能否打通」。
+- **Zig 后置**：`zig/` 暂不动；重心 = Rust ↔ C# 1:1 + **Rust↔C# 互通** + **多节点中继打通**（1 主控 + 多中继节点）。
+- C# 侧可构建（实测）：`tools/cs-interop-build.ps1`（复制到 `G:\Temp\linker-cs` 并删 `global.json` → `dotnet build src\linker\linker.csproj -c Debug`，0 错）。
+
 ## 每轮收尾（务必）
 
 ① 决策/审计文档新增一节（**含用户原话**）— `docs/决策记录.md`；
