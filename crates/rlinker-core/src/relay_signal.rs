@@ -16,6 +16,8 @@ use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::Aes128;
 use sha2::{Digest, Sha384};
 
+use std::net::{IpAddr, SocketAddr};
+
 use crate::memorypack::{MpReader, MpWriter};
 
 // ---------------- RelayMessengerIds（C# `RelayMessengerIds`） ----------------
@@ -273,6 +275,41 @@ impl RelayInfo {
         );
         m.insert("Host".into(), serde_json::Value::String(self.host.clone()));
         serde_json::Value::Object(m).to_string()
+    }
+
+    /// C# `TransportRelay.GetEndpoint(relay)`（节点地址解析）：
+    /// 1. `Host` 非空白 → 用它（`NetworkHelper.GetEndPoint(host, 1802)`：无端口时默认 **1802**）；
+    /// 2. 否则用 `Node`（`"ip:port"`）；
+    /// 3. 结果为空、或地址是 `0.0.0.0` / `127.0.0.1` → 退回信令连接地址 `fallback`（C# 的
+    ///    `signInClientState.Connection.Address`）。
+    ///
+    /// `Host` 允许是 `"ip"`、`"ip:port"`、`"host:port"`（主机名用 `ToSocketAddrs` 解析时由调用方传入解析结果；
+    /// 这里只接受可直接解析成 IP 的形式，其余返回 `None`，由调用方决定如何处理）。
+    pub fn resolve_node(&self, fallback: Option<SocketAddr>) -> Option<SocketAddr> {
+        let parse = |s: &str| -> Option<SocketAddr> {
+            let s = s.trim();
+            if s.is_empty() {
+                return None;
+            }
+            if let Ok(a) = s.parse::<SocketAddr>() {
+                return Some(a);
+            }
+            let ip: IpAddr = s.parse().ok()?;
+            Some(SocketAddr::new(ip, 1802))
+        };
+        let mut addr = if !self.host.trim().is_empty() {
+            parse(&self.host)
+        } else {
+            None
+        };
+        if addr.is_none() {
+            addr = self.node.as_deref().and_then(parse);
+        }
+        match addr {
+            Some(a) if !a.ip().is_unspecified() && !a.ip().is_loopback() => Some(a),
+            // C#：`Node == null || Any || Loopback` → 用信令连接地址
+            _ => fallback,
+        }
     }
 
     /// 解析 C# `ToJson()` 的输出（属性名大小写不敏感；`Node` 允许 `"ip:port"` 或 `null`）。
@@ -591,6 +628,40 @@ mod tests {
         assert_eq!(relay_decode(RELAY_PASSWORD, &ct0).unwrap(), Vec::<u8>::new());
         // 非法密文
         assert!(relay_decode(RELAY_PASSWORD, &ct[..15]).is_none());
+    }
+
+    #[test]
+    fn relay_info_resolve_node_like_csharp_get_endpoint() {
+        let fb: SocketAddr = "10.0.0.1:18080".parse().unwrap();
+        // Host 优先，无端口补 1802
+        let a = RelayInfo {
+            node_id: String::new(),
+            master_id: String::new(),
+            node: Some("1.2.3.4:9999".to_string()),
+            host: "5.6.7.8".to_string(),
+        };
+        assert_eq!(a.resolve_node(Some(fb)), Some("5.6.7.8:1802".parse().unwrap()));
+        // Host 空 → 用 Node
+        let b = RelayInfo {
+            host: String::new(),
+            ..a.clone()
+        };
+        assert_eq!(b.resolve_node(Some(fb)), Some("1.2.3.4:9999".parse().unwrap()));
+        // Node 是回环 → 退回信令地址
+        let c = RelayInfo {
+            node: Some("127.0.0.1:1802".to_string()),
+            host: String::new(),
+            ..a.clone()
+        };
+        assert_eq!(c.resolve_node(Some(fb)), Some(fb));
+        // 都没有 → fallback
+        let d = RelayInfo {
+            node: None,
+            host: String::new(),
+            ..a.clone()
+        };
+        assert_eq!(d.resolve_node(Some(fb)), Some(fb));
+        assert_eq!(d.resolve_node(None), None);
     }
 
     #[test]
