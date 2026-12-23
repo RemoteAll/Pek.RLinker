@@ -105,6 +105,42 @@ mod tests {
         answerer.await.unwrap();
     }
 
+    /// 第 24/25 步的组合验证：中继节点 + 两端握手 + TLS，然后用 `connection::start_stream`
+    /// 把这条 TLS 流当成普通隧道（`[u16 len][body]` 分帧）双向收发。
+    #[tokio::test]
+    async fn relay_tls_stream_works_as_tunnel() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let node = std::sync::Arc::new(crate::relay_node::RelayNode::new());
+        node.add_cache("A", "B", 7);
+        tokio::spawn(node.clone().serve(listener));
+
+        let answerer = tokio::spawn(async move {
+            let tls = relay_connect_answerer(addr, 7, "B", "A", "M")
+                .await
+                .expect("应答方中继 TLS 握手应成功");
+            let (conn, mut rx) =
+                crate::connection::start_stream(tls, addr, "A".to_string(), "t".to_string(), "TcpRelay".to_string(), false, None)
+                    .await;
+            let got = rx.recv().await.expect("应答方应收到数据");
+            assert_eq!(got, b"hello".to_vec());
+            assert!(conn.send(b"world".to_vec()).await);
+            // 留点时间让对端读完
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        });
+
+        let tls = relay_connect_initiator(addr, 7, "A", "B", "M")
+            .await
+            .expect("发起方中继 TLS 握手应成功");
+        let (conn, mut rx) =
+            crate::connection::start_stream(tls, addr, "B".to_string(), "t".to_string(), "TcpRelay".to_string(), false, None)
+                .await;
+        assert!(conn.send(b"hello".to_vec()).await);
+        let got = rx.recv().await.expect("发起方应收到数据");
+        assert_eq!(got, b"world".to_vec());
+        answerer.await.unwrap();
+    }
+
     /// 没有许可时发起方应报错（节点回 0x00）。
     #[tokio::test]
     async fn relay_tls_initiator_rejected_without_cache() {
