@@ -155,6 +155,11 @@ pub struct ForwardProxy {
     udp_listens: Mutex<HashMap<u16, Arc<UdpSocket>>>,
     /// 监听/接收任务句柄（`stop_forward` 用）
     tasks: Mutex<HashMap<u16, Vec<tokio::task::JoinHandle<()>>>>,
+    /// 单次从 socket 读取（= 一个 Psh 帧的载荷）的最大字节数
+    ///
+    /// C# 是 `8*1024 - 21`（约 8KB）；本项目 `--fec` 对所有通道生效，而 FEC 单符号容量 1428，
+    /// 读块超了会被 FEC 跳过，所以开着 FEC 时宿主应改成 1200（与旧 mux 转发一致）。
+    read_chunk: std::sync::atomic::AtomicUsize,
 }
 
 impl ForwardProxy {
@@ -167,7 +172,14 @@ impl ForwardProxy {
             udp_flows: Mutex::new(HashMap::new()),
             udp_listens: Mutex::new(HashMap::new()),
             tasks: Mutex::new(HashMap::new()),
+            read_chunk: std::sync::atomic::AtomicUsize::new(READ_CHUNK),
         })
+    }
+
+    /// 设单帧最大载荷（读块）；宿主在 `--fec` 时设 1200（见 `read_chunk` 字段说明）。
+    pub fn set_read_chunk(&self, n: usize) {
+        self.read_chunk
+            .store(n.clamp(256, READ_CHUNK), Ordering::Relaxed);
     }
 
     /// 登记对端的隧道发送端（隧道建好后由宿主调用）。
@@ -344,15 +356,16 @@ impl ForwardProxy {
         Ok(actual)
     }
 
-    /// 停一个转发（C# `StopForward(port)`：删配置 + 关监听 + 关该端口相关流）。
-    pub fn stop_forward(&self, port: u16) {
-        self.caches.lock().unwrap().remove(&port);
+    /// 停一个转发（C# `StopForward(port)`：删配置 + 关监听 + 关该端口相关流）。返回该端口是否确实在监听。
+    pub fn stop_forward(&self, port: u16) -> bool {
+        let existed = self.caches.lock().unwrap().remove(&port).is_some();
         self.udp_listens.lock().unwrap().remove(&port);
         if let Some(handles) = self.tasks.lock().unwrap().remove(&port) {
             for h in handles {
                 h.abort();
             }
         }
+        existed
     }
 
     /// 当前活动流数（TCP + UDP）。
@@ -822,7 +835,7 @@ async fn recver_task(
 ) {
     let mut cancel = flow.cancel.subscribe();
     let mut sending_rx = flow.state.sending_tx.subscribe();
-    let mut buf = vec![0u8; READ_CHUNK];
+    let mut buf = vec![0u8; proxy.read_chunk.load(Ordering::Relaxed)];
     loop {
         let n = tokio::select! {
             _ = cancel.changed() => break,

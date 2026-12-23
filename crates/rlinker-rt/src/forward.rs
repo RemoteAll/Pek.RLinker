@@ -1,7 +1,7 @@
-//! 端口转发（在已建立的隧道连接上做流多路复用，`core::mux` 帧）。
+//! 旧的自创 mux（`core::mux` 帧）：**仅剩 SOCKS5（`add_socks5_listener`）与虚拟网卡（`send_ip`）在用**。
 //!
-//! 用法：`TunnelMux::start(conn, rx, peer)` 接管隧道数据通道的接收端做分发；
-//! `add_listener(local_port, target)` 监听本地端口，把连接转发到对端 `target("host:port")`。
+//! 端口转发（TCP/UDP）已改走 C# 对齐的 `crate::forward_proxy::ForwardProxy`（`forward` 通道）；
+//! 本模块待 SOCKS5 / 虚拟网卡各自按 C# 重做后整体删除（协议规范 §9.2）。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -195,33 +195,6 @@ impl TunnelMux {
         self.conn.send(encode_mux(0, MUX_IP_PACKET, &packet)).await
     }
 
-    /// 监听本地端口，把连接转发到对端 `target("host:port")`。返回实际监听端口。
-    pub fn add_listener(self: &Arc<Self>, local_port: u16, target: String) -> std::io::Result<u16> {
-        let lst = std::net::TcpListener::bind(("0.0.0.0", local_port))?;
-        let actual = lst.local_addr()?.port();
-        lst.set_nonblocking(true)?;
-        let mux = self.clone();
-        let handle = tokio::spawn(async move {
-            let Ok(listener) = TcpListener::from_std(lst) else {
-                return;
-            };
-            loop {
-                match listener.accept().await {
-                    Ok((stream, _peer)) => {
-                        let mux = mux.clone();
-                        let target = target.clone();
-                        tokio::spawn(async move {
-                            mux.clone().open_stream(stream, target).await;
-                        });
-                    }
-                    Err(_) => continue,
-                }
-            }
-        });
-        self.listeners.lock().unwrap().insert(actual, handle);
-        Ok(actual)
-    }
-
     /// 启动 SOCKS5 代理监听（经本隧道到对端出口），返回实际端口。
     pub fn add_socks5_listener(self: &Arc<Self>, local_port: u16) -> std::io::Result<u16> {
         let lst = std::net::TcpListener::bind(("0.0.0.0", local_port))?;
@@ -273,51 +246,7 @@ impl TunnelMux {
         v
     }
 
-    /// 监听本地 UDP 端口，按来源地址建立流向对端 `target("host:port")` 的 UDP 转发。
-    pub fn add_udp_listener(self: &Arc<Self>, local_port: u16, target: String) -> std::io::Result<u16> {
-        let sock = std::net::UdpSocket::bind(("0.0.0.0", local_port))?;
-        let actual = sock.local_addr()?.port();
-        sock.set_nonblocking(true)?;
-        let udp = Arc::new(UdpSocket::from_std(sock)?);
-        let mux = self.clone();
-        let handle = tokio::spawn(async move {
-            let mut map: HashMap<std::net::SocketAddr, u16> = HashMap::new();
-            let mut buf = vec![0u8; 65536];
-            loop {
-                let (n, from) = match udp.recv_from(&mut buf).await {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
-                let sid = match map.get(&from).copied() {
-                    Some(s) if mux.streams.lock().unwrap().contains_key(&s) => s,
-                    _ => {
-                        let s = mux.alloc_sid();
-                        map.insert(from, s);
-                        let _ = mux
-                            .conn
-                            .send(encode_mux(s, MUX_UDP_OPEN, target.as_bytes()))
-                            .await;
-                        let (wtx, mut wrx) = mpsc::channel::<Vec<u8>>(64);
-                        mux.streams.lock().unwrap().insert(s, wtx);
-                        let udp_w = udp.clone();
-                        tokio::spawn(async move {
-                            while let Some(d) = wrx.recv().await {
-                                if udp_w.send_to(&d, from).await.is_err() {
-                                    break;
-                                }
-                            }
-                        });
-                        s
-                    }
-                };
-                let _ = mux.conn.send(encode_mux(sid, MUX_DATA, &buf[..n])).await;
-            }
-        });
-        self.listeners.lock().unwrap().insert(actual, handle);
-        Ok(actual)
-    }
-
-    /// 把一条本地 TCP 连接经隧道转发到对端 `target("host:port")`（供端口转发 / SOCKS5 复用）。
+    /// 把一条本地 TCP 连接经隧道转发到对端 `target("host:port")`（供 SOCKS5 用）。
     pub async fn open_stream(self: Arc<Self>, stream: TcpStream, target: String) {
         let sid = self.alloc_sid();
         log::info!("forward dial sid={sid} target={target}");

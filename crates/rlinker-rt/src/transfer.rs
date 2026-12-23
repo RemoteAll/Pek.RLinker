@@ -20,6 +20,20 @@ use crate::stun_client::{query_binding, StunServer};
 use crate::transport::{tcp_p2p_nat, udp_p2p_nat};
 use crate::wanport;
 
+/// 默认通道名（`/api/connect` 建的隧道；对齐 C# `Channel.TransactionId` 的命名风格）。
+pub const DEFAULT_CHANNEL: &str = "default";
+/// 端口转发通道名（对齐 C# `linker.messenger.forward.ForwardProxy.TransactionId`）。
+pub const CHANNEL_FORWARD: &str = "forward";
+
+/// 旧中继的 `transaction_id` 形如 `relay@{通道}@{rand}`：取回通道名。
+fn relay_channel(transaction_id: &str) -> String {
+    transaction_id
+        .split('@')
+        .nth(1)
+        .unwrap_or(DEFAULT_CHANNEL)
+        .to_string()
+}
+
 /// 打洞编排器。
 #[derive(Clone)]
 pub struct Transfer {
@@ -139,6 +153,7 @@ impl Transfer {
         local: WanPortInfo,
         remote: WanPortInfo,
         protocol: WanPortProtocolType,
+        transaction_id: &str,
     ) -> TunnelTransportInfo {
         let transport_type = if protocol.contains(WanPortProtocolType::TCP) {
             TunnelProtocolType::Tcp
@@ -150,7 +165,8 @@ impl Transfer {
             TunnelProtocolType::Udp => "UdpP2PNAT".to_string(),
         };
         let mut info = TunnelTransportInfo::default();
-        info.transaction_id = format!("{}@{}", remote.machine_id, rand::random::<u32>());
+        // 通道名（对齐 C# `Channel.TransactionId`："forward" / "socks5" / "tuntap" …）
+        info.transaction_id = transaction_id.to_string();
         info.transport_type = transport_type;
         info.transport_name = transport_name;
         info.direction = TunnelDirection::Forward;
@@ -175,11 +191,21 @@ impl Transfer {
         info
     }
 
-    /// 主动打洞连接 `remote_machine_id`。成功返回连接句柄与数据接收器。
+    /// 主动打洞连接 `remote_machine_id`（默认通道 `default`，供 `/api/connect`、旧 mux / socks5 / 虚拟网卡用）。
     /// P2P（UDP/TCP）失败且开启 `relay`（或 `relay_only`）时回退到服务端中继（TcpRelay）。
     pub async fn connect(
         &self,
         remote_machine_id: &str,
+    ) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
+        self.connect_channel(remote_machine_id, DEFAULT_CHANNEL).await
+    }
+
+    /// 按通道名（`transaction_id`）打洞：对齐 C# `Channel.ConnectTunnel(machineId)`（`forward` / `socks5` / `tuntap` …）。
+    /// 两端都会在 `TunnelConn.transaction_id` 里看到同一个通道名，宿主机据此把隧道接到对应通道。
+    pub async fn connect_channel(
+        &self,
+        remote_machine_id: &str,
+        transaction_id: &str,
     ) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
         if !self.relay_only {
         for proto in [WanPortProtocolType::UDP, WanPortProtocolType::TCP] {
@@ -189,7 +215,7 @@ impl Transfer {
             let Some(remote) = self.signal.get_remote_wan_port(remote_machine_id, proto.0).await else {
                 continue;
             };
-            let info = self.build_transport_info(local, remote, proto);
+            let info = self.build_transport_info(local, remote, proto, transaction_id);
             if info.remote_endpoints.is_empty() {
                 continue;
             }
@@ -222,7 +248,7 @@ impl Transfer {
         } // end if !relay_only
         if self.relay || self.relay_only {
             log::info!("P2P 未成功或按要求，尝试服务端中继（TcpRelay）-> {remote_machine_id}");
-            if let Some(r) = self.relay_connect(remote_machine_id).await {
+            if let Some(r) = self.relay_connect(remote_machine_id, transaction_id).await {
                 return Some(r);
             }
             log::warn!("服务端中继建立失败（对端 {remote_machine_id}）");
@@ -234,10 +260,12 @@ impl Transfer {
     async fn relay_connect(
         &self,
         remote_machine_id: &str,
+        channel: &str,
     ) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
+        // 旧中继通道的 transaction_id 带上通道名（`relay@{通道}@{rand}`），对端 `on_relay_offer` 据此取回通道
         let transaction_id = format!(
             "relay@{}@{}",
-            remote_machine_id,
+            channel,
             rand::random::<u32>()
         );
         let (relay_id, peer) = self
@@ -247,7 +275,7 @@ impl Transfer {
         let relay_rx = self.signal.take_relay_rx(relay_id).await?;
         // 主动方口令 = 应答方机 ID（与 P2P 约定一致）
         let password = peer.clone();
-        let (conn, rx) = start_relay(
+        let (mut conn, rx) = start_relay(
             relay_rx,
             self.signal.clone(),
             relay_id,
@@ -257,7 +285,9 @@ impl Transfer {
             Some(password),
         )
         .await;
-        log::info!("服务端中继隧道已建立 relay_id={relay_id} 对端={remote_machine_id}");
+        // 通道名写回连接（对端在 `on_relay_offer` 里从 `relay@{通道}@{rand}` 解析回去）
+        conn.transaction_id = channel.to_string();
+        log::info!("服务端中继隧道已建立 relay_id={relay_id} 对端={remote_machine_id} 通道={channel}");
         Some((conn, rx))
     }
 
@@ -270,7 +300,8 @@ impl Transfer {
     ) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
         let relay_rx = self.signal.take_relay_rx(relay_id).await?;
         let password = self.machine_id.clone();
-        let (conn, rx) = start_relay(
+        let channel = relay_channel(&transaction_id);
+        let (mut conn, rx) = start_relay(
             relay_rx,
             self.signal.clone(),
             relay_id,
@@ -280,7 +311,8 @@ impl Transfer {
             Some(password),
         )
         .await;
-        log::info!("服务端中继隧道已建立（应答方）relay_id={relay_id} 对端={from}");
+        conn.transaction_id = channel.clone();
+        log::info!("服务端中继隧道已建立（应答方）relay_id={relay_id} 对端={from} 通道={channel}");
         Some((conn, rx))
     }
 

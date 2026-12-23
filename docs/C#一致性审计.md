@@ -26,7 +26,7 @@
 |---|---|---|---|---|
 
 | **信令** | `linker.messenger.*`（`MessengerResolver` / `MessengerSender` / `SignInClientTransfer` / `SignInServerMessenger` / `TunnelServerMessenger` / `TunnelClientMessenger` / `TunnelClientMessengerAdapter`） | **第 1~4 步全部完成**（2026-12-23）：帧层 + MemoryPack 子集 + 打洞消息体/整帧 + 登录 `SignIn_V_1_3_1`（37 条向量）**且 `rt/signaling.rs` 与 `rlinker-signal` 服务端已切到 C# 协议**：首字节 `ResolverType.Messenger`(1) → TLS（不校链，同 C# 回调）→ `SignIn` 登录 → `messenger_id` 路由（2001~2008，服务端按同组查目标、填双方机名后重新序列化）；C# 黄金向量 37 行一致，`tools/smoke.ps1` 端到端通过 | 已知差异：① Rust 不携带客户端证书（C# 客户端会带；C# 服务端仅 Android 要求）；② 服务端证书为进程启动时 rcgen 自签（C# 是内嵌固定 RSA PEM；两边都不校链，不影响互认）；③ 仅实现了登录 + 打洞信令转发（`SignIn` 其余消息 `List`/`Version`/`CheckSuper` 等未做）；④ 登录 `Args` 校验（分组密码/白名单等 `SignInArgs*`）未实现 | 中（主链路已对齐） |
-| **端口转发（mux）** | `linker.forward\ForwardProxy` + `ForwardProxyTcp.cs` / `ForwardProxyUdp.cs` / `ForwardReadPacket.cs` / `ForwardWritePacket.cs` / `ForwardFlags.cs` + `linker.messenger.forward\ForwardProxy.cs`（`Channel` 按 `transaction_id` 分通道） | **第 1 步（2026-12-23）**：`core::forward`（17 字节报头）↔ C# 真源码 **111 条向量逐行一致**（`tools/align-cs-forward.ps1`，回归第 8 步）；`rt::forward_proxy` 按 C# 状态机实现（Syn/SynAck/Psh/PshAck/Rst/RstAck + 窗口流控 512KB/128KB + 100ms 连目标 + 15s SynAck）+ 4 个 rt 单测；**尚未接线** | agent 的 `/api/forward`、SOCKS5、虚拟网卡仍跑旧的自创 `TunnelMux`（§9.2）；UDP 按意图实现（C# UDP 路径有缺陷，见 §9）；流键额外带对端机 ID | 高（下一步：接线） |
+| **端口转发（mux）** | `linker.forward\ForwardProxy` + `ForwardProxyTcp.cs` / `ForwardProxyUdp.cs` / `ForwardReadPacket.cs` / `ForwardWritePacket.cs` / `ForwardFlags.cs` + `linker.messenger.forward\ForwardProxy.cs`（`Channel` 按 `transaction_id` 分通道） | **第 1+2 步完成（2026-12-23）**：`core::forward` 17 字节报头（**111 条向量一致**，`tools/align-cs-forward.ps1`）+ `rt::forward_proxy` 状态机（4 个 rt 单测）+ **agent 接线**：按 `transaction_id` 分流（`forward` → `ForwardProxy`，其余 `default`/`socks5`/`tuntap` 仍走旧 mux），`/api/forward` 走 `ensure_forward_channel` + `start_forward` | 仍走旧 mux：SOCKS5、虚拟网卡；UDP 按意图实现（C# UDP 路径有缺陷，见 §9）；`--fec` 时读块降 1200（C# 只对 tuntap 开 FEC） | 中（主链路已对齐） |
 | **服务端 Relay** | `linker.messenger.relay`（22 文件 96KB） | 自有 `TcpRelay`（**独立 TCP 连接**，首字节 `0x02` + 长度前缀 JSON 控制 + 中继数据帧；已与 messenger 通道分开） | 机制与协议不同（本轮把它从信令主通道拆出，不再污染 messenger 帧） | 中 |
 | **虚拟网卡 / 租约** | `linker.tun`（12 文件 90KB）+ `linker.messenger.tuntap`（22 文件 148KB） | 简化 L3 路由 + wintun / tun 直接配 IP | 缺 C# 的 DHCP 租约 / opcode / 多网段流程 | 中 |
 | **Web 配置** | `linker.libs\web\WebApiServer.cs` + 各 `*ApiController.cs` | agent 内嵌自有 HTTP `/api/*` | 接口集合与形状不一致（不参与端到端互通） | 低 |
@@ -77,9 +77,10 @@
    已切到 C# 协议（首字节 `1` → TLS → `SignIn_V_1_3_1` → `messenger_id` 2001~2008 转发）。
    剩下的尾巴：`SignIn` 其它消息（`List`/`Names`/`Version`/`CheckSuper`/`Offlines` 等）、`SignInArgs*` 校验、`TunnelMessenger` 的
    `RouteLevel`/`Network`/`TransportGet|Set`/`Upnp*`/`BindIps`——都属「非打洞主链路」的消息，按需再补。
-3. **转发 mux**（进行中）：`linker.forward` 按 C# 重做——第 1 步（core 报头 + rt `ForwardProxy` 状态机 + 111 条向量 + rt 单测）已完成；
-   第 2 步：agent/transfer 按 `transaction_id` 分通道（`forward`/`socks5`/`tuntap`）并接线，删旧 `TunnelMux`（先保留 vnet/socks5 直到各自步骤）。
-4. **relay / tuntap**：按 C# 实现逐个替换。
+3. **转发 mux** ✅（2026-12-23 第 1+2 步完成）：`core::forward` 报头（111 条 C# 向量）+ `rt::forward_proxy` 状态机 + agent 按 `transaction_id` 分通道接线
+   （`forward` 通道 → `ForwardProxy`；`/api/forward` → `ensure_forward_channel` + `start_forward`）；旧 `TunnelMux` 只剩 SOCKS5 / 虚拟网卡在用。
+   验证：`smoke-forward.ps1`（FORWARD-OK/CLOSE-OK）、`smoke-forward-udp.ps1`（UDP-FORWARD-OK）、socks5/kcp/fec/vnet/relay 冒烟全 OK。
+4. **socks5 / relay / tuntap（虚拟网卡）**：按 C# 实现逐个替换。
 4. 在上述四项对齐之前：**Zig 端不再给自创实现加对齐向量**（避免把偏差固化）。
    （`zig/src/fec.zig` 的 GF(256) 草稿已移出仓库到 `artifacts/fec_gf256_not_committed.zig`，不入库。）
 5. 以后每轮「按推荐继续推进」的推荐顺序改为：**先补 C# 一致性缺口，再做新功能**。

@@ -12,6 +12,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use rlinker_core::vnet;
 use rlinker_rt::forward::TunnelMux;
+use rlinker_rt::forward_proxy::ForwardProxy;
 use rlinker_rt::transfer::Transfer;
 use rlinker_rt::tun::VnetDevice;
 
@@ -392,8 +393,12 @@ pub struct AppState {
     pub connected: AtomicBool,
     pub transfer: Mutex<Option<Transfer>>,
     pub connections: Mutex<Vec<ConnInfo>>,
-    /// 每条已建立隧道的多路复用器（键 = 对端机 ID）
+    /// 每条已建立隧道的多路复用器（键 = 对端机 ID；旧自创 mux，用于 socks5 / 虚拟网卡）
     pub sessions: Mutex<HashMap<String, Arc<rlinker_rt::forward::TunnelMux>>>,
+    /// 端口转发代理（对齐 C# `linker.forward.ForwardProxy`，走 `forward` 通道）
+    pub forward_proxy: Arc<ForwardProxy>,
+    /// `forward` 通道的隧道（对端机 ID → 连接句柄）
+    pub forward_tunnels: Mutex<HashMap<String, rlinker_rt::connection::TunnelConn>>,
     /// 已注册的端口转发规则
     pub forwards: Mutex<Vec<ForwardInfo>>,
     /// 虚拟网卡（L3 路由）状态
@@ -419,7 +424,7 @@ impl AppState {
     pub fn set_transfer(&self, t: Transfer) {
         *self.transfer.lock().unwrap() = Some(t);
     }
-    /// 注册一条新建立的隧道：创建多路复用器并记录连接信息；接通虚拟网卡 IP 包接收。
+    /// 注册一条新建立的隧道：按 `transaction_id`（通道名）分流；接通虚拟网卡 IP 包接收。
     pub fn register_tunnel(
         self: &Arc<Self>,
         peer: String,
@@ -434,12 +439,17 @@ impl AppState {
             kcp: conn.kcp,
             fec: conn.fec,
         };
+        self.connections.lock().unwrap().push(info.clone());
+        // 通道分流（对齐 C# `Channel`）：`forward` 通道归 ForwardProxy；其余（default / socks5 / tuntap）走旧 mux 会话
+        if conn.transaction_id == rlinker_rt::transfer::CHANNEL_FORWARD {
+            self.attach_forward_channel(peer, conn, rx);
+            return info;
+        }
         let local_id = self.config.lock().unwrap().machine_id.clone();
         let mux = rlinker_rt::forward::TunnelMux::start(conn, rx, peer.clone(), local_id);
         let (ip_tx, mut ip_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
         mux.set_ip_sink(ip_tx);
         self.sessions.lock().unwrap().insert(peer.clone(), mux);
-        self.connections.lock().unwrap().push(info.clone());
         // 虚拟网卡：收到的对端 IP 包 → 本机 VIP 写设备；其他网段按路由转发（网对网，TTL 递减）
         let st = self.clone();
         let from_peer = peer;
@@ -512,6 +522,63 @@ impl AppState {
             }
         });
         info
+    }
+
+    /// 把一条 `forward` 通道隧道接到 `ForwardProxy`：登记对端发送端 + 泵接收端。
+    fn attach_forward_channel(
+        self: &Arc<Self>,
+        peer: String,
+        conn: rlinker_rt::connection::TunnelConn,
+        rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ) {
+        let transport = conn.transport_name.clone();
+        let (tx, mut tx_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+        self.forward_proxy.add_peer(&peer, tx);
+        {
+            let conn = conn.clone();
+            tokio::spawn(async move {
+                while let Some(pkt) = tx_rx.recv().await {
+                    if !conn.send(pkt).await {
+                        break;
+                    }
+                }
+            });
+        }
+        {
+            let st = self.clone();
+            let peer = peer.clone();
+            let mut rx = rx;
+            tokio::spawn(async move {
+                while let Some(pkt) = rx.recv().await {
+                    st.forward_proxy.input(&peer, pkt).await;
+                }
+                st.forward_proxy.remove_peer(&peer);
+                st.forward_tunnels.lock().unwrap().remove(&peer);
+                log::info!("forward 通道隧道已断开：对端 {peer}");
+            });
+        }
+        self.forward_tunnels.lock().unwrap().insert(peer.clone(), conn);
+        log::info!("forward 通道隧道已接入 ForwardProxy：对端 {peer}（{transport}）");
+    }
+
+    /// 确保有到 `peer` 的 `forward` 通道隧道（对齐 C# `Channel.ConnectTunnel(machineId)`；已有则复用）。
+    async fn ensure_forward_channel(self: &Arc<Self>, peer: &str) -> Result<(), String> {
+        if self.forward_tunnels.lock().unwrap().contains_key(peer) {
+            return Ok(());
+        }
+        let Some(transfer) = self.get_transfer() else {
+            return Err("未连接信令服务".to_string());
+        };
+        match transfer
+            .connect_channel(peer, rlinker_rt::transfer::CHANNEL_FORWARD)
+            .await
+        {
+            Some((conn, rx)) => {
+                self.register_tunnel(peer.to_string(), conn, rx);
+                Ok(())
+            }
+            None => Err(format!("未能与对端 {peer} 建立 forward 通道隧道（打洞失败）")),
+        }
     }
 }
 
@@ -717,6 +784,11 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
             },
             "connections": conns,
             "sessions": sessions_info,
+            "forward": {
+                "active_streams": state.forward_proxy.active_streams(),
+                "listeners": state.forward_proxy.listener_ports(),
+                "peers": state.forward_tunnels.lock().unwrap().keys().cloned().collect::<Vec<_>>(),
+            },
         });
         return respond_json(&mut stream, 200, &body.to_string()).await;
     }
@@ -776,19 +848,25 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
                 return respond_json(&mut stream, 400, &msg).await;
             }
         };
-        let mux = {
-            let sessions = state.sessions.lock().unwrap();
-            sessions.get(&parsed.peer).cloned()
+        // 对齐 C# `messenger.forward.ForwardProxy.StartForward`：先确保 `forward` 通道隧道，再起 TCP+UDP 监听
+        let target: std::net::SocketAddr = match parsed.target.parse() {
+            Ok(a) => a,
+            Err(e) => {
+                let msg = format!(
+                    r#"{{"ok":false,"error":"target 必须是 IPv4:端口（收到 {:?}）：{e}"}}"#,
+                    parsed.target
+                );
+                return respond_json(&mut stream, 400, &msg).await;
+            }
         };
-        let Some(mux) = mux else {
-            return respond_json(
-                &mut stream,
-                200,
-                r#"{"ok":false,"error":"未找到到该对端的隧道，请先打洞连接"}"#,
-            )
-            .await;
-        };
-        match mux.add_listener(parsed.local_port, parsed.target.clone()) {
+        if let Err(err) = state.ensure_forward_channel(&parsed.peer).await {
+            let body = serde_json::json!({ "ok": false, "error": err });
+            return respond_json(&mut stream, 200, &body.to_string()).await;
+        }
+        match state
+            .forward_proxy
+            .start_forward(parsed.local_port, target, parsed.peer.clone(), 3)
+        {
             Ok(actual_port) => {
                 let fi = ForwardInfo {
                     peer: parsed.peer.clone(),
@@ -816,14 +894,25 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
                 return respond_json(&mut stream, 400, &msg).await;
             }
         };
-        let mux = {
-            let sessions = state.sessions.lock().unwrap();
-            sessions.get(&parsed.peer).cloned()
+        // 对齐 C#：`StartForward` 同时在同一个端口起 TCP+UDP 监听（UDP 走 Psh/PshAck）
+        let target: std::net::SocketAddr = match parsed.target.parse() {
+            Ok(a) => a,
+            Err(e) => {
+                let msg = format!(
+                    r#"{{"ok":false,"error":"target 必须是 IPv4:端口（收到 {:?}）：{e}"}}"#,
+                    parsed.target
+                );
+                return respond_json(&mut stream, 400, &msg).await;
+            }
         };
-        let Some(mux) = mux else {
-            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"未找到到该对端的隧道，请先打洞连接"}"#).await;
-        };
-        match mux.add_udp_listener(parsed.local_port, parsed.target.clone()) {
+        if let Err(err) = state.ensure_forward_channel(&parsed.peer).await {
+            let body = serde_json::json!({ "ok": false, "error": err });
+            return respond_json(&mut stream, 200, &body.to_string()).await;
+        }
+        match state
+            .forward_proxy
+            .start_forward(parsed.local_port, target, parsed.peer.clone(), 3)
+        {
             Ok(actual_port) => {
                 let fi = ForwardInfo {
                     peer: parsed.peer.clone(),
@@ -867,12 +956,16 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         };
         let mut closed = false;
         if let Some(peer) = owner {
-            let mux = {
-                let sessions = state.sessions.lock().unwrap();
-                sessions.get(&peer).cloned()
-            };
-            if let Some(mux) = mux {
-                closed = mux.close_listener(parsed.local_port);
+            // `forward` 通道的监听归 ForwardProxy；socks5 仍在旧 mux 上
+            closed = state.forward_proxy.stop_forward(parsed.local_port);
+            if !closed {
+                let mux = {
+                    let sessions = state.sessions.lock().unwrap();
+                    sessions.get(&peer).cloned()
+                };
+                if let Some(mux) = mux {
+                    closed = mux.close_listener(parsed.local_port);
+                }
             }
             state
                 .forwards

@@ -20,7 +20,7 @@
 | 分帧/加密 | TunnelPacket 分帧；AES-128-GCM（key=SHA256(machineId)[..16]、nonce=TickCount64\|\|TickCount） |
 | 信令 | **已按 C# 对齐**（2026-12-23）：控制端口首字节 `ResolverType` 分流（`1`=messenger：TLS + `SignIn_V_1_3_1` 登录 + `messenger_id` 2001~2008 转发；`2`=旧中继，仍自创待重做）；细节见 `docs/协议规范.md` §6 |
 | 端口映射 | UPnP/NAT-PMP 按 `linker.upnp` 实现（SSDP/SOAP/NAT-PMP 报文逐字节对齐） |
-| 端口转发 | **第 1 步已按 C# 移植**（`core::forward` 17 字节报头 + `rt::forward_proxy` 状态机；向量 111 条、rt 单测 4 个），**尚未接线**：agent 仍跑旧 `TunnelMux`（自创，§9.2） |
+| 端口转发 | **已按 C# 对齐**（2026-12-23）：`core::forward` 17 字节报头 + `rt::forward_proxy` 状态机（向量 111 条、rt 单测 4 个）；agent 按 `transaction_id` 分通道（`forward` → `ForwardProxy`；`/api/forward` 走 `ensure_forward_channel` + `start_forward`）；旧 `TunnelMux` 只剩 SOCKS5 / 虚拟网卡 |
 | Web 配置 | `rlinker-agent` 内嵌 HTTP 配置面 + `/api/*` 令牌鉴权；前端禁止原生 `alert/confirm/prompt` |
 | 依赖镜像 | `.cargo/config.toml` 已配 rsproxy-sparse |
 
