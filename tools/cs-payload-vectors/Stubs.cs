@@ -8,6 +8,14 @@
 //   linker.upnp\IPortMappingDevice.cs（PortMappingInfo/DeviceType；ProtocolType = System.Net.Sockets.ProtocolType）
 using System.Net;
 
+// 让真 C# 的 MessengerWrap.cs 能编译：它只把 IConnection 当属性类型引用
+namespace linker.messenger
+{
+    public interface IConnection
+    {
+    }
+}
+
 namespace linker.tunnel.connection
 {
     [Flags]

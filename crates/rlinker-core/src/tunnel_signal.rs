@@ -318,6 +318,115 @@ impl TunnelTransportInfo {
     }
 }
 
+// ---- 消息级：MessageRequestWrap + MemoryPack payload 的整帧 ----
+// 对齐 C# `TunnelClientMessengerAdapter`（客户端→服务端：XxxForward）与 `TunnelServerMessenger`（服务端→对端：Xxx）。
+
+use crate::messenger::{tunnel_messenger_ids, MessageRequestWrap, MessageResponseWrap};
+
+/// C# `Helper.TrueArray` = `[1]`（BeginForward 的回执载荷）。
+pub const HELPER_TRUE: [u8; 1] = [1];
+
+fn request_frame(messenger_id: u16, request_id: u32, reply: bool, payload: Vec<u8>) -> Vec<u8> {
+    MessageRequestWrap {
+        timeout: 0,
+        messenger_id,
+        request_id,
+        reply,
+        payload,
+    }
+    .to_array()
+}
+
+/// 客户端 → 服务端：`InfoForward`(2002)，C# `SendReply` → `Reply=true`。
+pub fn info_forward_request(request_id: u32, info: &TunnelWanPortProtocolInfo) -> Vec<u8> {
+    request_frame(
+        tunnel_messenger_ids::INFO_FORWARD,
+        request_id,
+        true,
+        info.serialize(),
+    )
+}
+
+/// 客户端 → 服务端：`BeginForward`(2004)，C# `SendReply` → `Reply=true`。
+pub fn begin_forward_request(request_id: u32, info: &TunnelTransportInfo) -> Vec<u8> {
+    request_frame(
+        tunnel_messenger_ids::BEGIN_FORWARD,
+        request_id,
+        true,
+        info.serialize(),
+    )
+}
+
+/// 客户端 → 服务端：`FailForward`(2006)，C# `SendOnly` → `Reply=false`。
+pub fn fail_forward_request(request_id: u32, info: &TunnelTransportInfo) -> Vec<u8> {
+    request_frame(
+        tunnel_messenger_ids::FAIL_FORWARD,
+        request_id,
+        false,
+        info.serialize(),
+    )
+}
+
+/// 客户端 → 服务端：`SuccessForward`(2008)，C# `SendOnly` → `Reply=false`。
+pub fn success_forward_request(request_id: u32, info: &TunnelTransportInfo) -> Vec<u8> {
+    request_frame(
+        tunnel_messenger_ids::SUCCESS_FORWARD,
+        request_id,
+        false,
+        info.serialize(),
+    )
+}
+
+/// 服务端 → 对端：`Info`(2001)，C# `SendReply` → `Reply=true`。
+pub fn info_request(request_id: u32, info: &TunnelWanPortProtocolInfo) -> Vec<u8> {
+    request_frame(
+        tunnel_messenger_ids::INFO,
+        request_id,
+        true,
+        info.serialize(),
+    )
+}
+
+/// 服务端 → 对端：`Begin`(2003)，C# `SendOnly` → `Reply=false`。
+pub fn begin_request(request_id: u32, info: &TunnelTransportInfo) -> Vec<u8> {
+    request_frame(
+        tunnel_messenger_ids::BEGIN,
+        request_id,
+        false,
+        info.serialize(),
+    )
+}
+
+/// 服务端 → 对端：`Fail`(2005)，C# `SendOnly` → `Reply=false`。
+pub fn fail_request(request_id: u32, info: &TunnelTransportInfo) -> Vec<u8> {
+    request_frame(
+        tunnel_messenger_ids::FAIL,
+        request_id,
+        false,
+        info.serialize(),
+    )
+}
+
+/// 服务端 → 对端：`Success`(2007)，C# `SendOnly` → `Reply=false`。
+pub fn success_request(request_id: u32, info: &TunnelTransportInfo) -> Vec<u8> {
+    request_frame(
+        tunnel_messenger_ids::SUCCESS,
+        request_id,
+        false,
+        info.serialize(),
+    )
+}
+
+/// 响应帧（`MessageResponseWrap.to_array()`）：`[u32 len][1][code][request_id][payload]`。
+pub fn response_frame(request_id: u32, code: u8, payload: &[u8]) -> Vec<u8> {
+    MessageResponseWrap {
+        code,
+        request_id,
+        payload: payload.to_vec(),
+    }
+    .to_array()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,6 +434,52 @@ mod tests {
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn frame_level_request_and_response_roundtrip() {
+        let info = TunnelTransportInfo {
+            local: Some(Box::new(TunnelTransportWanPortInfo {
+                local: Some(IpEndPoint {
+                    addr: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+                    port: 1024,
+                }),
+                machine_id: "B".to_string(),
+                machine_name: "B-pc".to_string(),
+                route_level: 1,
+                ..Default::default()
+            })),
+            remote: None,
+            transaction_id: "B@3735928559".to_string(),
+            transport_type: 2,
+            transport_name: "UdpP2PNAT".to_string(),
+            direction: 0,
+            ssl: true,
+            buffer_size: 3,
+            flow_id: 0xdead_beef,
+            configure: vec![("kcp".to_string(), "1".to_string())],
+        };
+        // BeginForward(2004, reply=true)
+        let frame = begin_forward_request(0x1122_3345, &info);
+        let len = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+        assert_eq!(len, frame.len() - 4, "4 字节长度前缀应等于 body 长度");
+        let wrap = MessageRequestWrap::from_array(&frame[4..]).unwrap();
+        assert!(wrap.reply);
+        assert_eq!(wrap.messenger_id, tunnel_messenger_ids::BEGIN_FORWARD);
+        assert_eq!(wrap.request_id, 0x1122_3345);
+        let back = TunnelTransportInfo::deserialize(&wrap.payload).unwrap().unwrap();
+        assert_eq!(back, info);
+        // Success(2007, reply=false)
+        let frame = success_request(7, &info);
+        let wrap = MessageRequestWrap::from_array(&frame[4..]).unwrap();
+        assert!(!wrap.reply);
+        assert_eq!(wrap.messenger_id, tunnel_messenger_ids::SUCCESS);
+        // 响应帧：BeginForward 的回执 = [1]
+        let rf = response_frame(0x1122_3345, 0, &HELPER_TRUE);
+        let resp = crate::messenger::MessageResponseWrap::from_array(&rf[4..]).unwrap();
+        assert_eq!(resp.code, 0);
+        assert_eq!(resp.request_id, 0x1122_3345);
+        assert_eq!(resp.payload, vec![1]);
     }
 
     #[test]

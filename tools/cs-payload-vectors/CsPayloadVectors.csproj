@@ -19,5 +19,6 @@
     <Compile Include="G:\GitHub\linker\src\linker.messenger.serializer.memorypack\IPEndPointFormatter.cs" />
     <Compile Include="G:\GitHub\linker\src\linker.messenger.serializer.memorypack\IPAddressFormatter.cs" />
     <Compile Include="G:\GitHub\linker\src\linker.messenger.serializer.memorypack\TunnelSerializer.cs" />
+    <Compile Include="G:\GitHub\linker\src\linker.messenger\MessengerWrap.cs" />
   </ItemGroup>
 </Project>

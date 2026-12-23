@@ -6,8 +6,12 @@
 use std::net::IpAddr;
 
 use rlinker_core::memorypack::MpWriter;
+use rlinker_core::messenger::RESPONSE_CODE_OK;
 use rlinker_core::tunnel_signal::{
+    begin_forward_request, begin_request, fail_forward_request, fail_request,
+    info_forward_request, info_request, response_frame, success_forward_request, success_request,
     IpEndPoint, TunnelTransportInfo, TunnelTransportWanPortInfo, TunnelWanPortProtocolInfo,
+    HELPER_TRUE,
 };
 
 fn emit(key: &str, bytes: &[u8]) {
@@ -191,5 +195,71 @@ fn main() {
         let mut w = MpWriter::new();
         w.object_header(None);
         emit("payload.transport_info.null", &w.into_vec());
+    }
+
+    // ---- 消息级：MessageRequestWrap + MemoryPack payload 的整帧 ----
+    {
+        let wan_protocol = TunnelWanPortProtocolInfo {
+            machine_id: "B".to_string(),
+            protocol_type: 2,
+        };
+        let local = TunnelTransportWanPortInfo {
+            local: ep("192.168.1.10", 1024),
+            remote: ep("203.0.113.5", 5000),
+            local_ips: vec![ip("192.168.1.10")],
+            route_level: 1,
+            machine_id: "B".to_string(),
+            machine_name: "B-pc".to_string(),
+            port_map_wan: 0,
+            port_map_lan: 0,
+            predict_ports: vec![5001],
+        };
+        let info = TunnelTransportInfo {
+            local: Some(Box::new(local.clone())),
+            remote: None,
+            transaction_id: "B@3735928559".to_string(),
+            transport_type: 2,
+            transport_name: "UdpP2PNAT".to_string(),
+            direction: 0,
+            ssl: true,
+            buffer_size: 3,
+            flow_id: 0xdead_beef,
+            configure: vec![("kcp".to_string(), "1".to_string())],
+        };
+        emit(
+            "payload.frame.info_forward",
+            &info_forward_request(0x1122_3344, &wan_protocol),
+        );
+        emit(
+            "payload.frame.begin_forward",
+            &begin_forward_request(0x1122_3345, &info),
+        );
+        emit(
+            "payload.frame.fail_forward",
+            &fail_forward_request(0x1122_3347, &info),
+        );
+        emit(
+            "payload.frame.success_forward",
+            &success_forward_request(0x1122_3348, &info),
+        );
+        emit(
+            "payload.frame.info",
+            &info_request(0x1122_3346, &wan_protocol),
+        );
+        emit("payload.frame.begin", &begin_request(0x1122_3347, &info));
+        emit("payload.frame.fail", &fail_request(0x1122_3348, &info));
+        emit(
+            "payload.frame.success",
+            &success_request(0x1122_3349, &info),
+        );
+        emit(
+            "payload.frame.resp.begin_true",
+            &response_frame(0x1122_3345, RESPONSE_CODE_OK, &HELPER_TRUE),
+        );
+        emit(
+            "payload.frame.resp.info",
+            &response_frame(0x1122_3344, RESPONSE_CODE_OK, &local.serialize()),
+        );
+        emit("payload.frame.helper.true", &HELPER_TRUE);
     }
 }

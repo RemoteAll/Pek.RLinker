@@ -26,7 +26,7 @@
 ## 常用命令
 
 ```powershell
-cargo test -p rlinker-core           # 纯逻辑单测（当前 71 个）
+cargo test -p rlinker-core           # 纯逻辑单测（当前 72 个）
 cargo test -p rlinker-rt             # 运行时单测（当前 5 个）
 cargo check --workspace              # 工作区编译
 cargo build --workspace --bins       # 出信令服务端 / agent 二进制

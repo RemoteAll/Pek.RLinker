@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Net;
 using System.Text;
+using linker.messenger;
 using linker.messenger.serializer.memorypack;
 using linker.messenger.tunnel;
 using linker.tunnel.connection;
@@ -141,6 +142,86 @@ internal static class Program
         {
             var bytes = MemoryPackSerializer.Serialize<TunnelTransportInfo>(null);
             Emit("payload.transport_info.null", bytes);
+        }
+
+        // ---- 消息级：MessageRequestWrap + MemoryPack payload 的整帧（对齐 TunnelClientMessengerAdapter / TunnelServerMessenger）----
+        {
+            var wanPortProtocol = new TunnelWanPortProtocolInfo
+            {
+                MachineId = "B",
+                ProtocolType = TunnelWanPortProtocolType.Udp,
+            };
+            var local = new TunnelTransportWanPortInfo
+            {
+                Local = new IPEndPoint(IPAddress.Parse("192.168.1.10"), 1024),
+                Remote = new IPEndPoint(IPAddress.Parse("203.0.113.5"), 5000),
+                LocalIps = new[] { IPAddress.Parse("192.168.1.10") },
+                RouteLevel = 1,
+                MachineId = "B",
+                MachineName = "B-pc",
+                PortMapWan = 0,
+                PortMapLan = 0,
+                PredictPorts = new[] { 5001 },
+            };
+            var info = new TunnelTransportInfo
+            {
+                Local = local,
+                Remote = null,
+                TransactionId = "B@3735928559",
+                TransportType = TunnelProtocolType.Udp,
+                TransportName = "UdpP2PNAT",
+                Direction = TunnelDirection.Forward,
+                SSL = true,
+                BufferSize = 3,
+                FlowId = 0xdeadbeef,
+                Configure = new Dictionary<string, string> { ["kcp"] = "1" },
+            };
+            byte[] wanPortProtocolPayload = MemoryPackSerializer.Serialize<TunnelWanPortProtocolInfo>(wanPortProtocol);
+            byte[] infoPayload = MemoryPackSerializer.Serialize<TunnelTransportInfo>(info);
+
+            static byte[] Frame(ushort messengerId, uint requestId, bool reply, byte[] payload)
+            {
+                var wrap = new MessageRequestWrap
+                {
+                    MessengerId = messengerId,
+                    RequestId = requestId,
+                    Reply = reply,
+                    Payload = payload,
+                };
+                var arr = wrap.ToArray(out var length);
+                var bytes = new byte[length];
+                Array.Copy(arr, bytes, length);
+                return bytes;
+            }
+            static byte[] RespFrame(MessageResponeCodes code, uint requestId, byte[] payload)
+            {
+                var wrap = new MessageResponseWrap
+                {
+                    Code = code,
+                    RequestId = requestId,
+                    Payload = payload,
+                };
+                var arr = wrap.ToArray(out var length);
+                var bytes = new byte[length];
+                Array.Copy(arr, bytes, length);
+                return bytes;
+            }
+
+            // 客户端 → 服务端（TunnelClientMessengerAdapter：InfoForward/BeginForward = SendReply → Reply=true；Fail/Success = SendOnly → Reply=false）
+            Emit("payload.frame.info_forward", Frame(2002, 0x11223344, true, wanPortProtocolPayload));
+            Emit("payload.frame.begin_forward", Frame(2004, 0x11223345, true, infoPayload));
+            Emit("payload.frame.fail_forward", Frame(2006, 0x11223347, false, infoPayload));
+            Emit("payload.frame.success_forward", Frame(2008, 0x11223348, false, infoPayload));
+            // 服务端 → 对端（TunnelServerMessenger：Info=SendReply → Reply=true；Begin/Fail/Success=SendOnly → Reply=false）
+            Emit("payload.frame.info", Frame(2001, 0x11223346, true, wanPortProtocolPayload));
+            Emit("payload.frame.begin", Frame(2003, 0x11223347, false, infoPayload));
+            Emit("payload.frame.fail", Frame(2005, 0x11223348, false, infoPayload));
+            Emit("payload.frame.success", Frame(2007, 0x11223349, false, infoPayload));
+            // 响应帧：BeginForward 的回执 = Helper.TrueArray([1])；InfoForward 的回执 = TunnelTransportWanPortInfo
+            Emit("payload.frame.resp.begin_true", RespFrame(MessageResponeCodes.OK, 0x11223345, new byte[] { 1 }));
+            Emit("payload.frame.resp.info", RespFrame(MessageResponeCodes.OK, 0x11223344,
+                MemoryPackSerializer.Serialize<TunnelTransportWanPortInfo>(local)));
+            EmitText("payload.frame.helper.true", "01");
         }
     }
 }
