@@ -1,4 +1,5 @@
-# Relay fallback smoke test: both agents with --relay-only -> A connects B via TcpRelay
+﻿# Relay smoke test（第 28 步起走 C# 对齐的中继：2103 Ask → 中继节点握手 + TLS → TcpRelay）：
+# signal 开 --relay-port 18502（中继节点）；两端 --relay-only -> A 连 B 走 TcpRelay -> 端口转发 echo
 # -> TCP port forward -> small packet + 100KB echo. Ports: 18580/18581 ctrl/beacon,
 # 18590/18591 web, 19500 echo target, 19501 forward local port.
 $ErrorActionPreference = 'Continue'
@@ -40,7 +41,7 @@ function EchoRoundTrip($port, [byte[]]$bytes) {
     return ,$got.ToArray()
 }
 
-$sig = Start-Bg 'rlinker-signal.exe' @('--host','127.0.0.1','--control-port','18580','--beacon-port','18581') 'srel-sig.out.txt' 'srel-sig.err.txt'
+$sig = Start-Bg 'rlinker-signal.exe' @('--host','127.0.0.1','--control-port','18580','--beacon-port','18581','--relay-port','18502') 'srel-sig.out.txt' 'srel-sig.err.txt'
 Start-Sleep -Milliseconds 800
 $a = Start-Bg 'rlinker-agent.exe' @('--machine-id','A','--server','127.0.0.1','--control-port','18580','--beacon-port','18581','--web-port','18590','--token','test','--relay-only') 'srel-a.out.txt' 'srel-a.err.txt'
 $b = Start-Bg 'rlinker-agent.exe' @('--machine-id','B','--server','127.0.0.1','--control-port','18580','--beacon-port','18581','--web-port','18591','--token','test','--relay-only','--echo-port','19500') 'srel-b.out.txt' 'srel-b.err.txt'
