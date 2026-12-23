@@ -40,6 +40,7 @@ cargo build --workspace --bins       # 出信令服务端 / agent 二进制
 .\tools\align-cs-forward.ps1          # C# <-> Rust 转发报头向量逐行对比（CS-FORWARD-ALIGN-OK）
 .\tools\align-cs-socks5.ps1           # C# <-> Rust SOCKS5 协议向量逐行对比（CS-SOCKS5-ALIGN-OK，32 行）
 .\tools\align-cs-tuntap.ps1           # C# <-> Rust tuntap 纯逻辑向量逐行对比（CS-TUNTAP-ALIGN-OK，87 行）
+.\tools\smoke-vnet-auto.ps1            # 虚拟网卡按需建 tuntap 通道冒烟（VNET-AUTO-OK）
 ```
 
 ## 每轮收尾（务必）

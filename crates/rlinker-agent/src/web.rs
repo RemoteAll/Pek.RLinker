@@ -309,8 +309,10 @@ pub async fn start_vnet_device(
                 log::debug!("虚拟网卡包 dst={dst} 没有匹配的对端路由，丢弃（{n} 字节）");
                 continue;
             };
-            if !st.tuntap.send_to(&peer, pkt).await {
-                log::warn!("虚拟网卡发包失败：经 {peer} 的隧道发送失败（dst={dst}, {n} 字节）");
+            if !st.tuntap.send_to(&peer, pkt.clone()).await {
+                // C# `TuntapProxy.ConnectTunnel(ip)`：没有隧道就按需建 `tuntap` 通道，建好后补发这一包
+                log::info!("虚拟网卡包 dst={dst} 命中对端 {peer}，当前无隧道 → 按需建立 tuntap 通道");
+                st.spawn_ensure_tuntap_channel(peer, Some(pkt));
             }
         }
     });
@@ -545,8 +547,9 @@ impl AppState {
                     log::debug!("转发丢弃：TTL 过期（dst={dst4}, 来自 {from_peer}）");
                     continue;
                 }
-                if !st.tuntap.send_to(&peer, fwd).await {
-                    log::warn!("转发 IP 包失败：dst={dst4} 需要经 {peer}，但当前没有该对端的隧道");
+                if !st.tuntap.send_to(&peer, fwd.clone()).await {
+                    log::info!("转发 IP 包：对端 {peer} 当前无隧道 → 按需建立 tuntap 通道（dst={dst4}）");
+                    st.spawn_ensure_tuntap_channel(peer, Some(fwd));
                 }
             }
         });
@@ -608,44 +611,66 @@ impl AppState {
         }
     }
 
-    /// 确保有到 `peer` 的 `forward` 通道隧道（对齐 C# `Channel.ConnectTunnel(machineId)`；已有则复用）。
-    async fn ensure_forward_channel(self: &Arc<Self>, peer: &str) -> Result<(), String> {
-        if self.forward_tunnels.lock().unwrap().contains_key(peer) {
+    /// 确保有到 `peer` 的指定通道隧道（对齐 C# `Channel.ConnectTunnel(machineId)`；已有则复用）。
+    async fn ensure_channel(self: &Arc<Self>, peer: &str, channel: &str) -> Result<(), String> {
+        let exists = match channel {
+            rlinker_rt::transfer::CHANNEL_FORWARD => {
+                self.forward_tunnels.lock().unwrap().contains_key(peer)
+            }
+            rlinker_rt::transfer::CHANNEL_SOCKS5 => {
+                self.socks5_tunnels.lock().unwrap().contains_key(peer)
+            }
+            rlinker_rt::transfer::CHANNEL_TUNTAP => {
+                self.tuntap_tunnels.lock().unwrap().contains_key(peer)
+            }
+            _ => false,
+        };
+        if exists {
             return Ok(());
         }
         let Some(transfer) = self.get_transfer() else {
             return Err("未连接信令服务".to_string());
         };
-        match transfer
-            .connect_channel(peer, rlinker_rt::transfer::CHANNEL_FORWARD)
-            .await
-        {
+        match transfer.connect_channel(peer, channel).await {
             Some((conn, rx)) => {
                 self.register_tunnel(peer.to_string(), conn, rx);
                 Ok(())
             }
-            None => Err(format!("未能与对端 {peer} 建立 forward 通道隧道（打洞失败）")),
+            None => Err(format!("未能与对端 {peer} 建立 {channel} 通道隧道（打洞失败）")),
         }
     }
 
-    /// 确保有到 `peer` 的 `socks5` 通道隧道（对齐 C# 代理侧独立通道；已有则复用）。
-    async fn ensure_socks5_channel(self: &Arc<Self>, peer: &str) -> Result<(), String> {
-        if self.socks5_tunnels.lock().unwrap().contains_key(peer) {
-            return Ok(());
-        }
-        let Some(transfer) = self.get_transfer() else {
-            return Err("未连接信令服务".to_string());
-        };
-        match transfer
-            .connect_channel(peer, rlinker_rt::transfer::CHANNEL_SOCKS5)
+    /// 确保有到 `peer` 的 `forward` 通道隧道。
+    async fn ensure_forward_channel(self: &Arc<Self>, peer: &str) -> Result<(), String> {
+        self.ensure_channel(peer, rlinker_rt::transfer::CHANNEL_FORWARD)
             .await
-        {
-            Some((conn, rx)) => {
-                self.register_tunnel(peer.to_string(), conn, rx);
-                Ok(())
+    }
+
+    /// 确保有到 `peer` 的 `socks5` 通道隧道。
+    async fn ensure_socks5_channel(self: &Arc<Self>, peer: &str) -> Result<(), String> {
+        self.ensure_channel(peer, rlinker_rt::transfer::CHANNEL_SOCKS5)
+            .await
+    }
+
+    /// C# `TuntapProxy.ConnectTunnel(ip)`：出包命中路由但没有隧道时，按需建 `tuntap` 通道，
+    /// 建好后把触发的那一包补发出去（`resend`）。
+    fn spawn_ensure_tuntap_channel(self: &Arc<Self>, peer: String, resend: Option<Vec<u8>>) {
+        let st = self.clone();
+        tokio::spawn(async move {
+            match st
+                .ensure_channel(&peer, rlinker_rt::transfer::CHANNEL_TUNTAP)
+                .await
+            {
+                Ok(()) => {
+                    if let Some(pkt) = resend {
+                        if !st.tuntap.send_to(&peer, pkt).await {
+                            log::warn!("按需建好 tuntap 通道后补发失败：对端 {peer}");
+                        }
+                    }
+                }
+                Err(e) => log::warn!("按需建立 tuntap 通道失败（对端 {peer}）: {e}"),
             }
-            None => Err(format!("未能与对端 {peer} 建立 socks5 通道隧道（打洞失败）")),
-        }
+        });
     }
 }
 
@@ -1331,7 +1356,14 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
             return respond_json(&mut stream, 200, r#"{"ok":false,"error":"no peer route for dst"}"#).await;
         };
         if !state.tuntap.has_peer(&peer) {
-            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"no tunnel to peer"}"#).await;
+            // C# `TuntapProxy.ConnectTunnel(ip)`：按需建 `tuntap` 通道
+            if let Err(e) = state
+                .ensure_channel(&peer, rlinker_rt::transfer::CHANNEL_TUNTAP)
+                .await
+            {
+                let msg = serde_json::json!({ "ok": false, "error": format!("no tunnel to peer: {e}") });
+                return respond_json(&mut stream, 200, &msg.to_string()).await;
+            }
         }
         let pkt = vnet::build_ipv4(src_v4, dst_v4, payload.as_bytes());
         let sent = state.tuntap.send_to(&peer, pkt).await;
