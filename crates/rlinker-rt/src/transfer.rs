@@ -194,7 +194,13 @@ impl Transfer {
                 continue;
             }
             // 通知对端开始（对端会作为应答方同时打洞）
-            self.signal.send_begin(&info).await;
+            // 对齐 C# `TransportUdpP2PNAT.ConnectAsync`：`SendConnectBegin == false` → 该传输直接放弃
+            if !self.signal.send_begin(&info).await {
+                log::warn!(
+                    "BeginForward 未成功（对端 {remote_machine_id} 未回执 [1]），放弃该传输 {proto:?}"
+                );
+                continue;
+            }
             // 主动方：加密口令 = 应答方机 ID（= remote.machine_id）
             let password = info.remote.machine_id.clone();
             let result = match proto {
