@@ -64,6 +64,164 @@ pub(crate) enum WebRoute {
     Close,
 }
 
+/// C# `SpeedLimit`（`linker.messenger.node\NodeTransfer.cs`）：令牌桶限速（`limit` = 字节/秒，0 = 不限速）。
+pub(crate) struct SpeedLimit {
+    /// 每秒多少字节（C# `limit`）
+    limit: u32,
+    /// 每 ms 多少字节（C# `limitToken = limit / 1000.0`）
+    limit_token: f64,
+    /// 桶里现有多少字节（C# `limitBucket`，封顶 `limit`）
+    limit_bucket: f64,
+    /// 上次结算时刻 ms（C# `limitTicks = Environment.TickCount64`）
+    limit_ticks: i64,
+}
+
+impl SpeedLimit {
+    pub(crate) fn new() -> Self {
+        Self {
+            limit: 0,
+            limit_token: 0.0,
+            limit_bucket: 0.0,
+            limit_ticks: tick_ms(),
+        }
+    }
+
+    /// C# `NeedLimit()`：`limit > 0` 才限速。
+    pub(crate) fn need_limit(&self) -> bool {
+        self.limit > 0
+    }
+
+    /// C# `SetLimit(bytes)`：`limit = bytes`、`limitToken = limit / 1000.0`、`limitBucket = limit`。
+    pub(crate) fn set_limit(&mut self, bytes: u32) {
+        self.limit = bytes;
+        self.limit_token = bytes as f64 / 1000.0;
+        self.limit_bucket = bytes as f64;
+    }
+
+    /// 按流逝毫秒补水并封顶（C# `TryLimit`/`TryLimitPacket` 的前半段）。
+    fn refill(&mut self, now_ms: i64) {
+        let diff = now_ms - self.limit_ticks;
+        self.limit_ticks = now_ms;
+        self.limit_bucket += diff as f64 * self.limit_token;
+        if self.limit_bucket > self.limit as f64 {
+            self.limit_bucket = self.limit as f64;
+        }
+    }
+
+    /// C# `TryLimit(ref int length)`：桶够就全消耗（`length = 0`），不够就消耗桶里全部
+    /// （`length -= (int)limitBucket`，桶清 0）；调用方在 `length > 0` 时 sleep 30ms 再来。
+    pub(crate) fn try_limit(&mut self, length: &mut i32) -> bool {
+        self.try_limit_at(tick_ms(), length)
+    }
+
+    /// `TryLimit` 的可注入时刻版本（测试用）。
+    pub(crate) fn try_limit_at(&mut self, now_ms: i64, length: &mut i32) -> bool {
+        // C# `if (limit == 0) return true;`（不动 length）
+        if self.limit == 0 {
+            return true;
+        }
+        self.refill(now_ms);
+        if self.limit_bucket >= *length as f64 {
+            self.limit_bucket -= *length as f64;
+            *length = 0;
+        } else {
+            *length -= self.limit_bucket as i32;
+            self.limit_bucket = 0.0;
+        }
+        true
+    }
+
+    /// C# `TryLimitPacket(int length)`：桶够才放行（不够返回 `false` 且不扣桶）—— UDP 用它丢包。
+    pub(crate) fn try_limit_packet(&mut self, length: i32) -> bool {
+        self.try_limit_packet_at(tick_ms(), length)
+    }
+
+    /// `TryLimitPacket` 的可注入时刻版本（测试用）。
+    pub(crate) fn try_limit_packet_at(&mut self, now_ms: i64, length: i32) -> bool {
+        if self.limit == 0 {
+            return true;
+        }
+        self.refill(now_ms);
+        if self.limit_bucket >= length as f64 {
+            self.limit_bucket -= length as f64;
+            return true;
+        }
+        false
+    }
+}
+
+/// C# `TrafficCacheInfo` + `CacheInfo`（`NodeTransfer.cs`）：一条监听（端口 / 域名）的流量与限速。
+/// `super_` / `bandwidth` / `sendt_cache` 是 C# 里存着但数据面不读的字段（白名单 / `AddTrafficCache(cache)` 重载
+/// 未移植），照抄保留。
+pub(crate) struct TrafficCacheInfo {
+    /// C# `Cache.FlowId`（`NumberSpace(65537).Increment()` → 首值 65538）
+    pub(crate) flow_id: u64,
+    /// C# `Cache.Super`（C# 的 `NodeTransfer` 也不读它）
+    #[allow(dead_code)]
+    pub(crate) super_: bool,
+    /// C# `Cache.Bandwidth`（`< 0` 时取 `Config.Bandwidth`）
+    #[allow(dead_code)]
+    pub(crate) bandwidth: f64,
+    /// C# `Limit`：这一条自己的限速
+    pub(crate) limit: SpeedLimit,
+    /// C# `Sendt`：本周期已用字节（`ResetNodeBytes` 每 3s 累减到 `Config.DataRemain` 并清零）
+    pub(crate) sendt: i64,
+    /// C# `SendtCache`：C# 里未用，照抄字段
+    #[allow(dead_code)]
+    pub(crate) sendt_cache: i64,
+}
+
+/// 数据面共享的流量缓存句柄（`Arc<Mutex<…>>`，克隆即共享）。
+pub(crate) type TrafficCache = Arc<Mutex<TrafficCacheInfo>>;
+
+/// C# `(uint)Math.Ceiling(带宽MB * 1024 * 1024 / 8.0)`（字节/秒）。
+/// 负值（`Config.Bandwidth < 0`）在 C# 是未定义转换 → 这里当 `0`（不限速）。
+fn limit_from_bandwidth(mbps: f64) -> u32 {
+    let c = (mbps * 1024.0 * 1024.0 / 8.0).ceil();
+    if !(c > 0.0) {
+        0
+    } else if c >= u32::MAX as f64 {
+        u32::MAX
+    } else {
+        c as u32
+    }
+}
+
+/// C# `Math.Round(v, 2)`：银行家舍入（.5 进偶数）。
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round_ties_even() / 100.0
+}
+
+/// C# `DateTime.Now.Month`（本地时间）；本项目无时区库 → 用 UTC（月界最多差几小时）。
+fn current_month() -> i32 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    month_from_days(secs.div_euclid(86_400))
+}
+
+/// 1970-01-01 起的天数 → 月份 1..12（Howard Hinnant `civil_from_days`）。
+fn month_from_days(days: i64) -> i32 {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    m as i32
+}
+
+/// C# `NodeReportTransfer.ReportTask` 的两个比值（每次上报算一次并推进 `lastBytes`）：
+/// `ConnectionsRatio = connectionNum`；
+/// `BandwidthRatio = Math.Round((bytes - lastBytes) * 8 / 1024.0 / 1024.0 / 5, 2)`。
+fn take_ratios(g: &mut Inner) -> (i32, f64) {
+    let diff = (g.bytes - g.last_bytes) as f64 * 8.0 / 1024.0 / 1024.0;
+    g.last_bytes = g.bytes;
+    (g.connection_num, round2(diff / 5.0))
+}
+
 pub(crate) struct Inner {
     /// C# `Config.NodeId`（`Guid.NewGuid().ToString().ToUpper()`）
     pub(crate) node_id: String,
@@ -99,6 +257,20 @@ pub(crate) struct Inner {
     pub(crate) deny_next_id: i32,
     /// C# `ReverseServerCahing`：端口/域名 → (machineId, masterNodeId)
     pub(crate) cahing: ReverseServerCahing,
+    /// C# `ReverseServerConfigInfo.DataMonth`（`ResetNodeBytes` 跨月重置用；默认 0）
+    pub(crate) data_month: i32,
+    /// C# `NodeTransfer.trafficDict`：flow_id → 流量 / 限速（端口监听与 HTTP 域名共用）
+    pub(crate) traffic: HashMap<u64, TrafficCache>,
+    /// C# `NodeTransfer.ns = new NumberSpace(65537)`：`AddTrafficCache` 的 flow_id 自增
+    pub(crate) traffic_ns: u64,
+    /// C# `NodeTransfer.limitTotal`：整机总限速
+    pub(crate) limit_total: SpeedLimit,
+    /// C# `NodeReportTransfer.connectionNum`（上报的 `ConnectionsRatio`；C# 里没人改它 → 恒 0）
+    pub(crate) connection_num: i32,
+    /// C# `NodeReportTransfer.bytes`（`AddBytes` 累加，算 `BandwidthRatio`）
+    pub(crate) bytes: u64,
+    /// C# `NodeReportTransfer.lastBytes`
+    pub(crate) last_bytes: u64,
 }
 
 impl Default for ReverseMaster {
@@ -156,6 +328,13 @@ impl ReverseMaster {
                 denys: Vec::new(),
                 deny_next_id: 0,
                 cahing: ReverseServerCahing::default(),
+                data_month: 0,
+                traffic: HashMap::new(),
+                traffic_ns: 65537,
+                limit_total: SpeedLimit::new(),
+                connection_num: 0,
+                bytes: 0,
+                last_bytes: 0,
             })),
         }
     }
@@ -225,6 +404,10 @@ impl ReverseMaster {
         log::info!("build Reverse share key : {}", g.share_key);
         log::info!("build Reverse share key manager: {}", g.share_key_manager);
         log::info!("Reverse 节点 shareKey 已构建：node_id={node_id} host={ip}:{port}（节点表已放本机节点）");
+        // C# `NodeTransfer` 构造函数：`limitTotal.SetLimit(ceil(Config.Bandwidth * 1024 * 1024 / 8.0))`
+        // （C# 只在构造时读一次配置；本项目对齐到启动时的 `set_host`，默认 Bandwidth 0 → 不限速）
+        let bw = g.bandwidth as f64;
+        g.limit_total.set_limit(limit_from_bandwidth(bw));
     }
 
     /// C# `ReverseServerNodeReportTransfer.GetNodes(super, userid, machineId)`（`2328 Nodes`）：
@@ -542,10 +725,13 @@ impl ReverseMaster {
     /// `BuildReport` 覆写里只补 `Domain`/`TunnelPorts`/`WebPort`（取自 `Config`）。
     pub async fn send_reports(&self) {
         let (targets, payload) = {
-            let g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock().unwrap();
             if g.node_conns.is_empty() {
                 return;
             }
+            // C# `ReportTask`：`double diff = (bytes - lastBytes) * 8 / 1024.0 / 1024.0; lastBytes = bytes;`
+            // `ConnectionsRatio = connectionNum`、`BandwidthRatio = Math.Round(diff / 5, 2)`
+            let (connections_ratio, bandwidth_ratio) = take_ratios(&mut g);
             let info = ReverseServerNodeReportInfo {
                 node_id: g.node_id.clone(),
                 name: g.name.clone(),
@@ -562,8 +748,8 @@ impl ReverseMaster {
                 logo: g.logo.clone(),
                 master_key: String::new(),
                 version: NODE_VERSION.to_string(),
-                connections_ratio: 0,
-                bandwidth_ratio: 0.0,
+                connections_ratio,
+                bandwidth_ratio,
                 master_count: g.node_conns.len() as i32,
             };
             let targets: Vec<MessengerConn> = g
@@ -997,8 +1183,12 @@ impl ReverseMaster {
                     };
                     if added {
                         // C# `proxy.Stop(port); result.Message = proxy.Start(port, 3, groupid, super, bandwidth);`
-                        self.proxy.stop(port);
-                        match self.proxy.start_port(self.clone(), port).await {
+                        self.stop_port(port);
+                        match self
+                            .proxy
+                            .start_port(self.clone(), port, info.super_, info.bandwidth)
+                            .await
+                        {
                             Ok(()) => result.message = String::new(),
                             Err(msg) => {
                                 result.message = msg.clone();
@@ -1024,13 +1214,13 @@ impl ReverseMaster {
                     log::error!("reverse {}", result.message);
                 } else {
                     // C# `proxy.RemoveHttp(domain); proxy.AddHttp(domain, super, bandwidth);`
+                    // （`RemoveHttp` 顺手摘掉旧域名那条流量缓存；`AddHttp` 新建一条）
                     let cfg_domain = self.inner.lock().unwrap().domain.clone();
-                    self.proxy.remove_http(&info.domain, &cfg_domain);
-                    self.proxy.add_http(&info.domain, &cfg_domain);
-                    log::warn!(
-                        "reverse proxy：域名 {} 已登记（HTTP Host 路由下一步接入）",
-                        info.domain
-                    );
+                    if let Some(fid) = self.proxy.remove_http(&info.domain, &cfg_domain) {
+                        self.remove_traffic_cache(fid);
+                    }
+                    let cache = self.add_traffic_cache(info.super_, info.bandwidth);
+                    self.proxy.add_http(&info.domain, &cfg_domain, cache);
                     result.message = format!("domain 【{}】 add success", info.domain);
                 }
             }
@@ -1048,8 +1238,12 @@ impl ReverseMaster {
                 log::error!("reverse {}", result.message);
             } else {
                 // C# `proxy.Stop(port)` 然后 `proxy.Start(...)`
-                self.proxy.stop(info.remote_port);
-                match self.proxy.start_port(self.clone(), info.remote_port).await {
+                self.stop_port(info.remote_port);
+                match self
+                    .proxy
+                    .start_port(self.clone(), info.remote_port, info.super_, info.bandwidth)
+                    .await
+                {
                     Ok(()) => {
                         result.message = format!("port 【{}】 add success", info.remote_port);
                     }
@@ -1092,7 +1286,7 @@ impl ReverseMaster {
                         .cahing
                         .try_remove_port(port, &machine_id, &node_id);
                     if removed {
-                        self.proxy.stop(port);
+                        self.stop_port(port);
                     }
                 }
             } else {
@@ -1102,7 +1296,9 @@ impl ReverseMaster {
                     .unwrap()
                     .cahing
                     .try_remove_domain(&info.domain, &machine_id, &node_id);
-                self.proxy.remove_http(&info.domain, &cfg_domain);
+                if let Some(fid) = self.proxy.remove_http(&info.domain, &cfg_domain) {
+                    self.remove_traffic_cache(fid);
+                }
                 result.message = format!("domain 【{}】 remove success", info.domain);
             }
             return result;
@@ -1113,7 +1309,7 @@ impl ReverseMaster {
                 .unwrap()
                 .cahing
                 .try_remove_port(info.remote_port, &machine_id, &node_id);
-            self.proxy.stop(info.remote_port);
+            self.stop_port(info.remote_port);
             result.message = format!("port 【{}】 remove success", info.remote_port);
             return result;
         }
@@ -1123,6 +1319,120 @@ impl ReverseMaster {
     /// UDP 过期清理任务（C# `UdpTask`）：由 `main.rs` 起一次。
     pub fn spawn_proxy_udp_cleanup(&self) {
         self.proxy.spawn_udp_cleanup();
+    }
+
+    /// C# `ReverseProxy.Stop(port)` + `NodeTransfer.RemoveTrafficCache`（C# 在 `StopTcp` 里摘）。
+    pub(crate) fn stop_port(&self, port: i32) {
+        if let Some(fid) = self.proxy.stop(port) {
+            self.remove_traffic_cache(fid);
+        }
+    }
+
+    /// C# `NodeTransfer.AddTrafficCache(super, bandwidth)`：发 flow_id（`NumberSpace(65537)` 首值 65538）→
+    /// `Bandwidth < 0` 用 `Config.Bandwidth` → `SetLimit`（`>= 0` 用自己带宽，否则用 `Config.Bandwidth`）→ 入表。
+    pub(crate) fn add_traffic_cache(&self, super_: bool, bandwidth: f64) -> TrafficCache {
+        let mut g = self.inner.lock().unwrap();
+        g.traffic_ns += 1;
+        let flow_id = g.traffic_ns;
+        let cfg_bw = g.bandwidth as f64;
+        let bw = if bandwidth < 0.0 { cfg_bw } else { bandwidth };
+        let mut limit = SpeedLimit::new();
+        // C# `SetLimit(cache)`：`Cache.Bandwidth >= 0` → 用它，否则 `Config.Bandwidth`
+        limit.set_limit(limit_from_bandwidth(if bw >= 0.0 { bw } else { cfg_bw }));
+        let cache = Arc::new(Mutex::new(TrafficCacheInfo {
+            flow_id,
+            super_,
+            bandwidth: bw,
+            limit,
+            sendt: 0,
+            sendt_cache: 0,
+        }));
+        g.traffic.insert(flow_id, cache.clone());
+        log::debug!(
+            "reverse 流量缓存：flow_id={flow_id} super={super_} bandwidth={bw}（整机限速见 limit_total）"
+        );
+        cache
+    }
+
+    /// C# `NodeTransfer.RemoveTrafficCache(flowId)`。
+    pub(crate) fn remove_traffic_cache(&self, flow_id: u64) {
+        if self
+            .inner
+            .lock()
+            .unwrap()
+            .traffic
+            .remove(&flow_id)
+            .is_some()
+        {
+            log::debug!("reverse 流量缓存：已摘 flow_id={flow_id}");
+        }
+    }
+
+    /// C# `NodeTransfer.AddBytes(cache, length)`：先记节点总字节（`BandwidthRatio` 用）；
+    /// `Config.DataEachMonth == 0`（没配月配额）→ 恒 `true`；
+    /// 否则累到 `cache.Sendt` 并返回 `Config.DataRemain > 0`（`false` = 数据面停止转发）。
+    pub(crate) fn add_bytes(&self, cache: &TrafficCache, length: i64) -> bool {
+        let (data_each_month, data_remain) = {
+            let mut g = self.inner.lock().unwrap();
+            g.bytes = g.bytes.wrapping_add(length as u64);
+            (g.data_each_month, g.data_remain)
+        };
+        if data_each_month == 0 {
+            return true;
+        }
+        cache.lock().unwrap().sendt += length;
+        data_remain > 0
+    }
+
+    /// C# `NodeTransfer.NeedLimit(cache)`：看的是**整机** `limitTotal`。
+    pub(crate) fn need_limit_total(&self) -> bool {
+        self.inner.lock().unwrap().limit_total.need_limit()
+    }
+
+    /// C# `NodeTransfer.TryLimit(ref length)`：整机限速扣桶。
+    pub(crate) fn try_limit_total(&self, length: &mut i32) -> bool {
+        self.inner.lock().unwrap().limit_total.try_limit(length)
+    }
+
+    /// C# `NodeTransfer.TryLimitPacket(length)`：整机限速（UDP 用，桶不够即丢包）。
+    pub(crate) fn try_limit_total_packet(&self, length: i32) -> bool {
+        self.inner.lock().unwrap().limit_total.try_limit_packet(length)
+    }
+
+    /// C# `NodeTransfer.ResetNodeBytes`（`TrafficTask` 每 3s）：把每条缓存的 `Sendt` 累减到
+    /// `Config.DataRemain`；`Config.DataMonth != 当前月` → 月份与 `DataRemain = DataEachMonth * 1024^3`。
+    pub fn reset_node_bytes(&self, now_month: i32) {
+        let mut g = self.inner.lock().unwrap();
+        if g.data_each_month == 0 {
+            return;
+        }
+        let caches: Vec<TrafficCache> = g.traffic.values().cloned().collect();
+        for c in caches {
+            let length = {
+                let mut cc = c.lock().unwrap();
+                std::mem::replace(&mut cc.sendt, 0)
+            };
+            if g.data_remain >= length {
+                g.data_remain -= length;
+            } else {
+                g.data_remain = 0;
+            }
+        }
+        if g.data_month != now_month {
+            g.data_month = now_month;
+            g.data_remain = g.data_each_month as i64 * 1024 * 1024 * 1024;
+        }
+    }
+
+    /// 本进程内的流量结算任务（C# `NodeTransfer.TrafficTask`，3000ms）：由 `main.rs` 起一次。
+    pub fn spawn_traffic_task(&self) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(3000)).await;
+                me.reset_node_bytes(current_month());
+            }
+        });
     }
 
     /// `ReverseServerCahing.TryGet(port)`（数据面查归属用）。
@@ -1865,7 +2175,250 @@ mod tests {
         assert!(resp.is_empty(), "非 HTTP 首包应直接关门（实测 {resp:?}）");
 
         // 6) Stop：web 监听摘掉
-        node.proxy.stop(PORT);
+        node.stop_port(PORT);
         assert!(!node.proxy.is_listening(PORT), "stop 后监听应已停");
+    }
+
+    /// C# `SpeedLimit`（`linker.messenger.node\NodeTransfer.cs`）：令牌桶。
+    /// `SetLimit(bytes)` → 桶 = limit、每 ms 补水 `limit/1000`；`TryLimit` 够就清 0、不够扣空桶；
+    /// `TryLimitPacket` 不够返回 `false` 且不扣桶；桶封顶 `limit`。
+    #[test]
+    fn speed_limit_bucket_matches_csharp() {
+        let mut l = SpeedLimit::new();
+        assert!(!l.need_limit(), "limit=0 → 不限速");
+        let mut n = 1234;
+        assert!(l.try_limit(&mut n));
+        assert_eq!(n, 1234, "不限速时不动 length");
+
+        l.set_limit(8000); // 8KB/s → 每 ms 8 字节
+        assert!(l.need_limit());
+        let t0 = l.limit_ticks;
+        // 桶满 8000 → 要 3000 全消耗
+        let mut len = 3000;
+        assert!(l.try_limit_at(t0, &mut len));
+        assert_eq!(len, 0);
+        assert_eq!(l.limit_bucket, 5000.0);
+        // 100ms 后补水 800 → 5800，再要 3000 够
+        let mut len = 3000;
+        assert!(l.try_limit_at(t0 + 100, &mut len));
+        assert_eq!(len, 0);
+        assert_eq!(l.limit_bucket, 2800.0);
+        // 要 5000 只够 2800 → 剩 2200、桶清 0（C# `length -= (int)limitBucket; limitBucket = 0`）
+        let mut len = 5000;
+        assert!(l.try_limit_at(t0 + 100, &mut len));
+        assert_eq!(len, 2200);
+        assert_eq!(l.limit_bucket, 0.0);
+        // Packet 版：桶 0 → false 且不扣桶
+        assert!(!l.try_limit_packet_at(t0 + 100, 100));
+        assert_eq!(l.limit_bucket, 0.0);
+        // 10ms 后补水 80 → 要 50 够（剩 30）
+        assert!(l.try_limit_packet_at(t0 + 110, 50));
+        assert_eq!(l.limit_bucket, 30.0);
+        // 久等之后桶封顶在 limit（8000）
+        let mut len = 0;
+        assert!(l.try_limit_at(t0 + 1_000_000, &mut len));
+        assert_eq!(l.limit_bucket, 8000.0, "桶封顶 limit");
+    }
+
+    /// 月份换算（C# `DateTime.Now.Month` 的 UTC 版）：1970-01-01→1、2020-02-29→2、2026-12-24→12。
+    #[test]
+    fn month_from_days_matches_calendar() {
+        assert_eq!(month_from_days(0), 1, "1970-01-01");
+        assert_eq!(month_from_days(18_321), 2, "2020-02-29");
+        assert_eq!(month_from_days(20_811), 12, "2026-12-24");
+    }
+
+    /// C# `NodeTransfer.AddTrafficCache` / `AddBytes` / `ResetNodeBytes`：
+    /// flow_id 自增（首值 65538）、`Bandwidth < 0` 回落 `Config.Bandwidth`、`ceil(Bandwidth*1024*1024/8)` 字节/秒、
+    /// `DataEachMonth == 0` 不计流量恒 true、否则累 `Sendt` 并返回 `DataRemain > 0`、
+    /// 3s 结算把 `Sendt` 累减到 `DataRemain` 并按 `DataMonth` 跨月重置。
+    #[test]
+    fn traffic_cache_quota_matches_csharp() {
+        let st = ReverseMaster::new();
+        st.set_host("127.0.0.1:18080");
+        // 默认 `Config.Bandwidth = 0` → 单条不限速；flow_id 从 65538 起
+        let c1 = st.add_traffic_cache(false, 0.0);
+        assert_eq!(
+            c1.lock().unwrap().flow_id,
+            65538,
+            "NumberSpace(65537).Increment() 首值 65538"
+        );
+        assert!(!c1.lock().unwrap().limit.need_limit(), "Bandwidth 0 → 不限速");
+        // `Bandwidth < 0` → 取 `Config.Bandwidth`
+        let c2 = st.add_traffic_cache(true, -1.0);
+        assert_eq!(
+            c2.lock().unwrap().bandwidth,
+            0.0,
+            "负带宽回落 `Config.Bandwidth`（默认 0）"
+        );
+        // 8 Mbps → ceil(8 * 1024 * 1024 / 8) = 1048576 字节/秒
+        let c3 = st.add_traffic_cache(false, 8.0);
+        {
+            let c = c3.lock().unwrap();
+            assert!(c.limit.need_limit());
+            assert_eq!(c.limit.limit, 1_048_576);
+            assert_eq!(c.limit.limit_token, 1_048_576.0 / 1000.0);
+        }
+        assert_eq!(st.inner.lock().unwrap().traffic.len(), 3);
+        st.remove_traffic_cache(65538);
+        assert_eq!(st.inner.lock().unwrap().traffic.len(), 2);
+
+        // `DataEachMonth == 0`：不计流量、恒 true（但仍记节点总字节 → `BandwidthRatio` 用）
+        assert!(st.add_bytes(&c3, 500));
+        assert_eq!(c3.lock().unwrap().sendt, 0, "没配月配额不计 Sendt");
+        assert_eq!(st.inner.lock().unwrap().bytes, 500);
+
+        // 配了月配额：累 `Sendt`，返回 `DataRemain > 0`
+        {
+            let mut g = st.inner.lock().unwrap();
+            g.data_each_month = 100;
+            g.data_remain = 1000;
+        }
+        assert!(st.add_bytes(&c3, 600));
+        assert_eq!(c3.lock().unwrap().sendt, 600);
+        assert!(st.add_bytes(&c3, 400), "remain 还没结算（仍 1000）→ true");
+        {
+            let mut g = st.inner.lock().unwrap();
+            g.data_remain = 0;
+        }
+        assert!(!st.add_bytes(&c3, 1), "DataRemain 0 → false（数据面停止转发）");
+        // 3s 结算：`Sendt` 1001 → `DataRemain` 0 → 0；`Sendt` 清零；跨月重置
+        st.reset_node_bytes(99);
+        {
+            let g = st.inner.lock().unwrap();
+            assert_eq!(g.data_month, 99, "DataMonth != 当前月 → 记下当前月");
+            assert_eq!(
+                g.data_remain,
+                100 * 1024 * 1024 * 1024,
+                "跨月 → DataRemain = DataEachMonth * 1024^3"
+            );
+            assert_eq!(c3.lock().unwrap().sendt, 0, "结算后 Sendt 清零");
+        }
+        // 同一个月再结算：不再重置（remain 减掉本轮 Sendt）
+        assert!(st.add_bytes(&c3, 7));
+        st.reset_node_bytes(99);
+        {
+            let g = st.inner.lock().unwrap();
+            assert_eq!(g.data_remain, 100 * 1024 * 1024 * 1024 - 7);
+        }
+        // 没配月配额时 `ResetNodeBytes` 直接 return（不重置月份）
+        {
+            let mut g = st.inner.lock().unwrap();
+            g.data_each_month = 0;
+            g.data_month = 7;
+            g.data_remain = 123;
+        }
+        st.reset_node_bytes(99);
+        {
+            let g = st.inner.lock().unwrap();
+            assert_eq!(g.data_month, 7, "DataEachMonth == 0 直接 return（C# 同）");
+            assert_eq!(g.data_remain, 123);
+        }
+    }
+
+    /// C# `ReportTask` 的两个比值：`ConnectionsRatio = connectionNum`；
+    /// `BandwidthRatio = Math.Round((bytes - lastBytes) * 8 / 1024.0 / 1024.0 / 5, 2)`（银行家舍入），
+    /// 算完推进 `lastBytes`。
+    #[test]
+    fn report_ratios_match_csharp() {
+        let st = ReverseMaster::new();
+        let mut g = st.inner.lock().unwrap();
+        g.connection_num = 3;
+        g.bytes = 5 * 1024 * 1024; // 5MiB → diff = 40Mbit → /5s = 8
+        assert_eq!(take_ratios(&mut g), (3, 8.0));
+        assert_eq!(g.last_bytes, g.bytes, "lastBytes 已推进");
+        assert_eq!(take_ratios(&mut g), (3, 0.0), "没增量 → 0");
+        // 银行家舍入：81920 字节 → diff 0.625Mbit → /5 = 0.125 → Math.Round(0.125, 2) = 0.12
+        g.bytes += 81920;
+        assert_eq!(take_ratios(&mut g).1, 0.12, "C# Math.Round 是银行家舍入");
+    }
+
+    /// 配额用尽后的数据面（C# `CopyToAsync`：`AddBytes(...) == false` → `break` → 连接收尾）：
+    /// 首包（进入泵之前就 Send 掉的那块）照发；之后读到的新数据因 `DataRemain == 0` 不再转发、连接关掉。
+    #[tokio::test]
+    async fn tcp_proxy_stops_forwarding_when_quota_exhausted() {
+        use rlinker_rt::messenger_conn::MessengerConn;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const PORT: i32 = 39612;
+        let node = ReverseMaster::new();
+        node.set_host("127.0.0.1:18080");
+        {
+            let mut g = node.inner.lock().unwrap();
+            g.data_each_month = 1;
+            g.data_remain = 0; // 配额已用尽
+        }
+        let (a, b) = tokio::io::duplex(256 * 1024);
+        let (node_side_conn, _node_inbound) = MessengerConn::start(a);
+        let (_master_conn, mut master_inbound) = MessengerConn::start(b);
+        const MASTER_ID: &str = "MASTER-NODE-ID";
+        node.inner.lock().unwrap().node_conns.insert(
+            1,
+            NodeConn {
+                server_id: MASTER_ID.to_string(),
+                manageable: true,
+                addr: "127.0.0.1:5000".parse().unwrap(),
+                conn: Some(node_side_conn),
+            },
+        );
+        let add = ReverseAddInfo {
+            domain: String::new(),
+            remote_port: PORT,
+            node_id: MASTER_ID.to_string(),
+            machine_id: "M1".to_string(),
+            group_id: "default".to_string(),
+            ..Default::default()
+        };
+        assert!(node.node_start(&add).await.success);
+        assert_eq!(
+            node.inner.lock().unwrap().traffic.len(),
+            1,
+            "start_port 应建一条流量缓存（C# AddTrafficCache）"
+        );
+
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", PORT as u16))
+            .await
+            .unwrap();
+        client.write_all(b"hello").await.unwrap();
+        client.flush().await.unwrap();
+        let req = tokio::time::timeout(std::time::Duration::from_secs(3), master_inbound.recv())
+            .await
+            .expect("3s 内应收到 2353")
+            .expect("inbound 不应关闭");
+        let info = ReverseProxyInfo::deserialize(&req.wrap.payload)
+            .unwrap()
+            .expect("ReverseProxyInfo 应能解析");
+        let mut back = tokio::net::TcpStream::connect(("127.0.0.1", PORT as u16))
+            .await
+            .unwrap();
+        let mut flag = Vec::from(crate::reverse_proxy::FLAG);
+        flag.extend_from_slice(&info.id.to_le_bytes());
+        back.write_all(&flag).await.unwrap();
+        back.flush().await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(3), back.read(&mut buf))
+            .await
+            .expect("3s 内应收到补发的首包")
+            .unwrap();
+        assert_eq!(&buf[..n], b"hello", "首包照发（C# 在 CopyToAsync 之前 SendAsync）");
+
+        // 配额用尽：后续数据到不了回连端，连接被收掉（`AddBytes == false` → break）
+        client.write_all(b"again").await.unwrap();
+        client.flush().await.unwrap();
+        let got = tokio::time::timeout(std::time::Duration::from_secs(2), back.read(&mut buf)).await;
+        let got_n = match got {
+            Ok(Ok(k)) => k,
+            Ok(Err(_)) => 0,
+            Err(_) => usize::MAX,
+        };
+        assert_eq!(got_n, 0, "配额耗尽后不应再转发（读到 {got_n} 字节）");
+
+        // 监听摘掉后流量缓存也摘掉（C# `StopTcp` → `RemoveTrafficCache`）
+        let r = node.node_stop(&add).await;
+        assert_eq!(r.message, format!("port 【{PORT}】 remove success"));
+        assert!(
+            node.inner.lock().unwrap().traffic.is_empty(),
+            "stop 后流量缓存应已摘（C# StopTcp 摘 RemoveTrafficCache）"
+        );
     }
 }

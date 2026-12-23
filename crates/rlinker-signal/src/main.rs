@@ -132,6 +132,7 @@ async fn main() -> anyhow::Result<()> {
     control::spawn_reverse_node_dialer(state.clone());
     control::spawn_reverse_report_task(state.clone());
     state.spawn_reverse_udp_cleanup();
+    state.spawn_reverse_traffic_task();
     // Reverse HTTP Host 路由（C# `UseReverseServer`：`Config.WebPort > 0` → `ReverseProxy.StartHttp(WebPort, 3)`）
     if reverse_web_port > 0 {
         match state.start_reverse_http(reverse_web_port).await {

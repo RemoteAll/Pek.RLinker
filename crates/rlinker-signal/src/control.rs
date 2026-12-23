@@ -1053,6 +1053,11 @@ impl SignalState {
         self.reverse_master.spawn_proxy_udp_cleanup();
     }
 
+    /// Reverse 流量结算任务（C# `NodeTransfer.TrafficTask`，3s 一轮：月度配额累减 + 跨月重置）。
+    pub fn spawn_reverse_traffic_task(&self) {
+        self.reverse_master.spawn_traffic_task();
+    }
+
     /// Reverse HTTP Host 路由监听（C# `UseReverseServer`：`Config.WebPort > 0` → `ReverseProxy.StartHttp(WebPort, 3)`）。
     pub async fn start_reverse_http(&self, port: u16) -> Result<(), String> {
         self.reverse_master.start_http(port as i32).await

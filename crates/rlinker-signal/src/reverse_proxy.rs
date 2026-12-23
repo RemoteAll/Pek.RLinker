@@ -26,7 +26,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::oneshot;
 
-use crate::reverse::{ReverseMaster, WebRoute};
+use crate::reverse::{ReverseMaster, TrafficCache, WebRoute};
 
 /// C# `ReverseProxy.flagBytes = UTF8($"{Helper.GlobalString}.Reverse")` → `"snltty.Reverse"`（14 字节）。
 pub(crate) const FLAG: &[u8] = b"snltty.Reverse";
@@ -50,15 +50,15 @@ struct ProxyInner {
     ns: AtomicU64,
     /// 等回连的等待者：id → 交出 socket 的 oneshot（C# `tcpConnections`）
     pending: Mutex<HashMap<u64, oneshot::Sender<TcpStream>>>,
-    /// 已起的端口监听（C# `tcpListens`）：port → 任务 AbortHandle
-    listens: Mutex<HashMap<i32, tokio::task::AbortHandle>>,
-    /// 已登记的 HTTP 域名（C# `httpCaches`：`AddHttp` 登记；流量缓存未实现，只记域名集合）
-    http_caches: Mutex<HashSet<String>>,
+    /// 已起的端口监听（C# `tcpListens`）：port → (任务 AbortHandle, 流量缓存)
+    listens: Mutex<HashMap<i32, (tokio::task::AbortHandle, Option<TrafficCache>)>>,
+    /// 已登记的 HTTP 域名（C# `httpCaches`）：host → 流量缓存（`AddHttp` 建，`RemoveHttp` 摘）
+    http_caches: Mutex<HashMap<String, TrafficCache>>,
     /// 已接入的 HTTP 连接（C# `httpConnections`）：id → (Host, 关闭信号)
     /// `remove_http` 会把同 Host 的在途连接关掉（C# `CloseClientSocket`）
     http_conns: Mutex<HashMap<u64, (String, oneshot::Sender<()>)>>,
-    /// 已起的 UDP 端口监听（C# `udpListens`）：port → AbortHandle
-    udp_listens: Mutex<HashMap<i32, tokio::task::AbortHandle>>,
+    /// 已起的 UDP 端口监听（C# `udpListens`）：port → (AbortHandle, 流量缓存)
+    udp_listens: Mutex<HashMap<i32, (tokio::task::AbortHandle, Option<TrafficCache>)>>,
     /// 等回连的 UDP 等待者：id → 交出「回连源地址」的 oneshot（C# `udptcss`）
     udp_pending: Mutex<HashMap<u64, oneshot::Sender<SocketAddr>>>,
     /// 已配对的 UDP 双向映射（C# `udpConnections`）：source ↔ (remote, last_ticks)（两侧各一条）
@@ -81,7 +81,7 @@ impl ReverseProxy {
                 ns: AtomicU64::new(NS_START),
                 pending: Mutex::new(HashMap::new()),
                 listens: Mutex::new(HashMap::new()),
-                http_caches: Mutex::new(HashSet::new()),
+                http_caches: Mutex::new(HashMap::new()),
                 http_conns: Mutex::new(HashMap::new()),
                 udp_listens: Mutex::new(HashMap::new()),
                 udp_pending: Mutex::new(HashMap::new()),
@@ -101,25 +101,33 @@ impl ReverseProxy {
         self.inner.listens.lock().unwrap().contains_key(&port)
     }
 
-    /// 登记一个 HTTP 域名（C# `AddHttp`：不含 `.` 时补 `.{Config.Domain}`）。
-    pub fn add_http(&self, host: &str, config_domain: &str) {
+    /// 登记一个 HTTP 域名（C# `AddHttp(host, super, bandwidth)`：不含 `.` 时补 `.{Config.Domain}`；
+    /// 流量缓存由调用方 `add_traffic_cache` 建好后传进来）。
+    pub fn add_http(&self, host: &str, config_domain: &str, cache: TrafficCache) {
         let h = if host.contains('.') {
             host.to_string()
         } else {
             format!("{host}.{config_domain}")
         };
-        self.inner.http_caches.lock().unwrap().insert(h);
+        self.inner.http_caches.lock().unwrap().insert(h, cache);
     }
 
-    /// 摘掉 HTTP 域名并关掉该 Host 的在途连接（C# `RemoveHttp`：`TryRemove(host)` 后
-    /// `foreach (httpConnections.Where(c => c.Value.Host == host)) CloseClientSocket`）。
-    pub fn remove_http(&self, host: &str, config_domain: &str) {
+    /// 摘掉 HTTP 域名并关掉该 Host 的在途连接（C# `RemoveHttp`：`httpCaches.TryRemove(host)` 后
+    /// `RemoveTrafficCache(cache.Cache.FlowId)`，再 `foreach (httpConnections.Where(c => c.Value.Host == host))
+    /// CloseClientSocket`）。返回被摘掉的流量缓存 `FlowId`（调用方 `remove_traffic_cache`）。
+    pub fn remove_http(&self, host: &str, config_domain: &str) -> Option<u64> {
         let h = if host.contains('.') {
             host.to_string()
         } else {
             format!("{host}.{config_domain}")
         };
-        self.inner.http_caches.lock().unwrap().remove(&h);
+        let flow_id = self
+            .inner
+            .http_caches
+            .lock()
+            .unwrap()
+            .remove(&h)
+            .map(|c| c.lock().unwrap().flow_id);
         let mut g = self.inner.http_conns.lock().unwrap();
         let ids: Vec<u64> = g
             .iter()
@@ -132,19 +140,22 @@ impl ReverseProxy {
                 log::debug!("reverse proxy：remove_http 关掉连接 id={id}（host={h}）");
             }
         }
+        flow_id
     }
 
     /// C# `ReverseProxy.Start(port, bufferSize, groupid, super, bandwidth)` 的 TCP 部分：
     /// 绑定失败 → `Err(ex.Message)`（调用方拼 `port 【x】 add fail : <msg>`）；成功 → `Ok(())`。
+    /// 单起一条 TCP 监听（不带流量缓存；`start_port` 走的是带缓存的那条路）。
+    #[allow(dead_code)]
     pub async fn start_tcp(&self, master: ReverseMaster, port: i32) -> Result<(), String> {
-        self.start_tcp_mode(master, port, false).await
+        self.start_tcp_mode(master, port, false, None).await
     }
 
     /// C# `ReverseProxy.StartHttp(port, 3)`：`StartTcp(port, isweb: true, bufferSize: 3,
     /// groupid: "3494B7B2-1D9E-4DA2-B4F7-8C439EB03912", cache: null)`——
     /// 只起 TCP（不按端口查归属，改按首包 `Host:` 头路由）。
     pub async fn start_http(&self, master: ReverseMaster, port: i32) -> Result<(), String> {
-        self.start_tcp_mode(master, port, true).await
+        self.start_tcp_mode(master, port, true, None).await
     }
 
     async fn start_tcp_mode(
@@ -152,11 +163,15 @@ impl ReverseProxy {
         master: ReverseMaster,
         port: i32,
         is_web: bool,
+        cache: Option<TrafficCache>,
     ) -> Result<(), String> {
         if port <= 0 || port > 65535 {
             return Err(format!("port {port} out of range"));
         }
-        self.stop_tcp(port);
+        // C# `StartTcp` 不先 Stop；这里是既有的防重入（顺手摘掉旧监听那条流量缓存，等价 `StopTcp`）
+        if let Some(fid) = self.stop_tcp(port) {
+            master.remove_traffic_cache(fid);
+        }
         // `stop_tcp` 是 abort（旧任务在下一个调度点才释放监听 socket）；紧接着重绑可能 EADDRINUSE →
         // 最多等 500ms（25 × 20ms）再放弃
         let mut listener = match bind_dual(port as u16).await {
@@ -183,14 +198,16 @@ impl ReverseProxy {
         };
         let _ = &mut listener;
         let me = self.clone();
+        let accept_cache = cache.clone();
         let handle = tokio::spawn(async move {
-            me.accept_loop(master, port, listener, is_web).await;
+            me.accept_loop(master, port, listener, is_web, accept_cache)
+                .await;
         });
         self.inner
             .listens
             .lock()
             .unwrap()
-            .insert(port, handle.abort_handle());
+            .insert(port, (handle.abort_handle(), cache));
         log::info!(
             "reverse proxy：TCP 监听已起 0.0.0.0:{port}（flag={} isweb={is_web}）",
             String::from_utf8_lossy(FLAG)
@@ -199,17 +216,22 @@ impl ReverseProxy {
     }
 
     /// C# `ReverseProxy.Stop(port)` = `StopTcp(port)` + `StopUdp(port)`。
-    pub fn stop(&self, port: i32) {
-        self.stop_tcp(port);
+    /// 返回被摘掉的流量缓存 `FlowId`（C# `StopTcp` 里的 `RemoveTrafficCache(userToken.Cache.Cache.FlowId)`，
+    /// 由调用方 `remove_traffic_cache`）。
+    pub fn stop(&self, port: i32) -> Option<u64> {
+        let flow_id = self.stop_tcp(port);
         self.stop_udp(port);
+        flow_id
     }
 
-    /// C# `ReverseProxy.StopTcp(port)`：摘掉 TCP 监听并中止任务。
-    pub fn stop_tcp(&self, port: i32) {
-        if let Some(h) = self.inner.listens.lock().unwrap().remove(&port) {
+    /// C# `ReverseProxy.StopTcp(port)`：摘掉 TCP 监听、中止任务，并交回它的流量缓存 `FlowId`。
+    pub fn stop_tcp(&self, port: i32) -> Option<u64> {
+        if let Some((h, cache)) = self.inner.listens.lock().unwrap().remove(&port) {
             h.abort();
             log::info!("reverse proxy：TCP 监听已停 {port}");
+            return cache.map(|c| c.lock().unwrap().flow_id);
         }
+        None
     }
 
     /// 该端口当前是否有 UDP 监听（C# `udpListens.ContainsKey(port)`；当前只在测试里断言）。
@@ -218,19 +240,35 @@ impl ReverseProxy {
         self.inner.udp_listens.lock().unwrap().contains_key(&port)
     }
 
-    /// C# `ReverseProxy.Start(port, bufferSize, groupid, super, bandwidth)`：
-    /// `StartTcp(port, …)` 然后 `StartUdp(port, …)`；任一失败 → 清掉已起的监听并回 `Err(msg)`（C# catch 后返回 `ex.Message`）。
-    pub async fn start_port(&self, master: ReverseMaster, port: i32) -> Result<(), String> {
-        self.start_tcp(master.clone(), port).await?;
-        if let Err(e) = self.start_udp(master, port).await {
-            self.stop_tcp(port);
+    /// C# `ReverseProxy.Start(port, bufferSize, groupid, super, bandwidth)`：先 `AddTrafficCache(super, bandwidth)`，
+    /// 再 `StartTcp` + `StartUdp`（两条监听共用这一条流量缓存）；任一失败 → 清掉已起的监听与缓存并回 `Err(msg)`。
+    pub async fn start_port(
+        &self,
+        master: ReverseMaster,
+        port: i32,
+        super_: bool,
+        bandwidth: f64,
+    ) -> Result<(), String> {
+        let cache = master.add_traffic_cache(super_, bandwidth);
+        self.start_tcp_mode(master.clone(), port, false, Some(cache.clone()))
+            .await?;
+        if let Err(e) = self.start_udp(master.clone(), port, Some(cache)).await {
+            // C# 这里让 TCP 监听遗留（异常被 catch 掉）；本项目选择清干净（既有行为）
+            if let Some(fid) = self.stop_tcp(port) {
+                master.remove_traffic_cache(fid);
+            }
             return Err(e);
         }
         Ok(())
     }
 
     /// C# `ReverseProxy.StartUdp(port, bufferSize, groupid, cache)`：`0.0.0.0:port` UDP 监听（`EnableBroadcast` 同开）。
-    pub async fn start_udp(&self, master: ReverseMaster, port: i32) -> Result<(), String> {
+    pub async fn start_udp(
+        &self,
+        master: ReverseMaster,
+        port: i32,
+        cache: Option<TrafficCache>,
+    ) -> Result<(), String> {
         if port <= 0 || port > 65535 {
             return Err(format!("port {port} out of range"));
         }
@@ -261,14 +299,15 @@ impl ReverseProxy {
         let _ = sock.set_broadcast(true);
         let sock = Arc::new(sock);
         let me = self.clone();
+        let udp_cache = cache.clone();
         let handle = tokio::spawn(async move {
-            me.udp_loop(master, port, sock).await;
+            me.udp_loop(master, port, sock, udp_cache).await;
         });
         self.inner
             .udp_listens
             .lock()
             .unwrap()
-            .insert(port, handle.abort_handle());
+            .insert(port, (handle.abort_handle(), cache));
         log::info!("reverse proxy：UDP 监听已起 0.0.0.0:{port}");
         Ok(())
     }
@@ -298,16 +337,22 @@ impl ReverseProxy {
         });
     }
 
-    /// C# `ReverseProxy.StopUdp(port)`。
+    /// C# `ReverseProxy.StopUdp(port)`（注意：C# 的 `StopUdp` **不**摘流量缓存，摘缓存在 `StopTcp` 里）。
     pub fn stop_udp(&self, port: i32) {
-        if let Some(h) = self.inner.udp_listens.lock().unwrap().remove(&port) {
+        if let Some((h, _)) = self.inner.udp_listens.lock().unwrap().remove(&port) {
             h.abort();
             log::info!("reverse proxy：UDP 监听已停 {port}");
         }
     }
 
     /// C# `ReverseProxyUdp.BindReceive` 的收包循环。
-    async fn udp_loop(&self, master: ReverseMaster, port: i32, sock: Arc<UdpSocket>) {
+    async fn udp_loop(
+        &self,
+        master: ReverseMaster,
+        port: i32,
+        sock: Arc<UdpSocket>,
+        cache: Option<TrafficCache>,
+    ) {
         let mut buf = vec![0u8; 65535];
         loop {
             let (n, from) = match sock.recv_from(&mut buf).await {
@@ -332,6 +377,22 @@ impl ReverseProxy {
                 })
             };
             if let Some(target) = mapped {
+                // C# `if (token.Cache != null)`：先扣配额（`AddBytes == false` → 丢包），
+                // 再整机限速、单条限速（`TryLimitPacket` 桶不够即丢包）
+                if let Some(c) = &cache {
+                    if !master.add_bytes(c, n as i64) {
+                        log::debug!("reverse proxy UDP 端口 {port}：月度流量配额耗尽，丢包（{n} 字节）");
+                        continue;
+                    }
+                    if master.need_limit_total() && !master.try_limit_total_packet(n as i32) {
+                        continue;
+                    }
+                    if c.lock().unwrap().limit.need_limit()
+                        && !c.lock().unwrap().limit.try_limit_packet(n as i32)
+                    {
+                        continue;
+                    }
+                }
                 if let Err(e) = sock.send_to(&buf[..n], target).await {
                     log::debug!("reverse proxy UDP 端口 {port}：转发给 {target} 失败: {e}");
                 }
@@ -425,14 +486,16 @@ impl ReverseProxy {
         port: i32,
         listener: TcpListener,
         is_web: bool,
+        cache: Option<TrafficCache>,
     ) {
         loop {
             match listener.accept().await {
                 Ok((stream, peer)) => {
                     let me = self.clone();
                     let m = master.clone();
+                    let c = cache.clone();
                     tokio::spawn(async move {
-                        me.handle_conn(m, port, stream, peer, is_web).await;
+                        me.handle_conn(m, port, stream, peer, is_web, c).await;
                     });
                 }
                 Err(e) => {
@@ -451,6 +514,7 @@ impl ReverseProxy {
         mut stream: TcpStream,
         peer: SocketAddr,
         is_web: bool,
+        cache: Option<TrafficCache>,
     ) {
         // C# `BindReceive` 一进来就 `ulong id = ns.Increment()`（回连包也占号）
         let id = self.next_id();
@@ -488,7 +552,7 @@ impl ReverseProxy {
         // 数据连接：web 监听按 `Host:` 头走域名（C# `if (token.IsWeb)`），普通监听按端口走
         // （`TunnelConnect` → `ReverseServerCahing.TryGet(port)`）。
         let mut http_close: Option<oneshot::Receiver<()>> = None;
-        let (machine_id, node_id, domain) = if is_web {
+        let (machine_id, node_id, domain, traffic) = if is_web {
             // C# `httpConnections.TryAdd(id, token)`（Host 先空，解析后回填）
             let (tx, rx) = oneshot::channel::<()>();
             self.inner
@@ -521,7 +585,11 @@ impl ReverseProxy {
                     machine_id,
                     node_id,
                     domain,
-                } => (machine_id, node_id, domain),
+                } => {
+                    // C# `httpCaches.TryGetValue(token.Host, out cache)`（没登记 → 不计量不限速）
+                    let t = self.inner.http_caches.lock().unwrap().get(&host).cloned();
+                    (machine_id, node_id, domain, t)
+                }
                 WebRoute::Err(err) => {
                     log::debug!(
                         "reverse proxy web 端口 {port}：Host={host} 路由失败：{err}（{peer}）"
@@ -548,7 +616,7 @@ impl ReverseProxy {
                     "reverse proxy 端口 {port}：ReverseServerCahing 没有归属（machine={machine_id:?} node={node_id:?}，{peer}）"
                 );
             }
-            (machine_id, node_id, String::new())
+            (machine_id, node_id, String::new(), cache)
         };
         // ★ 先登记等待者再发 2353（C# 是先发后登记，存在竞态；提前登记行为等价且更稳）
         let (tx, rx) = oneshot::channel::<TcpStream>();
@@ -609,23 +677,94 @@ impl ReverseProxy {
                 return;
             }
         }
-        // C#：`Task.WhenAny(CopyToAsync(...), CopyToAsync(...))` → 用 tokio 的 copy_bidirectional
+        // C#：`Task.WhenAny(CopyToAsync(...), CopyToAsync(...))`；每个方向每读一块都过
+        // `AddBytes`（月度配额）+ 整机 / 单条限速（见 `pump`）
         let copied = match http_close.as_mut() {
             Some(c) => tokio::select! {
-                r = tokio::io::copy_bidirectional(&mut stream, &mut target) => r,
+                r = pump_both(&master, &traffic, &mut stream, &mut target) => r,
                 _ = &mut *c => {
                     self.inner.http_conns.lock().unwrap().remove(&id);
                     log::debug!("reverse proxy web 端口 {port}：id={id} 传输中被 remove_http 关闭");
                     return;
                 }
             },
-            None => tokio::io::copy_bidirectional(&mut stream, &mut target).await,
+            None => pump_both(&master, &traffic, &mut stream, &mut target).await,
         };
         self.inner.http_conns.lock().unwrap().remove(&id);
         match copied {
-            Ok((a, b)) => log::debug!("reverse proxy 端口 {port}：id={id} 结束（c→s {a} 字节 / s→c {b} 字节）"),
+            Ok(n) => log::debug!("reverse proxy 端口 {port}：id={id} 结束（先结束方向 {n} 字节）"),
             Err(e) => log::debug!("reverse proxy 端口 {port}：id={id} 传输中断: {e}"),
         }
+    }
+}
+
+/// C# `ReverseProxyTcp.CopyToAsync` 的单方向循环：读 → `AddBytes`（月度配额耗尽 → 结束本方向）→
+/// 整机限速 / 单条限速 pacing（`TryLimit` + 30ms 一轮）→ 写对端。
+async fn pump<R, W>(
+    master: &ReverseMaster,
+    cache: &Option<TrafficCache>,
+    src: &mut R,
+    dst: &mut W,
+) -> std::io::Result<u64>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    // C# `MemoryPool.Rent((1 << token.BufferSize) * 1024)`，BufferSize = 3 → 8KB
+    let mut buf = vec![0u8; 8 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = src.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(total);
+        }
+        if let Some(c) = cache {
+            // C# `if (reverseServerNodeTransfer.AddBytes(trafficCacheInfo, bytesRead) == false) break;`
+            if !master.add_bytes(c, n as i64) {
+                log::debug!("reverse proxy：月度流量配额耗尽，本方向停止转发（已 {total} 字节）");
+                return Ok(total);
+            }
+            // C# 总速度：`TryLimit(ref length)` 后 `while (length > 0) { await Task.Delay(30); ... }`
+            if master.need_limit_total() {
+                let mut left = n as i32;
+                master.try_limit_total(&mut left);
+                while left > 0 {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    master.try_limit_total(&mut left);
+                }
+            }
+            // C# 单个速度：`trafficCacheInfo.Limit`
+            if c.lock().unwrap().limit.need_limit() {
+                let mut left = n as i32;
+                c.lock().unwrap().limit.try_limit(&mut left);
+                while left > 0 {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    c.lock().unwrap().limit.try_limit(&mut left);
+                }
+            }
+        }
+        dst.write_all(&buf[..n]).await?;
+        total += n as u64;
+    }
+}
+
+/// C# `Task.WhenAny(CopyToAsync(source→target), CopyToAsync(target→source))`：两方向各跑一遍
+/// `pump`，谁先结束（EOF / 配额耗尽 / 出错）就收尾，返回先结束那个方向转发的字节数。
+async fn pump_both(
+    master: &ReverseMaster,
+    cache: &Option<TrafficCache>,
+    client: &mut TcpStream,
+    target: &mut TcpStream,
+) -> std::io::Result<u64> {
+    let (mut cr, mut cw) = client.split();
+    let (mut tr, mut tw) = target.split();
+    let a = pump(master, cache, &mut cr, &mut tw);
+    let b = pump(master, cache, &mut tr, &mut cw);
+    tokio::pin!(a);
+    tokio::pin!(b);
+    tokio::select! {
+        r = &mut a => r,
+        r = &mut b => r,
     }
 }
 
