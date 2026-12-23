@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 rlinker-core = { path = "../rlinker-core" }
 rlinker-rt = { path = "../rlinker-rt" }
+socket2 = { workspace = true }
 tokio = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }

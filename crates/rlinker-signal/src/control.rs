@@ -3302,7 +3302,7 @@ async fn handle_messenger(
                 let info = ReverseAddInfo::deserialize(&wrap.payload)
                     .unwrap_or(None)
                     .unwrap_or_default();
-                let result = state.reverse_master.node_start(&info);
+                let result = state.reverse_master.node_start(&info).await;
                 log::info!(
                     "reverse Start：port={} domain={} → success={} msg={}",
                     info.remote_port,
@@ -3317,7 +3317,7 @@ async fn handle_messenger(
                 let info = ReverseAddInfo::deserialize(&wrap.payload)
                     .unwrap_or(None)
                     .unwrap_or_default();
-                let result = state.reverse_master.node_stop(&info);
+                let result = state.reverse_master.node_stop(&info).await;
                 log::info!(
                     "reverse Stop：port={} domain={} → success={} msg={}",
                     info.remote_port,
@@ -4386,7 +4386,7 @@ mod tests {
         // 2349 StartForward 内核：master_start → Node 边 2348 Start → 节点 B 登记端口 + 回文案（BufferSize=3）
         let add = ReverseAddInfo {
             domain: String::new(),
-            remote_port: 12345,
+            remote_port: 39777,
             node_id: b_id.clone(),
             machine_id: "M1".to_string(),
             group_id: "default".to_string(),
@@ -4395,11 +4395,11 @@ mod tests {
         assert_eq!(master.reverse_master.validate_start(&add), "", "config.TunnelPorts 默认 1024-65535");
         let r = master.reverse_master.master_start(add.clone(), true).await;
         assert!(r.success, "master_start 应把 2348 Start 转发到节点（实测 msg={}）", r.message);
-        assert_eq!(r.message, "port 【12345】 add success");
+        assert_eq!(r.message, "port 【39777】 add success");
         assert_eq!(r.buffer_size, 3, "Start 回执 BufferSize 固定 3");
         {
             let g = node_state.reverse_master.inner.lock().unwrap();
-            let hit = g.cahing.try_get_port(12345).expect("节点 B 的 cahing 应登记 12345");
+            let hit = g.cahing.try_get_port(39777).expect("节点 B 的 cahing 应登记 39777");
             assert_eq!(hit.0, "M1", "machineId 来自调用方");
             assert_eq!(hit.1, master.reverse_master.node_id(), "NodeId 被主控换成本机 node_id");
         }
@@ -4408,15 +4408,15 @@ mod tests {
         other.machine_id = "M2".to_string();
         let r2 = master.reverse_master.master_start(other.clone(), true).await;
         assert!(!r2.success);
-        assert_eq!(r2.message, "port 【12345】 already exists");
+        assert_eq!(r2.message, "port 【39777】 already exists");
         // 2351 StopForward 内核：master_stop → 2350 Stop → 节点摘掉登记（归属已是 M2 → 要用 M2 的 machineId）
         let r = master.reverse_master.master_stop(other.clone()).await;
         assert!(r.success);
-        assert_eq!(r.message, "port 【12345】 remove success");
+        assert_eq!(r.message, "port 【39777】 remove success");
         assert_eq!(r.buffer_size, 0, "Stop 回执 BufferSize 保持 0");
         {
             let g = node_state.reverse_master.inner.lock().unwrap();
-            assert!(g.cahing.try_get_port(12345).is_none(), "Stop 后应摘掉登记");
+            assert!(g.cahing.try_get_port(39777).is_none(), "Stop 后应摘掉登记");
         }
         // 节点不在表里 → "node not found"（C# `ReverseServerMasterTransfer.Start`）
         let mut bad = add.clone();

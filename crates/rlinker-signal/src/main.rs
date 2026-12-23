@@ -6,6 +6,7 @@
 
 mod control;
 mod reverse;
+mod reverse_proxy;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 

@@ -21,8 +21,8 @@ use rlinker_core::relay_signal::{
     MastersResponseInfo, NodeShareInfo,
 };
 use rlinker_core::reverse_signal::{
-    reverse_messenger_ids as rev, ReverseAddInfo, ReverseAddResultInfo, ReverseServerNodeReportInfo,
-    ReverseServerNodeStoreInfo,
+    reverse_messenger_ids as rev, ReverseAddInfo, ReverseAddResultInfo, ReverseProxyInfo,
+    ReverseServerNodeReportInfo, ReverseServerNodeStoreInfo,
 };
 use rlinker_core::messenger::{RESPONSE_CODE_OK};
 use rlinker_core::tunnel_signal::IpEndPoint;
@@ -32,6 +32,7 @@ use crate::control::{
     parse_deny_cidr, rand_u32, tick_ms, unescape_share_key, NodeConn, NodeEdge, NODE_VERSION,
     SIGNAL_TIMEOUT,
 };
+use crate::reverse_proxy::ReverseProxy;
 
 /// C# `ReverseServerNodeInfo` / `ReverseServerConfigInfo` 的类默认值。
 const DEFAULT_NAME: &str = "default";
@@ -45,6 +46,8 @@ const DEFAULT_BANDWIDTH_EACH: i32 = 50;
 #[derive(Clone)]
 pub struct ReverseMaster {
     pub(crate) inner: Arc<Mutex<Inner>>,
+    /// 数据面（C# `ReverseProxy`，TCP 监听 + `snltty.Reverse` 回连配对）
+    pub(crate) proxy: Arc<ReverseProxy>,
 }
 
 pub(crate) struct Inner {
@@ -115,6 +118,7 @@ impl ReverseMaster {
             rand_u32()
         );
         Self {
+            proxy: Arc::new(ReverseProxy::new()),
             inner: Arc::new(Mutex::new(Inner {
                 node_id,
                 name: DEFAULT_NAME.to_string(),
@@ -961,60 +965,91 @@ impl ReverseMaster {
     /// - `Domain` 非空：`"min/max"` 端口范围（逐个 `TryAdd` + 起监听）或域名（`TryAdd` 失败 → `already exists`）；
     /// - `RemotePort > 0`：`TryAdd` 失败 → `port 【x】 already exists`；起监听失败 → `add fail : <msg>`。
     ///
-    /// 说明：`proxy.Start/Stop/AddHttp/RemoveHttp`（`ReverseProxyTcp/Udp` 监听与回连）第 54 步才接，
-    /// 这里只做 `ReverseServerCahing` 登记，`start` 恒返回空串（成功）+ WARN 日志。
-    pub fn node_start(&self, info: &ReverseAddInfo) -> ReverseAddResultInfo {
+    /// 监听走 `ReverseProxy::start_tcp`（真实 TCP 监听；UDP 与 HTTP Host 路由下一步）。
+    pub async fn node_start(&self, info: &ReverseAddInfo) -> ReverseAddResultInfo {
         let mut result = ReverseAddResultInfo {
             success: true,
             message: String::new(),
             buffer_size: 3,
         };
-        let mut g = self.inner.lock().unwrap();
         let machine_id = info.machine_id.clone();
         let node_id = info.node_id.clone();
         if !info.domain.trim().is_empty() {
             if let Some((min, max)) = port_range(&info.domain) {
                 for port in min..=max {
-                    if g.cahing.try_add_port(port, &machine_id, &node_id) {
+                    let added = {
+                        let mut g = self.inner.lock().unwrap();
+                        g.cahing.try_add_port(port, &machine_id, &node_id)
+                    };
+                    if added {
                         // C# `proxy.Stop(port); result.Message = proxy.Start(port, 3, groupid, super, bandwidth);`
-                        let msg = proxy_start_stub(port, &machine_id);
-                        result.message = msg.clone();
-                        if !msg.trim().is_empty() {
-                            log::error!("reverse {msg}");
-                            // C# 这里是 3 参 `TryRemove(port, machineId, out _)`（只比 MasterNodeId）
-                            g.cahing.try_remove_port_by_master(port, &machine_id);
+                        self.proxy.stop(port);
+                        match self.proxy.start_tcp(self.clone(), port).await {
+                            Ok(()) => result.message = String::new(),
+                            Err(msg) => {
+                                result.message = msg.clone();
+                                log::error!("reverse {msg}");
+                                // C# 这里是 3 参 `TryRemove(port, machineId, out _)`（只比 MasterNodeId）
+                                self.inner
+                                    .lock()
+                                    .unwrap()
+                                    .cahing
+                                    .try_remove_port_by_master(port, &machine_id);
+                            }
                         }
                     }
                 }
-            } else if !g.cahing.try_add_domain(&info.domain, &machine_id, &node_id) {
-                result.success = false;
-                result.message = format!("domain 【{}】 already exists", info.domain);
-                log::error!("reverse {}", result.message);
             } else {
-                log::warn!(
-                    "reverse proxy：域名 {} 已登记（ReverseProxyTcp/Udp 数据面第 54 步接入）",
-                    info.domain
-                );
-                result.message = format!("domain 【{}】 add success", info.domain);
+                let added = {
+                    let mut g = self.inner.lock().unwrap();
+                    g.cahing.try_add_domain(&info.domain, &machine_id, &node_id)
+                };
+                if !added {
+                    result.success = false;
+                    result.message = format!("domain 【{}】 already exists", info.domain);
+                    log::error!("reverse {}", result.message);
+                } else {
+                    // C# `proxy.RemoveHttp(domain); proxy.AddHttp(domain, super, bandwidth);`
+                    let cfg_domain = self.inner.lock().unwrap().domain.clone();
+                    self.proxy.remove_http(&info.domain, &cfg_domain);
+                    self.proxy.add_http(&info.domain, &cfg_domain);
+                    log::warn!(
+                        "reverse proxy：域名 {} 已登记（HTTP Host 路由下一步接入）",
+                        info.domain
+                    );
+                    result.message = format!("domain 【{}】 add success", info.domain);
+                }
             }
             return result;
         }
         if info.remote_port > 0 {
-            if !g.cahing.try_add_port(info.remote_port, &machine_id, &node_id) {
+            let added = {
+                let mut g = self.inner.lock().unwrap();
+                g.cahing
+                    .try_add_port(info.remote_port, &machine_id, &node_id)
+            };
+            if !added {
                 result.success = false;
                 result.message = format!("port 【{}】 already exists", info.remote_port);
                 log::error!("reverse {}", result.message);
             } else {
                 // C# `proxy.Stop(port)` 然后 `proxy.Start(...)`
-                let msg = proxy_start_stub(info.remote_port, &machine_id);
-                if !msg.trim().is_empty() {
-                    result.success = false;
-                    result.message = format!("port 【{}】 add fail : {msg}", info.remote_port);
-                    // C# 3 参 `TryRemove(port, machineId, out _)`
-                    g.cahing.try_remove_port_by_master(info.remote_port, &machine_id);
-                    log::error!("reverse {}", result.message);
-                } else {
-                    result.message = format!("port 【{}】 add success", info.remote_port);
+                self.proxy.stop(info.remote_port);
+                match self.proxy.start_tcp(self.clone(), info.remote_port).await {
+                    Ok(()) => {
+                        result.message = format!("port 【{}】 add success", info.remote_port);
+                    }
+                    Err(msg) => {
+                        result.success = false;
+                        result.message = format!("port 【{}】 add fail : {msg}", info.remote_port);
+                        // C# 3 参 `TryRemove(port, machineId, out _)`
+                        self.inner
+                            .lock()
+                            .unwrap()
+                            .cahing
+                            .try_remove_port_by_master(info.remote_port, &machine_id);
+                        log::error!("reverse {}", result.message);
+                    }
                 }
             }
             return result;
@@ -1022,47 +1057,79 @@ impl ReverseMaster {
         result
     }
 
-    /// C# `ReverseMessenger.Stop`（`2350 Stop`，**节点侧**）→ `Remove`（`BufferSize` 保持 0）。
-    pub fn node_stop(&self, info: &ReverseAddInfo) -> ReverseAddResultInfo {
+    /// C# `ReverseMessenger.Stop`（`2350 Stop`，**节点侧**）→ `Remove`（`BufferSize` 保持 0）：
+    /// 摘登记 + `proxy.Stop(port)`（停监听）。
+    pub async fn node_stop(&self, info: &ReverseAddInfo) -> ReverseAddResultInfo {
         let mut result = ReverseAddResultInfo {
             success: true,
             message: String::new(),
             buffer_size: 0,
         };
-        let mut g = self.inner.lock().unwrap();
         let machine_id = info.machine_id.clone();
         let node_id = info.node_id.clone();
         if !info.domain.trim().is_empty() {
             if let Some((min, max)) = port_range(&info.domain) {
                 for port in min..=max {
                     // C# 4 参 `TryRemove(port, machineId, nodeId, out _)`
-                    if g.cahing.try_remove_port(port, &machine_id, &node_id) {
-                        log::debug!("reverse proxy：端口 {port} 已停止监听（数据面第 54 步接入）");
+                    let removed = self
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .cahing
+                        .try_remove_port(port, &machine_id, &node_id);
+                    if removed {
+                        self.proxy.stop(port);
                     }
                 }
             } else {
-                g.cahing.try_remove_domain(&info.domain, &machine_id, &node_id);
+                let cfg_domain = self.inner.lock().unwrap().domain.clone();
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .cahing
+                    .try_remove_domain(&info.domain, &machine_id, &node_id);
+                self.proxy.remove_http(&info.domain, &cfg_domain);
                 result.message = format!("domain 【{}】 remove success", info.domain);
             }
             return result;
         }
         if info.remote_port > 0 {
-            g.cahing
+            self.inner
+                .lock()
+                .unwrap()
+                .cahing
                 .try_remove_port(info.remote_port, &machine_id, &node_id);
+            self.proxy.stop(info.remote_port);
             result.message = format!("port 【{}】 remove success", info.remote_port);
             return result;
         }
         result
     }
-}
 
-/// `proxy.Start(port, bufferSize, groupid, super, bandwidth)` 的占位：C# 会起 TCP+UDP 监听，
-/// 本项目**第 54 步**才接 `ReverseProxyTcp/Udp`；这里返回空串（= 成功）并打 WARN。
-fn proxy_start_stub(port: i32, machine_id: &str) -> String {
-    log::warn!(
-        "reverse proxy：端口 {port} 已登记（machine={machine_id}），ReverseProxyTcp/Udp 监听与回连第 54 步接入"
-    );
-    String::new()
+    /// `ReverseServerCahing.TryGet(port)`（数据面查归属用）。
+    pub(crate) fn cahing_get_port(&self, port: i32) -> Option<(String, String)> {
+        self.inner.lock().unwrap().cahing.try_get_port(port)
+    }
+
+    /// C# `ReverseServerNodeTransfer.ProxyForward(info)`（`2353`，**节点侧发出**）：
+    /// `TryGet(ConnectionSideType.Master, info.NodeId)`（`NodeId` 是主控的 node_id）→ `SendOnly 2353`。
+    pub async fn proxy_forward(&self, info: &ReverseProxyInfo) -> bool {
+        let conn = {
+            let g = self.inner.lock().unwrap();
+            g.node_conns
+                .values()
+                .find(|c| c.server_id == info.node_id)
+                .and_then(|c| c.conn.clone())
+        };
+        let Some(conn) = conn else {
+            log::debug!(
+                "reverse ProxyForward：没有 server_id={} 的 Master 边连接",
+                info.node_id
+            );
+            return false;
+        };
+        conn.send_only(rev::PROXY_FORWARD, info.serialize()).await
+    }
 }
 
 /// C# `ReverseServerNodeStore.Report`：按 `NodeId` 更新 15 个字段 + `LastTicks`（节点表里没有 → false）。
@@ -1312,8 +1379,8 @@ mod tests {
 
     /// C# `ReverseMessenger.Add`/`Remove`（`2348 Start` / `2350 Stop`）+ `PortRange` + `ReverseServerCahing`：
     /// 端口/域名登记、重复 → `already exists`、端口范围 `"min/max"`、移除文案、`ValidatePort` 范围校验。
-    #[test]
-    fn reverse_node_start_stop_matches_csharp() {
+    #[tokio::test]
+    async fn reverse_node_start_stop_matches_csharp() {
         let st = ReverseMaster::new();
         let mk = |domain: &str, port: i32| ReverseAddInfo {
             domain: domain.to_string(),
@@ -1324,62 +1391,65 @@ mod tests {
             ..Default::default()
         };
         // 端口：第一次成功；同一个 machine 再 Start 仍成功（C# `TryAdd`：`machineId == cache.MachineId` → true）
-        let r = st.node_start(&mk("", 8080));
+        let r = st.node_start(&mk("", 39501)).await;
         assert!(r.success);
         assert_eq!(r.buffer_size, 3, "Start 的 BufferSize 固定 3");
-        assert_eq!(r.message, "port 【8080】 add success");
-        let r = st.node_start(&mk("", 8080));
+        assert_eq!(r.message, "port 【39501】 add success");
+        assert!(st.proxy.is_listening(39501), "Start 后应真起 TCP 监听");
+        let r = st.node_start(&mk("", 39501)).await;
         assert!(r.success, "同一 machineId 重新 Start 应成功");
-        assert_eq!(r.message, "port 【8080】 add success");
+        assert_eq!(r.message, "port 【39501】 add success");
+        assert!(st.proxy.is_listening(39501), "Start 后应真起 TCP 监听");
         // 另一个 machine 60s 内抢不到 → `already exists`（注意：C# `TryAdd` 即使返回 false 也会改写归属）
-        let mut other = mk("", 8080);
+        let mut other = mk("", 39501);
         other.machine_id = "C2".to_string();
-        let r = st.node_start(&other);
+        let r = st.node_start(&other).await;
         assert!(!r.success);
-        assert_eq!(r.message, "port 【8080】 already exists");
+        assert_eq!(r.message, "port 【39501】 already exists");
         // 归属已被改写成 C2 → C1 的 4 参 `TryRemove` 摘不掉（C# 语义）
-        let r = st.node_stop(&mk("", 8080));
-        assert_eq!(r.message, "port 【8080】 remove success");
+        let r = st.node_stop(&mk("", 39501)).await;
+        assert_eq!(r.message, "port 【39501】 remove success");
         assert_eq!(st.inner.lock().unwrap().cahing.len(), 1, "C1 的 Stop 摘不掉 C2 的登记");
         // C2 自己 Stop 才行（BufferSize 0）
-        let r = st.node_stop(&other);
+        let r = st.node_stop(&other).await;
         assert!(r.success);
         assert_eq!(r.buffer_size, 0);
-        assert_eq!(r.message, "port 【8080】 remove success");
+        assert_eq!(r.message, "port 【39501】 remove success");
+        assert!(!st.proxy.is_listening(39501), "Stop 后监听应已停");
         assert_eq!(st.inner.lock().unwrap().cahing.len(), 0);
         // 另一个 machine 现在可以占用
-        let r = st.node_start(&other);
+        let r = st.node_start(&other).await;
         assert!(r.success);
         // 域名：成功 / already exists / remove
-        let r = st.node_start(&mk("a.example", 0));
+        let r = st.node_start(&mk("a.example", 0)).await;
         assert_eq!(r.message, "domain 【a.example】 add success");
         // 同一个 machine 再登记 → `TryAdd` 返回 true → 仍 add success
-        let r = st.node_start(&mk("a.example", 0));
+        let r = st.node_start(&mk("a.example", 0)).await;
         assert!(r.success);
         assert_eq!(r.message, "domain 【a.example】 add success");
         // 别的 machine 抢 → domain 已存在
         let mut other_dom = mk("a.example", 0);
         other_dom.machine_id = "C9".to_string();
-        let r = st.node_start(&other_dom);
+        let r = st.node_start(&other_dom).await;
         assert!(!r.success);
         assert_eq!(r.message, "domain 【a.example】 already exists");
         // 归属已变成 C9 → 用 C9 摘
-        let r = st.node_stop(&other_dom);
+        let r = st.node_stop(&other_dom).await;
         assert_eq!(r.message, "domain 【a.example】 remove success");
         // `"min/max"` 端口范围：逐个登记
-        let r = st.node_start(&mk("19000/19002", 0));
+        let r = st.node_start(&mk("39510/39512", 0)).await;
         assert!(r.success);
         {
             let g = st.inner.lock().unwrap();
-            for p in 19000..=19002 {
-                assert!(g.cahing.try_get_port(p).is_some(), "端口 {p} 应已登记");
+            for p in 39510..=39512 {
+                assert!(g.cahing.try_get_port(p).is_some(), "端口 {p} 应已登记（并起了监听）");
             }
         }
-        let r = st.node_stop(&mk("19000/19002", 0));
+        let r = st.node_stop(&mk("39510/39512", 0)).await;
         assert!(r.success);
         {
             let g = st.inner.lock().unwrap();
-            for p in 19000..=19002 {
+            for p in 39510..=39512 {
                 assert!(g.cahing.try_get_port(p).is_none(), "端口 {p} 应已摘掉");
             }
         }
@@ -1391,5 +1461,108 @@ mod tests {
         assert_eq!(st.validate_start(&v(8080)), "", "区间内合法");
         assert_eq!(st.validate_start(&v(80)), "port out of range");
         assert_eq!(st.validate_start(&v(0)), "", "port<=0 视为合法（C# 同）");
+    }
+
+    /// Reverse **TCP 数据面**端到端（Rust↔Rust，无真主控/客户端）：
+    /// 节点起监听 → 外来连接首包 `hello` → 经 Master 边发 `2353 ProxyForward`（id/端口/machine 正确）→
+    /// 模拟客户端用 `snltty.Reverse` + id 回连 → 配对后 `hello` 先补发过去 → 双向透传（client→target 与 target→client）。
+    #[tokio::test]
+    async fn tcp_proxy_forwards_after_flag_pairing() {
+        use rlinker_rt::messenger_conn::MessengerConn;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const PORT: i32 = 39601;
+        let node = ReverseMaster::new();
+        node.set_host("127.0.0.1:18080");
+        // 假 Master 边：duplex 一对；节点侧 conn 进 `node_conns`（server_id = 主控 node_id）
+        let (a, b) = tokio::io::duplex(256 * 1024);
+        let (node_side_conn, _node_inbound) = MessengerConn::start(a);
+        let (_master_conn, mut master_inbound) = MessengerConn::start(b);
+        const MASTER_ID: &str = "MASTER-NODE-ID";
+        node.inner.lock().unwrap().node_conns.insert(
+            1,
+            NodeConn {
+                server_id: MASTER_ID.to_string(),
+                manageable: true,
+                addr: "127.0.0.1:5000".parse().unwrap(),
+                conn: Some(node_side_conn),
+            },
+        );
+        // 节点侧 Start（2348 内核）：登记端口 + 真起监听
+        let add = ReverseAddInfo {
+            domain: String::new(),
+            remote_port: PORT,
+            node_id: MASTER_ID.to_string(),
+            machine_id: "M1".to_string(),
+            group_id: "default".to_string(),
+            ..Default::default()
+        };
+        let r = node.node_start(&add).await;
+        assert!(r.success, "node_start 应成功（msg={}）", r.message);
+        assert_eq!(r.message, format!("port 【{PORT}】 add success"));
+        assert!(node.proxy.is_listening(PORT), "应真起 TCP 监听");
+
+        // 1) 外来客户端连上节点监听端口，发首包 hello
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", PORT as u16))
+            .await
+            .expect("应能连上节点监听端口");
+        client.write_all(b"hello").await.unwrap();
+        client.flush().await.unwrap();
+
+        // 2) 节点的 2353 ProxyForward 应出现在「主控」侧
+        let req = tokio::time::timeout(std::time::Duration::from_secs(3), master_inbound.recv())
+            .await
+            .expect("3s 内应收到 2353")
+            .expect("inbound 不应关闭");
+        assert_eq!(req.wrap.messenger_id, rev::PROXY_FORWARD, "应是 2353 ProxyForward");
+        let info = rlinker_core::reverse_signal::ReverseProxyInfo::deserialize(&req.wrap.payload)
+            .unwrap()
+            .expect("ReverseProxyInfo 应能解析");
+        assert_eq!(info.machine_id, "M1");
+        assert_eq!(info.node_id, MASTER_ID, "NodeId 是发起方（主控）的 node_id");
+        assert_eq!(info.remote_port, PORT);
+        assert_eq!(info.protocol_type, rlinker_core::reverse_signal::PROTOCOL_TYPE_TCP);
+        assert_eq!(info.buffer_size, 3);
+        assert!(info.id >= 65537, "id 从 NumberSpace(65537) 自增（实测 {}）", info.id);
+
+        // 3) 模拟客户端回连：发 `snltty.Reverse` + id(LE)
+        let mut back = tokio::net::TcpStream::connect(("127.0.0.1", PORT as u16))
+            .await
+            .unwrap();
+        let mut flag = Vec::from(crate::reverse_proxy::FLAG);
+        flag.extend_from_slice(&info.id.to_le_bytes());
+        back.write_all(&flag).await.unwrap();
+        back.flush().await.unwrap();
+
+        // 4) 配对后：首包 hello 应先被补发到回连端
+        let mut buf = [0u8; 32];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(3), back.read(&mut buf))
+            .await
+            .expect("3s 内应收到补发的首包")
+            .unwrap();
+        assert_eq!(&buf[..n], b"hello", "首包应原样补发给回连端");
+
+        // 5) 反向：回连端写 world → 原客户端应收到（双向泵）
+        back.write_all(b"world").await.unwrap();
+        back.flush().await.unwrap();
+        let n = tokio::time::timeout(std::time::Duration::from_secs(3), client.read(&mut buf))
+            .await
+            .expect("3s 内应收到反向数据")
+            .unwrap();
+        assert_eq!(&buf[..n], b"world", "回连端 → 客户端 应透传");
+
+        // 6) 正向：客户端再写 → 回连端应收到
+        client.write_all(b"again").await.unwrap();
+        client.flush().await.unwrap();
+        let n = tokio::time::timeout(std::time::Duration::from_secs(3), back.read(&mut buf))
+            .await
+            .expect("3s 内应收到正向数据")
+            .unwrap();
+        assert_eq!(&buf[..n], b"again", "客户端 → 回连端 应透传");
+
+        // 7) Stop（2350 内核）：监听摘掉
+        let r = node.node_stop(&add).await;
+        assert_eq!(r.message, format!("port 【{PORT}】 remove success"));
+        assert!(!node.proxy.is_listening(PORT), "Stop 后监听应已停");
     }
 }
