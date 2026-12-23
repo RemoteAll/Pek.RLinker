@@ -15,6 +15,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rlinker_core::decenter_signal::{
+    kv_string_bool_payload, name_payload, read_byte_lists_payload, DecenterSyncInfo,
+    DECENTER_CHECK, DECENTER_NOTIFY, DECENTER_PULL, DECENTER_PUSH, HELPER_FALSE,
+};
 use rlinker_core::messenger::{tunnel_messenger_ids, RESPONSE_CODE_ERROR, RESPONSE_CODE_NOT_FOUND, RESPONSE_CODE_OK};
 use rlinker_core::model::{TunnelTransportInfo, WanPortInfo};
 use rlinker_core::signaling::{
@@ -57,6 +61,8 @@ pub enum SignalEvent {
     RelayClosed { relay_id: u64 },
     /// 服务端返回错误（旧中继通道）
     Error { message: String },
+    /// decenter `Notify`（2814）：同组某端的同步数据有变化（C# `DecenterClientMessenger.Notify`）
+    DecenterNotify { name: String, data: Vec<u8> },
 }
 
 type RelayWaiters = Arc<Mutex<HashMap<String, oneshot::Sender<Option<(u64, String)>>>>>;
@@ -157,9 +163,71 @@ impl SignalClient {
             .await
     }
 
+    /// decenter `Push`（C# `DecenterMessengerIds.Push`=2812，`SendOnly`）：把自己的数据存到服务端。
+    pub async fn decenter_push(&self, name: &str, data: Vec<u8>) -> bool {
+        self.messenger
+            .send_only(DECENTER_PUSH, DecenterSyncInfo::new(name, data).serialize())
+            .await
+    }
+
+    /// decenter `Pull`（C# `DecenterMessengerIds.Pull`=2813，`SendReply`）：拉回对端数据。
+    /// 服务端回 `[0]`（无此 decenter）或非 OK → `None`。
+    pub async fn decenter_pull(&self, name: &str, force: bool) -> Option<Vec<Vec<u8>>> {
+        let resp = self
+            .messenger
+            .send_reply(
+                DECENTER_PULL,
+                kv_string_bool_payload(name, force),
+                SIGNAL_TIMEOUT,
+            )
+            .await;
+        if resp.code != RESPONSE_CODE_OK || resp.payload.as_slice() == HELPER_FALSE {
+            log::debug!(
+                "decenter Pull 无数据：name={name} code={} 载荷 {} 字节",
+                resp.code,
+                resp.payload.len()
+            );
+            return None;
+        }
+        match read_byte_lists_payload(&resp.payload) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                log::warn!(
+                    "decenter Pull 响应解析失败（name={name}，{} 字节）: {e}",
+                    resp.payload.len()
+                );
+                None
+            }
+        }
+    }
+
+    /// decenter `Check`（C# `DecenterMessengerIds.Check`=2816，`SendReply`）：
+    /// 服务端有无「本端在该 decenter 下的缓存」；返回 `None` 表示请求失败。
+    pub async fn decenter_check(&self, name: &str) -> Option<bool> {
+        let resp = self
+            .messenger
+            .send_reply(DECENTER_CHECK, name_payload(name), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK {
+            log::debug!("decenter Check 失败：name={name} code={}", resp.code);
+            return None;
+        }
+        if resp.payload.as_slice() == HELPER_TRUE {
+            Some(true)
+        } else if resp.payload.as_slice() == HELPER_FALSE {
+            Some(false)
+        } else {
+            log::warn!(
+                "decenter Check 响应格式未知（name={name}，{} 字节）: {:?}",
+                resp.payload.len(),
+                resp.payload
+            );
+            None
+        }
+    }
+
     /// 请求服务端与 `to` 建立中继会话，等待 `RelayReady` → 返回 `(relay_id, peer_machine_id)`。
-    pub async fn relay_open(&self, to: &str, transaction_id: &str) -> Option<(u64, String)> {
-        let (otx, orx) = oneshot::channel();
+    pub async fn relay_open(&self, to: &str, transaction_id: &str) -> Option<(u64, String)> {        let (otx, orx) = oneshot::channel();
         self.relay_waiters
             .lock()
             .await
@@ -534,6 +602,28 @@ async fn handle_inbound(ev_tx: &mpsc::Sender<SignalEvent>, req: InboundRequest) 
                 ),
             }
         }
+        DECENTER_NOTIFY => {
+            // C# `DecenterClientMessenger.Notify`（2814，服务端广播同组某端的新数据）
+            match DecenterSyncInfo::deserialize(&req.wrap.payload) {
+                Ok(Some(i)) => {
+                    if ev_tx
+                        .send(SignalEvent::DecenterNotify {
+                            name: i.name,
+                            data: i.data,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        log::debug!("decenter Notify 事件无法送出（上层已退出）");
+                    }
+                }
+                Ok(None) => log::warn!("decenter Notify 载荷为 null"),
+                Err(e) => log::warn!(
+                    "decenter Notify 载荷解析失败（{} 字节）: {e}",
+                    req.wrap.payload.len()
+                ),
+            }
+        }
         other => {
             log::warn!(
                 "收到未知 messenger 请求 messenger_id={other}（reply={}，{} 字节）",
@@ -544,6 +634,5 @@ async fn handle_inbound(ev_tx: &mpsc::Sender<SignalEvent>, req: InboundRequest) 
             if req.wrap.reply {
                 req.respond(RESPONSE_CODE_NOT_FOUND, Vec::new());
             }
-        }
-    }
+        }    }
 }

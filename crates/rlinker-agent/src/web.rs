@@ -86,6 +86,8 @@ pub struct VnetState {
     pub decenter: rlinker_core::tuntap_cidr::TuntapCidrDecenter,
     /// C# `TuntapCidrDecenterManager.routeItems`：已下发给系统网卡的路由项（`(网段, 前缀)`）
     pub route_items: Vec<(Ipv4Addr, u8)>,
+    /// decenter 同步来的对端 `TuntapInfo`（C# `TuntapDecenter.Infos`）：机 ID → 信息
+    pub peer_infos: HashMap<String, rlinker_core::tuntap_signal::TuntapInfo>,
     /// 最近收到的 IP 包记录（诊断用，最多 256 条）
     pub rx: Vec<serde_json::Value>,
     /// 当前虚拟网卡设备（系统 TUN 或 loopback）
@@ -107,6 +109,7 @@ impl Default for VnetState {
             derived_routes: Vec::new(),
             decenter: rlinker_core::tuntap_cidr::TuntapCidrDecenter::new(),
             route_items: Vec::new(),
+            peer_infos: HashMap::new(),
             rx: Vec::new(),
             device: None,
             bridge: None,
@@ -293,17 +296,12 @@ pub fn derive_lan_routes(vn: &mut VnetState, my_id: &str) -> usize {
     // 注意：C# 的 hashSet 只预置「外网 IP + 各机虚拟 IP 及网段」，自己的 LAN **不**入集合
     //（自身在 Where(MachineId != 自己) 就被剔掉了），所以本机上报的 LAN 不参与冲突判定。
     infos.push(me);
-    for (ip, peer) in vn.peer_vips.iter() {
-        let IpAddr::V4(v4) = ip else { continue };
-        let lans = vn
-            .peer_lans
-            .get(peer)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
+    // decenter 收回来的对端 `TuntapInfo`（C# `TuntapDecenter.Infos.Values`）：直接当 infos 主体
+    let lan_infos = |list: &[(Ipv4Addr, u8)]| -> Vec<LanInfo> {
+        list.iter()
             .map(|(net, prefix)| LanInfo {
                 ip: Some(net.octets()),
-                prefix_length: prefix,
+                prefix_length: *prefix,
                 disabled: false,
                 exists: false,
                 error: String::new(),
@@ -311,7 +309,37 @@ pub fn derive_lan_routes(vn: &mut VnetState, my_id: &str) -> usize {
                 map_prefix_length: 24,
                 remark: String::new(),
             })
-            .collect();
+            .collect()
+    };
+    let mut covered: Vec<String> = Vec::new();
+    for info in vn.peer_infos.values() {
+        if info.machine_id == my_id || info.machine_id.is_empty() {
+            continue;
+        }
+        let mut info = info.clone();
+        // 本项目 `/api/vnet` 手报的 `peers`（虚拟 IP）与 `lans` 优先；没有手报时才用 decenter 带回来的值
+        // （decenter 快照可能滞后：对端还没配置 vip 时它的 `ip` 是 0.0.0.0）
+        if let Some(IpAddr::V4(v4)) = vn
+            .peer_vips
+            .iter()
+            .find(|(_, p)| **p == info.machine_id)
+            .map(|(ip, _)| *ip)
+        {
+            info.ip = Some(v4.octets());
+            info.prefix_length = vn.my_prefix;
+        }
+        if let Some(manual) = vn.peer_lans.get(&info.machine_id) {
+            info.lans = lan_infos(manual);
+        }
+        covered.push(info.machine_id.clone());
+        infos.push(info);
+    }
+    for (ip, peer) in vn.peer_vips.iter() {
+        if covered.iter().any(|c| c == peer) {
+            continue;
+        }
+        let IpAddr::V4(v4) = ip else { continue };
+        let lans = lan_infos(&vn.peer_lans.get(peer).cloned().unwrap_or_default());
         infos.push(TuntapInfo {
             machine_id: peer.clone(),
             status: STATUS_RUNNING,
@@ -358,6 +386,71 @@ pub fn derive_lan_routes(vn: &mut VnetState, my_id: &str) -> usize {
         }
     }
     vn.derived_routes.len()
+}
+
+/// 收到对端的 `TuntapInfo`（C# `TuntapDecenter.AddData`）：`Available = true`、跳过自己，存入 `peer_infos`；
+/// 同时把它的虚拟 IP 记入 `peer_vips`（VIP 精确匹配层）。返回是否有变化。
+pub fn apply_peer_tuntap_info(
+    vn: &mut VnetState,
+    mut info: rlinker_core::tuntap_signal::TuntapInfo,
+    my_id: &str,
+) -> bool {
+    if info.machine_id.is_empty() || info.machine_id == my_id {
+        return false;
+    }
+    // C# `AddData`：`info.Available = true`
+    info.available = true;
+    if let Some([a, b, c, d]) = info.ip {
+        let v4 = Ipv4Addr::new(a, b, c, d);
+        if v4 != Ipv4Addr::UNSPECIFIED {
+            vn.peer_vips
+                .insert(IpAddr::V4(v4), info.machine_id.clone());
+        }
+    }
+    let changed = vn
+        .peer_infos
+        .get(&info.machine_id)
+        .map(|old| *old != info)
+        .unwrap_or(true);
+    vn.peer_infos.insert(info.machine_id.clone(), info);
+    changed
+}
+
+/// 本机 `TuntapInfo`（C# `TuntapDecenter.GetData()`）：给 decenter 同步用。
+///
+/// C# 取 `IP`/`Lans`（过滤掉 `0.0.0.0`，并清掉 `Exists`）/`Wan`/`PrefixLength`/`Name`/`MachineId`/`Status`/
+/// `SetupError`/`NatError`/`SystemInfo`/`Forwards`/`Switch`/`NetworkName`/`Mtu`/`MssFix`/`VlsmStatus`/
+/// `FecProfile`/`Discoverys`；本项目 `/api/vnet` 只维护 vip / 前缀 / 自报 LAN，其余字段取默认值。
+pub fn own_tuntap_info(state: &AppState, my_id: &str) -> rlinker_core::tuntap_signal::TuntapInfo {
+    use rlinker_core::tuntap_signal::{LanInfo, TuntapInfo, STATUS_RUNNING};
+
+    let (vip, prefix, lans) = {
+        let vn = state.vnet.lock().unwrap();
+        (
+            vn.my_vip,
+            vn.my_prefix,
+            vn.peer_lans.get(my_id).cloned().unwrap_or_default(),
+        )
+    };
+    let ip = match vip {
+        Some(IpAddr::V4(v4)) => Some(v4.octets()),
+        _ => Some([0, 0, 0, 0]),
+    };
+    TuntapInfo {
+        machine_id: my_id.to_string(),
+        status: STATUS_RUNNING,
+        ip,
+        prefix_length: prefix,
+        lans: lans
+            .into_iter()
+            .map(|(net, p)| LanInfo {
+                ip: Some(net.octets()),
+                prefix_length: p,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
 }
 
 /// 应下发给系统网卡的路由目标集：显式 `routes` + 派生 `derived_routes`（按 `(网段, 前缀)` 去重）。

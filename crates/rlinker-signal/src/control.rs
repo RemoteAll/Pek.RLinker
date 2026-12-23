@@ -10,6 +10,10 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rlinker_core::decenter_signal::{
+    parse_name_payload, parse_pull_payload, write_byte_lists, DecenterSyncInfo, DECENTER_CHECK,
+    DECENTER_NOTIFY, DECENTER_PULL, DECENTER_PUSH, HELPER_FALSE,
+};
 use rlinker_core::messenger::{
     tunnel_messenger_ids, MessageResponseWrap, RESPONSE_CODE_ERROR, RESPONSE_CODE_NOT_FOUND,
     RESPONSE_CODE_OK,
@@ -53,6 +57,19 @@ struct ClientEntry {
 
 type Clients = Arc<Mutex<HashMap<String, ClientEntry>>>;
 
+/// decenter 缓存条目（对齐 C# `DecenterCacheInfo`，键改为机 ID）。
+#[derive(Default, Clone)]
+struct DecenterCache {
+    data: Vec<u8>,
+    group_id: String,
+    version: u64,
+    /// 请求方机 ID → 它已见过的版本（C# `DecenterCacheInfo.Versions`）
+    seen: HashMap<String, u64>,
+}
+
+/// decenter 缓存（对齐 C# `DecenterServerMessenger.decenters`）：name → (机 ID → 条目)。
+type Decenters = Arc<Mutex<HashMap<String, HashMap<String, DecenterCache>>>>;
+
 /// 旧中继：机 ID → 控制帧/数据帧发送端。
 type RelayRegistry = Arc<Mutex<HashMap<String, mpsc::Sender<Out>>>>;
 type Relays = Arc<Mutex<HashMap<u64, RelaySession>>>;
@@ -80,6 +97,8 @@ pub struct SignalState {
     clients: Clients,
     relay: RelayRegistry,
     relays: Relays,
+    /// decenter 缓存（Push/Pull/Check/Notify）
+    decenters: Decenters,
     /// 生成新机 ID 用的进程内随机前缀（MongoDB ObjectId 的 5 字节随机段）。
     id_random: [u8; 5],
 }
@@ -100,8 +119,31 @@ impl SignalState {
             clients: Arc::new(Mutex::new(HashMap::new())),
             relay: Arc::new(Mutex::new(HashMap::new())),
             relays: Arc::new(Mutex::new(HashMap::new())),
+            decenters: Arc::new(Mutex::new(HashMap::new())),
             id_random,
         }
+    }
+
+    /// 当前在线（已登录）的机 ID 列表。
+    fn online_ids(&self) -> Vec<String> {
+        self.clients.lock().unwrap().keys().cloned().collect()
+    }
+
+    /// 某台机器所在的分组。
+    fn group_of(&self, id: &str) -> Option<String> {
+        self.clients.lock().unwrap().get(id).map(|e| e.group_id.clone())
+    }
+
+    /// 与 `from` 同组的**其它**在线客户端（C# `signCaching.Get(signin).Where(c => c.MachineId != 自己 && c.Connected)`）。
+    fn same_group_peers(&self, from: &str) -> Vec<ClientEntry> {
+        let map = self.clients.lock().unwrap();
+        let Some(me) = map.get(from) else {
+            return Vec::new();
+        };
+        map.iter()
+            .filter(|(id, e)| id.as_str() != from && e.group_id == me.group_id)
+            .map(|(_, e)| e.clone())
+            .collect()
     }
 
     /// 新机 ID：对齐 C# `SignInServerStore.NewId()` → `ObjectId.NewObjectId().ToString()`（24 位十六进制）。
@@ -456,6 +498,136 @@ async fn handle_messenger(
                     tunnel_messenger_ids::SUCCESS
                 };
                 to.conn.send_only(target_mid, w.serialize()).await;
+            }
+            DECENTER_PUSH => {
+                // C# `DecenterServerMessenger.Push`（2812，SendOnly）
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("decenter Push 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let Some(group_id) = state.group_of(&from) else {
+                    log::warn!("decenter Push：{from} 不在在线表，忽略");
+                    continue;
+                };
+                let info = match DecenterSyncInfo::deserialize(&wrap.payload) {
+                    Ok(Some(i)) => i,
+                    Ok(None) => {
+                        log::warn!("decenter Push 载荷为 null（来自 {from}）");
+                        continue;
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "decenter Push 载荷解析失败（来自 {from}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        continue;
+                    }
+                };
+                let online = state.online_ids();
+                let changed = {
+                    let mut map = state.decenters.lock().unwrap();
+                    let dic = map.entry(info.name.clone()).or_default();
+                    // 清掉已离线连接的缓存（C# 由 30s `ClearTask` 做；Pull/Notify 也本就不含离线，行为等价）
+                    dic.retain(|mid, _| online.iter().any(|o| o == mid));
+                    let cache = dic.entry(from.clone()).or_default();
+                    let changed = cache.data != info.data;
+                    cache.data = info.data.clone();
+                    cache.group_id = group_id;
+                    if changed {
+                        cache.version += 1;
+                    }
+                    changed
+                };
+                if changed {
+                    // C#：`serializer.Serialize(info)` 后 `SendOnly Notify` 给同组其它在线连接
+                    let payload = info.serialize();
+                    for peer in state.same_group_peers(&from) {
+                        let conn = peer.conn.clone();
+                        let p = payload.clone();
+                        let target = peer.machine_name.clone();
+                        tokio::spawn(async move {
+                            if !conn.send_only(DECENTER_NOTIFY, p).await {
+                                log::debug!("decenter Notify 发往 {target} 失败（连接已断）");
+                            }
+                        });
+                    }
+                    log::debug!(
+                        "decenter Push：{} 的 `{}` 有变化（{} 字节），已广播 Notify",
+                        from,
+                        info.name,
+                        info.data.len()
+                    );
+                }
+            }
+            DECENTER_PULL => {
+                // C# `DecenterServerMessenger.Pull`（2813，SendReply）
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("decenter Pull 未登录（conn_id={conn_id}），回 [0]");
+                    send_resp(reply, request_id, RESPONSE_CODE_OK, HELPER_FALSE.to_vec());
+                    continue;
+                };
+                let (name, force) = parse_pull_payload(&wrap.payload);
+                let group = state.group_of(&from);
+                let online = state.online_ids();
+                let out: Option<Vec<Vec<u8>>> = {
+                    let mut map = state.decenters.lock().unwrap();
+                    map.get_mut(&name).map(|dic| {
+                        dic.retain(|mid, _| online.iter().any(|o| o == mid));
+                        let mut out: Vec<Vec<u8>> = Vec::new();
+                        for (mid, cache) in dic.iter_mut() {
+                            // C#：先算是否要回，再把「本次版本」记到请求方名下（无论是否要回）
+                            let seen = cache.seen.get(&from).copied();
+                            let changed = force || seen.map_or(true, |v| v != cache.version);
+                            cache.seen.insert(from.clone(), cache.version);
+                            if mid != &from
+                                && Some(&cache.group_id) == group.as_ref()
+                                && changed
+                            {
+                                out.push(cache.data.clone());
+                            }
+                        }
+                        out
+                    })
+                };
+                match out {
+                    // 没这个 decenter（或无人有缓存）→ `Helper.FalseArray`
+                    None => send_resp(reply, request_id, RESPONSE_CODE_OK, HELPER_FALSE.to_vec()),
+                    Some(list) => {
+                        log::debug!(
+                            "decenter Pull：{from} 拉 `{name}`（force={force}）→ {} 条",
+                            list.len()
+                        );
+                        send_resp(
+                            reply,
+                            request_id,
+                            RESPONSE_CODE_OK,
+                            write_byte_lists(&list),
+                        );
+                    }
+                }
+            }
+            DECENTER_CHECK => {
+                // C# `DecenterServerMessenger.Check`（2816，SendReply）：该连接在该 decenter 下有无缓存
+                let name = match parse_name_payload(&wrap.payload) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        log::warn!("decenter Check 载荷解析失败（{} 字节）: {e}", wrap.payload.len());
+                        String::new()
+                    }
+                };
+                let has = match machine_id.as_ref() {
+                    Some(mid) => {
+                        let map = state.decenters.lock().unwrap();
+                        map.get(&name).map_or(false, |d| d.contains_key(mid))
+                    }
+                    None => false,
+                };
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    if has { HELPER_TRUE.to_vec() } else { HELPER_FALSE.to_vec() },
+                );
             }
             other => {
                 // C# `MessengerResolver.Receive`：没这个插件 → Reply=true 时回 NOT_FOUND

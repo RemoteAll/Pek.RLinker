@@ -1,0 +1,71 @@
+$ErrorActionPreference = 'Continue'
+$root = 'G:\Code\Rust\Pek.RLinker'
+$bin = Join-Path $root 'target\debug'
+$art = Join-Path $root 'artifacts'
+New-Item -ItemType Directory -Force -Path $art | Out-Null
+
+function Start-Bg($exe, $argsArr, $outName, $errName) {
+    $o = Join-Path $art $outName
+    $e = Join-Path $art $errName
+    return Start-Process -FilePath (Join-Path $bin $exe) -ArgumentList $argsArr `
+        -RedirectStandardOutput $o -RedirectStandardError $e -PassThru -WindowStyle Hidden
+}
+
+# decenter 同步（C# DecenterMessenger 2812/2813/2814/2816）端到端：
+# A、B 各自在 /api/vnet 上报自己的 VIP + 自报 LAN，不手工配对端 peers / lans；
+# 期望：A 通过 decenter 收到 B 的 TuntapInfo → 自动派生 192.168.70.0/24 → B，并能把包送给 B
+$sig = Start-Bg 'rlinker-signal.exe' @('--host','127.0.0.1','--control-port','18080','--beacon-port','18081') 'svr-sig.out.txt' 'svr-sig.err.txt'
+Start-Sleep -Milliseconds 800
+$a = Start-Bg 'rlinker-agent.exe' @('--machine-id','A','--server','127.0.0.1','--control-port','18080','--beacon-port','18081','--web-port','18090','--token','test') 'svr-a.out.txt' 'svr-a.err.txt'
+$b = Start-Bg 'rlinker-agent.exe' @('--machine-id','B','--server','127.0.0.1','--control-port','18080','--beacon-port','18081','--web-port','18091','--token','test') 'svr-b.out.txt' 'svr-b.err.txt'
+Start-Sleep -Milliseconds 1800
+
+$hdr = @{'X-Token'='test'}
+$ok = $true
+try {
+    $va = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/vnet' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"vip":"10.0.0.1","lans":{"A":["172.16.1.0/24"]}}' -TimeoutSec 10 -UseBasicParsing
+    Write-Output ("VNET-A: " + $va.Content)
+    $vb = Invoke-WebRequest -Uri 'http://127.0.0.1:18091/api/vnet' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"vip":"10.0.0.2","lans":{"B":["192.168.70.0/24"]}}' -TimeoutSec 10 -UseBasicParsing
+    Write-Output ("VNET-B: " + $vb.Content)
+} catch { Write-Output ("VNET-ERR: " + $_.Exception.Message); $ok = $false }
+
+# 等 decenter 把 B 的 TuntapInfo 同步到 A（300ms 轮询周期）：有上限轮询 A 的 /api/vnet
+$ga = $null
+for ($i = 0; $i -lt 25; $i++) {
+    try {
+        $ga = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/vnet' -Headers $hdr -TimeoutSec 5 -UseBasicParsing
+        if ($ga.Content -like '*192.168.70.0/24*') { break }
+    } catch { Write-Output ("GET-A-ERR: " + $_.Exception.Message) }
+    Start-Sleep -Milliseconds 400
+}
+try {
+    Write-Output ("GET-A: " + $ga.Content)
+    if ($ga.Content -notlike '*192.168.70.0/24*') { Write-Output 'DECENTER-LAN-MISS'; $ok = $false }
+    if ($ga.Content -notlike '*"10.0.0.2":"B"*') { Write-Output 'DECENTER-VIP-MISS'; $ok = $false }
+} catch { Write-Output ("GET-A-ERR: " + $_.Exception.Message); $ok = $false }
+
+try {
+    $inj = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/vnet/inject' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"dst":"192.168.70.7","payload":"decenter"}' -TimeoutSec 25 -UseBasicParsing
+    Write-Output ("INJECT: " + $inj.Content)
+    if ($inj.Content -notlike '*"ok":true*') { Write-Output 'INJECT-NOT-OK'; $ok = $false }
+} catch { Write-Output ("INJECT-ERR: " + $_.Exception.Message); $ok = $false }
+
+# 送到 B 需要按需打洞建 tuntap 通道（约 2 秒），轮询 B 的 rx（有上限）
+$rb = $null
+for ($i = 0; $i -lt 25; $i++) {
+    try {
+        $rb = Invoke-WebRequest -Uri 'http://127.0.0.1:18091/api/vnet/rx' -Headers $hdr -TimeoutSec 5 -UseBasicParsing
+        if ($rb.Content -like '*646563656e746572*') { break }
+    } catch { Write-Output ("RX-B-ERR: " + $_.Exception.Message) }
+    Start-Sleep -Milliseconds 400
+}
+try {
+    Write-Output ("RX-B: " + $rb.Content)
+    if ($rb.Content -notlike '*646563656e746572*') { Write-Output 'RX-B-MISS'; $ok = $false }
+} catch { Write-Output ("RX-B-ERR: " + $_.Exception.Message); $ok = $false }
+
+if ($ok) { Write-Output 'DECENTER-OK' } else { Write-Output 'DECENTER-FAIL' }
+
+foreach ($p in @($a, $b, $sig)) {
+    try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+}

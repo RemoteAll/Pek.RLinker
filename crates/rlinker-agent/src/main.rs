@@ -373,6 +373,84 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    // decenter 同步循环（对齐 C# `DecenterClientTransfer.SyncTask`）：
+    // 每 300ms 检查本机 `TuntapInfo` 有无变化 → 有则 Push（2812）+ Pull（2813）；每 30s Check（2816）一次。
+    {
+        let st = state.clone();
+        let t = transfer.clone();
+        let my_id = config.machine_id.clone();
+        tokio::spawn(async move {
+            use rlinker_core::decenter_signal::DECENTER_NAME_TUNTAP;
+            use rlinker_core::tuntap_signal::TuntapInfo;
+            let mut last_own: Option<Vec<u8>> = None;
+            // 登录成功 → `PushVersion++`（这里直接置标志，首轮就会推一次）
+            let mut need_push = true;
+            let mut tick: u32 = 0;
+            loop {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if !st.connected.load(std::sync::atomic::Ordering::Relaxed) {
+                    continue;
+                }
+                let own = web::own_tuntap_info(&st, &my_id);
+                let bytes = own.serialize();
+                if last_own.as_deref() != Some(bytes.as_slice()) {
+                    last_own = Some(bytes.clone());
+                    need_push = true;
+                }
+                // C# `CheckData`（30s）：服务端没有本端缓存 → `PushVersion++`
+                tick = tick.wrapping_add(1);
+                if tick % 100 == 0
+                    && t.signal.decenter_check(DECENTER_NAME_TUNTAP).await != Some(true)
+                {
+                    need_push = true;
+                }
+                if !need_push {
+                    continue;
+                }
+                need_push = false;
+                if !t
+                    .signal
+                    .decenter_push(DECENTER_NAME_TUNTAP, bytes)
+                    .await
+                {
+                    log::warn!("decenter Push 失败（信令未连接），稍后重试");
+                    need_push = true;
+                    continue;
+                }
+                // C# `SyncData`：Push 后跟一次 Pull（force=false，只拉对端有变化的数据）
+                match t.signal.decenter_pull(DECENTER_NAME_TUNTAP, false).await {
+                    Some(list) => {
+                        let mut changed = 0usize;
+                        {
+                            let mut vn = st.vnet.lock().unwrap();
+                            for d in &list {
+                                match TuntapInfo::deserialize(d) {
+                                    Ok(Some(info)) => {
+                                        if web::apply_peer_tuntap_info(&mut vn, info, &my_id) {
+                                            changed += 1;
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => log::warn!(
+                                        "decenter Pull 收到无法解析的 TuntapInfo（{} 字节）: {e}",
+                                        d.len()
+                                    ),
+                                }
+                            }
+                            if changed > 0 {
+                                web::derive_lan_routes(&mut vn, &my_id);
+                            }
+                        }
+                        if changed > 0 {
+                            log::info!("decenter Pull：更新 {changed} 个对端 TuntapInfo");
+                        }
+                    }
+                    None => log::debug!("decenter Pull：服务端暂无对端数据"),
+                }
+            }
+        });
+    }
+
     // 主循环：处理服务端推送 / 对端信令（messenger 事件 + 旧中继事件）
     while let Some(ev) = events.recv().await {
         match ev {
@@ -437,6 +515,35 @@ async fn main() -> anyhow::Result<()> {
             }
             SignalEvent::RelayClosed { relay_id } => {
                 log::info!("服务端中继已关闭 relay_id={relay_id}");
+            }
+            SignalEvent::DecenterNotify { name, data } => {
+                // C# `DecenterClientMessenger.Notify` → `DecenterClientTransfer.Notify` → `IDecenter.AddData`
+                if name != rlinker_core::decenter_signal::DECENTER_NAME_TUNTAP {
+                    log::debug!("decenter Notify：忽略未知 decenter 名 {name}");
+                    continue;
+                }
+                let my_id = state.config.lock().unwrap().machine_id.clone();
+                match rlinker_core::tuntap_signal::TuntapInfo::deserialize(&data) {
+                    Ok(Some(info)) => {
+                        let machine = info.machine_id.clone();
+                        let changed = {
+                            let mut vn = state.vnet.lock().unwrap();
+                            let changed = web::apply_peer_tuntap_info(&mut vn, info, &my_id);
+                            if changed {
+                                web::derive_lan_routes(&mut vn, &my_id);
+                            }
+                            changed
+                        };
+                        if changed {
+                            log::info!("decenter Notify：更新对端 {machine} 的 TuntapInfo");
+                        }
+                    }
+                    Ok(None) => log::warn!("decenter Notify：TuntapInfo 为 null"),
+                    Err(e) => log::warn!(
+                        "decenter Notify：TuntapInfo 解析失败（{} 字节）: {e}",
+                        data.len()
+                    ),
+                }
             }
         }
     }
