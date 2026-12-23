@@ -32,7 +32,7 @@
 ## 常用命令
 
 ```powershell
-cargo test -p rlinker-core           # 纯逻辑单测（当前 124 个）
+cargo test -p rlinker-core           # 纯逻辑单测（当前 125 个）
 cargo test -p rlinker-rt             # 运行时单测（当前 26 个）
 cargo check --workspace              # 工作区编译
 cargo build --workspace --bins       # 出信令服务端 / agent 二进制
@@ -58,6 +58,7 @@ cargo build --workspace --bins       # 出信令服务端 / agent 二进制
 .\tools\smoke-forwardtest.ps1           # 转发连通测试 2214/2215 冒烟（FWTEST-OK）
 .\tools\smoke-ping.ps1                # 对端延迟 ICMP + SubscribePing 节流冒烟（PING-OK）
 .\tools\interop-multimaster.ps1       # C#↔Rust 多主控双向互通（Rust 主控 → C# 节点；C# 主控 → Rust 节点，INTEROP-MULTIMASTER-OK）
+.\tools\interop-agent-cs-master.ps1   # Rust agent 登录 C# 主控（SignIn_V_1_3_1 → 2138 Import → C# 拨 Rust 节点 → 2105 节点表，INTEROP-AGENT-CS-MASTER-OK）
 ```
 
 ## 互通验证（用户 2026-12-23 口径）
@@ -66,6 +67,8 @@ cargo build --workspace --bins       # 出信令服务端 / agent 二进制
 - **Zig 后置**：`zig/` 暂不动；重心 = Rust ↔ C# 1:1 + **Rust↔C# 互通** + **多节点中继打通**（1 主控 + 多中继节点）。
 - C# 侧可构建（实测）：`tools/cs-interop-build.ps1`（复制到 `G:\Temp\linker-cs` 并删 `global.json` → `dotnet build src\linker\linker.csproj -c Debug`，0 错）。
 - **已实测互通**：C# `linker.exe` 以客户端登录 Rust `rlinker-signal`（`tools/interop-cs-login.ps1` → `INTEROP-LOGIN-OK`；TLS + `SignIn_V_1_3_1` 对上；C# 必须 `common.json` 里 `Install: true` 才会发起登录）。
+- **已实测（反向客户端）**：Rust agent 登录 **C# 主控**（`tools/interop-agent-cs-master.ps1` → `INTEROP-AGENT-CS-MASTER-OK`：`--server 127.0.0.1 --control-port 1802` → `2138 Import`（发给 C# 主控）→ C# 拨 Rust 节点 → `2105 Nodes` 同时见两端节点）。
+  ★ 对外版本号用 `rlinker_core::signin_signal::APP_VERSION = "v2.0.22"`（C# `SignInArgsVersionServer` 拒 `Compare(version,"v1.9.8")<0`，crate 0.1.0 会被拒；`SignInfo.Version`、`7 Version`、`2135 Report` 同一份值）；因版本相同，C# 不再回 `2145 Upgrade`。
 - **已实测中继互通**：Rust agent A → Rust 中继节点 → C# `linker.exe`（`tools/interop-relay-cs.ps1` → `INTEROP-RELAY-OK`；`TcpRelay`、`remote_addr=中继节点`、C# 侧 `relay SendMessage recv 1->1` + TLS）。
 - **已实测多主控互通（双向）**：`tools/interop-multimaster.ps1` → `INTEROP-MULTIMASTER-OK`：
   - 正向 Rust 主控 → C# 节点：agent `POST /api/relay/import` 导入 C# 的 `share key manager` → Rust 主控 10s 拨号 1802（首字节 9 + TLS + `2134 SignIn`）→ 主控 `SignIn 成功 manageable=true` → C# 每 5s `2135 Report`（节点表 `protocol` 0→1）→ `2137 ShareForward` 回 C# `Config.ShareKey` 与日志 128 字节逐字节相同 → `2139 Remove`。

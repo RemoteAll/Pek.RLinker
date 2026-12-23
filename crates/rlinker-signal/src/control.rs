@@ -19,8 +19,8 @@ use rlinker_core::messenger::{
     RESPONSE_CODE_OK,
 };
 use rlinker_core::signin_signal::{
-    new_object_id, SignInPushArgInfo, SignInResponseInfo, SignInfo, SIGNIN_CHECK_SUPER, SIGNIN_EXP,
-    SIGNIN_OFFLINES, SIGNIN_PUSH_ARG, SIGNIN_V_1_3_1, SIGNIN_VERSION,
+    new_object_id, SignInPushArgInfo, SignInResponseInfo, SignInfo, APP_VERSION, SIGNIN_CHECK_SUPER,
+    SIGNIN_EXP, SIGNIN_OFFLINES, SIGNIN_PUSH_ARG, SIGNIN_V_1_3_1, SIGNIN_VERSION,
 };
 use rlinker_core::tuntap_signal::{
     guid_payload, parse_kv_string_guid_payload, parse_string_payload, string_payload,
@@ -1087,7 +1087,9 @@ fn rand_u32() -> u32 {
 // ---------------- 主控→节点拨号（C# SignInTask） / 节点上报（C# ReportTask） ----------------
 
 /// 节点上报的版本串（C# `VersionHelper.Version` = `v{AssemblyVersion 前 3 段}`）。
-const NODE_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+/// 对外报的版本（C# `VersionHelper.Version`）：`2135 Report` 里的 `Version` 与 `7 Version` 回应。
+/// 用 `rlinker_core::signin_signal::APP_VERSION`（C# 参考版本 `v2.0.22`，见该常量注释）。
+const NODE_VERSION: &str = APP_VERSION;
 /// 主控→节点拨号间隔（C# `SignInTask`：`SetIntervalLong(..., 10000)`）。
 const SIGNIN_TASK_INTERVAL: Duration = Duration::from_secs(10);
 /// 拨号/签入超时（C# `CancellationTokenSource(2000)`）。

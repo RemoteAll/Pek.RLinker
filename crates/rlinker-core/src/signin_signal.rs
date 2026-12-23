@@ -13,6 +13,11 @@ use crate::tunnel_signal::IpEndPoint;
 
 /// 对应 C# `SignInMessengerIds.SignIn_V_1_3_1`。
 pub const SIGNIN_V_1_3_1: u16 = 13;
+/// 对外报的版本串（C# `VersionHelper.Version` 同义：`SignInfo.Version`、`7 Version` 回应、`2135 Report` 的 Version）。
+/// 本项目复刺的 C# 参考版本是 `v2.0.22`；C# 服务端 `SignInArgsVersionServer` 会拒
+/// `VersionHelper.Compare(signInfo.Version, "v1.9.8") < 0` 的客户端（回 `need v1.9.8+`），
+/// 用 crate 自己的 `0.1.0` 登录 C# 主控会被拒 → 对外统一报 C# 参考版本。
+pub const APP_VERSION: &str = "v2.0.22";
 /// 对应 C# `SignInMessengerIds` 的其余几条（服务端 `SignInServerMessenger` 实现）：
 /// `Version = 7`（回服务端版本串）、`PushArg = 15`（`SignInPushArgInfo`，`SendOnly`）、
 /// `Offlines = 16`（`List<string>` → 同组离线 ∩ 请求）、`Exp = 17`（续期，回 `Hosts` 数组）、
@@ -348,6 +353,36 @@ mod tests {
         // 计数器只取低 24 位
         let id2 = new_object_id(1, [0xaa; 5], 0xff12_3456);
         assert_eq!(id2, "00000001aaaaaaaaaa123456");
+    }
+
+    /// 对外版本号必须能过 C# 服务端的 `SignInArgsVersionServer`（`Compare(v, "v1.9.8") >= 0`）。
+    /// 这里照 C# `VersionHelper.Compare` 的补齐规则算一遍（major ×10 到 5 位、minor ×10 到 4 位、build ×10 到 3 位）。
+    #[test]
+    fn app_version_passes_csharp_min_version_check() {
+        fn csharp_compare(v1: &str, v2: &str) -> i32 {
+            let parse = |s: &str| -> (i32, i32, i32) {
+                let s = s.trim_start_matches('v');
+                let mut it = s.split('.').map(|x| x.parse::<i32>().unwrap_or(0));
+                (
+                    it.next().unwrap_or(0),
+                    it.next().unwrap_or(0),
+                    it.next().unwrap_or(0),
+                )
+            };
+            let scale = |mut n: i32, limit: i32| {
+                while n < limit && n > 0 {
+                    n *= 10;
+                }
+                n
+            };
+            let (a1, b1, c1) = parse(v1);
+            let (a2, b2, c2) = parse(v2);
+            (scale(a1, 10000) + scale(b1, 1000) + scale(c1, 100))
+                - (scale(a2, 10000) + scale(b2, 1000) + scale(c2, 100))
+        }
+        assert!(csharp_compare(APP_VERSION, "v1.9.8") >= 0);
+        // 反例：crate 自带的 0.1.0 过不了（这正是当初会被拒的原因）
+        assert!(csharp_compare("v0.1.0", "v1.9.8") < 0);
     }
 
     /// 登录附加消息（7/15/16/17/19）的 MemoryPack 布局：黄金向量来自 `tools/cs-relay-vectors`。

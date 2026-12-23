@@ -238,15 +238,17 @@ if ($okA) {
         }
         Write-Output ("CS-SIGNIN-RUST-NODE=" + $csSigned + " RUST-SIGNIN-FROM-CS=" + $rustSigned)
 
-        # Rust 节点 5s 发 2135 Report → C# 收到（版本不同）后回 2145 Upgrade → Rust 日志
+        # 第 49 步起 Rust 报的版本 = C# 参考版本 v2.0.22（`APP_VERSION`）→ C# 收到 2135 Report 后**不再**回 2145 Upgrade
+        # （以前靠版本不等触发 Upgrade 间接证明 Report 到达；现在“C# 收到 Report”改用
+        #  `tools\\interop-agent-cs-master.ps1` 的 2105 节点表断言。这里只看两边 SignIn 日志）
         $upgraded = $false
-        for ($i = 0; $i -lt 20 -and -not $upgraded; $i++) {
+        for ($i = 0; $i -lt 8 -and -not $upgraded; $i++) {
             Start-Sleep -Seconds 1
             $ruAll = (Get-Content $sigLog -Encoding UTF8 -ErrorAction SilentlyContinue) -join "`n"
             if ($ruAll -match 'relay Upgrade：收到可管理 Master 边的升级请求') { $upgraded = $true }
         }
-        Write-Output ("CS-GOT-REPORT-THEN-UPGRADE=" + $upgraded)
-        if ($csSigned -and $rustSigned -and $upgraded) { $okB = $true }
+        Write-Output ("CS-SENT-UPGRADE（版本相同则应为 False）=" + $upgraded)
+        if ($csSigned -and $rustSigned) { $okB = $true }
     }
 }
 $ok = $okA -and $okB

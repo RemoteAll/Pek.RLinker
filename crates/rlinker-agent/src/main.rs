@@ -175,7 +175,7 @@ async fn main() -> anyhow::Result<()> {
             config.machine_name.clone()
         },
         group_id: config.group_id.clone(),
-        version: format!("v{}", env!("CARGO_PKG_VERSION")),
+        version: rlinker_core::signin_signal::APP_VERSION.to_string(),
         // C# `SignInArgsSuperClient.Invoke`：`args.TryAdd("signin-key", Server.SuperKey)` + `"signin-password"`
         args: vec![
             ("signin-key".to_string(), config.super_key.clone()),
