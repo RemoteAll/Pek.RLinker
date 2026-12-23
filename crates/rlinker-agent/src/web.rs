@@ -2058,6 +2058,91 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         };
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
+    if method == "POST" && path == "/api/relay/import" {
+        // 中继主控 `2138 Import`（C# `RelayApiController.Import`）：body `{"share_key":"<base64 shareKey>"}`
+        // → 解 NodeShareInfo 写节点表；回 `{"ok":true,"result":"<C# 同文案>"}`（空串 = 成功）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let share_key = v
+            .get("share_key")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let resp = match t.signal.relay_import(&share_key).await {
+            Some(r) => serde_json::json!({"ok": true, "result": r}),
+            None => serde_json::json!({"ok": false, "error": "Import 无响应"}),
+        };
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/relay/share" {
+        // 中继 `2137 ShareForward`（C# `RelayApiController.Share`）：body `{"node":"<节点 ID>"}`
+        // → 回 `{"ok":true,"share_key":"<base64>"}`（空串 = 无该节点/不可管理/无 Node 边）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let node = v.get("node").and_then(|x| x.as_str()).unwrap_or("");
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let resp = match t.signal.relay_share(node).await {
+            Some(r) => serde_json::json!({"ok": true, "share_key": r}),
+            None => serde_json::json!({"ok": false, "error": "ShareForward 无响应"}),
+        };
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/relay/remove" {
+        // 中继主控 `2139 Remove`（C# `RelayApiController.Remove`）：body `{"node":"<节点 ID>"}`
+        // → 回 `{"ok":true,"result":"<空串=已删 / remove fail>"}`
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let node = v.get("node").and_then(|x| x.as_str()).unwrap_or("");
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let resp = match t.signal.relay_remove(node).await {
+            Some(r) => serde_json::json!({"ok": true, "result": r}),
+            None => serde_json::json!({"ok": false, "error": "Remove 无响应"}),
+        };
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
     if method == "GET" && path == "/api/relay/nodes" {
         if !authorized(&headers, query, &state.token) {
             return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;

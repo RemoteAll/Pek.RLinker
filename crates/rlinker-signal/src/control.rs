@@ -597,28 +597,10 @@ impl RelayMaster {
             );
             return false;
         };
-        n.name = info.name.clone();
-        n.host = info.host.clone();
-        n.protocol = info.protocol;
-        n.connections = info.connections;
-        n.bandwidth = info.bandwidth;
-        n.data_each_month = info.data_each_month;
-        n.data_remain = info.data_remain;
-        n.url = info.url.clone();
-        n.logo = info.logo.clone();
-        n.version = info.version.clone();
-        n.connections_ratio = info.connections_ratio;
-        n.bandwidth_ratio = info.bandwidth_ratio;
-        n.master_count = info.master_count;
-        n.id = info.id;
-        n.bandwidth_each = info.bandwidth_each;
+        // C# `RelayServerNodeStore.Update`：**只改 3 个字段**（Public / Host / BandwidthEach），其余保留原值
         n.public = info.public;
-        n.last_ticks = info.last_ticks;
-        n.manageable = info.manageable;
-        if !info.master_key.is_empty() {
-            n.master_key = info.master_key.clone();
-        }
-        // `ShareKey` 不上线（C# MemoryPack formatter 只写 20 个成员）→ 传入恒空，保留原值
+        n.host = info.host.clone();
+        n.bandwidth_each = info.bandwidth_each;
         true
     }
 
@@ -2961,11 +2943,20 @@ mod tests {
             .unwrap();
         info.name = "renamed".into();
         info.connections = 77;
+        info.public = true;
+        info.host = "127.0.0.1:1802".into();
+        info.bandwidth_each = 88;
         assert!(master.relay_master.update_forward(&info).await);
-        assert_eq!(
-            master.relay_master.inner.lock().unwrap().nodes[&b_id].name,
-            "renamed"
-        );
+        {
+            // C# `RelayServerNodeStore.Update` 只改 Public / Host / BandwidthEach，name/connections 不动
+            let g = master.relay_master.inner.lock().unwrap();
+            let n = &g.nodes[&b_id];
+            assert!(n.public, "2140 UpdateForward 应改主控节点表 Public");
+            assert_eq!(n.host, "127.0.0.1:1802");
+            assert_eq!(n.bandwidth_each, 88);
+            assert_ne!(n.name, "renamed", "主控节点表 name 不该被 UpdateForward 改（C# 只改 3 字段）");
+            assert_ne!(n.connections, 77, "主控节点表 connections 不该被 UpdateForward 改");
+        }
         // 节点侧 2141 Update 是 SendOnly → 等一会儿看节点自己的本机配置被更新
         let mut ok = false;
         for _ in 0..40 {

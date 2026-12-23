@@ -19,11 +19,13 @@ use rlinker_core::model::{TunnelTransportInfo, WanPortInfo};
 use rlinker_core::signin_signal::{SignInResponseInfo, SignInfo, SIGNIN_V_1_3_1};
 use rlinker_core::relay_signal::{
     parse_nodes_payload, relay_ask_request, relay_get_cache_request, RelayAskResultInfo,
-    RelayCacheInfo, RelayServerNodeStoreInfo, RELAY_ASK, RELAY_GET_CACHE, RELAY_NODES,
+    RelayCacheInfo, RelayServerNodeStoreInfo, RELAY_ASK, RELAY_GET_CACHE, RELAY_IMPORT,
+    RELAY_NODES, RELAY_REMOVE, RELAY_SHARE_FORWARD,
 };
 use rlinker_core::tuntap_signal::{
     guid_payload, kv_string_guid_payload, parse_guid_payload, parse_routes_payload,
-    string_payload, ForwardTestWrapInfo, LeaseInfo, TuntapInfo, TT_ID, TT_ID_FORWARD,
+    parse_string_payload, string_payload, ForwardTestWrapInfo, LeaseInfo, TuntapInfo, TT_ID,
+    TT_ID_FORWARD,
     TT_LEASE_ADD_NETWORK, TT_LEASE_CHANGE, TT_LEASE_CHANGE_FORWARD, TT_LEASE_EXP,
     TT_LEASE_GET_NETWORK, TT_LEASE_IP, TT_ROUTES, TT_ROUTES_FORWARD, TT_RUN, TT_RUN_FORWARD,
     TT_SET_ID, TT_SET_ID_FORWARD, TT_STOP, TT_STOP_FORWARD, TT_SUBSCRIBE_FORWARD_TEST,
@@ -354,6 +356,74 @@ impl SignalClient {
                     resp.payload.len()
                 );
                 Vec::new()
+            }
+        }
+    }
+
+    /// 中继主控 `Import`（2138，`SendReply`，C# `RelayApiController.Import` → `RelayMessengerIds.Import`）：
+    /// payload = `serialize(shareKey)`；回 `serialize(result)`（`""` 成功 / `"relay node already exists"` / 错误文本）。
+    /// 需 super 权限（C# 同：非 super 回 `"need super key"`）。
+    pub async fn relay_import(&self, share_key: &str) -> Option<String> {
+        let resp = self
+            .messenger
+            .send_reply(RELAY_IMPORT, string_payload(share_key), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK {
+            log::debug!(
+                "relay Import 失败：code={}（shareKey {} 字符）",
+                resp.code,
+                share_key.len()
+            );
+            return None;
+        }
+        match parse_string_payload(&resp.payload) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                log::warn!("relay Import 响应解析失败（{} 字节）: {e}", resp.payload.len());
+                None
+            }
+        }
+    }
+
+    /// 中继 `ShareForward`（2137，`SendReply`，C# `RelayApiController.Share`）：
+    /// payload = `serialize(nodeId)`；回 `serialize(shareKey)`（空串 = 无该节点/不可管理/无 Node 边）。
+    pub async fn relay_share(&self, node_id: &str) -> Option<String> {
+        let resp = self
+            .messenger
+            .send_reply(RELAY_SHARE_FORWARD, string_payload(node_id), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK {
+            log::debug!("relay ShareForward 失败：node_id={node_id} code={}", resp.code);
+            return None;
+        }
+        match parse_string_payload(&resp.payload) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                log::warn!(
+                    "relay ShareForward 响应解析失败（{} 字节）: {e}",
+                    resp.payload.len()
+                );
+                None
+            }
+        }
+    }
+
+    /// 中继主控 `Remove`（2139，`SendReply`，C# `RelayApiController.Remove`）：
+    /// payload = `serialize(nodeId)`；回 `serialize("")`（删掉）或 `serialize("remove fail")`。
+    pub async fn relay_remove(&self, node_id: &str) -> Option<String> {
+        let resp = self
+            .messenger
+            .send_reply(RELAY_REMOVE, string_payload(node_id), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK {
+            log::debug!("relay Remove 失败：node_id={node_id} code={}", resp.code);
+            return None;
+        }
+        match parse_string_payload(&resp.payload) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                log::warn!("relay Remove 响应解析失败（{} 字节）: {e}", resp.payload.len());
+                None
             }
         }
     }

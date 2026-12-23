@@ -55,6 +55,7 @@ cargo build --workspace --bins       # 出信令服务端 / agent 二进制
 .\tools\smoke-vlsm.ps1                 # VLSM 包钩子端到端冒烟（VLSM-OK）
 .\tools\smoke-forwardtest.ps1           # 转发连通测试 2214/2215 冒烟（FWTEST-OK）
 .\tools\smoke-ping.ps1                # 对端延迟 ICMP + SubscribePing 节流冒烟（PING-OK）
+.\tools\interop-multimaster.ps1       # C#↔Rust 多主控互通（Rust 主控 Import C# shareKey → 拨号 2134 SignIn → 2135 Report → 2137 Share → 2139 Remove，INTEROP-MULTIMASTER-OK）
 ```
 
 ## 互通验证（用户 2026-12-23 口径）
@@ -64,6 +65,7 @@ cargo build --workspace --bins       # 出信令服务端 / agent 二进制
 - C# 侧可构建（实测）：`tools/cs-interop-build.ps1`（复制到 `G:\Temp\linker-cs` 并删 `global.json` → `dotnet build src\linker\linker.csproj -c Debug`，0 错）。
 - **已实测互通**：C# `linker.exe` 以客户端登录 Rust `rlinker-signal`（`tools/interop-cs-login.ps1` → `INTEROP-LOGIN-OK`；TLS + `SignIn_V_1_3_1` 对上；C# 必须 `common.json` 里 `Install: true` 才会发起登录）。
 - **已实测中继互通**：Rust agent A → Rust 中继节点 → C# `linker.exe`（`tools/interop-relay-cs.ps1` → `INTEROP-RELAY-OK`；`TcpRelay`、`remote_addr=中继节点`、C# 侧 `relay SendMessage recv 1->1` + TLS）。
+- **已实测多主控互通**：Rust 主控 ↔ C# 中继节点（`tools/interop-multimaster.ps1` → `INTEROP-MULTIMASTER-OK`：agent `POST /api/relay/import` 导入 C# 的 `share key manager` → Rust 主控 10s 拨号 1802（首字节 9 + TLS + `2134 SignIn`）→ 主控 `SignIn 成功 manageable=true` → C# 每 5s `2135 Report`（节点表 `protocol` 0→1）→ `2137 ShareForward` 回 C# `Config.ShareKey` 与日志 128 字节逐字节相同 → `2139 Remove`）。agent 新增 `POST /api/relay/{import,share,remove}`（`{"share_key":...}` / `{"node":...}`）。
 - C# 配置写在 **exe 同目录** `configs/`：`client.json` 的 `Servers[0].Host`（signin 地址端口，默认 127.0.0.1:1802）、`Groups[0].Id`；`server.json` 的 `ServicePort:1802`/`ApiPort:1803`、`Relay{MasterKey,NodeId,ShareKey…}`；`common.json` 的 `Modes:["client","server"]`（同进程双角色）。
 
 ## 每轮收尾（务必）
