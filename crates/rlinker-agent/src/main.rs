@@ -231,12 +231,14 @@ async fn main() -> anyhow::Result<()> {
         socks5_proxy.set_read_chunk(1200);
         log::info!("FEC 已启用：转发读块降为 1200 字节（对齐 FEC 单符号容量）");
     }
+    let tuntap = rlinker_rt::tuntap_proxy::TuntapProxy::new(config.machine_id.clone());
     let state = Arc::new(AppState {
         config: Mutex::new(config.clone()),
         connected: AtomicBool::new(true),
         transfer: Mutex::new(None),
         connections: Mutex::new(Vec::new()),
-        sessions: Mutex::new(HashMap::new()),
+        tuntap,
+        tuntap_tunnels: Mutex::new(HashMap::new()),
         forward_proxy,
         forward_tunnels: Mutex::new(HashMap::new()),
         socks5_proxy,
@@ -246,6 +248,10 @@ async fn main() -> anyhow::Result<()> {
         portmap: Mutex::new(web::PortMapState::default()),
         token,
     });
+    // 虚拟网卡收包任务（TuntapProxy 的 ip_sink → 写设备 / 网对网转发）
+    state.spawn_vnet_rx();
+    // 虚拟网卡收包任务（TuntapProxy 的 ip_sink → 写设备 / 网对网转发）
+    state.spawn_vnet_rx();
     state.set_transfer(transfer.clone());
 
     // 启动 Web 配置

@@ -26,6 +26,8 @@ pub const DEFAULT_CHANNEL: &str = "default";
 pub const CHANNEL_FORWARD: &str = "forward";
 /// SOCKS5 代理通道名（对齐 C# `linker.messenger.socks5.Socks5Proxy` 的独立事务/通道）。
 pub const CHANNEL_SOCKS5: &str = "socks5";
+/// 虚拟网卡通道名（对齐 C# `linker.messenger.tuntap.client.TuntapProxy.TransactionId => "tuntap"`）。
+pub const CHANNEL_TUNTAP: &str = "tuntap";
 
 /// 旧中继的 `transaction_id` 形如 `relay@{通道}@{rand}`：取回通道名。
 fn relay_channel(transaction_id: &str) -> String {

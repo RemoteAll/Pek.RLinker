@@ -29,7 +29,7 @@
 | **端口转发（mux）** | `linker.forward\ForwardProxy` + `ForwardProxyTcp.cs` / `ForwardProxyUdp.cs` / `ForwardReadPacket.cs` / `ForwardWritePacket.cs` / `ForwardFlags.cs` + `linker.messenger.forward\ForwardProxy.cs`（`Channel` 按 `transaction_id` 分通道） | **第 1+2 步完成（2026-12-23）**：`core::forward` 17 字节报头（**111 条向量一致**，`tools/align-cs-forward.ps1`）+ `rt::forward_proxy` 状态机（4 个 rt 单测）+ **agent 接线**：按 `transaction_id` 分流（`forward` → `ForwardProxy`，其余 `default`/`socks5`/`tuntap` 仍走旧 mux），`/api/forward` 走 `ensure_forward_channel` + `start_forward` | 仍走旧 mux：SOCKS5（协议层+入口已完成待接线）、虚拟网卡；UDP 按意图实现（C# UDP 路径有缺陷，见 §9）；`--fec` 时读块降 1200（C# 只对 tuntap 开 FEC） | 中（主链路已对齐） |
 | **SOCKS5 / HTTP 代理入口** | `linker.messenger.socks5\Socks5Proxy.cs`（+ `Socks5CidrDecenterManager`）+ `linker.libs\socks5\Socks5Parser.cs` / `Socks5Enum.cs` | **第 1~2 步完成（2026-12-23）**：`core::socks5` 1:1 移植（**32 条向量一致**，`tools/align-cs-socks5.ps1`）+ `rt::forward_proxy` 新增 `ListenMode::Socks5` / `start_socks5`（TCP 握手 SOCKS5/HTTP、UDP 中继头剥/套）+ 2 个 rt 单测 + **agent 接线**（独立 `socks5_proxy` 实例、`socks5` 通道、`/api/socks5` → `ensure_socks5_channel` + `start_socks5`）；旧 mux socks5（`rt/socks5.rs`、`add_socks5_listener`、`open_stream`）**已删除** | 偏差：① 对端由 API 显式指定（C# 用 CIDR→机 ID 映射，不做 `MapIp`/CIDR 重映射）；② IPv6 不支持（同 C#）；③ 握手用增长缓冲（C# 21 字节窗口会截断长域名）；④ 修了 C# 四处缺陷（见 `协议规范.md` §9.3）；⑤ 代理入口合进 `ForwardProxy`（C# 是独立进程/端口） | 低（已对齐） |
 | **服务端 Relay** | `linker.messenger.relay`（22 文件 96KB） | 自有 `TcpRelay`（**独立 TCP 连接**，首字节 `0x02` + 长度前缀 JSON 控制 + 中继数据帧；已与 messenger 通道分开） | 机制与协议不同（本轮把它从信令主通道拆出，不再污染 messenger 帧） | 中 |
-| **虚拟网卡 / 租约** | `linker.tun`（12 文件 90KB）+ `linker.messenger.tuntap`（22 文件 148KB） | **第 1 步完成（2026-12-23）**：`core::tuntap` 纯逻辑（`TunPacket::unpack` / `IsCast` 系 / 前缀与网络号 / `FindSubNetworkCidr` / `CidrConnectionTable`）与 C# 黄金向量 **87 条一致**（`tools/align-cs-tuntap.ps1`）+ 4 单测；数据面仍走旧 mux 的 `MUX_IP_PACKET` | 待做：`rt` 的 `tuntap` 通道（**原始 IP 包 + FEC**，对齐 `TuntapProxy`）替换旧 mux；`TuntapMessengerIds`（2200~2221）的配置/租约消息；`TuntapCidrDecenterManager` 的 VLSM / 路由下发 | 中 |
+| **虚拟网卡 / 租约** | `linker.tun`（12 文件 90KB）+ `linker.messenger.tuntap`（22 文件 148KB） | **第 1+2 步完成（2026-12-23）**：`core::tuntap` 纯逻辑（**87 条 C# 向量一致**）+ `rt::tuntap_proxy::TuntapProxy`（原始 IP 包、广播/多播发全部、IP→对端 表、`ip_sink`，2 个 rt 单测）+ agent 接线（`tuntap`/`default` 通道 → `TuntapProxy`，`spawn_vnet_rx`）；**旧 mux（`rt/forward.rs`）已删除** | 待做：`TuntapMessengerIds`（2200~2221）配置/租约消息、`TuntapCidrDecenterManager` 的 VLSM/路由下发、出包未命中自动 `ConnectTunnel(ip)`；`peers`/`routes` 仍由 `/api/vnet` 显式配置（未做 CIDR→机 ID 映射） | 中 |
 | **Web 配置** | `linker.libs\web\WebApiServer.cs` + 各 `*ApiController.cs` | agent 内嵌自有 HTTP `/api/*` | 接口集合与形状不一致（不参与端到端互通） | 低 |
 
 ## 三、处理原则与待办
@@ -79,11 +79,11 @@
    剩下的尾巴：`SignIn` 其它消息（`List`/`Names`/`Version`/`CheckSuper`/`Offlines` 等）、`SignInArgs*` 校验、`TunnelMessenger` 的
    `RouteLevel`/`Network`/`TransportGet|Set`/`Upnp*`/`BindIps`——都属「非打洞主链路」的消息，按需再补。
 3. **转发 mux** ✅（2026-12-23 第 1+2 步完成）：`core::forward` 报头（111 条 C# 向量）+ `rt::forward_proxy` 状态机 + agent 按 `transaction_id` 分通道接线
-   （`forward` 通道 → `ForwardProxy`；`/api/forward` → `ensure_forward_channel` + `start_forward`）；旧 `TunnelMux` 只剩 SOCKS5 / 虚拟网卡在用。
+   （`forward` 通道 → `ForwardProxy`；`/api/forward` → `ensure_forward_channel` + `start_forward`）；旧 `TunnelMux` 已于 2026-12-23 删除（SOCKS5 → `ListenMode::Socks5`，虚拟网卡 → `TuntapProxy`）。
    验证：`smoke-forward.ps1`（FORWARD-OK/CLOSE-OK）、`smoke-forward-udp.ps1`（UDP-FORWARD-OK）、socks5/kcp/fec/vnet/relay 冒烟全 OK。
 4. **socks5 / relay / tuntap（虚拟网卡）**：按 C# 实现逐个替换。
    - **socks5** ✅（2026-12-23，第 1+2 步完成）：协议层 + `ForwardProxy` 入口 + agent 接线，旧 mux socks5 已删除。
-   - **tuntap**：第 1 步 ✅（2026-12-23，`core::tuntap` 纯逻辑 + 87 条 C# 向量）；下一步 `rt` 的 `tuntap` 通道（原始 IP 包 + FEC）替换旧 mux `MUX_IP_PACKET`，再做租约/配置消息。
+   - **tuntap**：第 1+2 步 ✅（2026-12-23，`core::tuntap` + 87 条 C# 向量；`rt::tuntap_proxy` + agent 接线，原始 IP 包走 `tuntap` 通道，旧 mux 已删）；下一步抓租约/配置消息（2200~2221）与 VLSM/路由下发。
 4. 在上述四项对齐之前：**Zig 端不再给自创实现加对齐向量**（避免把偏差固化）。
    （`zig/src/fec.zig` 的 GF(256) 草稿已移出仓库到 `artifacts/fec_gf256_not_committed.zig`，不入库。）
 5. 以后每轮「按推荐继续推进」的推荐顺序改为：**先补 C# 一致性缺口，再做新功能**。

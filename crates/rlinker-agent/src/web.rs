@@ -11,8 +11,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use rlinker_core::vnet;
-use rlinker_rt::forward::TunnelMux;
 use rlinker_rt::forward_proxy::ForwardProxy;
+use rlinker_rt::tuntap_proxy::TuntapProxy;
 use rlinker_rt::transfer::Transfer;
 use rlinker_rt::tun::VnetDevice;
 
@@ -294,12 +294,10 @@ pub async fn start_vnet_device(
                 }
             };
             if vnet::ipv4_is_broadcast(&pkt) {
-                let all: Vec<Arc<TunnelMux>> = {
-                    let s = st.sessions.lock().unwrap();
-                    s.values().cloned().collect()
-                };
-                for mux in &all {
-                    mux.send_ip(pkt.clone()).await;
+                // C# `TuntapProxy.SendAll`：广播包发给所有隧道连接
+                let n = st.tuntap.send_all(pkt.clone()).await;
+                if n == 0 {
+                    log::debug!("虚拟网卡广播包没有在线对端，丢弃（{n} 字节）");
                 }
                 continue;
             }
@@ -311,17 +309,8 @@ pub async fn start_vnet_device(
                 log::debug!("虚拟网卡包 dst={dst} 没有匹配的对端路由，丢弃（{n} 字节）");
                 continue;
             };
-            let mux = {
-                let s = st.sessions.lock().unwrap();
-                s.get(&peer).cloned()
-            };
-            match mux {
-                Some(mux) => {
-                    if !mux.send_ip(pkt).await {
-                        log::warn!("虚拟网卡发包失败：经 {peer} 的隧道发送失败（dst={dst}, {n} 字节）");
-                    }
-                }
-                None => log::debug!("虚拟网卡包 dst={dst} 命中对端 {peer}，但当前没有该对端的隧道，丢弃"),
+            if !st.tuntap.send_to(&peer, pkt).await {
+                log::warn!("虚拟网卡发包失败：经 {peer} 的隧道发送失败（dst={dst}, {n} 字节）");
             }
         }
     });
@@ -393,8 +382,10 @@ pub struct AppState {
     pub connected: AtomicBool,
     pub transfer: Mutex<Option<Transfer>>,
     pub connections: Mutex<Vec<ConnInfo>>,
-    /// 每条已建立隧道的多路复用器（键 = 对端机 ID；旧自创 mux，用于 socks5 / 虚拟网卡）
-    pub sessions: Mutex<HashMap<String, Arc<rlinker_rt::forward::TunnelMux>>>,
+    /// 虚拟网卡数据面代理（对齐 C# `linker.messenger.tuntap.client.TuntapProxy`，`tuntap` 通道，跑原始 IP 包）
+    pub tuntap: Arc<TuntapProxy>,
+    /// `tuntap` / `default` 通道的隧道（对端机 ID → 连接句柄）
+    pub tuntap_tunnels: Mutex<HashMap<String, rlinker_rt::connection::TunnelConn>>,
     /// 端口转发代理（对齐 C# `linker.forward.ForwardProxy`，走 `forward` 通道）
     pub forward_proxy: Arc<ForwardProxy>,
     /// `forward` 通道的隧道（对端机 ID → 连接句柄）
@@ -444,7 +435,8 @@ impl AppState {
             fec: conn.fec,
         };
         self.connections.lock().unwrap().push(info.clone());
-        // 通道分流（对齐 C# `Channel`）：`forward` / `socks5` 通道归各自的 ForwardProxy；其余（default / tuntap）走旧 mux 会话
+        // 通道分流（对齐 C# `Channel`）：`forward` / `socks5` / `tuntap` 各归自己的代理；
+        // `default`（`/api/connect` 建的隧道）也挂在虚拟网卡代理上（兼容旧用法）
         let channel = conn.transaction_id.clone();
         if channel == rlinker_rt::transfer::CHANNEL_FORWARD {
             self.attach_forward_channel(peer, conn, rx, false);
@@ -454,16 +446,55 @@ impl AppState {
             self.attach_forward_channel(peer, conn, rx, true);
             return info;
         }
-        let local_id = self.config.lock().unwrap().machine_id.clone();
-        let mux = rlinker_rt::forward::TunnelMux::start(conn, rx, peer.clone(), local_id);
-        let (ip_tx, mut ip_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
-        mux.set_ip_sink(ip_tx);
-        self.sessions.lock().unwrap().insert(peer.clone(), mux);
-        // 虚拟网卡：收到的对端 IP 包 → 本机 VIP 写设备；其他网段按路由转发（网对网，TTL 递减）
+        self.attach_tuntap_channel(peer, conn, rx);
+        info
+    }
+
+    /// 把一条 `tuntap` / `default` 通道隧道接到虚拟网卡代理：登记发送端 + 泵接收端。
+    fn attach_tuntap_channel(
+        self: &Arc<Self>,
+        peer: String,
+        conn: rlinker_rt::connection::TunnelConn,
+        rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ) {
+        let transport = conn.transport_name.clone();
+        let (tx, mut tx_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+        self.tuntap.add_peer(&peer, tx);
+        {
+            let conn = conn.clone();
+            tokio::spawn(async move {
+                while let Some(pkt) = tx_rx.recv().await {
+                    if !conn.send(pkt).await {
+                        break;
+                    }
+                }
+            });
+        }
+        {
+            let st = self.clone();
+            let peer = peer.clone();
+            let mut rx = rx;
+            tokio::spawn(async move {
+                while let Some(pkt) = rx.recv().await {
+                    st.tuntap.handle_incoming(&peer, pkt).await;
+                }
+                st.tuntap.remove_peer(&peer);
+                st.tuntap_tunnels.lock().unwrap().remove(&peer);
+                log::info!("虚拟网卡通道隧道已断开：对端 {peer}");
+            });
+        }
+        self.tuntap_tunnels.lock().unwrap().insert(peer.clone(), conn);
+        log::info!("虚拟网卡通道隧道已接入 TuntapProxy：对端 {peer}（{transport}）");
+    }
+
+    /// 起虚拟网卡收包任务：`TuntapProxy` 的 `ip_sink` → 本机 VIP 写设备；其他网段按路由转发（网对网，TTL 递减）。
+    /// 对齐 C# `TuntapAdapter`（`Callback.Receive`）。
+    pub fn spawn_vnet_rx(self: &Arc<Self>) {
+        let (ip_tx, mut ip_rx) = tokio::sync::mpsc::channel::<(String, Vec<u8>)>(256);
+        self.tuntap.set_ip_sink(ip_tx);
         let st = self.clone();
-        let from_peer = peer;
         tokio::spawn(async move {
-            while let Some(pkt) = ip_rx.recv().await {
+            while let Some((from_peer, pkt)) = ip_rx.recv().await {
                 let src = vnet::ipv4_src(&pkt).map(|i| i.to_string());
                 let dst = vnet::ipv4_dest(&pkt).map(|i| i.to_string());
                 let payload_hex = vnet::ipv4_payload(&pkt).map(to_hex).unwrap_or_default();
@@ -514,23 +545,11 @@ impl AppState {
                     log::debug!("转发丢弃：TTL 过期（dst={dst4}, 来自 {from_peer}）");
                     continue;
                 }
-                let mux = {
-                    let s = st.sessions.lock().unwrap();
-                    s.get(&peer).cloned()
-                };
-                match mux {
-                    Some(mux) => {
-                        if !mux.send_ip(fwd).await {
-                            log::warn!("转发 IP 包失败：经 {peer} 的隧道发送失败（dst={dst4}）");
-                        }
-                    }
-                    None => log::warn!(
-                        "转发 IP 包失败：dst={dst4} 需要经 {peer}，但当前没有该对端的隧道"
-                    ),
+                if !st.tuntap.send_to(&peer, fwd).await {
+                    log::warn!("转发 IP 包失败：dst={dst4} 需要经 {peer}，但当前没有该对端的隧道");
                 }
             }
         });
-        info
     }
 
     /// 把一条 `forward` / `socks5` 通道隧道接到对应的 `ForwardProxy`：登记对端发送端 + 泵接收端。
@@ -803,19 +822,18 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         }
         let cfg = state.config.lock().unwrap().clone();
         let conns = state.connections.lock().unwrap().clone();
-        let sessions_info = {
-            let sessions = state.sessions.lock().unwrap();
-            sessions
-                .iter()
-                .map(|(peer, mux)| {
-                    serde_json::json!({
-                        "peer": peer,
-                        "active_streams": mux.active_streams(),
-                        "listeners": mux.listener_ports(),
-                    })
+        let sessions_info = state
+            .tuntap
+            .peers()
+            .into_iter()
+            .map(|peer| {
+                serde_json::json!({
+                    "peer": peer,
+                    "active_streams": 0,
+                    "listeners": Vec::<u16>::new(),
                 })
-                .collect::<Vec<_>>()
-        };
+            })
+            .collect::<Vec<_>>();
         let body = serde_json::json!({
             "machine_id": cfg.machine_id,
             "connected": state.connected.load(Ordering::Relaxed),
@@ -1008,20 +1026,11 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
                 .map(|f| f.peer.clone())
         };
         let mut closed = false;
-        if let Some(peer) = owner {
-            // `forward` / `socks5` 通道的监听归各自的 ForwardProxy；其余（若还有）兑底旧 mux
+        if let Some(_peer) = owner {
+            // `forward` / `socks5` 通道的监听归各自的 ForwardProxy
             closed = state.forward_proxy.stop_forward(parsed.local_port);
             if !closed {
                 closed = state.socks5_proxy.stop_forward(parsed.local_port);
-            }
-            if !closed {
-                let mux = {
-                    let sessions = state.sessions.lock().unwrap();
-                    sessions.get(&peer).cloned()
-                };
-                if let Some(mux) = mux {
-                    closed = mux.close_listener(parsed.local_port);
-                }
             }
             state
                 .forwards
@@ -1321,15 +1330,11 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         let Some(peer) = peer else {
             return respond_json(&mut stream, 200, r#"{"ok":false,"error":"no peer route for dst"}"#).await;
         };
-        let mux = {
-            let sessions = state.sessions.lock().unwrap();
-            sessions.get(&peer).cloned()
-        };
-        let Some(mux) = mux else {
+        if !state.tuntap.has_peer(&peer) {
             return respond_json(&mut stream, 200, r#"{"ok":false,"error":"no tunnel to peer"}"#).await;
-        };
+        }
         let pkt = vnet::build_ipv4(src_v4, dst_v4, payload.as_bytes());
-        let sent = mux.send_ip(pkt).await;
+        let sent = state.tuntap.send_to(&peer, pkt).await;
         let resp = serde_json::json!({ "ok": sent, "dst": dst_str, "peer": peer });
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
