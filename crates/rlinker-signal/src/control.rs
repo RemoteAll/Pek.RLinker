@@ -22,16 +22,17 @@ use rlinker_core::signin_signal::{
     new_object_id, SignInResponseInfo, SignInfo, SIGNIN_V_1_3_1,
 };
 use rlinker_core::tuntap_signal::{
-    guid_payload, parse_kv_string_guid_payload, parse_string_payload, ForwardTestWrapInfo,
-    TuntapInfo, TT_ID, TT_ID_FORWARD, TT_ROUTES, TT_ROUTES_FORWARD, TT_RUN, TT_RUN_FORWARD,
-    TT_SET_ID, TT_SET_ID_FORWARD, TT_STOP, TT_STOP_FORWARD, TT_SUBSCRIBE_FORWARD_TEST,
-    TT_SUBSCRIBE_FORWARD_TEST_FORWARD, TT_UPDATE, TT_UPDATE_FORWARD,
+    guid_payload, parse_kv_string_guid_payload, parse_string_payload, string_payload,
+    ForwardTestWrapInfo, TuntapInfo, TT_ID, TT_ID_FORWARD, TT_ROUTES, TT_ROUTES_FORWARD, TT_RUN,
+    TT_RUN_FORWARD, TT_SET_ID, TT_SET_ID_FORWARD, TT_STOP, TT_STOP_FORWARD,
+    TT_SUBSCRIBE_FORWARD_TEST, TT_SUBSCRIBE_FORWARD_TEST_FORWARD, TT_UPDATE, TT_UPDATE_FORWARD,
 };
 use rlinker_core::relay_signal::{
-    node_share_key, nodes_payload, parse_relay_ask_request, parse_relay_get_cache_request,
-    parse_relay_signin_request, MasterConnInfo, MastersRequestInfo, MastersResponseInfo,
-    NodeShareInfo, RelayAskResultInfo, RelayCacheInfo, RelayServerNodeReportInfo,
-    RelayServerNodeStoreInfo, RELAY_ASK, RELAY_GET_CACHE, RELAY_MASTERS, RELAY_NODES, RELAY_REPORT,
+    node_share_key, nodes_payload, parse_node_share_key, parse_relay_ask_request,
+    parse_relay_get_cache_request, parse_relay_signin_request, MasterConnInfo, MastersRequestInfo,
+    MastersResponseInfo, NodeShareInfo, RelayAskResultInfo, RelayCacheInfo,
+    RelayServerNodeReportInfo, RelayServerNodeStoreInfo, RELAY_ASK, RELAY_GET_CACHE, RELAY_IMPORT,
+    RELAY_MASTERS, RELAY_NODES, RELAY_REMOVE, RELAY_REPORT, RELAY_SHARE, RELAY_SHARE_FORWARD,
     RELAY_SIGNIN, TUNNEL_PROTOCOL_TCP,
 };
 use rlinker_core::tuntap_lease::LeaseServer;
@@ -72,6 +73,41 @@ struct ClientEntry {
     conn: MessengerConn,
     /// 挤下线（C# `cache.Connection?.Dispose(9)`）：新登录同机 ID 时唤醒旧连接退出。
     kick: Arc<Notify>,
+    /// C# `SignCacheInfo.Super`（登录 args 的 `signin-key/signin-password` 或 `signin-secretkey` 与配置比对）。
+    super_: bool,
+}
+
+/// C# `Import` 里的 `Regex.Unescape(shareKey)`（`shareKey.Contains("\\u")` 时）：只处理 `\uXXXX`。
+fn unescape_share_key(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() && chars[i + 1] == 'u' && i + 5 < chars.len() {
+            let hex: String = chars[i + 2..i + 6].iter().collect();
+            if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                out.push(ch);
+                i += 6;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// C# `SignInArgsSuperServer.Validate`：args 里 `signin-key`+`signin-password`（或 `signin-secretkey`）
+/// 与 `SignInServerStore.ValidateSuper(key, password)`（= 两者都相等）比对。
+fn super_from_args(args: &[(String, String)], super_key: &str, super_password: &str) -> bool {
+    let get = |k: &str| args.iter().find(|(k2, _)| k2 == k).map(|(_, v)| v.as_str());
+    match (get("signin-key"), get("signin-password")) {
+        (Some(k), Some(p)) => k == super_key && p == super_password,
+        _ => match get("signin-secretkey") {
+            Some(s) => s == super_key && s == super_password,
+            None => false,
+        },
+    }
 }
 
 type Clients = Arc<Mutex<HashMap<String, ClientEntry>>>;
@@ -413,6 +449,67 @@ impl RelayMaster {
         true
     }
 
+    /// C# `NodeReportTransfer.GetShareKey(conn)`（2136，**节点侧**）：连接必须是可管理 Master 边 → 回 `Config.ShareKey`；
+    /// 否则回空串（C# `nodeConnectionTransfer.TryGet(Master, conn.Id) == false || Manageable == false`）。
+    fn share_key_for_conn(&self, conn_id: u64) -> String {
+        let g = self.inner.lock().unwrap();
+        match g.node_conns.get(&conn_id) {
+            Some(nc) if nc.manageable => g.share_key.clone(),
+            _ => {
+                log::debug!("relay Share：conn_id={conn_id} 不是可管理 Master 边，回空");
+                String::new()
+            }
+        }
+    }
+
+    /// C# `NodeReportTransfer.Import(shareKey)`（2138，**主控侧**）：
+    /// 去掉 JSON 的 `\uXXXX` 转义 → base64+AES+MemoryPack 解 `NodeShareInfo` → 写节点表；
+    /// 已在表里 → `"relay node already exists"`；成功 → `""`；解析失败 → 错误文本（C# 返回 `ex.Message`）。
+    fn import_share_key(&self, share_key: &str) -> String {
+        let sk = if share_key.contains("\\u") {
+            unescape_share_key(share_key)
+        } else {
+            share_key.to_string()
+        };
+        let Some(info) = parse_node_share_key(&sk) else {
+            return "shareKey 解析失败（base64/AES/MemoryPack）".to_string();
+        };
+        let mut g = self.inner.lock().unwrap();
+        if g.nodes.contains_key(&info.node_id) {
+            return "relay node already exists".to_string();
+        }
+        let manageable = !info.master_key.trim().is_empty();
+        log::info!(
+            "relay Import：node_id={} name={} host={} manageable={manageable}",
+            info.node_id,
+            info.name,
+            info.host
+        );
+        g.nodes.insert(
+            info.node_id.clone(),
+            RelayServerNodeStoreInfo {
+                node_id: info.node_id.clone(),
+                name: info.name.clone(),
+                host: info.host.clone(),
+                last_ticks: tick_ms(),
+                share_key: sk,
+                master_key: info.master_key.clone(),
+                manageable,
+                // C# `RelayServerNodeStoreInfo` 类默认值
+                url: "https://linker.snltty.com".to_string(),
+                logo: "https://linker.snltty.com/img/logo.png".to_string(),
+                bandwidth_each: 50,
+                ..Default::default()
+            },
+        );
+        String::new()
+    }
+
+    /// C# `NodeReportTransfer.Remove(nodeId)`（2139）。
+    fn remove_node(&self, node_id: &str) -> bool {
+        self.inner.lock().unwrap().nodes.remove(node_id).is_some()
+    }
+
     /// C# `RelayServerMasterTransfer.TryGetRelayCache(key, nodeid)`：
     /// 1. 节点必须在连接表里（`relayServerConnectionTransfer.TryGet(Node, nodeid)`；同进程 → 只认本机节点 ID）；
     /// 2. `relayCaching.TryGetValue(key, …)` 命中（过期视为没有）；
@@ -448,6 +545,8 @@ pub struct SignalState {
     lease: Arc<Mutex<LeaseServer>>,
     /// 生成新机 ID 用的进程内随机前缀（MongoDB ObjectId 的 5 字节随机段）。
     id_random: [u8; 5],
+    /// C# `SignInConfigServerInfo.SuperKey/SuperPassword`（`super` 判定用；C# DEBUG 默认 `Helper.GlobalString`）。
+    super_cred: Arc<Mutex<(String, String)>>,
 }
 
 impl Default for SignalState {
@@ -469,7 +568,24 @@ impl SignalState {
             decenters: Arc::new(Mutex::new(HashMap::new())),
             lease: Arc::new(Mutex::new(LeaseServer::new())),
             id_random,
+            // C# DEBUG：`SignInConfigServerInfo.SuperKey/SuperPassword = Helper.GlobalString`（"snltty"）
+            super_cred: Arc::new(Mutex::new(("snltty".to_string(), "snltty".to_string()))),
         }
+    }
+
+    /// 设定 super 密钥（C# `SignInServerStore.SetSuper`）。
+    pub fn set_super(&self, key: &str, password: &str) {
+        *self.super_cred.lock().unwrap() = (key.to_string(), password.to_string());
+    }
+
+    /// 某在线机是否为 super（C# `SignCacheInfo.Super`）。
+    pub fn is_super(&self, id: &str) -> bool {
+        self.clients
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|e| e.super_)
+            .unwrap_or(false)
     }
 
     /// 中继节点（与中继监听共享的许可表）。
@@ -694,6 +810,11 @@ async fn handle_messenger(
                 } else {
                     info.group_id.clone()
                 };
+                // C# `SignInArgsSuperServer.Validate` + `SignInServerCaching.Sign`：`cache.Super = signInfo.Super`
+                let is_super = {
+                    let (sk, sp) = state.super_cred.lock().unwrap().clone();
+                    super_from_args(&info.args, &sk, &sp)
+                };
                 // 挤下线（C# `cache.Connection?.Dispose(9)`）
                 let old = {
                     let mut map = state.clients.lock().unwrap();
@@ -703,6 +824,7 @@ async fn handle_messenger(
                         group_id: group_id.clone(),
                         conn: conn.clone(),
                         kick: kick.clone(),
+                        super_: is_super,
                     };
                     map.insert(machine_id_new.clone(), entry)
                 };
@@ -717,7 +839,7 @@ async fn handle_messenger(
                 }
                 machine_id = Some(machine_id_new.clone());
                 log::info!(
-                    "客户端登录成功：machine_id={machine_id_new} name={machine_name} group={group_id} addr={peer} conn_id={conn_id}"
+                    "客户端登录成功：machine_id={machine_id_new} name={machine_name} group={group_id} addr={peer} conn_id={conn_id} super={is_super}"
                 );
                 let resp = SignInResponseInfo {
                     status: true,
@@ -1249,6 +1371,64 @@ async fn handle_messenger(
                     if ok { HELPER_TRUE.to_vec() } else { HELPER_FALSE.to_vec() },
                 );
             }
+            RELAY_SHARE => {
+                // C# `RelayMessenger.Share`（2136，节点侧）：回 `serialize(shareKey)`（非可管理 Master 边 → 空串）
+                let sk = state.relay_master.share_key_for_conn(conn_id);
+                send_resp(reply, request_id, RESPONSE_CODE_OK, string_payload(&sk));
+            }
+            RELAY_SHARE_FORWARD => {
+                // C# `RelayMessenger.ShareForward`（2137，主控侧，需 super）：向节点取 shareKey；
+                // 本项目尚无「主控→节点」的 Node 边（SignInTask 未做）→ 一律回空串
+                let node_id = parse_string_payload(&wrap.payload).unwrap_or_default();
+                let is_super = machine_id
+                    .as_ref()
+                    .map(|m| state.is_super(m))
+                    .unwrap_or(false);
+                let payload = if !is_super {
+                    string_payload("need super key")
+                } else {
+                    log::debug!("Relay ShareForward：node_id={node_id} 无 Node 边（拨号未实现），回空");
+                    string_payload("")
+                };
+                send_resp(reply, request_id, RESPONSE_CODE_OK, payload);
+            }
+            RELAY_IMPORT => {
+                // C# `RelayMessenger.Import`（2138，主控侧，需 super）：payload = "shareKey" 字符串 → 回字符串结果
+                let share_key = parse_string_payload(&wrap.payload).unwrap_or_default();
+                let is_super = machine_id
+                    .as_ref()
+                    .map(|m| state.is_super(m))
+                    .unwrap_or(false);
+                let payload = if !is_super {
+                    log::warn!("Relay Import 被拒：不是 super（conn_id={conn_id}）");
+                    string_payload("need super key")
+                } else {
+                    let r = state.relay_master.import_share_key(&share_key);
+                    if r.is_empty() {
+                        log::info!("Relay Import 成功（conn_id={conn_id}）");
+                    } else {
+                        log::warn!("Relay Import 失败: {r}（conn_id={conn_id}）");
+                    }
+                    string_payload(&r)
+                };
+                send_resp(reply, request_id, RESPONSE_CODE_OK, payload);
+            }
+            RELAY_REMOVE => {
+                // C# `RelayMessenger.Remove`（2139，主控侧，需 super）：payload = "nodeId" → `""` / `"remove fail"`
+                let node_id = parse_string_payload(&wrap.payload).unwrap_or_default();
+                let is_super = machine_id
+                    .as_ref()
+                    .map(|m| state.is_super(m))
+                    .unwrap_or(false);
+                let payload = if !is_super {
+                    string_payload("need super key")
+                } else {
+                    let ok = state.relay_master.remove_node(&node_id);
+                    log::info!("Relay Remove：node_id={node_id} 结果={ok}");
+                    string_payload(if ok { "" } else { "remove fail" })
+                };
+                send_resp(reply, request_id, RESPONSE_CODE_OK, payload);
+            }
             RELAY_MASTERS => {
                 // C# `RelayMessenger.Masters`（2147，节点侧）：payload = `MastersRequestInfo`；
                 // 不是可管理 Master 边连接 → 空 `MastersResponseInfo`；否则回分页的 Master 列表
@@ -1561,5 +1741,78 @@ mod tests {
         assert_eq!(r2.count, 3);
         // Addr 填了连接对端地址
         assert!(r2.list[0].addr.is_some());
+    }
+
+    /// C# `SignInArgsSuperServer.Validate`：`signin-key`+`signin-password` 都相等才是 super（`ValidateSuper`）。
+    #[test]
+    fn super_from_args_matches_csharp() {
+        let a = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert!(super_from_args(
+            &[a("signin-key", "snltty"), a("signin-password", "snltty")],
+            "snltty",
+            "snltty"
+        ));
+        assert!(!super_from_args(
+            &[a("signin-key", "snltty"), a("signin-password", "bad")],
+            "snltty",
+            "snltty"
+        ));
+        // 只有 key 没 password → 不判 super（C# 要两个都在才走第一分支）
+        assert!(!super_from_args(
+            &[a("signin-key", "snltty")],
+            "snltty",
+            "snltty"
+        ));
+        // 第二分支：`signin-secretkey` 同时当 key 与 password
+        assert!(super_from_args(&[a("signin-secretkey", "snltty")], "snltty", "snltty"));
+        assert!(!super_from_args(&[a("signin-secretkey", "x")], "snltty", "snltty"));
+        assert!(!super_from_args(&[], "snltty", "snltty"));
+    }
+
+    /// 2136/2138/2139：Share 要可管理 Master 边；Import 解 shareKey 进节点表（已存在 → 固定文案）；Remove 删得掉。
+    #[test]
+    fn share_import_remove_roundtrip() {
+        let m = RelayMaster::new(Arc::new(rlinker_rt::relay_node::RelayNode::new()));
+        m.set_host("127.0.0.1:1802");
+        let mk = m.inner.lock().unwrap().master_key.clone();
+        let a1: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        assert!(m.node_sign_in(1, "M1", &mk, "", false, a1));
+        assert!(m.node_sign_in(2, "M2", "wrong", "", true, a1));
+        // conn 1 可管理 → 回本机 ShareKey；conn 2 不可管理 → 空串；未 SignIn 的 conn → 空串
+        assert!(!m.share_key_for_conn(1).is_empty());
+        assert_eq!(m.share_key_for_conn(2), "");
+        assert_eq!(m.share_key_for_conn(99), "");
+
+        // 造一个外部节点的 shareKey
+        let info = NodeShareInfo {
+            node_id: "node-x".into(),
+            name: "nx".into(),
+            host: "1.2.3.4:1802".into(),
+            master_key: String::new(),
+        };
+        let sk = node_share_key(&info);
+        assert_eq!(m.import_share_key(&sk), "", "首次导入应成功（空串）");
+        assert_eq!(
+            m.import_share_key(&sk),
+            "relay node already exists",
+            "重复导入应返回固定文案（C# nodeStore.Add == false）"
+        );
+        {
+            let g = m.inner.lock().unwrap();
+            let n = g.nodes.get("node-x").expect("节点应进表");
+            assert_eq!(n.host, "1.2.3.4:1802");
+            assert_eq!(n.name, "nx");
+            assert_eq!(n.share_key, sk);
+            // MasterKey 为空 → manageable = false（C# `IsNullOrWhiteSpace(info.MasterKey) == false`）
+            assert!(!n.manageable);
+            assert!(n.last_ticks > 0);
+        }
+        // 非法 shareKey → 错误文本（非空）
+        assert!(!m.import_share_key("not-base64!!").is_empty());
+        // Remove
+        assert!(m.remove_node("node-x"));
+        assert!(!m.remove_node("node-x"));
+        // 删掉后可再次导入
+        assert_eq!(m.import_share_key(&sk), "");
     }
 }

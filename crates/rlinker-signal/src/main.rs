@@ -15,12 +15,15 @@ use tokio::net::{TcpListener, UdpSocket};
 
 use control::{serve, SignalState};
 
-fn parse_args() -> (String, u16, u16, u16) {
+fn parse_args() -> (String, u16, u16, u16, String, String) {
     let mut host = "0.0.0.0".to_string();
     let mut control_port = 18080u16;
     let mut beacon_port = 18081u16;
     // 中继节点端口（C# 中继节点默认 1802）；0 = 不启用
     let mut relay_port = 0u16;
+    // C# `SignInConfigServerInfo.SuperKey/SuperPassword`（DEBUG 默认 `Helper.GlobalString` = "snltty"）
+    let mut super_key = "snltty".to_string();
+    let mut super_password = "snltty".to_string();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -34,10 +37,12 @@ fn parse_args() -> (String, u16, u16, u16) {
             "--relay-port" => {
                 relay_port = args.next().and_then(|v| v.parse().ok()).unwrap_or(relay_port)
             }
+            "--super-key" => super_key = args.next().unwrap_or(super_key),
+            "--super-password" => super_password = args.next().unwrap_or(super_password),
             _ => {}
         }
     }
-    (host, control_port, beacon_port, relay_port)
+    (host, control_port, beacon_port, relay_port, super_key, super_password)
 }
 
 /// 信标 + STUN 服务端（UDP）。
@@ -89,12 +94,13 @@ async fn run_beacon_tcp(addr: SocketAddr) -> std::io::Result<()> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let (host, control_port, beacon_port, relay_port) = parse_args();
+    let (host, control_port, beacon_port, relay_port, super_key, super_password) = parse_args();
     let ip: IpAddr = host.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
 
     // 控制端口：TLS 证书进程启动时自签生成（对齐 C# `MessengerResolver`，两边都不校链）
     let acceptor = rlinker_rt::tls::acceptor()?;
     let state = SignalState::new();
+    state.set_super(&super_key, &super_password);
     let control_listener = TcpListener::bind((host.as_str(), control_port)).await?;
     log::info!("control TCP listening on {host}:{control_port}（ResolverType 分流：1=messenger(TLS)）");
     tokio::spawn(serve(control_listener, acceptor, state.clone()));
