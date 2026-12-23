@@ -17,12 +17,14 @@ use tokio::net::{TcpListener, UdpSocket};
 
 use control::{serve, SignalState};
 
-fn parse_args() -> (String, u16, u16, u16, String, String) {
+fn parse_args() -> (String, u16, u16, u16, u16, String, String) {
     let mut host = "0.0.0.0".to_string();
     let mut control_port = 18080u16;
     let mut beacon_port = 18081u16;
     // 中继节点端口（C# 中继节点默认 1802）；0 = 不启用
     let mut relay_port = 0u16;
+    // Reverse HTTP Host 路由端口（C# `ReverseServerNodeInfo.WebPort`）；0 = 不启用
+    let mut reverse_web_port = 0u16;
     // C# `SignInConfigServerInfo.SuperKey/SuperPassword`（DEBUG 默认 `Helper.GlobalString` = "snltty"）
     let mut super_key = "snltty".to_string();
     let mut super_password = "snltty".to_string();
@@ -39,12 +41,26 @@ fn parse_args() -> (String, u16, u16, u16, String, String) {
             "--relay-port" => {
                 relay_port = args.next().and_then(|v| v.parse().ok()).unwrap_or(relay_port)
             }
+            "--reverse-web-port" => {
+                reverse_web_port = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(reverse_web_port)
+            }
             "--super-key" => super_key = args.next().unwrap_or(super_key),
             "--super-password" => super_password = args.next().unwrap_or(super_password),
             _ => {}
         }
     }
-    (host, control_port, beacon_port, relay_port, super_key, super_password)
+    (
+        host,
+        control_port,
+        beacon_port,
+        relay_port,
+        reverse_web_port,
+        super_key,
+        super_password,
+    )
 }
 
 /// 信标 + STUN 服务端（UDP）。
@@ -96,7 +112,8 @@ async fn run_beacon_tcp(addr: SocketAddr) -> std::io::Result<()> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let (host, control_port, beacon_port, relay_port, super_key, super_password) = parse_args();
+    let (host, control_port, beacon_port, relay_port, reverse_web_port, super_key, super_password) =
+        parse_args();
     let ip: IpAddr = host.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
 
     // 控制端口：TLS 证书进程启动时自签生成（对齐 C# `MessengerResolver`，两边都不校链）
@@ -115,6 +132,13 @@ async fn main() -> anyhow::Result<()> {
     control::spawn_reverse_node_dialer(state.clone());
     control::spawn_reverse_report_task(state.clone());
     state.spawn_reverse_udp_cleanup();
+    // Reverse HTTP Host 路由（C# `UseReverseServer`：`Config.WebPort > 0` → `ReverseProxy.StartHttp(WebPort, 3)`）
+    if reverse_web_port > 0 {
+        match state.start_reverse_http(reverse_web_port).await {
+            Ok(()) => log::debug!("start web forward in {reverse_web_port}"),
+            Err(e) => log::warn!("start web forward in {reverse_web_port} 失败: {e}"),
+        }
+    }
 
     // 中继节点（C# `RelayServerResolver`，`ResolverType.Relay = 2`）：`--relay-port` 非 0 才启用。
     // 许可表先放进程内（C# 是主控 `AddRelay` 下发 + 节点 `2112 GetCache` 拉）；主控 2103/2105 待下一步接。

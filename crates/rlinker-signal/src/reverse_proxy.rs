@@ -8,11 +8,15 @@
 //!      经 Master 边 `SendOnly 2353 ProxyForward` → 等客户端回连（5s）→ 把首包已读字节发过去 → 双向泵。
 //! 3. `stop(port)` 摘掉监听（C# `StopTcp`）。
 //!
-//! 未接（下一步）：UDP（`ReverseProxyUdp`）与 HTTP Host 路由（`AddHttp`/`RemoveHttp` 只登记域名）、
-//! 客户端侧 `ReverseClientMessenger`（`2352 Proxy` 的 `OnConnectTcp`）。
+//! 4. **HTTP Host 路由**（C# `ReverseProxyTcp.GetHost`/`Write404` + `ReverseProxy.StartHttp`）：web 监听
+//!    解析首包 `Host:` → `ReverseMaster::web_connect`（按域名查归属）→ 其余与 TCP 数据连接相同；
+//!    失败写 `web/404.html` / `web/404_default.html` 模板（`{{msg}}` 替换，`HTTP/1.1 200 OK`）。
+//!
+//! 未接（下一步）：流量统计 / 限速（C# `TrafficCacheInfo` 的 `AddBytes`/`TryLimit`）。
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,7 +26,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::oneshot;
 
-use crate::reverse::ReverseMaster;
+use crate::reverse::{ReverseMaster, WebRoute};
 
 /// C# `ReverseProxy.flagBytes = UTF8($"{Helper.GlobalString}.Reverse")` → `"snltty.Reverse"`（14 字节）。
 pub(crate) const FLAG: &[u8] = b"snltty.Reverse";
@@ -48,8 +52,11 @@ struct ProxyInner {
     pending: Mutex<HashMap<u64, oneshot::Sender<TcpStream>>>,
     /// 已起的端口监听（C# `tcpListens`）：port → 任务 AbortHandle
     listens: Mutex<HashMap<i32, tokio::task::AbortHandle>>,
-    /// 已登记的 HTTP 域名（C# `httpCaches`；Host 路由下一步接，这里只记归属）
+    /// 已登记的 HTTP 域名（C# `httpCaches`：`AddHttp` 登记；流量缓存未实现，只记域名集合）
     http_caches: Mutex<HashSet<String>>,
+    /// 已接入的 HTTP 连接（C# `httpConnections`）：id → (Host, 关闭信号)
+    /// `remove_http` 会把同 Host 的在途连接关掉（C# `CloseClientSocket`）
+    http_conns: Mutex<HashMap<u64, (String, oneshot::Sender<()>)>>,
     /// 已起的 UDP 端口监听（C# `udpListens`）：port → AbortHandle
     udp_listens: Mutex<HashMap<i32, tokio::task::AbortHandle>>,
     /// 等回连的 UDP 等待者：id → 交出「回连源地址」的 oneshot（C# `udptcss`）
@@ -75,6 +82,7 @@ impl ReverseProxy {
                 pending: Mutex::new(HashMap::new()),
                 listens: Mutex::new(HashMap::new()),
                 http_caches: Mutex::new(HashSet::new()),
+                http_conns: Mutex::new(HashMap::new()),
                 udp_listens: Mutex::new(HashMap::new()),
                 udp_pending: Mutex::new(HashMap::new()),
                 udp_conns: Mutex::new(HashMap::new()),
@@ -93,7 +101,7 @@ impl ReverseProxy {
         self.inner.listens.lock().unwrap().contains_key(&port)
     }
 
-    /// 登记一个 HTTP 域名（C# `AddHttp`：不含 `.` 时补 `.{Config.Domain}`；Host 路由下一步接）。
+    /// 登记一个 HTTP 域名（C# `AddHttp`：不含 `.` 时补 `.{Config.Domain}`）。
     pub fn add_http(&self, host: &str, config_domain: &str) {
         let h = if host.contains('.') {
             host.to_string()
@@ -103,7 +111,8 @@ impl ReverseProxy {
         self.inner.http_caches.lock().unwrap().insert(h);
     }
 
-    /// 摘掉 HTTP 域名（C# `RemoveHttp`）。
+    /// 摘掉 HTTP 域名并关掉该 Host 的在途连接（C# `RemoveHttp`：`TryRemove(host)` 后
+    /// `foreach (httpConnections.Where(c => c.Value.Host == host)) CloseClientSocket`）。
     pub fn remove_http(&self, host: &str, config_domain: &str) {
         let h = if host.contains('.') {
             host.to_string()
@@ -111,11 +120,39 @@ impl ReverseProxy {
             format!("{host}.{config_domain}")
         };
         self.inner.http_caches.lock().unwrap().remove(&h);
+        let mut g = self.inner.http_conns.lock().unwrap();
+        let ids: Vec<u64> = g
+            .iter()
+            .filter(|(_, (ch, _))| *ch == h)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if let Some((_, tx)) = g.remove(&id) {
+                let _ = tx.send(());
+                log::debug!("reverse proxy：remove_http 关掉连接 id={id}（host={h}）");
+            }
+        }
     }
 
     /// C# `ReverseProxy.Start(port, bufferSize, groupid, super, bandwidth)` 的 TCP 部分：
     /// 绑定失败 → `Err(ex.Message)`（调用方拼 `port 【x】 add fail : <msg>`）；成功 → `Ok(())`。
     pub async fn start_tcp(&self, master: ReverseMaster, port: i32) -> Result<(), String> {
+        self.start_tcp_mode(master, port, false).await
+    }
+
+    /// C# `ReverseProxy.StartHttp(port, 3)`：`StartTcp(port, isweb: true, bufferSize: 3,
+    /// groupid: "3494B7B2-1D9E-4DA2-B4F7-8C439EB03912", cache: null)`——
+    /// 只起 TCP（不按端口查归属，改按首包 `Host:` 头路由）。
+    pub async fn start_http(&self, master: ReverseMaster, port: i32) -> Result<(), String> {
+        self.start_tcp_mode(master, port, true).await
+    }
+
+    async fn start_tcp_mode(
+        &self,
+        master: ReverseMaster,
+        port: i32,
+        is_web: bool,
+    ) -> Result<(), String> {
         if port <= 0 || port > 65535 {
             return Err(format!("port {port} out of range"));
         }
@@ -147,14 +184,17 @@ impl ReverseProxy {
         let _ = &mut listener;
         let me = self.clone();
         let handle = tokio::spawn(async move {
-            me.accept_loop(master, port, listener).await;
+            me.accept_loop(master, port, listener, is_web).await;
         });
         self.inner
             .listens
             .lock()
             .unwrap()
             .insert(port, handle.abort_handle());
-        log::info!("reverse proxy：TCP 监听已起 0.0.0.0:{port}（flag={}）", String::from_utf8_lossy(FLAG));
+        log::info!(
+            "reverse proxy：TCP 监听已起 0.0.0.0:{port}（flag={} isweb={is_web}）",
+            String::from_utf8_lossy(FLAG)
+        );
         Ok(())
     }
 
@@ -379,14 +419,20 @@ impl ReverseProxy {
         }
     }
 
-    async fn accept_loop(self, master: ReverseMaster, port: i32, listener: TcpListener) {
+    async fn accept_loop(
+        self,
+        master: ReverseMaster,
+        port: i32,
+        listener: TcpListener,
+        is_web: bool,
+    ) {
         loop {
             match listener.accept().await {
                 Ok((stream, peer)) => {
                     let me = self.clone();
                     let m = master.clone();
                     tokio::spawn(async move {
-                        me.handle_conn(m, port, stream, peer).await;
+                        me.handle_conn(m, port, stream, peer, is_web).await;
                     });
                 }
                 Err(e) => {
@@ -397,14 +443,17 @@ impl ReverseProxy {
         }
     }
 
-    /// 一条新连接：先判「回连（flag + id）」还是「数据连接」。
+    /// 一条新连接：先判「回连（flag + id）」还是「数据连接」（web 监听按首包 `Host:` 路由）。
     async fn handle_conn(
         &self,
         master: ReverseMaster,
         port: i32,
         mut stream: TcpStream,
         peer: SocketAddr,
+        is_web: bool,
     ) {
+        // C# `BindReceive` 一进来就 `ulong id = ns.Increment()`（回连包也占号）
+        let id = self.next_id();
         let mut buf = vec![0u8; FIRST_BUF];
         let n = match tokio::time::timeout(FIRST_READ_TIMEOUT, stream.read(&mut buf)).await {
             Ok(Ok(k)) => k,
@@ -436,28 +485,79 @@ impl ReverseProxy {
             }
             return;
         }
-        // 数据连接：按端口查归属（C# `TunnelConnect(port, id)` → `ReverseServerCahing.TryGet(port)`）
-        let Some((machine_id, node_id)) = master.cahing_get_port(port) else {
-            log::warn!(
-                "reverse proxy 端口 {port}：ReverseServerCahing 没有归属（{peer} 无法转发），断开"
-            );
-            return;
+        // 数据连接：web 监听按 `Host:` 头走域名（C# `if (token.IsWeb)`），普通监听按端口走
+        // （`TunnelConnect` → `ReverseServerCahing.TryGet(port)`）。
+        let mut http_close: Option<oneshot::Receiver<()>> = None;
+        let (machine_id, node_id, domain) = if is_web {
+            // C# `httpConnections.TryAdd(id, token)`（Host 先空，解析后回填）
+            let (tx, rx) = oneshot::channel::<()>();
+            self.inner
+                .http_conns
+                .lock()
+                .unwrap()
+                .insert(id, (String::new(), tx));
+            http_close = Some(rx);
+            let host = match get_host(&buf[..n]) {
+                Some(h) => h,
+                // C# `GetHost`：首包没有 `\r\n` → `Slice(start, -1)` 抛异常 → 上层 catch → 直接关门
+                None => {
+                    log::debug!("reverse proxy web 端口 {port}：首包没有 CRLF，断开 {peer}");
+                    self.inner.http_conns.lock().unwrap().remove(&id);
+                    return;
+                }
+            };
+            if let Some(e) = self.inner.http_conns.lock().unwrap().get_mut(&id) {
+                e.0 = host.clone();
+            }
+            if host.trim().is_empty() {
+                // C# `string.IsNullOrWhiteSpace(token.Host)` → `Write404(..., "Http host not found")`
+                log::debug!("reverse proxy web 端口 {port}：首包没有 Host 头（{peer}）");
+                write_404(&mut stream, &buf[..n], "Http host not found").await;
+                self.inner.http_conns.lock().unwrap().remove(&id);
+                return;
+            }
+            match master.web_connect(&host) {
+                WebRoute::Ok {
+                    machine_id,
+                    node_id,
+                    domain,
+                } => (machine_id, node_id, domain),
+                WebRoute::Err(err) => {
+                    log::debug!(
+                        "reverse proxy web 端口 {port}：Host={host} 路由失败：{err}（{peer}）"
+                    );
+                    write_404(&mut stream, &buf[..n], &err).await;
+                    self.inner.http_conns.lock().unwrap().remove(&id);
+                    return;
+                }
+                // C# `host.Substring(0, host.Length - domain.Length - 1)` 越界抛异常 → 直接关门（不写 404）
+                WebRoute::Close => {
+                    log::debug!(
+                        "reverse proxy web 端口 {port}：Host={host} 减去 Config.Domain 越界，断开 {peer}"
+                    );
+                    self.inner.http_conns.lock().unwrap().remove(&id);
+                    return;
+                }
+            }
+        } else {
+            // C# `TunnelConnect`：`ReverseServerCahing.TryGet(port, out machineId, out nodeid)`，
+            // 未命中时两个变量是空串，**仍然**照发 `ProxyForward`（找不到边 → false → `Proxy node fail`）
+            let (machine_id, node_id) = master.cahing_get_port(port).unwrap_or_default();
+            if machine_id.trim().is_empty() || node_id.trim().is_empty() {
+                log::warn!(
+                    "reverse proxy 端口 {port}：ReverseServerCahing 没有归属（machine={machine_id:?} node={node_id:?}，{peer}）"
+                );
+            }
+            (machine_id, node_id, String::new())
         };
-        if machine_id.trim().is_empty() || node_id.trim().is_empty() {
-            log::warn!(
-                "reverse proxy 端口 {port}：归属里 machineId/nodeId 为空（{machine_id:?} / {node_id:?}），断开 {peer}"
-            );
-            return;
-        }
-        let id = self.next_id();
         // ★ 先登记等待者再发 2353（C# 是先发后登记，存在竞态；提前登记行为等价且更稳）
         let (tx, rx) = oneshot::channel::<TcpStream>();
         self.inner.pending.lock().unwrap().insert(id, tx);
         let info = ReverseProxyInfo {
             id,
-            domain: String::new(),
+            domain,
             remote_port: port,
-            // C# `ReverseMessenger.TunnelConnect`：`BufferSize = 3`
+            // C# `TunnelConnect` / `WebConnect`：`BufferSize = 3`
             buffer_size: 3,
             machine_id: machine_id.clone(),
             node_id: node_id.clone(),
@@ -466,18 +566,37 @@ impl ReverseProxy {
         };
         if !master.proxy_forward(&info).await {
             self.inner.pending.lock().unwrap().remove(&id);
+            self.inner.http_conns.lock().unwrap().remove(&id);
             log::warn!(
-                "reverse proxy 端口 {port}：2353 ProxyForward 发不出去（没有 {node_id} 的 Master 边），断开 {peer}"
+                "reverse proxy 端口 {port}：2353 ProxyForward 发不出去（没有 {node_id} 的 Master 边），写 404 并断开 {peer}"
             );
+            write_404(&mut stream, &buf[..n], "Proxy node fail").await;
             return;
         }
         log::debug!(
-            "reverse proxy 端口 {port}：id={id} 已发 2353 ProxyForward（machine={machine_id} node={node_id}），等回连"
+            "reverse proxy 端口 {port}：id={id} 已发 2353 ProxyForward（machine={machine_id} node={node_id} isweb={is_web}），等回连"
         );
-        let mut target = match tokio::time::timeout(PAIR_TIMEOUT, rx).await {
+        // 等回连（web 连接还可能被 `remove_http` 关掉 → 一起等）
+        let wait_res = {
+            let wait = tokio::time::timeout(PAIR_TIMEOUT, rx);
+            match http_close.as_mut() {
+                Some(c) => tokio::select! {
+                    r = wait => r,
+                    _ = &mut *c => {
+                        self.inner.pending.lock().unwrap().remove(&id);
+                        self.inner.http_conns.lock().unwrap().remove(&id);
+                        log::debug!("reverse proxy web 端口 {port}：id={id} 等回连时被 remove_http 关闭（{peer}）");
+                        return;
+                    }
+                },
+                None => wait.await,
+            }
+        };
+        let mut target = match wait_res {
             Ok(Ok(s)) => s,
             _ => {
                 self.inner.pending.lock().unwrap().remove(&id);
+                self.inner.http_conns.lock().unwrap().remove(&id);
                 log::debug!("reverse proxy 端口 {port}：id={id} 5s 内没有回连，断开 {peer}");
                 return;
             }
@@ -485,16 +604,107 @@ impl ReverseProxy {
         // C#：`if (length > 0) await token.TargetSocket.SendAsync(buffer1.Memory[..length])`
         if n > 0 {
             if let Err(e) = target.write_all(&buf[..n]).await {
+                self.inner.http_conns.lock().unwrap().remove(&id);
                 log::debug!("reverse proxy 端口 {port}：首包转发失败 id={id}: {e}");
                 return;
             }
         }
         // C#：`Task.WhenAny(CopyToAsync(...), CopyToAsync(...))` → 用 tokio 的 copy_bidirectional
-        match tokio::io::copy_bidirectional(&mut stream, &mut target).await {
+        let copied = match http_close.as_mut() {
+            Some(c) => tokio::select! {
+                r = tokio::io::copy_bidirectional(&mut stream, &mut target) => r,
+                _ = &mut *c => {
+                    self.inner.http_conns.lock().unwrap().remove(&id);
+                    log::debug!("reverse proxy web 端口 {port}：id={id} 传输中被 remove_http 关闭");
+                    return;
+                }
+            },
+            None => tokio::io::copy_bidirectional(&mut stream, &mut target).await,
+        };
+        self.inner.http_conns.lock().unwrap().remove(&id);
+        match copied {
             Ok((a, b)) => log::debug!("reverse proxy 端口 {port}：id={id} 结束（c→s {a} 字节 / s→c {b} 字节）"),
             Err(e) => log::debug!("reverse proxy 端口 {port}：id={id} 传输中断: {e}"),
         }
     }
+}
+
+/// C# `ReverseProxyTcp.getBytes = UTF8("GET / HTTP/")`：首包不是它就不写 404 页，直接关门。
+const GET_BYTES: &[u8] = b"GET / HTTP/";
+/// C# `hostBytes = UTF8("Host: ")`。
+const HOST_BYTES: &[u8] = b"Host: ";
+/// C# `wrapBytes = UTF8("\r\n")`。
+const WRAP_BYTES: &[u8] = b"\r\n";
+
+/// 子串查找（C# `Span.IndexOf`）。
+fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// C# `ReverseProxyTcp.GetHost(buffer)`：取 `Host: ` 之后、`\r\n` 之前（再被 `:` 截断）的值。
+/// - 没有 `Host: ` → `Some("")`（C# 返回 `string.Empty` → 之后按「没有 Host」走 404）；
+/// - 没有 `\r\n` → `None`（C# `Slice(start, -1)` 抛异常 → 上层 catch → 直接关门）。
+fn get_host(buf: &[u8]) -> Option<String> {
+    let Some(start) = find_sub(buf, HOST_BYTES) else {
+        return Some(String::new());
+    };
+    let rest = &buf[start + HOST_BYTES.len()..];
+    let Some(mut length) = find_sub(rest, WRAP_BYTES) else {
+        return None;
+    };
+    if let Some(c) = rest[..length].iter().position(|b| *b == b':') {
+        // C# `if (length1 > 0) length = length1;`
+        if c > 0 {
+            length = c;
+        }
+    }
+    Some(String::from_utf8_lossy(&rest[..length]).into_owned())
+}
+
+/// C# `ReverseProxyTcp.Write404(token, buffer, error)`：首包不是 `GET / HTTP/` → `false`；
+/// 读 `web/404.html`（无则 `web/404_default.html`；空/读不到 → `false`）→ `{{msg}}` 换成 `error` →
+/// 回 `HTTP/1.1 200 OK` + `Content-Length: {f0f.Length}`（C# 用的是**字符串长度**，即 UTF-16 码元数）。
+async fn write_404<W>(stream: &mut W, buf: &[u8], error: &str) -> bool
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    // C# 传整块 8KB 缓冲区（未读部分是池里的旧数据）；这里只比真正读到的字节
+    if buf.len() < GET_BYTES.len() || &buf[..GET_BYTES.len()] != GET_BYTES {
+        return false;
+    }
+    let Some(page) = read_404_page() else {
+        return false;
+    };
+    if page.trim().is_empty() {
+        return false;
+    }
+    let page = page.replace("{{msg}}", error);
+    // C# `f0f.Length` = UTF-16 码元数
+    let content_length: usize = page.chars().map(|c| c.len_utf16()).sum();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {content_length}\r\nContent-type: text/html\r\nServer: linker\r\nConnection: close\r\n\r\n{page}"
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.flush().await;
+    true
+}
+
+/// C# `Path.Join(Helper.CurrentDirectory, "web", "404.html")` → `web/404_default.html`
+/// （C# 启动时 `Directory.SetCurrentDirectory(AppContext.BaseDirectory)`，即 exe 目录）。
+fn read_404_page() -> Option<String> {
+    let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("./"));
+    let exact = dir.join("web").join("404.html");
+    if exact.is_file() {
+        return std::fs::read_to_string(&exact).ok();
+    }
+    let dflt = dir.join("web").join("404_default.html");
+    if dflt.is_file() {
+        return std::fs::read_to_string(&dflt).ok();
+    }
+    None
 }
 
 /// 绑定监听：先试 `[::]` 双栈（C# `socket.IPv6Only(family, false)`），失败退 `0.0.0.0`。
@@ -523,6 +733,41 @@ async fn bind_dual(port: u16) -> std::io::Result<TcpListener> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// C# `GetHost(buffer)`：取 `Host: ` 到 `\r\n`（再被 `:` 截断）之间；
+    /// 无 `Host: ` → 空串；无 `\r\n` → C# 抛异常（`None`）；大小写敏感（`host:` 不算）。
+    #[test]
+    fn get_host_matches_csharp() {
+        assert_eq!(
+            get_host(b"GET / HTTP/1.1\r\nHost: a.example\r\n\r\n"),
+            Some("a.example".to_string())
+        );
+        assert_eq!(
+            get_host(b"GET / HTTP/1.1\r\nhost: bad\r\nHost: b.example:8080\r\n\r\n"),
+            Some("b.example".to_string()),
+            "`Host:` 后的 `:端口` 要截掉；小写 `host:` 不算"
+        );
+        assert_eq!(
+            get_host(b"GET / HTTP/1.1\r\n\r\n"),
+            Some(String::new()),
+            "没有 Host 头 → 空串（不算异常）"
+        );
+        assert_eq!(
+            get_host(b"GET / HTTP/1.1\r\nHost: a.example"),
+            None,
+            "没有 CRLF → C# `Slice(start, -1)` 抛异常"
+        );
+        assert_eq!(get_host(b"hello"), Some(String::new()), "非 HTTP 首包 → 空串");
+    }
+
+    /// C# `Write404`：首包不是 `GET / HTTP/` → 不写（`false`）→ 调用方直接关门。
+    #[tokio::test]
+    async fn write_404_requires_http_get_prefix() {
+        let (mut a, _b) = tokio::io::duplex(4096);
+        // 没有 `GET / HTTP/` 前缀：直接 false（不读模板）
+        assert!(!write_404(&mut a, b"hello world", "x").await);
+        assert!(!write_404(&mut a, b"GET / HTT", "x").await, "不足 10 字节也算不匹配");
+    }
 
     /// C# `UdpTargetCache.Timeout`（`DiffGreater(5 * 60 * 1000)`）/ `UdpTask`：
     /// 超过 5 分钟没流量的映射被摘掉，新鲜的保留；正好 5 分钟不算过期。

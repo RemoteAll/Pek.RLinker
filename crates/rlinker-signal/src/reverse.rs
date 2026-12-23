@@ -50,6 +50,20 @@ pub struct ReverseMaster {
     pub(crate) proxy: Arc<ReverseProxy>,
 }
 
+/// `ReverseMaster::web_connect` 的三种出口（对应 C# `WebConnect` 的返回值 / 抛异常）。
+pub(crate) enum WebRoute {
+    /// 命中归属：`domain` 是去掉 `.{Config.Domain}` 之后那个
+    Ok {
+        machine_id: String,
+        node_id: String,
+        domain: String,
+    },
+    /// 失败文案（C# 返回非空 error → 调用方 `Write404`）
+    Err(String),
+    /// C# 抛异常（`Substring` 越界）→ 连接直接关，不写 404
+    Close,
+}
+
 pub(crate) struct Inner {
     /// C# `Config.NodeId`（`Guid.NewGuid().ToString().ToUpper()`）
     pub(crate) node_id: String,
@@ -1116,6 +1130,48 @@ impl ReverseMaster {
         self.inner.lock().unwrap().cahing.try_get_port(port)
     }
 
+    /// C# `ReverseMessenger.WebConnect(host, port, id)`（**节点侧** HTTP Host 路由）：
+    /// `ReverseServerCahing.TryGet(host)` 命中 → 直接用；
+    /// 未命中 → `Config.Domain` 空 → `Err("Node domain not found")`；
+    /// 去掉 `.{Config.Domain}` 再查 → 未命中 → `Err("Host to machine not found")`；
+    /// 命中 → 交回 `(machineId, masterNodeId, host)`（`host` 是**去掉后缀后**那个，C# 里
+    /// `ReverseProxyInfo.Domain` 就是它）。`ProxyForward` 失败由调用方回 `Proxy node fail`
+    /// （C# 里也是同一句文案）。`WebRoute::Close` = C# `Substring` 越界抛异常。
+    pub(crate) fn web_connect(&self, host: &str) -> WebRoute {
+        let g = self.inner.lock().unwrap();
+        if let Some((machine_id, node_id)) = g.cahing.try_get_domain(host) {
+            return WebRoute::Ok {
+                machine_id,
+                node_id,
+                domain: host.to_string(),
+            };
+        }
+        if g.domain.trim().is_empty() {
+            return WebRoute::Err("Node domain not found".to_string());
+        }
+        // C#：`host = host.Substring(0, host.Length - Config.Domain.Length - 1)`（越界 → 异常）
+        let Some(cut) = host.len().checked_sub(g.domain.len() + 1) else {
+            return WebRoute::Close;
+        };
+        if !host.is_char_boundary(cut) {
+            return WebRoute::Close;
+        }
+        let host = &host[..cut];
+        match g.cahing.try_get_domain(host) {
+            Some((machine_id, node_id)) => WebRoute::Ok {
+                machine_id,
+                node_id,
+                domain: host.to_string(),
+            },
+            None => WebRoute::Err("Host to machine not found".to_string()),
+        }
+    }
+
+    /// C# `ReverseProxy.StartHttp(port, 3)`：节点启动时 `Config.WebPort > 0` 调用（只起 TCP web 监听）。
+    pub async fn start_http(&self, port: i32) -> Result<(), String> {
+        self.proxy.start_http(self.clone(), port).await
+    }
+
     /// C# `ReverseServerNodeTransfer.ProxyForward(info)`（`2353`，**节点侧发出**）：
     /// `TryGet(ConnectionSideType.Master, info.NodeId)`（`NodeId` 是主控的 node_id）→ `SendOnly 2353`。
     pub async fn proxy_forward(&self, info: &ReverseProxyInfo) -> bool {
@@ -1667,5 +1723,149 @@ mod tests {
         assert_eq!(r.message, format!("port 【{PORT}】 remove success"));
         assert!(!node.proxy.is_listening(PORT), "Stop 后 TCP 监听应已停");
         assert!(!node.proxy.is_listening_udp(PORT), "Stop 后 UDP 监听应已停");
+    }
+
+    /// Reverse **HTTP Host 路由**端到端（C# `StartHttp` / `GetHost` / `WebConnect` / `Write404`）：
+    /// web 监听到来请求 → `Host: a.example`：
+    /// - `Config.Domain` 空 → 404 页 `Node domain not found`；
+    /// - `Config.Domain = "example"` 且登记 `a` → 去掉后缀命中归属 → 2353 `ProxyForward` 带 `Domain="a"`；
+    /// - 未知 host → 404 `Host to machine not found`；无 Host 头 → 404 `Http host not found`；
+    /// - 首包不是 `GET / HTTP/` → 不写 404 直接关门。
+    #[tokio::test]
+    async fn http_host_routes_and_404s_like_csharp() {
+        use rlinker_rt::messenger_conn::MessengerConn;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const PORT: i32 = 39611;
+        let node = ReverseMaster::new();
+        node.set_host("127.0.0.1:18080");
+        let (a, b) = tokio::io::duplex(256 * 1024);
+        let (node_side_conn, _node_inbound) = MessengerConn::start(a);
+        let (_master_conn, mut master_inbound) = MessengerConn::start(b);
+        const MASTER_ID: &str = "MASTER-NODE-ID";
+        node.inner.lock().unwrap().node_conns.insert(
+            1,
+            NodeConn {
+                server_id: MASTER_ID.to_string(),
+                manageable: true,
+                addr: "127.0.0.1:5000".parse().unwrap(),
+                conn: Some(node_side_conn),
+            },
+        );
+
+        // C# `UseReverseServer`：`Config.WebPort > 0` → `ReverseProxy.StartHttp(WebPort, 3)`
+        node.start_http(PORT).await.expect("start_http 应成功");
+        assert!(node.proxy.is_listening(PORT), "HTTP 监听应已起（C# tcpListens）");
+
+        // 发一条请求、读回全部响应（写 404 或回连端关闭后读到 EOF）
+        let ask = |req: &'static str| async move {
+            let mut c = tokio::net::TcpStream::connect(("127.0.0.1", PORT as u16))
+                .await
+                .expect("应能连上 web 监听端口");
+            c.write_all(req.as_bytes()).await.unwrap();
+            c.flush().await.unwrap();
+            let mut out = Vec::new();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                c.read_to_end(&mut out),
+            )
+            .await;
+            String::from_utf8_lossy(&out).into_owned()
+        };
+
+        // 1) `Config.Domain` 空 → `Node domain not found`
+        let resp = ask("GET / HTTP/1.1\r\nHost: a.example\r\n\r\n").await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "404 页用 200（实测 {resp:?}）");
+        assert!(resp.contains("Server: linker"), "应有 Server: linker 头");
+        assert!(resp.contains("Node domain not found"), "Configure.Domain 空时文案（实测 {resp:?}）");
+        // Content-Length 按 C# `f0f.Length`（UTF-16 码元数）算
+        {
+            let (head, body) = resp.split_once("\r\n\r\n").expect("应有头体分隔");
+            let cl = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "))
+                .expect("应有 Content-Length");
+            let expect: usize = body.chars().map(|c| c.len_utf16()).sum();
+            assert_eq!(cl, expect.to_string(), "Content-Length 应是 UTF-16 码元数（C# f0f.Length）");
+        }
+
+        // 2) 配好 `Config.Domain` + 登记域名（`AddHttp` 补 `.example`，归属表记原始 `a`）
+        node.inner.lock().unwrap().domain = "example".to_string();
+        let add = ReverseAddInfo {
+            domain: "a".to_string(),
+            remote_port: 0,
+            node_id: MASTER_ID.to_string(),
+            machine_id: "M1".to_string(),
+            group_id: "default".to_string(),
+            ..Default::default()
+        };
+        let r = node.node_start(&add).await;
+        assert_eq!(r.message, "domain 【a】 add success");
+
+        // 请求 `Host: a.example` → 去掉 `.example` 命中 `a` → 2353 ProxyForward（Domain="a"）
+        let client = tokio::spawn(async move {
+            let mut c = tokio::net::TcpStream::connect(("127.0.0.1", PORT as u16))
+                .await
+                .unwrap();
+            c.write_all(b"GET / HTTP/1.1\r\nHost: a.example\r\n\r\n").await.unwrap();
+            c.flush().await.unwrap();
+            let mut out = Vec::new();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                c.read_to_end(&mut out),
+            )
+            .await;
+            String::from_utf8_lossy(&out).into_owned()
+        });
+        let req = tokio::time::timeout(std::time::Duration::from_secs(3), master_inbound.recv())
+            .await
+            .expect("3s 内应收到 2353")
+            .expect("inbound 不应关闭");
+        assert_eq!(req.wrap.messenger_id, rev::PROXY_FORWARD);
+        let info = ReverseProxyInfo::deserialize(&req.wrap.payload)
+            .unwrap()
+            .expect("ReverseProxyInfo 应能解析");
+        assert_eq!(info.domain, "a", "ProxyForward.Domain 是去掉 Config.Domain 后的那个");
+        assert_eq!(info.remote_port, PORT, "RemotePort 是 web 监听端口");
+        assert_eq!(info.buffer_size, 3);
+        assert_eq!(info.machine_id, "M1");
+        assert_eq!(info.node_id, MASTER_ID);
+        assert_eq!(info.protocol_type, rlinker_core::reverse_signal::PROTOCOL_TYPE_TCP);
+        // 客户端（回连）用 flag + id 回连，应收到首包（HTTP 请求）→ 回响应
+        let mut back = tokio::net::TcpStream::connect(("127.0.0.1", PORT as u16))
+            .await
+            .unwrap();
+        let mut flag = Vec::from(crate::reverse_proxy::FLAG);
+        flag.extend_from_slice(&info.id.to_le_bytes());
+        back.write_all(&flag).await.unwrap();
+        back.flush().await.unwrap();
+        let mut buf = [0u8; 256];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(3), back.read(&mut buf))
+            .await
+            .expect("3s 内应收到补发的首包")
+            .unwrap();
+        assert_eq!(&buf[..n], b"GET / HTTP/1.1\r\nHost: a.example\r\n\r\n", "首包应原样补发");
+        back.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+            .await
+            .unwrap();
+        back.flush().await.unwrap();
+        let resp = client.await.unwrap();
+        assert!(resp.ends_with("hi"), "回连端响应应回到客户端（实测 {resp:?}）");
+        drop(back);
+
+        // 3) 未知 host → `Host to machine not found`（去掉 `.example` 后查不到）
+        let resp = ask("GET / HTTP/1.1\r\nHost: zzz.example\r\n\r\n").await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "应写 404 页（实测 {resp:?}）");
+        assert!(resp.contains("Host to machine not found"), "未知 host 文案（实测 {resp:?}）");
+        // 4) 没有 Host 头 → `Http host not found`
+        let resp = ask("GET / HTTP/1.1\r\n\r\n").await;
+        assert!(resp.contains("Http host not found"), "无 Host 文案（实测 {resp:?}）");
+        // 5) 首包不是 `GET / HTTP/` → 不写 404 直接关门（读到 0 字节）
+        let resp = ask("hello").await;
+        assert!(resp.is_empty(), "非 HTTP 首包应直接关门（实测 {resp:?}）");
+
+        // 6) Stop：web 监听摘掉
+        node.proxy.stop(PORT);
+        assert!(!node.proxy.is_listening(PORT), "stop 后监听应已停");
     }
 }

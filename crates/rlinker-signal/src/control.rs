@@ -1053,6 +1053,11 @@ impl SignalState {
         self.reverse_master.spawn_proxy_udp_cleanup();
     }
 
+    /// Reverse HTTP Host 路由监听（C# `UseReverseServer`：`Config.WebPort > 0` → `ReverseProxy.StartHttp(WebPort, 3)`）。
+    pub async fn start_reverse_http(&self, port: u16) -> Result<(), String> {
+        self.reverse_master.start_http(port as i32).await
+    }
+
     /// 设置 Reverse 节点对外地址（`host:port`；C# `BuildShareKey`：生成 shareKey + 本机入节点表）。
     pub fn set_reverse_host(&self, host: &str) {
         self.reverse_master.set_host(host);
