@@ -160,6 +160,58 @@ pub fn resolve_peer(vn: &VnetState, dst: Ipv4Addr) -> Option<String> {
     Some(entries[idx].2.to_string())
 }
 
+/// JSON → `LeaseInfo`（租约管理入口用）。
+fn lease_info_from_json(v: &serde_json::Value) -> rlinker_core::tuntap_signal::LeaseInfo {
+    use rlinker_core::tuntap_signal::{LeaseInfo, LeaseSubInfo};
+    let mut info = LeaseInfo::default();
+    if let Some(ip) = v.get("ip").and_then(|x| x.as_str()) {
+        if let Ok(v4) = ip.trim().parse::<Ipv4Addr>() {
+            info.ip = Some(v4.octets());
+        }
+    }
+    if let Some(p) = v.get("prefix").and_then(|x| x.as_u64()) {
+        if p <= 32 {
+            info.prefix_length = p as u8;
+        }
+    }
+    if let Some(n) = v.get("name").and_then(|x| x.as_str()) {
+        info.name = n.to_string();
+    }
+    if let Some(s) = v.get("sub_name").and_then(|x| x.as_str()) {
+        info.sub_name = s.to_string();
+    }
+    if let Some(subs) = v.get("subs").and_then(|x| x.as_array()) {
+        for it in subs {
+            let mut sub = LeaseSubInfo::default();
+            if let Some(ip) = it.get("ip").and_then(|x| x.as_str()) {
+                if let Ok(v4) = ip.trim().parse::<Ipv4Addr>() {
+                    sub.ip = Some(v4.octets());
+                }
+            }
+            if let Some(p) = it.get("prefix").and_then(|x| x.as_u64()) {
+                if p <= 32 {
+                    sub.prefix_length = p as u8;
+                }
+            }
+            if let Some(n) = it.get("name").and_then(|x| x.as_str()) {
+                sub.name = n.to_string();
+            }
+            info.subs.push(sub);
+        }
+    }
+    info
+}
+
+/// `LeaseInfo` → JSON。
+fn lease_info_json(info: &rlinker_core::tuntap_signal::LeaseInfo) -> serde_json::Value {
+    serde_json::json!({
+        "ip": info.ip.map(|b| format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3])).unwrap_or_default(),
+        "prefix": info.prefix_length,
+        "name": info.name,
+        "sub_name": info.sub_name,
+    })
+}
+
 /// 从 query 字符串里取一个参数（`a=1&b=2`）。本项目只需要极简形式。
 fn query_param(query: &str, key: &str) -> Option<String> {
     for kv in query.split('&') {
@@ -1493,6 +1545,89 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
             }
             j
         };
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    // ---- 租约（TuntapMessengerIds 2208~2213，对齐 C# `LeaseClientTreansfer` / `TuntapApiController`） ----
+    if method == "POST" && path == "/api/lease/network" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => return respond_json(&mut stream, 400, &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#)).await,
+        };
+        let info = lease_info_from_json(&v);
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let ok = t.signal.lease_add_network(&info).await;
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "GET" && path == "/api/lease/network" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let resp = match t.signal.lease_get_network().await {
+            Some(info) => serde_json::json!({"ok": true, "network": lease_info_json(&info)}),
+            None => serde_json::json!({"ok": false, "error": "未取到网段配置（未连接或超时）"}),
+        };
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/lease/ip" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => return respond_json(&mut stream, 400, &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#)).await,
+        };
+        let info = lease_info_from_json(&v);
+        let apply = v.get("apply").and_then(|x| x.as_bool()).unwrap_or(false);
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let Some(got) = t.signal.lease_ip(&info).await else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"LeaseIP 无响应"}"#).await;
+        };
+        if apply {
+            if let Some(bytes) = got.ip {
+                let v4 = Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]);
+                if v4 != Ipv4Addr::UNSPECIFIED {
+                    let my_id = state.config.lock().unwrap().machine_id.clone();
+                    let mut vn = state.vnet.lock().unwrap();
+                    vn.my_vip = Some(IpAddr::V4(v4));
+                    vn.my_prefix = got.prefix_length;
+                    derive_lan_routes(&mut vn, &my_id);
+                }
+            }
+        }
+        let resp = serde_json::json!({"ok": true, "lease": lease_info_json(&got)});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/lease/exp" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let ok = t.signal.lease_exp().await;
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/lease/change" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let ok = t.signal.lease_change().await;
+        let resp = serde_json::json!({"ok": ok});
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
     // ---- TuntapMessenger 2200~2221 的管理入口（对齐 C# `TuntapApiController` 的同名操作） ----

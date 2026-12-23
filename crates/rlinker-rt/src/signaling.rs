@@ -28,9 +28,10 @@ use rlinker_core::signaling::{
 use rlinker_core::signin_signal::{SignInResponseInfo, SignInfo, SIGNIN_V_1_3_1};
 use rlinker_core::tuntap_signal::{
     guid_payload, kv_string_guid_payload, parse_guid_payload, parse_routes_payload,
-    string_payload, TuntapInfo, TT_ID, TT_ID_FORWARD, TT_ROUTES, TT_ROUTES_FORWARD, TT_RUN,
-    TT_RUN_FORWARD, TT_SET_ID, TT_SET_ID_FORWARD, TT_STOP, TT_STOP_FORWARD, TT_UPDATE,
-    TT_UPDATE_FORWARD,
+    string_payload, LeaseInfo, TuntapInfo, TT_ID, TT_ID_FORWARD, TT_LEASE_ADD_NETWORK,
+    TT_LEASE_CHANGE, TT_LEASE_CHANGE_FORWARD, TT_LEASE_EXP, TT_LEASE_GET_NETWORK, TT_LEASE_IP,
+    TT_ROUTES, TT_ROUTES_FORWARD, TT_RUN, TT_RUN_FORWARD, TT_SET_ID, TT_SET_ID_FORWARD, TT_STOP,
+    TT_STOP_FORWARD, TT_UPDATE, TT_UPDATE_FORWARD,
 };
 use rlinker_core::tunnel_signal::{
     TunnelTransportInfo as WireTunnelTransportInfo, TunnelTransportWanPortInfo,
@@ -81,6 +82,8 @@ pub enum SignalEvent {
     TuntapId { respond: oneshot::Sender<[u8; 16]> },
     /// TuntapMessenger `SetID`（2220）：设置自己的 `Guid`
     TuntapSetId { guid: [u8; 16] },
+    /// TuntapMessenger `LeaseChange`（2211）：同组网段变了，需要重新申请 IP（C# `tuntapConfigTransfer.RefreshIP()`）
+    LeaseChange,
 }
 
 type RelayWaiters = Arc<Mutex<HashMap<String, oneshot::Sender<Option<(u64, String)>>>>>;
@@ -251,6 +254,66 @@ impl SignalClient {
     pub async fn tuntap_set_id(&self, target: &str, guid: &[u8; 16]) -> bool {
         self.messenger
             .send_only(TT_SET_ID_FORWARD, kv_string_guid_payload(target, guid))
+            .await
+    }
+
+    /// TuntapMessenger `LeaseAddNetwork`（2208，`SendOnly`）：给本分组配置网段。
+    pub async fn lease_add_network(&self, info: &LeaseInfo) -> bool {
+        self.messenger
+            .send_only(TT_LEASE_ADD_NETWORK, info.serialize())
+            .await
+    }
+
+    /// TuntapMessenger `LeaseGetNetwork`（2209，`SendReply`）：取本分组的网段配置。
+    pub async fn lease_get_network(&self) -> Option<LeaseInfo> {
+        let resp = self
+            .messenger
+            .send_reply(TT_LEASE_GET_NETWORK, Vec::new(), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK {
+            log::debug!("LeaseGetNetwork 失败：code={}", resp.code);
+            return None;
+        }
+        match LeaseInfo::deserialize(&resp.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("LeaseGetNetwork 响应解析失败（{} 字节）: {e}", resp.payload.len());
+                None
+            }
+        }
+    }
+
+    /// TuntapMessenger `LeaseIP`（2210，`SendReply`）：申请 IP（`info.ip` 传 0.0.0.0 即动态分配）。
+    pub async fn lease_ip(&self, info: &LeaseInfo) -> Option<LeaseInfo> {
+        let resp = self
+            .messenger
+            .send_reply(TT_LEASE_IP, info.serialize(), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK {
+            log::debug!("LeaseIP 失败：code={}", resp.code);
+            return None;
+        }
+        match LeaseInfo::deserialize(&resp.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("LeaseIP 响应解析失败（{} 字节）: {e}", resp.payload.len());
+                None
+            }
+        }
+    }
+
+    /// TuntapMessenger `LeaseExp`（2213）：续期。
+    ///
+    /// C# 客户端用 `SendReply` 发，但服务端 `LeaseExp` 处理器**不回**任何响应（C# 那边每次都等满 15s 超时）；
+    /// 这里改发 `SendOnly`（flag 位不同，双方服务端都不看该位），语义一致且不白等 15 秒（偏差已记录）。
+    pub async fn lease_exp(&self) -> bool {
+        self.messenger.send_only(TT_LEASE_EXP, Vec::new()).await
+    }
+
+    /// TuntapMessenger `LeaseChangeForward`（2212，`SendOnly`）：通知同组其它端重新申请 IP。
+    pub async fn lease_change(&self) -> bool {
+        self.messenger
+            .send_only(TT_LEASE_CHANGE_FORWARD, Vec::new())
             .await
     }
 
@@ -759,6 +822,12 @@ async fn handle_inbound(ev_tx: &mpsc::Sender<SignalEvent>, req: InboundRequest) 
                 req.wrap.payload.len()
             ),
         },
+        TT_LEASE_CHANGE => {
+            // C# `TuntapClientMessenger.LeaseChange`（2211）：同组网段变了 → 重新申请 IP
+            if ev_tx.send(SignalEvent::LeaseChange).await.is_err() {
+                log::debug!("LeaseChange 事件无法送出（上层已退出）");
+            }
+        }
         DECENTER_NOTIFY => {
             // C# `DecenterClientMessenger.Notify`（2814，服务端广播同组某端的新数据）
             match DecenterSyncInfo::deserialize(&req.wrap.payload) {

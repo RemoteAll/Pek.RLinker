@@ -30,6 +30,11 @@ use rlinker_core::tuntap_signal::{
     TT_ID, TT_ID_FORWARD, TT_ROUTES, TT_ROUTES_FORWARD, TT_RUN, TT_RUN_FORWARD, TT_SET_ID,
     TT_SET_ID_FORWARD, TT_STOP, TT_STOP_FORWARD, TT_UPDATE, TT_UPDATE_FORWARD,
 };
+use rlinker_core::tuntap_lease::LeaseServer;
+use rlinker_core::tuntap_signal::{
+    LeaseInfo, TT_LEASE_ADD_NETWORK, TT_LEASE_CHANGE, TT_LEASE_CHANGE_FORWARD, TT_LEASE_EXP,
+    TT_LEASE_GET_NETWORK, TT_LEASE_IP,
+};
 use rlinker_core::tunnel_signal::{
     IpEndPoint, TunnelTransportWanPortInfo, TunnelWanPortProtocolInfo,
     TunnelTransportInfo as WireTunnelTransportInfo, HELPER_TRUE,
@@ -104,6 +109,8 @@ pub struct SignalState {
     relays: Relays,
     /// decenter 缓存（Push/Pull/Check/Notify）
     decenters: Decenters,
+    /// IP 租约（C# `LeaseServerTreansfer`：2208~2213）
+    lease: Arc<Mutex<LeaseServer>>,
     /// 生成新机 ID 用的进程内随机前缀（MongoDB ObjectId 的 5 字节随机段）。
     id_random: [u8; 5],
 }
@@ -125,6 +132,7 @@ impl SignalState {
             relay: Arc::new(Mutex::new(HashMap::new())),
             relays: Arc::new(Mutex::new(HashMap::new())),
             decenters: Arc::new(Mutex::new(HashMap::new())),
+            lease: Arc::new(Mutex::new(LeaseServer::new())),
             id_random,
         }
     }
@@ -170,6 +178,14 @@ impl SignalState {
         }
         Some((f.machine_name.clone(), f.group_id.clone(), t.clone()))
     }
+}
+
+/// 当前 Unix 秒（租约的「现在」，对齐 C# `DateTime.Now` 的时间基准）。
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn rand_u32() -> u32 {
@@ -649,6 +665,118 @@ async fn handle_messenger(
                 };
                 // C#：对端 `SetID` 的 payload 只有 `info.Value`（Guid）
                 to.conn.send_only(TT_SET_ID, guid_payload(&g)).await;
+            }
+            TT_LEASE_ADD_NETWORK => {
+                // C# `TuntapServerMessenger.LeaseAddNetwork`（2208，SendOnly）：按分组配一个网段
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("LeaseAddNetwork 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let Some(group) = state.group_of(&from) else {
+                    log::warn!("LeaseAddNetwork：{from} 不在在线表，忽略");
+                    continue;
+                };
+                let info = match LeaseInfo::deserialize(&wrap.payload) {
+                    Ok(Some(i)) => i,
+                    Ok(None) => {
+                        log::warn!("LeaseAddNetwork 载荷为 null（来自 {from}）");
+                        continue;
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "LeaseAddNetwork 载荷解析失败（来自 {from}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        continue;
+                    }
+                };
+                let now = now_secs();
+                let mut lease = state.lease.lock().unwrap();
+                let _ = lease.cleanup(now);
+                lease.add_network(&group, &info, now);
+                log::info!(
+                    "LeaseAddNetwork：分组 {group} 网段 {:?}/{} 子网 {} 个",
+                    info.ip,
+                    info.prefix_length,
+                    info.subs.len()
+                );
+            }
+            TT_LEASE_GET_NETWORK => {
+                // C# `LeaseGetNetwork`（2209，SendReply）：取本分组的网段配置（没配 → IP=0.0.0.0 /24）
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("LeaseGetNetwork 未登录（conn_id={conn_id}）");
+                    continue;
+                };
+                let Some(group) = state.group_of(&from) else {
+                    continue;
+                };
+                let now = now_secs();
+                let mut lease = state.lease.lock().unwrap();
+                let _ = lease.cleanup(now);
+                let info = lease.get_network(&group);
+                drop(lease);
+                send_resp(reply, request_id, RESPONSE_CODE_OK, info.serialize());
+            }
+            TT_LEASE_IP => {
+                // C# `LeaseIP`（2210，SendReply）：按 `machine_id` 分 IP
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("LeaseIP 未登录（conn_id={conn_id}）");
+                    continue;
+                };
+                let Some(group) = state.group_of(&from) else {
+                    continue;
+                };
+                let info = match LeaseInfo::deserialize(&wrap.payload) {
+                    Ok(Some(i)) => i,
+                    Ok(None) => {
+                        log::warn!("LeaseIP 载荷为 null（来自 {from}）");
+                        continue;
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "LeaseIP 载荷解析失败（来自 {from}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        continue;
+                    }
+                };
+                let now = now_secs();
+                let mut lease = state.lease.lock().unwrap();
+                let _ = lease.cleanup(now);
+                let result = lease.lease_ip(&from, &group, &info, now);
+                drop(lease);
+                log::debug!("LeaseIP：{from}（分组 {group}）→ {:?}", result.ip);
+                send_resp(reply, request_id, RESPONSE_CODE_OK, result.serialize());
+            }
+            TT_LEASE_CHANGE_FORWARD => {
+                // C# `LeaseChangeForward`（2212，SendOnly）：同组其它在线连接广播 `LeaseChange`（2211）
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("LeaseChangeForward 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                for peer in state.same_group_peers(&from) {
+                    let conn = peer.conn.clone();
+                    let target = peer.machine_name.clone();
+                    tokio::spawn(async move {
+                        if !conn.send_only(TT_LEASE_CHANGE, Vec::new()).await {
+                            log::debug!("LeaseChange 发往 {target} 失败（连接已断）");
+                        }
+                    });
+                }
+            }
+            TT_LEASE_EXP => {
+                // C# `LeaseExp`（2213）：续期（`SendReply` 由客户端发，服务端不回体）
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("LeaseExp 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let Some(group) = state.group_of(&from) else {
+                    continue;
+                };
+                let now = now_secs();
+                let mut lease = state.lease.lock().unwrap();
+                let _ = lease.cleanup(now);
+                lease.lease_exp(&from, &group, now);
             }
             DECENTER_PUSH => {
                 // C# `DecenterServerMessenger.Push`（2812，SendOnly）
