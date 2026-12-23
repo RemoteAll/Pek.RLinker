@@ -7,6 +7,7 @@
 mod control;
 mod reverse;
 mod reverse_proxy;
+mod updater;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -17,7 +18,20 @@ use tokio::net::{TcpListener, UdpSocket};
 
 use control::{serve, SignalState};
 
-fn parse_args() -> (String, u16, u16, u16, u16, String, String) {
+struct Args {
+    host: String,
+    control_port: u16,
+    beacon_port: u16,
+    relay_port: u16,
+    reverse_web_port: u16,
+    update_url: String,
+    update_interval: u64,
+    update_check: bool,
+    super_key: String,
+    super_password: String,
+}
+
+fn parse_args() -> Args {
     let mut host = "0.0.0.0".to_string();
     let mut control_port = 18080u16;
     let mut beacon_port = 18081u16;
@@ -25,6 +39,10 @@ fn parse_args() -> (String, u16, u16, u16, u16, String, String) {
     let mut relay_port = 0u16;
     // Reverse HTTP Host 路由端口（C# `ReverseServerNodeInfo.WebPort`）；0 = 不启用
     let mut reverse_web_port = 0u16;
+    // C# `ConfigCommonInfo`：Updater 的更新源 / 检查间隔 / 是否自动检查
+    let mut update_url = updater::DEFAULT_UPDATE_URL.to_string();
+    let mut update_interval = updater::DEFAULT_UPDATE_INTERVAL_SECONDS;
+    let mut update_check = true;
     // C# `SignInConfigServerInfo.SuperKey/SuperPassword`（DEBUG 默认 `Helper.GlobalString` = "snltty"）
     let mut super_key = "snltty".to_string();
     let mut super_password = "snltty".to_string();
@@ -47,20 +65,36 @@ fn parse_args() -> (String, u16, u16, u16, u16, String, String) {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(reverse_web_port)
             }
+            "--update-url" => update_url = args.next().unwrap_or(update_url),
+            "--update-interval" => {
+                update_interval = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(update_interval)
+            }
+            "--update-check" => {
+                update_check = args
+                    .next()
+                    .map(|v| !matches!(v.as_str(), "0" | "false" | "off" | "no"))
+                    .unwrap_or(update_check)
+            }
             "--super-key" => super_key = args.next().unwrap_or(super_key),
             "--super-password" => super_password = args.next().unwrap_or(super_password),
             _ => {}
         }
     }
-    (
+    Args {
         host,
         control_port,
         beacon_port,
         relay_port,
         reverse_web_port,
+        update_url,
+        update_interval,
+        update_check,
         super_key,
         super_password,
-    )
+    }
 }
 
 /// 信标 + STUN 服务端（UDP）。
@@ -112,8 +146,18 @@ async fn run_beacon_tcp(addr: SocketAddr) -> std::io::Result<()> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let (host, control_port, beacon_port, relay_port, reverse_web_port, super_key, super_password) =
-        parse_args();
+    let Args {
+        host,
+        control_port,
+        beacon_port,
+        relay_port,
+        reverse_web_port,
+        update_url,
+        update_interval,
+        update_check,
+        super_key,
+        super_password,
+    } = parse_args();
     let ip: IpAddr = host.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
 
     // 控制端口：TLS 证书进程启动时自签生成（对齐 C# `MessengerResolver`，两边都不校链）
@@ -128,6 +172,13 @@ async fn main() -> anyhow::Result<()> {
     control::spawn_node_dialer(state.clone());
     control::spawn_report_task(state.clone());
     // Reverse 模块同一套任务（C# 是第二个 `NodeReportTransfer` 实例：2336 SignIn / 2337 Report）
+    // Updater（C# `UpdaterServerTransfer.CheckTask`：`CheckUpdate` 时每 `UpdateIntervalSeconds` 秒查一次版本）
+    state.set_updater_config(updater::UpdaterConfig {
+        update_url,
+        interval_seconds: update_interval,
+        check_update: update_check,
+    });
+    state.spawn_updater_check_task();
     state.set_reverse_host(&format!("{host}:{control_port}"));
     control::spawn_reverse_node_dialer(state.clone());
     control::spawn_reverse_report_task(state.clone());

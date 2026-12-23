@@ -58,6 +58,7 @@ use rlinker_core::tunnel_signal::{
     TunnelTransportInfo as WireTunnelTransportInfo, HELPER_TRUE,
 };
 use crate::reverse::ReverseMaster;
+use crate::updater::{UpdaterConfig, UpdaterHelper, UpdaterState};
 use rlinker_rt::messenger_conn::{InboundRequest, MessengerConn};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -964,18 +965,11 @@ pub struct SignalState {
     offline: Arc<Mutex<HashMap<String, String>>>,
     /// C# `UpdaterServerTransfer.updateInfo`：未配更新源时 `Status = Checked`、`Version = null`。
     updater: Arc<Mutex<UpdaterState>>,
+    /// C# `UpdaterHelper`（`updateInfo` 与上面那份共享；检查 / 下载 / 解压）
+    updater_helper: UpdaterHelper,
     /// Reverse 模块服务端状态（C# `ReverseServerNodeReportTransfer` + `ReverseServerNodeStore`，
     /// 节点表/边/deny/分享钥匙；`2328 Nodes`、`2336 SignIn`、`2337 Report`、`2340 Import` 等都用它）。
     reverse_master: ReverseMaster,
-}
-
-/// C# `UpdaterInfo` 的服务端状态（字段取 `UpdaterServerTransfer.updateInfo` 的四个）。
-#[derive(Clone, Debug, Default)]
-struct UpdaterState {
-    version: Option<String>,
-    status: u8,
-    length: i64,
-    current: i64,
 }
 
 impl Default for SignalState {
@@ -991,6 +985,7 @@ impl SignalState {
             *b = (rand_u32() & 0xff) as u8;
         }
         let relay_master = RelayMaster::new(Arc::new(rlinker_rt::relay_node::RelayNode::new()));
+        let updater_helper: UpdaterHelper;
         Self {
             clients: Arc::new(Mutex::new(HashMap::new())),
             relay_master,
@@ -1001,12 +996,23 @@ impl SignalState {
             super_cred: Arc::new(Mutex::new(("snltty".to_string(), "snltty".to_string()))),
             offline: Arc::new(Mutex::new(HashMap::new())),
             // C# `UpdaterServerTransfer`：`new UpdaterInfo { Status = UpdaterStatus.Checked }`
-            updater: Arc::new(Mutex::new(UpdaterState {
-                version: None,
-                status: UPDATER_STATUS_CHECKED,
-                length: 0,
-                current: 0,
-            })),
+            updater: {
+                let u = Arc::new(Mutex::new(UpdaterState {
+                    version: None,
+                    msg: None,
+                    date_time: None,
+                    status: UPDATER_STATUS_CHECKED,
+                    length: 0,
+                    current: 0,
+                }));
+                updater_helper = UpdaterHelper::new(
+                    u.clone(),
+                    Arc::new(Mutex::new(UpdaterConfig::default())),
+                    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+                );
+                u
+            },
+            updater_helper,
             reverse_master: ReverseMaster::new(),
         }
     }
@@ -1021,6 +1027,22 @@ impl SignalState {
             .filter(|(id, e)| e.group_id == f.group_id && id.as_str() != except)
             .map(|(id, e)| (id.clone(), e.conn.clone()))
             .collect()
+    }
+
+    /// C# `IUpdaterCommonStore` 的三个字段（`UpdateUrl` / `UpdateIntervalSeconds` / `CheckUpdate`）。
+    pub fn set_updater_config(&self, cfg: UpdaterConfig) {
+        self.updater_helper.set_config(cfg);
+    }
+
+    /// C# `UpdaterServerTransfer.CheckTask()`：`CheckUpdate` 时每 `UpdateIntervalSeconds` 秒 `GetUpdateInfo`
+    /// （`TimerHelper.SetIntervalLong` 先跑一次再定时）。
+    pub fn spawn_updater_check_task(&self) {
+        self.updater_helper.spawn_check_task();
+    }
+
+    /// C# `UpdaterServerTransfer.Confirm(version)`（= `Helper.AppUpdate` → `OnUpdate` → `UpdaterHelper.Confirm`）。
+    pub fn updater_confirm(&self, version: &str) {
+        self.updater_helper.confirm(version);
     }
 
     /// 设定 super 密钥（C# `SignInServerStore.SetSuper`）。
@@ -2557,8 +2579,9 @@ async fn handle_messenger(
                 let version = parse_string_payload(&wrap.payload).unwrap_or_default();
                 if state.relay_master.master_conn_manageable(conn_id) {
                     log::info!(
-                        "relay Upgrade：收到可管理 Master 边的升级请求（version={version}）；C# Helper.AppUpdate 未接 OnUpdate，本项目同为空转"
+                        "relay Upgrade：收到可管理 Master 边的升级请求（version={version}）→ Helper.AppUpdate → UpdaterHelper.Confirm"
                     );
+                    state.updater_confirm(&version);
                 }
             }
             RELAY_MASTERS => {
@@ -3251,8 +3274,9 @@ async fn handle_messenger(
                 let version = parse_string_payload(&wrap.payload).unwrap_or_default();
                 if state.reverse_master.master_conn_manageable(conn_id) {
                     log::info!(
-                        "reverse Upgrade：收到可管理 Master 边的升级请求（version={version}）；C# Helper.AppUpdate 未接 OnUpdate，本项目同为空转"
+                        "reverse Upgrade：收到可管理 Master 边的升级请求（version={version}）→ Helper.AppUpdate → UpdaterHelper.Confirm"
                     );
+                    state.updater_confirm(&version);
                 }
             }
             rev::START_FORWARD => {
@@ -3544,11 +3568,12 @@ async fn handle_messenger(
             upd::MSG => {
                 // C# `UpdaterServerMessenger.Msg`（2614）：`serialize(updaterServerTransfer.Get())`（完整 `UpdaterInfo`；
                 // `MachineId`/`Msg`/`DateTime` 未赋值 → null）
+                // （C# `serializer.Serialize(updaterServerTransfer.Get())`：Msg/DateTime 也带上）
                 let u = state.updater.lock().unwrap().clone();
                 let info = UpdaterInfo {
                     version: u.version,
-                    msg: None,
-                    date_time: None,
+                    msg: u.msg,
+                    date_time: u.date_time,
                     machine_id: None,
                     status: u.status,
                     length: u.length,
@@ -3577,9 +3602,8 @@ async fn handle_messenger(
                 if version.trim().is_empty() {
                     continue;
                 }
-                log::info!(
-                    "updater ConfirmServer：super 请求服务器更新到 {version}（UpdaterHelper 下载/安装未移植，仅记日志）"
-                );
+                log::info!("updater ConfirmServer：super 请求服务器更新到 {version} → UpdaterHelper 下载/解压");
+                state.updater_confirm(&version);
             }
             upd::EXIT_SERVER => {
                 // C# `UpdaterServerMessenger.ExitServer`（2609，super）：`Helper.AppExit(1)`

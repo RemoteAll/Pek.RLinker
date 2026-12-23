@@ -21,3 +21,6 @@ serde_json = { workspace = true }
 log = { workspace = true }
 env_logger = { workspace = true }
 anyhow = { workspace = true }
+# C# `UpdaterHelper`：`HttpClient`（检查/下载）+ `ZipFile.OpenRead`（解压 updater.zip）
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
