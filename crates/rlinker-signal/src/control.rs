@@ -26,9 +26,10 @@ use rlinker_core::signin_signal::{
     new_object_id, SignInResponseInfo, SignInfo, SIGNIN_V_1_3_1,
 };
 use rlinker_core::tuntap_signal::{
-    guid_payload, parse_kv_string_guid_payload, parse_string_payload, TuntapInfo,
-    TT_ID, TT_ID_FORWARD, TT_ROUTES, TT_ROUTES_FORWARD, TT_RUN, TT_RUN_FORWARD, TT_SET_ID,
-    TT_SET_ID_FORWARD, TT_STOP, TT_STOP_FORWARD, TT_UPDATE, TT_UPDATE_FORWARD,
+    guid_payload, parse_kv_string_guid_payload, parse_string_payload, ForwardTestWrapInfo,
+    TuntapInfo, TT_ID, TT_ID_FORWARD, TT_ROUTES, TT_ROUTES_FORWARD, TT_RUN, TT_RUN_FORWARD,
+    TT_SET_ID, TT_SET_ID_FORWARD, TT_STOP, TT_STOP_FORWARD, TT_SUBSCRIBE_FORWARD_TEST,
+    TT_SUBSCRIBE_FORWARD_TEST_FORWARD, TT_UPDATE, TT_UPDATE_FORWARD,
 };
 use rlinker_core::tuntap_lease::LeaseServer;
 use rlinker_core::tuntap_signal::{
@@ -665,6 +666,56 @@ async fn handle_messenger(
                 };
                 // C#：对端 `SetID` 的 payload 只有 `info.Value`（Guid）
                 to.conn.send_only(TT_SET_ID, guid_payload(&g)).await;
+            }
+            TT_SUBSCRIBE_FORWARD_TEST_FORWARD => {
+                // C# `TuntapServerMessenger.SubscribeForwardTestForward`（2215）：payload = `TuntapForwardTestWrapInfo`，
+                // 向 `info.MachineId` 那台机 SendReply(2214)（对端跑完 TCP 连通测试后把填好 `Error` 的同一个 Wrap 回来），
+                // 再把对端的响应 ReplyOnly 给请求方；找不到目标 → ReplyOnly 空载荷（C# `Helper.EmptyArray`）
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("SubscribeForwardTestForward 未登录（conn_id={conn_id}），回空");
+                    send_resp(reply, request_id, RESPONSE_CODE_OK, Vec::new());
+                    continue;
+                };
+                let info = match ForwardTestWrapInfo::deserialize(&wrap.payload) {
+                    Ok(Some(i)) => i,
+                    Ok(None) => {
+                        log::warn!("SubscribeForwardTestForward 载荷为 null（来自 {from}）");
+                        send_resp(reply, request_id, RESPONSE_CODE_OK, Vec::new());
+                        continue;
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "SubscribeForwardTestForward 载荷解析失败（来自 {from}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        send_resp(reply, request_id, RESPONSE_CODE_OK, Vec::new());
+                        continue;
+                    }
+                };
+                let Some((_, _, to)) = state.lookup(&from, &info.machine_id) else {
+                    log::warn!(
+                        "SubscribeForwardTestForward 找不到目标：{from} → {}（不在线或不同组），回空",
+                        info.machine_id
+                    );
+                    send_resp(reply, request_id, RESPONSE_CODE_OK, Vec::new());
+                    continue;
+                };
+                let payload = wrap.payload.clone();
+                tokio::spawn(async move {
+                    // C#：`messengerSender.SendReply(MessengerId = SubscribeForwardTest)`（默认超时）
+                    let resp = to
+                        .conn
+                        .send_reply(TT_SUBSCRIBE_FORWARD_TEST, payload, SIGNAL_TIMEOUT)
+                        .await;
+                    if resp.code != RESPONSE_CODE_OK {
+                        log::debug!(
+                            "SubscribeForwardTestForward：目标 {} 未返回测试结果（code={}）",
+                            info.machine_id,
+                            resp.code
+                        );
+                    }
+                    send_resp(reply, request_id, RESPONSE_CODE_OK, resp.payload);
+                });
             }
             TT_LEASE_ADD_NETWORK => {
                 // C# `TuntapServerMessenger.LeaseAddNetwork`（2208，SendOnly）：按分组配一个网段

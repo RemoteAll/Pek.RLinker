@@ -28,10 +28,11 @@ use rlinker_core::signaling::{
 use rlinker_core::signin_signal::{SignInResponseInfo, SignInfo, SIGNIN_V_1_3_1};
 use rlinker_core::tuntap_signal::{
     guid_payload, kv_string_guid_payload, parse_guid_payload, parse_routes_payload,
-    string_payload, LeaseInfo, TuntapInfo, TT_ID, TT_ID_FORWARD, TT_LEASE_ADD_NETWORK,
-    TT_LEASE_CHANGE, TT_LEASE_CHANGE_FORWARD, TT_LEASE_EXP, TT_LEASE_GET_NETWORK, TT_LEASE_IP,
-    TT_ROUTES, TT_ROUTES_FORWARD, TT_RUN, TT_RUN_FORWARD, TT_SET_ID, TT_SET_ID_FORWARD, TT_STOP,
-    TT_STOP_FORWARD, TT_UPDATE, TT_UPDATE_FORWARD,
+    string_payload, ForwardTestWrapInfo, LeaseInfo, TuntapInfo, TT_ID, TT_ID_FORWARD,
+    TT_LEASE_ADD_NETWORK, TT_LEASE_CHANGE, TT_LEASE_CHANGE_FORWARD, TT_LEASE_EXP,
+    TT_LEASE_GET_NETWORK, TT_LEASE_IP, TT_ROUTES, TT_ROUTES_FORWARD, TT_RUN, TT_RUN_FORWARD,
+    TT_SET_ID, TT_SET_ID_FORWARD, TT_STOP, TT_STOP_FORWARD, TT_SUBSCRIBE_FORWARD_TEST,
+    TT_SUBSCRIBE_FORWARD_TEST_FORWARD, TT_UPDATE, TT_UPDATE_FORWARD,
 };
 use rlinker_core::tunnel_signal::{
     TunnelTransportInfo as WireTunnelTransportInfo, TunnelTransportWanPortInfo,
@@ -82,6 +83,11 @@ pub enum SignalEvent {
     TuntapId { respond: oneshot::Sender<[u8; 16]> },
     /// TuntapMessenger `SetID`（2220）：设置自己的 `Guid`
     TuntapSetId { guid: [u8; 16] },
+    /// TuntapMessenger `SubscribeForwardTest`（2214）：对端请本机跑一遍转发连通测试（C# `TuntapPingTransfer.SubscribeForwardTest`）
+    TuntapForwardTest {
+        wrap: ForwardTestWrapInfo,
+        respond: oneshot::Sender<Vec<u8>>,
+    },
     /// TuntapMessenger `LeaseChange`（2211）：同组网段变了，需要重新申请 IP（C# `tuntapConfigTransfer.RefreshIP()`）
     LeaseChange,
 }
@@ -255,6 +261,43 @@ impl SignalClient {
         self.messenger
             .send_only(TT_SET_ID_FORWARD, kv_string_guid_payload(target, guid))
             .await
+    }
+
+    /// TuntapMessenger `SubscribeForwardTestForward`（2215，`SendReply`）：让 `wrap.machine_id` 那台机跑转发连通测试。
+    /// C# `TuntapApiController.SubscribeForwardTest`：`Timeout = 2000`；只有响应 `OK` 且载荷非空才用对端回的结果。
+    pub async fn tuntap_forward_test(
+        &self,
+        wrap: &ForwardTestWrapInfo,
+    ) -> Option<ForwardTestWrapInfo> {
+        let resp = self
+            .messenger
+            .send_reply(
+                TT_SUBSCRIBE_FORWARD_TEST_FORWARD,
+                wrap.serialize(),
+                Duration::from_millis(2000),
+            )
+            .await;
+        if resp.code != RESPONSE_CODE_OK || resp.payload.is_empty() {
+            log::debug!(
+                "SubscribeForwardTestForward 无数据：target={} code={} 载荷 {} 字节",
+                wrap.machine_id,
+                resp.code,
+                resp.payload.len()
+            );
+            return None;
+        }
+        match ForwardTestWrapInfo::deserialize(&resp.payload) {
+            Ok(Some(w)) => Some(w),
+            Ok(None) => None,
+            Err(e) => {
+                log::warn!(
+                    "SubscribeForwardTestForward 响应解析失败（target={}，{} 字节）: {e}",
+                    wrap.machine_id,
+                    resp.payload.len()
+                );
+                None
+            }
+        }
     }
 
     /// TuntapMessenger `LeaseAddNetwork`（2208，`SendOnly`）：给本分组配置网段。
@@ -822,6 +865,33 @@ async fn handle_inbound(ev_tx: &mpsc::Sender<SignalEvent>, req: InboundRequest) 
                 req.wrap.payload.len()
             ),
         },
+        TT_SUBSCRIBE_FORWARD_TEST => {
+            // C# `TuntapClientMessenger.SubscribeForwardTest`（2214）：对端请本机跑转发连通测试，
+            // 跑完把填好 `Error` 的 `TuntapForwardTestWrapInfo` 回给对端
+            match ForwardTestWrapInfo::deserialize(&req.wrap.payload) {
+                Ok(Some(wrap)) => {
+                    let (otx, orx) = oneshot::channel();
+                    if ev_tx
+                        .send(SignalEvent::TuntapForwardTest { wrap, respond: otx })
+                        .await
+                        .is_err()
+                    {
+                        req.respond(RESPONSE_CODE_ERROR, Vec::new());
+                        return;
+                    }
+                    tokio::spawn(async move {
+                        if let Ok(payload) = orx.await {
+                            req.respond(RESPONSE_CODE_OK, payload);
+                        }
+                    });
+                }
+                Ok(None) => log::warn!("Tuntap SubscribeForwardTest 载荷为 null"),
+                Err(e) => log::warn!(
+                    "Tuntap SubscribeForwardTest 载荷解析失败（{} 字节）: {e}",
+                    req.wrap.payload.len()
+                ),
+            }
+        }
         TT_LEASE_CHANGE => {
             // C# `TuntapClientMessenger.LeaseChange`（2211）：同组网段变了 → 重新申请 IP
             if ev_tx.send(SignalEvent::LeaseChange).await.is_err() {

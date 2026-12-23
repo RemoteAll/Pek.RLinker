@@ -1,0 +1,61 @@
+﻿# 转发连通测试端到端冒烟（TuntapMessengerIds.SubscribeForwardTest 2214 / SubscribeForwardTestForward 2215）：
+#   起 signal + A/B -> A 请 B 跑测试：
+#     PASS 项（连 B 自己的 web 端口）→ error 为空；
+#     FAIL 项（连一个没人监听的端口）→ error 非空；
+#     machine_id = A（自己）→ 本地跑；
+#     machine_id = 不存在 → 服务端回空载荷（Helper.EmptyArray），客户端沿用原始 Wrap（error 全空）。
+$ErrorActionPreference = 'Continue'
+$root = 'G:\Code\Rust\Pek.RLinker'
+$bin = Join-Path $root 'target\debug'
+$art = Join-Path $root 'artifacts'
+New-Item -ItemType Directory -Force -Path $art | Out-Null
+
+function Start-Bg($exe, $argsArr, $outName, $errName) {
+    return Start-Process -FilePath (Join-Path $bin $exe) -ArgumentList $argsArr `
+        -RedirectStandardOutput (Join-Path $art $outName) -RedirectStandardError (Join-Path $art $errName) -PassThru -WindowStyle Hidden
+}
+function PostApi($port, $path, $body) {
+    $hdr = @{'X-Token'='test'}
+    return (Invoke-WebRequest -Uri ("http://127.0.0.1:$port$path") -Method POST -Headers $hdr -ContentType 'application/json' -Body $body -TimeoutSec 20 -UseBasicParsing).Content
+}
+
+$sig = Start-Bg 'rlinker-signal.exe' @('--host','127.0.0.1','--control-port','18480','--beacon-port','18481') 'sv-ft-sig.out.txt' 'sv-ft-sig.err.txt'
+Start-Sleep -Milliseconds 800
+$a = Start-Bg 'rlinker-agent.exe' @('--machine-id','A','--server','127.0.0.1','--control-port','18480','--beacon-port','18481','--web-port','18490','--token','test') 'sv-ft-a.out.txt' 'sv-ft-a.err.txt'
+$b = Start-Bg 'rlinker-agent.exe' @('--machine-id','B','--server','127.0.0.1','--control-port','18480','--beacon-port','18481','--web-port','18491','--token','test') 'sv-ft-b.out.txt' 'sv-ft-b.err.txt'
+Start-Sleep -Milliseconds 1800
+
+$ok = $true
+# B 的 web 端口一定在监听 → 用作「连通」项；18499 上没人监听 → 用作「不通」项
+try {
+    $body = '{"machine_id":"B","list":[{"listen_port":19201,"connect_addr":"127.0.0.1","connect_port":18491},{"listen_port":19202,"connect_addr":"127.0.0.1","connect_port":18499}]}'
+    $r = PostApi 18490 '/api/tuntap/forwardtest' $body
+    Write-Output ("FT-REMOTE: " + $r)
+    if ($r -notlike '*"ok":true*') { Write-Output 'FT-REMOTE-NOT-OK'; $ok = $false }
+    if ($r -notlike '*"connect_addr":"127.0.0.1","connect_port":18491,"error":"","listen_port":19201*') { Write-Output 'FT-PASS-ITEM-WRONG'; $ok = $false }
+    if ($r -like '*"connect_addr":"127.0.0.1","connect_port":18499,"error":"","listen_port":19202*') { Write-Output 'FT-FAIL-ITEM-EMPTY-ERROR'; $ok = $false }
+    if ($r -notlike '*"connect_port":18499,"error":"*') { Write-Output 'FT-FAIL-ITEM-NO-ERROR-TEXT'; $ok = $false }
+    if ($r -like '*"connect_port":18499,"error":""*') { Write-Output 'FT-FAIL-ITEM-EMPTY-AGAIN'; $ok = $false }
+} catch { Write-Output ("FT-REMOTE-ERR: " + $_.Exception.Message); $ok = $false }
+
+# 目标是自己 → 本地跑测试（不经过信令）
+try {
+    $body = '{"machine_id":"A","list":[{"listen_port":19203,"connect_addr":"127.0.0.1","connect_port":18490},{"listen_port":19204,"connect_addr":"127.0.0.1","connect_port":18499}]}'
+    $r = PostApi 18490 '/api/tuntap/forwardtest' $body
+    Write-Output ("FT-LOCAL: " + $r)
+    if ($r -notlike '*"connect_addr":"127.0.0.1","connect_port":18490,"error":"","listen_port":19203*') { Write-Output 'FT-LOCAL-PASS-WRONG'; $ok = $false }
+} catch { Write-Output ("FT-LOCAL-ERR: " + $_.Exception.Message); $ok = $false }
+
+# 目标不存在 → 服务端回空载荷 → 客户端沿用原始 Wrap（error 仍空）
+try {
+    $body = '{"machine_id":"ZZZ","list":[{"listen_port":19205,"connect_addr":"127.0.0.1","connect_port":18499}]}'
+    $r = PostApi 18490 '/api/tuntap/forwardtest' $body
+    Write-Output ("FT-MISSING: " + $r)
+    if ($r -notlike '*"connect_addr":"127.0.0.1","connect_port":18499,"error":"","listen_port":19205*') { Write-Output 'FT-MISSING-SHOULD-KEEP-ORIGINAL'; $ok = $false }
+} catch { Write-Output ("FT-MISSING-ERR: " + $_.Exception.Message); $ok = $false }
+
+if ($ok) { Write-Output 'FWTEST-OK' } else { Write-Output 'FWTEST-FAIL' }
+
+foreach ($p in @($a, $b, $sig)) {
+    try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+}

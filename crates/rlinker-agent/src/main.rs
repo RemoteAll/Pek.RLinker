@@ -645,6 +645,18 @@ async fn main() -> anyhow::Result<()> {
                 let g = state.vnet.lock().unwrap().tuntap_id;
                 let _ = respond.send(g);
             }
+            SignalEvent::TuntapForwardTest { wrap, respond } => {
+                // C# `TuntapClientMessenger.SubscribeForwardTest`（2214）→ `TuntapPingTransfer.SubscribeForwardTest(List)`：
+                // 逐项做 TCP 连通测试（500ms 超时），把填好 `Error` 的同一个 Wrap 序列化回去
+                let mut w = wrap;
+                tokio::spawn(async move {
+                    let n = w.list.len();
+                    web::run_forward_test(&mut w).await;
+                    let failed = w.list.iter().filter(|it| !it.error.is_empty()).count();
+                    log::info!("SubscribeForwardTest：本机跑了 {n} 项转发连通测试，失败 {failed} 项");
+                    let _ = respond.send(w.serialize());
+                });
+            }
             SignalEvent::TuntapSetId { guid } => {
                 // C# `TuntapClientMessenger.SetID`（2220）→ `tuntapConfigTransfer.SetID(guid)`
                 state.vnet.lock().unwrap().tuntap_id = guid;

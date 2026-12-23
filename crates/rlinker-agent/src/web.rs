@@ -212,6 +212,100 @@ fn lease_info_from_json(v: &serde_json::Value) -> rlinker_core::tuntap_signal::L
     info
 }
 
+/// 把 JSON 解析成 `TuntapForwardTestWrapInfo`（C# `TuntapForwardTestWrapInfo`）：
+/// `{"machine_id":"B","list":[{"listen_port":19001,"connect_addr":"127.0.0.1","connect_port":19002}]}`。
+fn forward_test_wrap_from_json(
+    v: &serde_json::Value,
+) -> rlinker_core::tuntap_signal::ForwardTestWrapInfo {
+    use rlinker_core::tuntap_signal::{ForwardTestInfo, ForwardTestWrapInfo};
+    let mut wrap = ForwardTestWrapInfo::default();
+    if let Some(m) = v.get("machine_id").and_then(|x| x.as_str()) {
+        wrap.machine_id = m.to_string();
+    }
+    if let Some(list) = v.get("list").and_then(|x| x.as_array()) {
+        for it in list {
+            let mut info = ForwardTestInfo::default();
+            if let Some(p) = it.get("listen_port").and_then(|x| x.as_i64()) {
+                info.listen_port = p as i32;
+            }
+            if let Some(a) = it.get("connect_addr").and_then(|x| x.as_str()) {
+                if let Ok(v4) = a.trim().parse::<Ipv4Addr>() {
+                    info.connect_addr = Some(v4.octets());
+                }
+            }
+            if let Some(p) = it.get("connect_port").and_then(|x| x.as_i64()) {
+                info.connect_port = p as i32;
+            }
+            if let Some(e) = it.get("error").and_then(|x| x.as_str()) {
+                info.error = e.to_string();
+            }
+            wrap.list.push(info);
+        }
+    }
+    wrap
+}
+
+/// `TuntapForwardTestWrapInfo` → JSON。
+fn forward_test_wrap_json(
+    w: &rlinker_core::tuntap_signal::ForwardTestWrapInfo,
+) -> serde_json::Value {
+    serde_json::json!({
+        "machine_id": w.machine_id,
+        "list": w
+            .list
+            .iter()
+            .map(|it| serde_json::json!({
+                "listen_port": it.listen_port,
+                "connect_addr": it
+                    .connect_addr
+                    .map(|b| format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]))
+                    .unwrap_or_default(),
+                "connect_port": it.connect_port,
+                "error": it.error,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// C# `TuntapPingTransfer.SubscribeForwardTest`：对 `connect_addr != 0.0.0.0 && connect_port > 0 && listen_port > 0`
+/// 的项各做一次 TCP 连接测试（500ms 超时，并发），成功 `error` 置空、失败写入异常文案。
+///
+/// 偏差：C# 超时的文案取自 `CancellationToken` 抛的 `OperationCanceledException.Message`（随平台/语言变化），
+/// 这里统一写 `连接超时（500ms）`。
+pub async fn run_forward_test(wrap: &mut rlinker_core::tuntap_signal::ForwardTestWrapInfo) {
+    let mut handles = Vec::new();
+    for (i, it) in wrap.list.iter().enumerate() {
+        let Some(b) = it.connect_addr else { continue };
+        if b == [0, 0, 0, 0] || it.connect_port <= 0 || it.listen_port <= 0 {
+            continue;
+        }
+        let addr = std::net::SocketAddr::from((b, it.connect_port as u16));
+        handles.push((
+            i,
+            tokio::spawn(async move {
+                match tokio::time::timeout(
+                    Duration::from_millis(500),
+                    tokio::net::TcpStream::connect(addr),
+                )
+                .await
+                {
+                    Ok(Ok(stream)) => {
+                        drop(stream);
+                        None
+                    }
+                    Ok(Err(e)) => Some(e.to_string()),
+                    Err(_) => Some("连接超时（500ms）".to_string()),
+                }
+            }),
+        ));
+    }
+    for (i, h) in handles {
+        if let Ok(err) = h.await {
+            wrap.list[i].error = err.unwrap_or_default();
+        }
+    }
+}
+
 /// `LeaseInfo` → JSON。
 fn lease_info_json(info: &rlinker_core::tuntap_signal::LeaseInfo) -> serde_json::Value {
     serde_json::json!({
@@ -1774,6 +1868,35 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
             }),
             None => serde_json::json!({"ok": false, "error": "对端未返回 Guid（不在线或超时）"}),
         };
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/tuntap/forwardtest" {
+        // C# `TuntapApiController.SubscribeForwardTest`：目标是自己就本地跑测试，否则经 2215 转给对端
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => return respond_json(&mut stream, 400, &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#)).await,
+        };
+        let mut wrap = forward_test_wrap_from_json(&v);
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        if wrap.machine_id == my_id || wrap.machine_id.is_empty() {
+            run_forward_test(&mut wrap).await;
+        } else {
+            let Some(t) = state.get_transfer() else {
+                return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+            };
+            // C#：只有响应 `OK` 且载荷非空才采用对端回的结果，否则原样返回（哪怕 `Error` 全空）
+            match t.signal.tuntap_forward_test(&wrap).await {
+                Some(got) => wrap = got,
+                None => log::debug!(
+                    "SubscribeForwardTest：对端 {} 未返回结果（沿用原始 Wrap）",
+                    wrap.machine_id
+                ),
+            }
+        }
+        let resp = serde_json::json!({"ok": true, "result": forward_test_wrap_json(&wrap)});
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
     if method == "POST" && path == "/api/tuntap/setid" {
