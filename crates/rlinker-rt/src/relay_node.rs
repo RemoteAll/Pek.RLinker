@@ -1,0 +1,303 @@
+//! 中继节点（C# `linker.messenger.relay\server\RelayServerResolver.cs`，首字节 `ResolverType.Relay = 2`）。
+//!
+//! 节点收到首字节 `2` 后：读 `[u32 LE 密文长度][密文]` → `relay_decode` → `RelayMessageInfo`；
+//! 用 `{FromId}->{ToId}->{FlowId}`（Ask）或 `{ToId}->{FromId}->{FlowId}`（Answer）查中继许可：
+//!
+//! - Ask：立刻回 `0x01`，登记等待（15s 超时）；等到 Answer 配对后给 Answer 回 `0x01`，随后**双向透传**字节；
+//! - Answer：取走等待的 Ask socket → 交给它回 `0x01` 并透传；没有等待者就直接关；
+//! - 解密/解析失败、查不到许可 → 回 `0x00` 并关（C# `Helper.FalseArray`）。
+//!
+//! 偏差（待下一步接主控）：C# 节点通过 messenger `2112 GetCache` 向主控要 `RelayCacheInfo`（含带宽/用户校验），
+//! 这里先由同进程的 `add_cache` 直接登记（`rlinker-signal` 主控 2103 Ask 时登记），带宽/白名单校验未做。
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rlinker_core::relay_signal::{
+    relay_handshake_frame, RelayMessageInfo, RELAY_TYPE_ASK, RESOLVER_TYPE_RELAY,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+
+/// 中继节点处理 `/api`（C# `RelayServerResolver`）：等待表 + 中继许可。
+#[derive(Clone, Default)]
+pub struct RelayNode {
+    /// 流程键 → 等待中的 Ask 侧 socket
+    waiters: Arc<Mutex<HashMap<String, oneshot::Sender<TcpStream>>>>,
+    /// 中继许可（键同上）；C# 里是 `RelayServerMasterTransfer.AddRelay` 下发、节点 `2112 GetCache` 取
+    caches: Arc<Mutex<HashMap<String, ()>>>,
+}
+
+/// C# `RelayServerNodeTransfer.TryGetRelayCache` 的键：Ask 用 `{from}->{to}->{flow}`，Answer 反着写。
+/// 注意 Answer 报文的 `FromId`/`ToId` 在 C# 里已经互换（应答方填自己的 Local/Remote），所以两边算出来是同一个键。
+pub fn relay_cache_key(mtype: u8, from_id: &str, to_id: &str, flow_id: u64) -> String {
+    if mtype == RELAY_TYPE_ASK {
+        format!("{from_id}->{to_id}->{flow_id}")
+    } else {
+        format!("{to_id}->{from_id}->{flow_id}")
+    }
+}
+
+impl RelayNode {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 登记一条中继许可（C# `AddRelay`；C# 的 TTL 是 15s，由调用方清理）。
+    pub fn add_cache(&self, from_id: &str, to_id: &str, flow_id: u64) {
+        self.caches
+            .lock()
+            .unwrap()
+            .insert(relay_cache_key(RELAY_TYPE_ASK, from_id, to_id, flow_id), ());
+    }
+
+    pub fn remove_cache(&self, from_id: &str, to_id: &str, flow_id: u64) {
+        self.caches
+            .lock()
+            .unwrap()
+            .remove(&relay_cache_key(RELAY_TYPE_ASK, from_id, to_id, flow_id));
+    }
+
+    pub fn cache_len(&self) -> usize {
+        self.caches.lock().unwrap().len()
+    }
+
+    /// 正在等待应答方的流程数（诊断/测试用）。
+    pub fn waiter_len(&self) -> usize {
+        self.waiters.lock().unwrap().len()
+    }
+
+    fn has_cache(&self, key: &str) -> bool {
+        self.caches.lock().unwrap().contains_key(key)
+    }
+
+    /// 起监听（C# `TcpServer` + `RelayServerResolver.Resolve`）：每个连接一个任务。
+    pub async fn serve(self: Arc<Self>, listener: TcpListener) {
+        loop {
+            match listener.accept().await {
+                Ok((sock, from)) => {
+                    let node = self.clone();
+                    tokio::spawn(async move {
+                        node.handle(sock).await;
+                        log::debug!("中继节点连接结束：{from}");
+                    });
+                }
+                Err(e) => {
+                    log::warn!("中继节点 accept 失败: {e}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    /// 处理一条中继连接（自己读首字节 `ResolverType.Relay = 2`，再读 `[len][密文]`）。
+    pub async fn handle(self: Arc<Self>, sock: TcpStream) {
+        let mut sock = sock;
+        // C# `GetMessage`：先读 4 字节长度，再读密文（5s 超时）
+        let msg = match read_handshake(&mut sock).await {
+            Ok(m) => m,
+            Err(e) => {
+                log::debug!("中继节点握手解析失败: {e}");
+                let _ = sock.write_all(&[0]).await;
+                return;
+            }
+        };
+        let key = relay_cache_key(msg.mtype, &msg.from_id, &msg.to_id, msg.flow_id);
+        if !self.has_cache(&key) {
+            log::debug!(
+                "中继节点查不到中继许可：{key}（type={}, flow={}）→ 回 0x00 并关闭",
+                msg.mtype,
+                msg.flow_id
+            );
+            let _ = sock.write_all(&[0]).await;
+            return;
+        }
+        if msg.mtype == RELAY_TYPE_ASK {
+            // Ask：先回 0x01，再等应答方（15s）；配对后给应答方回 0x01，然后双向透传
+            let (tx, rx) = oneshot::channel();
+            self.waiters.lock().unwrap().insert(key.clone(), tx);
+            if sock.write_all(&[1]).await.is_err() {
+                self.waiters.lock().unwrap().remove(&key);
+                return;
+            }
+            let answer = match tokio::time::timeout(Duration::from_millis(15_000), rx).await {
+                Ok(Ok(s)) => s,
+                _ => {
+                    log::info!("中继节点等待应答方超时（15s）：{key}");
+                    self.waiters.lock().unwrap().remove(&key);
+                    return;
+                }
+            };
+            log::info!("中继节点开始转发：{key}");
+            let mut answer = answer;
+            if answer.write_all(&[1]).await.is_err() {
+                return;
+            }
+            let _ = tokio::io::copy_bidirectional(&mut sock, &mut answer).await;
+            log::info!("中继节点结束转发：{key}");
+        } else {
+            // Answer：交给等待中的 Ask 侧（拿不到就关）
+            let tx = self.waiters.lock().unwrap().remove(&key);
+            match tx {
+                Some(tx) => {
+                    if tx.send(sock).is_err() {
+                        log::debug!("中继节点：Ask 侧已退出（{key}）");
+                    }
+                }
+                None => log::debug!("中继节点：没有等待的 Ask 侧（{key}），关闭"),
+            }
+        }
+    }
+}
+
+/// 从一条连接上读出握手首包（客户端已发过 `ResolverType.Relay(2)` 字节）：`[len u32 LE][密文]` → `RelayMessageInfo`。
+async fn read_handshake(sock: &mut TcpStream) -> Result<RelayMessageInfo, String> {
+    // 首字节 ResolverType（C# 由 `TcpServer` 的分流读出；这里与客户端 `[2][len][密文]` 同源，自己读并校验）
+    let mut first = [0u8; 1];
+    tokio::time::timeout(Duration::from_millis(5000), sock.read_exact(&mut first))
+        .await
+        .map_err(|_| "读首字节超时（5s）".to_string())?
+        .map_err(|e| format!("读首字节失败: {e}"))?;
+    if first[0] != RESOLVER_TYPE_RELAY {
+        return Err(format!(
+            "首字节不是 ResolverType.Relay(2)：0x{:02x}",
+            first[0]
+        ));
+    }
+    let mut len_buf = [0u8; 4];
+    tokio::time::timeout(Duration::from_millis(5000), sock.read_exact(&mut len_buf))
+        .await
+        .map_err(|_| "读密文长度超时（5s）".to_string())?
+        .map_err(|e| format!("读密文长度失败: {e}"))?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > 64 * 1024 {
+        return Err(format!("密文长度非法：{len}"));
+    }
+    let mut enc = vec![0u8; len];
+    tokio::time::timeout(Duration::from_millis(5000), sock.read_exact(&mut enc))
+        .await
+        .map_err(|_| "读密文超时（5s）".to_string())?
+        .map_err(|e| format!("读密文失败: {e}"))?;
+    let plain = rlinker_core::relay_signal::relay_decode(
+        rlinker_core::relay_signal::RELAY_PASSWORD,
+        &enc,
+    )
+    .ok_or_else(|| format!("握手报文解密失败（{len} 字节）"))?;
+    RelayMessageInfo::deserialize(&plain)?
+        .ok_or_else(|| "中继握手报文为 null".to_string())
+}
+
+/// 客户端侧握手（C# `TransportRelay.SendMessage`）：连中继节点 → 发 `[2][len][密文]` → 等 1 字节回执。
+///
+/// `0x01` 才算成功（Ask 方立刻拿到，Answer 方要等配对完成才拿到）；`0x00`/断开/5s 超时 → `Err`。
+/// 3s 连接超时同 C# `ConnectServer`。
+pub async fn relay_handshake(addr: std::net::SocketAddr, msg: &RelayMessageInfo) -> Result<TcpStream, String> {
+    let mut sock = tokio::time::timeout(Duration::from_millis(3000), TcpStream::connect(addr))
+        .await
+        .map_err(|_| format!("连接中继节点 {addr} 超时（3s）"))?
+        .map_err(|e| format!("连接中继节点 {addr} 失败: {e}"))?;
+    sock.write_all(&relay_handshake_frame(msg))
+        .await
+        .map_err(|e| format!("发送中继握手失败（{addr}）: {e}"))?;
+    let mut b = [0u8; 1];
+    tokio::time::timeout(Duration::from_millis(5000), sock.read_exact(&mut b))
+        .await
+        .map_err(|_| format!("等待中继节点回执超时（5s，{addr}）"))?
+        .map_err(|e| format!("等待中继节点回执失败（{addr}）: {e}"))?;
+    if b[0] != 1 {
+        return Err(format!("中继节点拒绝（回执 0x{:02x}）", b[0]));
+    }
+    Ok(sock)
+}
+
+/// 首字节是否为中继分流字节（`ResolverType.Relay = 2`）。
+pub fn is_relay_resolver(first: u8) -> bool {
+    first == RESOLVER_TYPE_RELAY
+}
+
+/// 读首包用的常量（测试/文档引用）。
+pub const RELAY_HANDSHAKE_TIMEOUT_MS: u64 = 5000;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rlinker_core::relay_signal::{RELAY_TYPE_ANSWER, RELAY_TYPE_ASK};
+
+    fn msg(mtype: u8, flow: u64) -> RelayMessageInfo {
+        RelayMessageInfo {
+            mtype,
+            flow_id: flow,
+            from_id: "A".to_string(),
+            to_id: "B".to_string(),
+            master_id: "M".to_string(),
+        }
+    }
+
+    /// 应答方的握手报文：`FromId`/`ToId` 与发起方相反（C# `TransportRelay.OnBegin` 用 `Local`/`Remote` 填）。
+    fn msg_answer(flow: u64) -> RelayMessageInfo {
+        RelayMessageInfo {
+            mtype: RELAY_TYPE_ANSWER,
+            flow_id: flow,
+            from_id: "B".to_string(),
+            to_id: "A".to_string(),
+            master_id: "M".to_string(),
+        }
+    }
+
+    /// 节点 + 两端握手 + 双向透传。
+    #[tokio::test]
+    async fn relay_node_pairs_and_pipes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let node = Arc::new(RelayNode::new());
+        node.add_cache("A", "B", 7);
+        tokio::spawn(node.clone().serve(listener));
+
+        // Ask 端：握手立刻拿到 0x01
+        let mut ask = relay_handshake(addr, &msg(RELAY_TYPE_ASK, 7)).await.expect("Ask 握手应成功");
+        // Answer 端：配对后才拿到 0x01
+        let answer_task = tokio::spawn({
+            let addr = addr;
+            async move { relay_handshake(addr, &msg_answer(7)).await }
+        });
+        let mut answer = answer_task.await.unwrap().expect("Answer 握手应成功");
+
+        // 双向透传
+        ask.write_all(b"hello").await.unwrap();
+        let mut buf = [0u8; 5];
+        answer.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello");
+        answer.write_all(b"world").await.unwrap();
+        ask.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"world");
+        assert_eq!(node.waiter_len(), 0);
+    }
+
+    /// 没有中继许可 → 节点回 0x00，客户端报错。
+    #[tokio::test]
+    async fn relay_node_rejects_unknown_flow() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let node = Arc::new(RelayNode::new());
+        tokio::spawn(node.clone().serve(listener));
+        let err = relay_handshake(addr, &msg(RELAY_TYPE_ASK, 99)).await.unwrap_err();
+        assert!(err.contains("拒绝"), "应被拒：{err}");
+        // Answer 没有等待者 → 节点直接关连接，客户端读回执失败
+        let err2 = relay_handshake(addr, &msg_answer(99)).await.unwrap_err();
+        assert!(!err2.is_empty());
+    }
+
+    #[test]
+    fn relay_cache_key_swaps_for_answer() {
+        assert_eq!(relay_cache_key(RELAY_TYPE_ASK, "A", "B", 7), "A->B->7");
+        assert_eq!(relay_cache_key(RELAY_TYPE_ANSWER, "A", "B", 7), "B->A->7");
+    }
+
+    #[test]
+    fn relay_resolver_byte_is_two() {
+        assert!(is_relay_resolver(2));
+        assert!(!is_relay_resolver(1));
+    }
+}
