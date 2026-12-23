@@ -18,3 +18,5 @@ tools/cs-signal-vectors/bin/
 tools/cs-signal-vectors/obj/
 tools/cs-payload-vectors/bin/
 tools/cs-payload-vectors/obj/
+tools/cs-forward-vectors/bin/
+tools/cs-forward-vectors/obj/

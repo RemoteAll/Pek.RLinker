@@ -20,20 +20,22 @@
 | 分帧/加密 | TunnelPacket 分帧；AES-128-GCM（key=SHA256(machineId)[..16]、nonce=TickCount64\|\|TickCount） |
 | 信令 | **已按 C# 对齐**（2026-12-23）：控制端口首字节 `ResolverType` 分流（`1`=messenger：TLS + `SignIn_V_1_3_1` 登录 + `messenger_id` 2001~2008 转发；`2`=旧中继，仍自创待重做）；细节见 `docs/协议规范.md` §6 |
 | 端口映射 | UPnP/NAT-PMP 按 `linker.upnp` 实现（SSDP/SOAP/NAT-PMP 报文逐字节对齐） |
+| 端口转发 | **第 1 步已按 C# 移植**（`core::forward` 17 字节报头 + `rt::forward_proxy` 状态机；向量 111 条、rt 单测 4 个），**尚未接线**：agent 仍跑旧 `TunnelMux`（自创，§9.2） |
 | Web 配置 | `rlinker-agent` 内嵌 HTTP 配置面 + `/api/*` 令牌鉴权；前端禁止原生 `alert/confirm/prompt` |
 | 依赖镜像 | `.cargo/config.toml` 已配 rsproxy-sparse |
 
 ## 常用命令
 
 ```powershell
-cargo test -p rlinker-core           # 纯逻辑单测（当前 76 个）
-cargo test -p rlinker-rt             # 运行时单测（当前 6 个）
+cargo test -p rlinker-core           # 纯逻辑单测（当前 79 个）
+cargo test -p rlinker-rt             # 运行时单测（当前 10 个）
 cargo check --workspace              # 工作区编译
 cargo build --workspace --bins       # 出信令服务端 / agent 二进制
 .\tools\regression.ps1               # 一键回归（tests + check + Zig 对齐，退出码 0/1）
 .\tools\align-core.ps1               # Rust <-> Zig 对齐向量逐行对比（ALIGN-OK）
 .\tools\smoke.ps1                    # 端到端打洞冒烟（起服务端 + 两 agent）
 .\tools\smoke-relay.ps1              # 旧中继兜底冒烟（--relay-only，RELAY-OK）
+.\tools\align-cs-forward.ps1          # C# <-> Rust 转发报头向量逐行对比（CS-FORWARD-ALIGN-OK）
 ```
 
 ## 每轮收尾（务必）
