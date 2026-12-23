@@ -116,8 +116,32 @@ impl RelayNode {
     /// 处理一条中继连接（自己读首字节 `ResolverType.Relay = 2`，再读 `[len][密文]`）。
     pub async fn handle(self: Arc<Self>, sock: TcpStream) {
         let mut sock = sock;
+        let mut first = [0u8; 1];
+        match tokio::time::timeout(Duration::from_millis(5000), sock.read_exact(&mut first)).await {
+            Ok(Ok(_)) if first[0] == RESOLVER_TYPE_RELAY => {}
+            Ok(Ok(_)) => {
+                log::debug!("中继节点连接首字节不是 ResolverType.Relay(2)：0x{:02x}", first[0]);
+                let _ = sock.write_all(&[0]).await;
+                return;
+            }
+            Ok(Err(e)) => {
+                log::debug!("中继节点读首字节失败: {e}");
+                return;
+            }
+            Err(_) => {
+                log::debug!("中继节点读首字节超时（5s）");
+                return;
+            }
+        }
+        self.handle_after_first_byte(sock).await;
+    }
+
+    /// 处理一条中继连接，但**首字节已由上层读走**（C# `TcpServer` 行为：中继节点与 messenger
+    /// 共用 `ServicePort`，靠首字节 `ResolverType.Relay = 2` 分流到 `RelayServerResolver`）。
+    pub async fn handle_after_first_byte(self: Arc<Self>, sock: TcpStream) {
+        let mut sock = sock;
         // C# `GetMessage`：先读 4 字节长度，再读密文（5s 超时）
-        let msg = match read_handshake(&mut sock).await {
+        let msg = match read_handshake_rest(&mut sock).await {
             Ok(m) => m,
             Err(e) => {
                 log::debug!("中继节点握手解析失败: {e}");
@@ -173,20 +197,8 @@ impl RelayNode {
     }
 }
 
-/// 从一条连接上读出握手首包（客户端已发过 `ResolverType.Relay(2)` 字节）：`[len u32 LE][密文]` → `RelayMessageInfo`。
-async fn read_handshake(sock: &mut TcpStream) -> Result<RelayMessageInfo, String> {
-    // 首字节 ResolverType（C# 由 `TcpServer` 的分流读出；这里与客户端 `[2][len][密文]` 同源，自己读并校验）
-    let mut first = [0u8; 1];
-    tokio::time::timeout(Duration::from_millis(5000), sock.read_exact(&mut first))
-        .await
-        .map_err(|_| "读首字节超时（5s）".to_string())?
-        .map_err(|e| format!("读首字节失败: {e}"))?;
-    if first[0] != RESOLVER_TYPE_RELAY {
-        return Err(format!(
-            "首字节不是 ResolverType.Relay(2)：0x{:02x}",
-            first[0]
-        ));
-    }
+/// 从一条连接上读出握手剩余部分（首字节 `ResolverType.Relay(2)` 已读走）：`[len u32 LE][密文]` → `RelayMessageInfo`。
+async fn read_handshake_rest(sock: &mut TcpStream) -> Result<RelayMessageInfo, String> {
     let mut len_buf = [0u8; 4];
     tokio::time::timeout(Duration::from_millis(5000), sock.read_exact(&mut len_buf))
         .await

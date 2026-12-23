@@ -50,6 +50,10 @@ use tokio_rustls::TlsAcceptor;
 
 /// 首字节：C# `ResolverType.Messenger` = 1。
 const RESOLVER_TYPE_MESSENGER: u8 = 1;
+/// 首字节：C# `ResolverType.Relay` = 2（**中继节点与 messenger 共用控制端口**，靠首字节分流；
+/// C# `TcpServer` 同：`RelayServerResolver` 挂在 `ServicePort` 上；C# 客户端 `GetEndpoint` 把回环节点地址
+/// 换回「信令连接地址」，所以同机互通时 relay 握手会打到控制端口）。
+const RESOLVER_TYPE_RELAY: u8 = 2;
 /// C# `MessengerSender.ValidateTimeout`：<= 0 → 15000ms。
 const SIGNAL_TIMEOUT: Duration = Duration::from_millis(15000);
 
@@ -545,6 +549,10 @@ async fn handle_client(stream: TcpStream, peer: SocketAddr, acceptor: TlsAccepto
     }
     match first[0] {
         RESOLVER_TYPE_MESSENGER => handle_messenger(stream, peer, acceptor, state).await,
+        RESOLVER_TYPE_RELAY => {
+            // 中继节点（C# `RelayServerResolver`）：与 messenger 共用监听端口，首字节 = 2
+            state.relay_node().handle_after_first_byte(stream).await;
+        }
         other => log::warn!("control 连接 {peer} 的 ResolverType 首字节 {other} 未知，断开"),
     }
 }

@@ -63,6 +63,7 @@ cargo build --workspace --bins       # 出信令服务端 / agent 二进制
 - **Zig 后置**：`zig/` 暂不动；重心 = Rust ↔ C# 1:1 + **Rust↔C# 互通** + **多节点中继打通**（1 主控 + 多中继节点）。
 - C# 侧可构建（实测）：`tools/cs-interop-build.ps1`（复制到 `G:\Temp\linker-cs` 并删 `global.json` → `dotnet build src\linker\linker.csproj -c Debug`，0 错）。
 - **已实测互通**：C# `linker.exe` 以客户端登录 Rust `rlinker-signal`（`tools/interop-cs-login.ps1` → `INTEROP-LOGIN-OK`；TLS + `SignIn_V_1_3_1` 对上；C# 必须 `common.json` 里 `Install: true` 才会发起登录）。
+- **已实测中继互通**：Rust agent A → Rust 中继节点 → C# `linker.exe`（`tools/interop-relay-cs.ps1` → `INTEROP-RELAY-OK`；`TcpRelay`、`remote_addr=中继节点`、C# 侧 `relay SendMessage recv 1->1` + TLS）。
 - C# 配置写在 **exe 同目录** `configs/`：`client.json` 的 `Servers[0].Host`（signin 地址端口，默认 127.0.0.1:1802）、`Groups[0].Id`；`server.json` 的 `ServicePort:1802`/`ApiPort:1803`、`Relay{MasterKey,NodeId,ShareKey…}`；`common.json` 的 `Modes:["client","server"]`（同进程双角色）。
 
 ## 每轮收尾（务必）
