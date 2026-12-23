@@ -1,0 +1,74 @@
+﻿# 中继端到端冒烟（主控 2103 Ask → 中继节点握手配对 → 双向透传）：
+#   signal 开 `--relay-port 18702`（中继节点，ResolverType.Relay = 2）+ 两个 agent A/B；
+#   A 调 `POST /api/relay/ask`（to=B, flow=7）→ 主控建许可 + 回节点表（host = 127.0.0.1:18702，master_id 非空）；
+#   `GET /api/relay/nodes` 也看得到这个节点；
+#   A 在后台做 `mode=ask` 握手（发 "hello" 等回显），B 随后 `mode=answer` 握手（读 "hello" 写回）→ 双方都拿到 "hello"。
+$ErrorActionPreference = 'Continue'
+$root = 'G:\Code\Rust\Pek.RLinker'
+$bin = Join-Path $root 'target\debug'
+$art = Join-Path $root 'artifacts'
+New-Item -ItemType Directory -Force -Path $art | Out-Null
+
+function Start-Bg($exe, $argsArr, $outName, $errName) {
+    return Start-Process -FilePath (Join-Path $bin $exe) -ArgumentList $argsArr `
+        -RedirectStandardOutput (Join-Path $art $outName) -RedirectStandardError (Join-Path $art $errName) -PassThru -WindowStyle Hidden
+}
+function PostApi($port, $path, $body) {
+    $hdr = @{'X-Token'='test'}
+    return (Invoke-WebRequest -Uri ("http://127.0.0.1:$port$path") -Method POST -Headers $hdr -ContentType 'application/json' -Body $body -TimeoutSec 30 -UseBasicParsing).Content
+}
+function GetApi($port, $path) {
+    $hdr = @{'X-Token'='test'}
+    return (Invoke-WebRequest -Uri ("http://127.0.0.1:$port$path") -Method GET -Headers $hdr -TimeoutSec 10 -UseBasicParsing).Content
+}
+
+$sig = Start-Bg 'rlinker-signal.exe' @('--host','127.0.0.1','--control-port','18780','--beacon-port','18781','--relay-port','18702') 'sv-rn-sig.out.txt' 'sv-rn-sig.err.txt'
+Start-Sleep -Milliseconds 800
+$a = Start-Bg 'rlinker-agent.exe' @('--machine-id','A','--server','127.0.0.1','--control-port','18780','--beacon-port','18781','--web-port','18790','--token','test') 'sv-rn-a.out.txt' 'sv-rn-a.err.txt'
+$b = Start-Bg 'rlinker-agent.exe' @('--machine-id','B','--server','127.0.0.1','--control-port','18780','--beacon-port','18781','--web-port','18791','--token','test') 'sv-rn-b.out.txt' 'sv-rn-b.err.txt'
+Start-Sleep -Milliseconds 1800
+
+$ok = $true
+$node = ''
+$master = ''
+try {
+    $ask = PostApi 18790 '/api/relay/ask' '{"to":"B","transaction":"t1","flow":7}'
+    Write-Output ("ASK: " + $ask)
+    if ($ask -notlike '*"ok":true*') { Write-Output 'ASK-NOT-OK'; $ok = $false }
+    $node = [regex]::Match($ask, '"host":"([^"]+)"').Groups[1].Value
+    $master = [regex]::Match($ask, '"master_id":"([^"]+)"').Groups[1].Value
+    Write-Output ("NODE=$node MASTER=$master")
+    if ($node -notlike '*18702*') { Write-Output 'ASK-NODE-HOST-WRONG'; $ok = $false }
+    if ([string]::IsNullOrEmpty($master)) { Write-Output 'ASK-MASTER-ID-EMPTY'; $ok = $false }
+} catch { Write-Output ("ASK-ERR: " + $_.Exception.Message); $ok = $false }
+
+try {
+    $nodes = GetApi 18790 '/api/relay/nodes'
+    Write-Output ("NODES: " + $nodes)
+    if ($nodes -notlike '*18702*') { Write-Output 'NODES-LIST-MISSING'; $ok = $false }
+} catch { Write-Output ("NODES-ERR: " + $_.Exception.Message); $ok = $false }
+
+if ($ok) {
+    $askBody = '{"mode":"ask","peer":"B","flow":7,"master":"' + $master + '","node":"' + $node + '","payload":"hello"}'
+    $job = Start-Job -ScriptBlock {
+        param($body)
+        $hdr = @{'X-Token'='test'}
+        (Invoke-WebRequest -Uri 'http://127.0.0.1:18790/api/relay/handshake' -Method POST -Headers $hdr -ContentType 'application/json' -Body $body -TimeoutSec 30 -UseBasicParsing).Content
+    } -ArgumentList $askBody
+    Start-Sleep -Milliseconds 1200
+    try {
+        $ansBody = '{"mode":"answer","peer":"A","flow":7,"master":"' + $master + '","node":"' + $node + '"}'
+        $ans = PostApi 18791 '/api/relay/handshake' $ansBody
+        Write-Output ("ANSWER: " + $ans)
+        if ($ans -notlike '*"echo":"hello"*') { Write-Output 'ANSWER-ECHO-WRONG'; $ok = $false }
+    } catch { Write-Output ("ANSWER-ERR: " + $_.Exception.Message); $ok = $false }
+    $askRes = Receive-Job -Job $job -Wait -AutoRemoveJob
+    Write-Output ("ASKER: " + $askRes)
+    if ("$askRes" -notlike '*"echo":"hello"*') { Write-Output 'ASKER-ECHO-WRONG'; $ok = $false }
+}
+
+if ($ok) { Write-Output 'RELAYNODE-OK' } else { Write-Output 'RELAYNODE-FAIL' }
+
+foreach ($p in @($a, $b, $sig)) {
+    try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+}

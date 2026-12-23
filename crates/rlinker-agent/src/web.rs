@@ -412,6 +412,17 @@ pub async fn run_forward_test(wrap: &mut rlinker_core::tuntap_signal::ForwardTes
     }
 }
 
+/// `RelayServerNodeStoreInfo` → JSON（`/api/relay/*` 用）。
+fn relay_node_json(n: &rlinker_core::relay_signal::RelayServerNodeStoreInfo) -> serde_json::Value {
+    serde_json::json!({
+        "node_id": n.node_id,
+        "name": n.name,
+        "host": n.host,
+        "protocol": n.protocol,
+        "bandwidth_each": n.bandwidth_each,
+    })
+}
+
 /// `LeaseInfo` → JSON。
 fn lease_info_json(info: &rlinker_core::tuntap_signal::LeaseInfo) -> serde_json::Value {
     serde_json::json!({
@@ -1979,6 +1990,105 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
                 "id": rlinker_core::tuntap_signal::guid_to_string(&g),
             }),
             None => serde_json::json!({"ok": false, "error": "对端未返回 Guid（不在线或超时）"}),
+        };
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/relay/ask" {
+        // 中继主控 `2103 Ask`（C# `TransportRelay.RelayAsk`）：同组在线才给节点表 + 建许可
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => return respond_json(&mut stream, 400, &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#)).await,
+        };
+        let to = v.get("to").and_then(|x| x.as_str()).unwrap_or("");
+        let transaction = v.get("transaction").and_then(|x| x.as_str()).unwrap_or("");
+        let flow = v.get("flow").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let resp = match t.signal.relay_ask(to, transaction, flow).await {
+            Some(r) => serde_json::json!({
+                "ok": true,
+                "master_id": r.master_id,
+                "nodes": r.nodes.iter().map(relay_node_json).collect::<Vec<_>>(),
+            }),
+            None => serde_json::json!({"ok": false, "error": "Ask 无响应"}),
+        };
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "GET" && path == "/api/relay/nodes" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let nodes = t.signal.relay_nodes().await;
+        let resp = serde_json::json!({
+            "ok": true,
+            "nodes": nodes.iter().map(relay_node_json).collect::<Vec<_>>(),
+        });
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/relay/handshake" {
+        // 中继节点握手（C# `TransportRelay.SendMessage`）：`mode=ask|answer`；握手成功后按 mode 做一次回显：
+        //   ask：写 payload → 读回同样字节；answer：读 n 字节 → 写回。用于端到端验证中继配对与透传。
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => return respond_json(&mut stream, 400, &format!(r#"{{"ok":false,"error":"bad json: {e}}}"#)).await,
+        };
+        let mode = v.get("mode").and_then(|x| x.as_str()).unwrap_or("ask");
+        let peer = v.get("peer").and_then(|x| x.as_str()).unwrap_or("");
+        let flow = v.get("flow").and_then(|x| x.as_u64()).unwrap_or(0);
+        let master = v.get("master").and_then(|x| x.as_str()).unwrap_or("");
+        let node = v.get("node").and_then(|x| x.as_str()).unwrap_or("");
+        let payload = v.get("payload").and_then(|x| x.as_str()).unwrap_or("").as_bytes().to_vec();
+        let Ok(addr) = node.parse::<std::net::SocketAddr>() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"node 不是合法 ip:port"}"#).await;
+        };
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let mtype = if mode == "ask" { 0u8 } else { 1u8 };
+        let msg = rlinker_core::relay_signal::RelayMessageInfo {
+            mtype,
+            flow_id: flow,
+            from_id: my_id.clone(),
+            to_id: peer.to_string(),
+            master_id: master.to_string(),
+        };
+        // 握手 + 回显都放在带超时的任务里，避免 HTTP 处理被挂死
+        let res = tokio::time::timeout(Duration::from_secs(12), async move {
+            let mut sock = rlinker_rt::relay_node::relay_handshake(addr, &msg).await?;
+            if mtype == 0 {
+                sock.write_all(&payload)
+                    .await
+                    .map_err(|e| format!("写 payload 失败: {e}"))?;
+                let mut back = vec![0u8; payload.len()];
+                sock.read_exact(&mut back)
+                    .await
+                    .map_err(|e| format!("读回显失败: {e}"))?;
+                Ok::<String, String>(String::from_utf8_lossy(&back).to_string())
+            } else {
+                let mut buf = vec![0u8; 64];
+                let n = sock
+                    .read(&mut buf)
+                    .await
+                    .map_err(|e| format!("读 payload 失败: {e}"))?;
+                sock.write_all(&buf[..n])
+                    .await
+                    .map_err(|e| format!("写回显失败: {e}"))?;
+                Ok::<String, String>(String::from_utf8_lossy(&buf[..n]).to_string())
+            }
+        })
+        .await;
+        let resp = match res {
+            Ok(Ok(echo)) => serde_json::json!({"ok": true, "echo": echo}),
+            Ok(Err(e)) => serde_json::json!({"ok": false, "error": e}),
+            Err(_) => serde_json::json!({"ok": false, "error": "中继握手/回显超时（12s）"}),
         };
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }

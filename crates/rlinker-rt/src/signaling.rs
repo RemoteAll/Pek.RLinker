@@ -26,6 +26,10 @@ use rlinker_core::signaling::{
     RELAY_DATA_TAG,
 };
 use rlinker_core::signin_signal::{SignInResponseInfo, SignInfo, SIGNIN_V_1_3_1};
+use rlinker_core::relay_signal::{
+    parse_nodes_payload, relay_ask_request, RelayAskResultInfo, RelayServerNodeStoreInfo, RELAY_ASK,
+    RELAY_NODES,
+};
 use rlinker_core::tuntap_signal::{
     guid_payload, kv_string_guid_payload, parse_guid_payload, parse_routes_payload,
     string_payload, ForwardTestWrapInfo, LeaseInfo, TuntapInfo, TT_ID, TT_ID_FORWARD,
@@ -296,6 +300,67 @@ impl SignalClient {
                     resp.payload.len()
                 );
                 None
+            }
+        }
+    }
+
+    /// 中继主控 `Ask`（2103，`SendReply`，C# `TransportRelay.RelayAsk` 超时 2000ms）：
+    /// payload = `(toMachineId, transactionId, flowId: uint)`；成功回 `RelayAskResultInfo{ MasterId, Nodes }`，
+    /// 被拒（不同组/不在线）回空对象（`Nodes` 为空）→ 也返回 `Some(default)`。
+    pub async fn relay_ask(
+        &self,
+        to: &str,
+        transaction_id: &str,
+        flow_id: u32,
+    ) -> Option<RelayAskResultInfo> {
+        let resp = self
+            .messenger
+            .send_reply(
+                RELAY_ASK,
+                relay_ask_request(to, transaction_id, flow_id),
+                Duration::from_millis(2000),
+            )
+            .await;
+        if resp.code != RESPONSE_CODE_OK {
+            log::debug!("relay Ask 失败：to={to} code={}", resp.code);
+            return None;
+        }
+        if resp.payload.is_empty() {
+            log::debug!("relay Ask 空响应：to={to}");
+            return None;
+        }
+        match RelayAskResultInfo::deserialize(&resp.payload) {
+            Ok(Some(v)) => Some(v),
+            Ok(None) => None,
+            Err(e) => {
+                log::warn!(
+                    "relay Ask 响应解析失败（to={to}，{} 字节）: {e}",
+                    resp.payload.len()
+                );
+                None
+            }
+        }
+    }
+
+    /// 中继主控 `Nodes`（2105，`SendReply`，C# `TransportRelay.RelayTestAsync` 超时 2000ms）：
+    /// 回 `List<RelayServerNodeStoreInfo>`。
+    pub async fn relay_nodes(&self) -> Vec<RelayServerNodeStoreInfo> {
+        let resp = self
+            .messenger
+            .send_reply(RELAY_NODES, Vec::new(), Duration::from_millis(2000))
+            .await;
+        if resp.code != RESPONSE_CODE_OK || resp.payload.is_empty() {
+            log::debug!("relay Nodes 无数据：code={}", resp.code);
+            return Vec::new();
+        }
+        match parse_nodes_payload(&resp.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!(
+                    "relay Nodes 响应解析失败（{} 字节）: {e}",
+                    resp.payload.len()
+                );
+                Vec::new()
             }
         }
     }
