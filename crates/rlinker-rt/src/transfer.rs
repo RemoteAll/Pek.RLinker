@@ -24,6 +24,8 @@ use crate::wanport;
 #[derive(Clone)]
 pub struct Transfer {
     pub machine_id: String,
+    /// 机名（作为 `SignInfo.MachineName` 登录，并经服务端填到 `TunnelTransportWanPortInfo.MachineName`）
+    pub machine_name: String,
     pub signal: SignalClient,
     pub server_ip: IpAddr,
     pub beacon_port: u16,
@@ -49,6 +51,7 @@ impl Transfer {
         stun_fallback: Option<StunServer>,
     ) -> Self {
         Self {
+            machine_name: machine_id.clone(),
             machine_id,
             signal,
             server_ip,
@@ -106,18 +109,29 @@ impl Transfer {
             local_ips,
             route_level: 0,
             machine_id: self.machine_id.clone(),
+            machine_name: self.machine_name.clone(),
             port_map_lan: 0,
             port_map_wan: 0,
             predict_ports,
         })
     }
 
-    /// 处理对端的 GetInfo：计算本端端点并回复。
-    pub async fn handle_info_request(&self, from: &str, protocol: u8) {
+    /// 处理对端的 `Info` 请求（C# `TunnelClientMessenger.Info`）：算出本端端点后经 `respond` 回给信令层。
+    pub async fn handle_info_request(
+        &self,
+        from: &str,
+        protocol: u8,
+        respond: tokio::sync::oneshot::Sender<Option<WanPortInfo>>,
+    ) {
         let proto = WanPortProtocolType(protocol);
-        if let Some(info) = self.build_wan_port_info(proto).await {
-            self.signal.send_info_answer(from, info).await;
-        }
+        let info = self.build_wan_port_info(proto).await;
+        log::debug!(
+            "回复 {} 的 Info 请求：protocol={} 结果={}",
+            from,
+            protocol,
+            if info.is_some() { "端点" } else { "无（回 ERROR）" }
+        );
+        let _ = respond.send(info);
     }
 
     fn build_transport_info(
@@ -180,7 +194,7 @@ impl Transfer {
                 continue;
             }
             // 通知对端开始（对端会作为应答方同时打洞）
-            self.signal.send_begin(remote_machine_id, info.clone()).await;
+            self.signal.send_begin(&info).await;
             // 主动方：加密口令 = 应答方机 ID（= remote.machine_id）
             let password = info.remote.machine_id.clone();
             let result = match proto {
@@ -191,11 +205,11 @@ impl Transfer {
             };
             match result {
                 Some(conn) => {
-                    self.signal.send_success(remote_machine_id, info).await;
+                    self.signal.send_success(&info).await;
                     return Some(conn);
                 }
                 None => {
-                    self.signal.send_fail(remote_machine_id, info).await;
+                    self.signal.send_fail(&info).await;
                 }
             }
         }
@@ -274,7 +288,6 @@ impl Transfer {
         let transport_type = info.transport_type;
         info.remote_endpoints =
             parse_remote_endpoints(&info.local, &info.remote, transport_type, Addrs::ALL, &[]);
-        let remote_id = info.remote.machine_id.clone();
         // 应答方：加密口令 = 本端机 ID（= local.machine_id）
         let password = info.local.machine_id.clone();
         let result = match transport_type {
@@ -283,11 +296,11 @@ impl Transfer {
         };
         match result {
             Some(conn) => {
-                self.signal.send_success(&remote_id, info).await;
+                self.signal.send_success(&info).await;
                 Some(conn)
             }
             None => {
-                self.signal.send_fail(&remote_id, info).await;
+                self.signal.send_fail(&info).await;
                 None
             }
         }

@@ -3,11 +3,13 @@
 
 pub mod connection;
 pub mod forward;
+pub mod messenger_conn;
 pub mod net;
 pub mod portmap;
 pub mod signaling;
 pub mod socks5;
 pub mod stun_client;
+pub mod tls;
 pub mod transfer;
 pub mod transport;
 pub mod tun;

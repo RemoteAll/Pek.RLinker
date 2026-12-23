@@ -1,20 +1,64 @@
-//! 信令客户端（连接信令服务，请求对端公网端点，转发打洞信令，服务端中继收发）。
+//! 信令客户端：C# 对齐的 messenger 通道（TLS）+ 旧的自创中继通道（临时）。
+//!
+//! **messenger 通道（对齐 C# `MessengerResolver` / `TunnelClientMessenger` / `SignInClientTransfer`）**：
+//! TCP 连接 → 发 1 字节 `ResolverType.Messenger`(1) → TLS（不校链，见 `crate::tls`）→ `[u32 len][body]` 帧：
+//! - 登录：`SignIn_V_1_3_1`(13)，`Reply=true`，payload = MemoryPack(`SignInfo`)；
+//! - 打洞信令（客户端→服务端）：`InfoForward`(2002, `SendReply`)、`BeginForward`(2004, `SendReply`→回执 `[1]`)、
+//!   `FailForward`(2006, `SendOnly`)、`SuccessForward`(2008, `SendOnly`)；
+//! - 打洞信令（服务端→本端）：`Info`(2001, 需回 `TunnelTransportWanPortInfo`)、`Begin`(2003)、`Fail`(2005)、`Success`(2007)。
+//!
+//! **旧中继通道（自创，待按 C# `linker.messenger.relay` 重做）**：另起一条 TCP 连接（首字节 `0x02`），
+//! 沿用长度前缀 JSON 控制（`Hello`/`RelayOpen`/`RelayClose` → `RelayReady`/`RelayOffer`/`RelayClosed`）+ 中继数据帧。
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rlinker_core::messenger::{tunnel_messenger_ids, RESPONSE_CODE_ERROR, RESPONSE_CODE_NOT_FOUND, RESPONSE_CODE_OK};
 use rlinker_core::model::{TunnelTransportInfo, WanPortInfo};
 use rlinker_core::signaling::{
-    decode_control_body, decode_relay_data, encode_control, encode_relay_data, next_frame,
-    ClientToServer, ServerToClient, RELAY_DATA_TAG,
+    decode_relay_data, encode_control, encode_relay_data, next_frame, ClientToServer, ServerToClient,
+    RELAY_DATA_TAG,
+};
+use rlinker_core::signin_signal::{SignInResponseInfo, SignInfo, SIGNIN_V_1_3_1};
+use rlinker_core::tunnel_signal::{
+    TunnelTransportInfo as WireTunnelTransportInfo, TunnelTransportWanPortInfo,
+    TunnelWanPortProtocolInfo, HELPER_TRUE,
 };
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Mutex};
 
-type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Option<WanPortInfo>>>>>;
-/// 等待服务端 `RelayReady` 的发起方（键 = transaction_id）。
+use crate::messenger_conn::{InboundRequest, MessengerConn};
+
+/// 首字节：C# `ResolverType.Messenger` = 1（服务端 `TcpServer` 据此分流到 TLS messenger）。
+const RESOLVER_TYPE_MESSENGER: u8 = 1;
+/// 首字节：旧中继通道（自创；C# `ResolverType.Relay`=2 但线格式完全不同，重做后替换）。
+const RESOLVER_TYPE_RELAY_LEGACY: u8 = 2;
+/// 一次信令请求的默认超时（C# `MessengerSender.ValidateTimeout`：<=0 → 15000ms）。
+const SIGNAL_TIMEOUT: Duration = Duration::from_millis(15000);
+
+/// 信令事件（C# 对齐的 messenger 事件 + 旧中继事件）。
+pub enum SignalEvent {
+    /// 对端请求本端公网端点（C# `TunnelMessengerIds.Info`=2001）：算出端口后经 `respond` 回复
+    InfoRequest {
+        from: String,
+        protocol: u8,
+        respond: oneshot::Sender<Option<WanPortInfo>>,
+    },
+    /// 对端开始打洞（C# `Begin`=2003；载荷为发起方视角：`local`=发起方、`remote`=本端）
+    Begin { info: TunnelTransportInfo },
+    /// 对端通知打洞成功 / 失败（C# `Success`=2007 / `Fail`=2005）
+    Success { from: String, info: TunnelTransportInfo },
+    Fail { from: String, info: TunnelTransportInfo },
+    /// 旧中继：会话就绪（发给发起方）/ 被提议（发给应答方）/ 已关闭
+    RelayReady { relay_id: u64, peer: String, transaction_id: String },
+    RelayOffer { from: String, relay_id: u64, transaction_id: String },
+    RelayClosed { relay_id: u64 },
+    /// 服务端返回错误（旧中继通道）
+    Error { message: String },
+}
+
 type RelayWaiters = Arc<Mutex<HashMap<String, oneshot::Sender<Option<(u64, String)>>>>>;
 /// 中继入站通道的发送端（relay_id → 入站数据队列）。
 type RelaySlots = Arc<std::sync::Mutex<HashMap<u64, mpsc::Sender<Vec<u8>>>>>;
@@ -30,72 +74,87 @@ enum ClientOut {
 /// 信令客户端句柄。
 #[derive(Clone)]
 pub struct SignalClient {
-    tx: mpsc::Sender<ClientOut>,
-    pending: Pending,
+    /// C# 对齐的 messenger 通道（TLS）。
+    messenger: MessengerConn,
+    /// 旧中继通道（自创）控制帧发送端。
+    relay_tx: mpsc::Sender<ClientOut>,
     relay_slots: RelaySlots,
     relay_rxs: RelayRxs,
     relay_waiters: RelayWaiters,
 }
 
 impl SignalClient {
-    /// 发送控制消息给服务端。
+    /// 发一条旧中继控制消息给服务端。
     async fn send(&self, msg: ClientToServer) -> bool {
-        self.tx.send(ClientOut::Control(msg)).await.is_ok()
+        self.relay_tx.send(ClientOut::Control(msg)).await.is_ok()
     }
 
-    /// 请求对端公网端点信息（`protocol` 为端口协议位：1=TCP,2=UDP）。
+    /// 请求对端公网端点信息（C# `TunnelMessengerIds.InfoForward`=2002；`protocol` 为端口协议位：1=TCP,2=UDP）。
     pub async fn get_remote_wan_port(&self, to: &str, protocol: u8) -> Option<WanPortInfo> {
-        let (otx, orx) = oneshot::channel();
-        self.pending.lock().await.insert(to.to_string(), otx);
-        if !self
-            .send(ClientToServer::GetInfo {
-                to: to.to_string(),
-                protocol,
-            })
-            .await
-        {
-            self.pending.lock().await.remove(to);
+        let info = TunnelWanPortProtocolInfo {
+            machine_id: to.to_string(),
+            protocol_type: protocol,
+        };
+        let resp = self
+            .messenger
+            .send_reply(tunnel_messenger_ids::INFO_FORWARD, info.serialize(), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK || resp.payload.is_empty() {
+            log::debug!(
+                "InfoForward 失败：对端={to} 响应码={} 载荷={} 字节",
+                resp.code,
+                resp.payload.len()
+            );
             return None;
         }
-        match tokio::time::timeout(Duration::from_secs(3), orx).await {
-            Ok(Ok(info)) => info,
-            _ => {
-                self.pending.lock().await.remove(to);
+        match TunnelTransportWanPortInfo::deserialize(&resp.payload) {
+            Ok(Some(w)) => Some(WanPortInfo::from(&w)),
+            Ok(None) => None,
+            Err(e) => {
+                log::warn!("InfoForward 响应载荷解析失败（对端={to}，{} 字节）: {e}", resp.payload.len());
                 None
             }
         }
     }
 
-    pub async fn send_info_answer(&self, to: &str, info: WanPortInfo) -> bool {
-        self.send(ClientToServer::InfoAnswer {
-            to: to.to_string(),
-            info,
-        })
-        .await
+    /// 通知对端开始打洞（C# `TunnelMessengerIds.BeginForward`=2004，`SendReply` → 回执 `[1]`）。
+    /// 目标机 ID 取自 `info.remote.machine_id`（与 C# 服务端用 `info.Remote.MachineId` 查目标一致）。
+    pub async fn send_begin(&self, info: &TunnelTransportInfo) -> bool {
+        let wire = WireTunnelTransportInfo::from(info);
+        let resp = self
+            .messenger
+            .send_reply(tunnel_messenger_ids::BEGIN_FORWARD, wire.serialize(), SIGNAL_TIMEOUT)
+            .await;
+        let ok = resp.code == RESPONSE_CODE_OK && resp.payload.as_slice() == HELPER_TRUE;
+        if !ok {
+            log::warn!(
+                "BeginForward 失败：对端={} 响应码={} 载荷={:?}",
+                info.remote.machine_id,
+                resp.code,
+                resp.payload
+            );
+        }
+        ok
     }
 
-    pub async fn send_begin(&self, to: &str, info: TunnelTransportInfo) -> bool {
-        self.send(ClientToServer::Begin {
-            to: to.to_string(),
-            info: Box::new(info),
-        })
-        .await
+    /// 通知对端打洞成功（C# `TunnelMessengerIds.SuccessForward`=2008，`SendOnly`）。
+    pub async fn send_success(&self, info: &TunnelTransportInfo) -> bool {
+        self.messenger
+            .send_only(
+                tunnel_messenger_ids::SUCCESS_FORWARD,
+                WireTunnelTransportInfo::from(info).serialize(),
+            )
+            .await
     }
 
-    pub async fn send_success(&self, to: &str, info: TunnelTransportInfo) -> bool {
-        self.send(ClientToServer::Success {
-            to: to.to_string(),
-            info: Box::new(info),
-        })
-        .await
-    }
-
-    pub async fn send_fail(&self, to: &str, info: TunnelTransportInfo) -> bool {
-        self.send(ClientToServer::Fail {
-            to: to.to_string(),
-            info: Box::new(info),
-        })
-        .await
+    /// 通知对端打洞失败（C# `TunnelMessengerIds.FailForward`=2006，`SendOnly`）。
+    pub async fn send_fail(&self, info: &TunnelTransportInfo) -> bool {
+        self.messenger
+            .send_only(
+                tunnel_messenger_ids::FAIL_FORWARD,
+                WireTunnelTransportInfo::from(info).serialize(),
+            )
+            .await
     }
 
     /// 请求服务端与 `to` 建立中继会话，等待 `RelayReady` → 返回 `(relay_id, peer_machine_id)`。
@@ -132,7 +191,7 @@ impl SignalClient {
     /// 发送一段中继数据（经服务端转发给对端）。
     pub async fn send_relay_data(&self, relay_id: u64, data: &[u8]) -> bool {
         let frame = encode_relay_data(relay_id, data);
-        self.tx.send(ClientOut::Raw(frame)).await.is_ok()
+        self.relay_tx.send(ClientOut::Raw(frame)).await.is_ok()
     }
 
     /// 通知服务端关闭中继会话（并丢掉本地槽位与入站通道，读任务会随之释放）。
@@ -157,26 +216,100 @@ async fn ensure_relay_slot(slots: &RelaySlots, rxs: &RelayRxs, relay_id: u64) {
     rxs.lock().await.insert(relay_id, rx);
 }
 
-/// 连接信令服务：发送 Hello，返回 `(客户端句柄, 服务端推送消息接收器)`。
+/// 连接信令服务：
+/// 1) messenger 通道（C# 对齐）：TCP → 首字节 `1`（`ResolverType.Messenger`）→ TLS 握手 →
+///    `SignIn_V_1_3_1`(13) 登录（失败直接返回 Err，后续不建连接）；
+/// 2) 旧中继通道（自创，待按 C# `linker.messenger.relay` 重做）：TCP → 首字节 `2` → `Hello`。
+/// 返回 `(客户端句柄, 事件接收器)`。
 pub async fn connect(
     addr: SocketAddr,
-    machine_id: String,
-) -> std::io::Result<(SignalClient, mpsc::Receiver<ServerToClient>)> {
-    let stream = TcpStream::connect(addr).await?;
-    let (mut rd, mut wr) = stream.into_split();
-    let (tx, mut rx) = mpsc::channel::<ClientOut>(1024);
-    let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+    sign: &SignInfo,
+) -> std::io::Result<(SignalClient, mpsc::Receiver<SignalEvent>)> {
+    use tokio::io::AsyncWriteExt;
+
+    // ---- 1) messenger 通道（C# 对齐）----
+    let mut stream = TcpStream::connect(addr).await?;
+    stream.write_all(&[RESOLVER_TYPE_MESSENGER]).await?;
+    let connector = crate::tls::connector()?;
+    let tls = connector
+        .connect(crate::tls::server_name(), stream)
+        .await
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("与信令服务 {addr} 的 TLS 握手失败: {e}"),
+            )
+        })?;
+    let (messenger, mut inbound) = MessengerConn::start(tls);
+
+    // 登录（C# `SignInClientTransfer.SignIn2Server` → `SignIn_V_1_3_1`）
+    let resp = messenger
+        .send_reply(SIGNIN_V_1_3_1, sign.serialize(), SIGNAL_TIMEOUT)
+        .await;
+    if resp.code != RESPONSE_CODE_OK {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "信令登录失败：SignIn_V_1_3_1 响应码 {}（载荷 {} 字节）",
+                resp.code,
+                resp.payload.len()
+            ),
+        ));
+    }
+    let sign_resp = SignInResponseInfo::deserialize_payload(&resp.payload).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("信令登录响应解析失败: {e}"),
+        )
+    })?;
+    if !sign_resp.status {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "信令登录被拒：{}（machine_id={}）",
+                sign_resp.msg, sign_resp.machine_id
+            ),
+        ));
+    }
+    log::info!(
+        "信令登录成功：machine_id={} 服务端观测端点={}",
+        sign_resp.machine_id,
+        sign_resp
+            .ip
+            .as_ref()
+            .map(rlinker_core::signin_signal::ip_endpoint_to_string)
+            .unwrap_or_else(|| "null".to_string())
+    );
+
+    let (ev_tx, ev_rx) = mpsc::channel::<SignalEvent>(256);
+
+    // 入站：服务端 → 本端的 messenger 请求（Info / Begin / Fail / Success）
+    {
+        let ev_tx = ev_tx.clone();
+        tokio::spawn(async move {
+            while let Some(req) = inbound.recv().await {
+                handle_inbound(&ev_tx, req).await;
+            }
+            log::info!("信令 messenger 通道已断开");
+        });
+    }
+
+    // ---- 2) 旧中继通道（自创，待按 C# linker.messenger.relay 重做）----
     let relay_slots: RelaySlots = Arc::new(std::sync::Mutex::new(HashMap::new()));
     let relay_rxs: RelayRxs = Arc::new(Mutex::new(HashMap::new()));
     let relay_waiters: RelayWaiters = Arc::new(Mutex::new(HashMap::new()));
-    let (incoming_tx, incoming_rx) = mpsc::channel::<ServerToClient>(256);
+    let mut relay_stream = TcpStream::connect(addr).await?;
+    relay_stream
+        .write_all(&[RESOLVER_TYPE_RELAY_LEGACY])
+        .await?;
+    let hello = encode_control(&ClientToServer::Hello {
+        machine_id: sign.machine_id.clone(),
+    });
+    relay_stream.write_all(&hello).await?;
+    let (mut rd, mut wr) = relay_stream.into_split();
+    let (tx, mut rx) = mpsc::channel::<ClientOut>(1024);
 
-    // 先发送 Hello
-    let hello = encode_control(&ClientToServer::Hello { machine_id });
-    use tokio::io::AsyncWriteExt;
-    wr.write_all(&hello).await?;
-
-    // 写任务：控制帧 / 中继数据帧
+    // 写任务：中继控制帧 / 中继数据帧
     tokio::spawn(async move {
         while let Some(out) = rx.recv().await {
             let ok = match out {
@@ -194,7 +327,6 @@ pub async fn connect(
     });
 
     // 读任务：长度前缀帧 → JSON 控制（`{` 开头）/ 中继数据（0x01 开头）
-    let pending_reader = pending.clone();
     let slots_reader = relay_slots.clone();
     let rxs_reader = relay_rxs.clone();
     let waiters_reader = relay_waiters.clone();
@@ -216,20 +348,16 @@ pub async fn connect(
                 let body = body.to_vec();
                 acc.drain(..used);
                 if body.first() == Some(&b'{') {
-                    let msg: ServerToClient = match decode_control_body(&body) {
-                        Some(m) => m,
-                        None => {
-                            log::warn!("信令控制帧 JSON 解析失败（{} 字节）", body.len());
-                            continue;
-                        }
-                    };
-                    match msg {
-                        ServerToClient::InfoReply { from, info } => {
-                            let mut map = pending_reader.lock().await;
-                            if let Some(tx) = map.remove(&from) {
-                                let _ = tx.send(info);
+                    let msg: ServerToClient =
+                        match rlinker_core::signaling::decode_control_body(&body) {
+                            Some(m) => m,
+                            None => {
+                                log::warn!("中继控制帧 JSON 解析失败（{} 字节）", body.len());
+                                continue;
                             }
-                        }
+                        };
+                    match msg {
+                        ServerToClient::HelloOk => log::debug!("旧中继通道登录成功"),
                         ServerToClient::RelayReady {
                             relay_id,
                             peer,
@@ -237,7 +365,18 @@ pub async fn connect(
                         } => {
                             ensure_relay_slot(&slots_reader, &rxs_reader, relay_id).await;
                             if let Some(tx) = waiters_reader.lock().await.remove(&transaction_id) {
-                                let _ = tx.send(Some((relay_id, peer)));
+                                let _ = tx.send(Some((relay_id, peer.clone())));
+                            }
+                            if ev_tx
+                                .send(SignalEvent::RelayReady {
+                                    relay_id,
+                                    peer,
+                                    transaction_id,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return;
                             }
                         }
                         ServerToClient::RelayOffer {
@@ -246,8 +385,8 @@ pub async fn connect(
                             transaction_id,
                         } => {
                             ensure_relay_slot(&slots_reader, &rxs_reader, relay_id).await;
-                            if incoming_tx
-                                .send(ServerToClient::RelayOffer {
+                            if ev_tx
+                                .send(SignalEvent::RelayOffer {
                                     from,
                                     relay_id,
                                     transaction_id,
@@ -258,8 +397,13 @@ pub async fn connect(
                                 return;
                             }
                         }
-                        other => {
-                            if incoming_tx.send(other).await.is_err() {
+                        ServerToClient::RelayClosed { relay_id } => {
+                            if ev_tx.send(SignalEvent::RelayClosed { relay_id }).await.is_err() {
+                                return;
+                            }
+                        }
+                        ServerToClient::Error { message } => {
+                            if ev_tx.send(SignalEvent::Error { message }).await.is_err() {
                                 return;
                             }
                         }
@@ -295,12 +439,111 @@ pub async fn connect(
 
     Ok((
         SignalClient {
-            tx,
-            pending,
+            messenger,
+            relay_tx: tx,
             relay_slots,
             relay_rxs,
             relay_waiters,
         },
-        incoming_rx,
+        ev_rx,
     ))
+}
+
+/// 处理服务端 → 本端的 messenger 请求（对齐 C# `TunnelClientMessenger`：`Info`/`Begin`/`Fail`/`Success`）。
+async fn handle_inbound(ev_tx: &mpsc::Sender<SignalEvent>, req: InboundRequest) {
+    match req.wrap.messenger_id {
+        tunnel_messenger_ids::INFO => {
+            // C# `TunnelClientMessenger.Info`：取本端公网端点后 `ReplyOnly`（取不到 → `ERROR` + 空载荷）
+            match TunnelWanPortProtocolInfo::deserialize(&req.wrap.payload) {
+                Ok(Some(info)) => {
+                    let (otx, orx) = oneshot::channel();
+                    if ev_tx
+                        .send(SignalEvent::InfoRequest {
+                            from: info.machine_id,
+                            protocol: info.protocol_type,
+                            respond: otx,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        req.respond(RESPONSE_CODE_ERROR, Vec::new());
+                        return;
+                    }
+                    // 等上层算出端点再回（不阻塞读循环）
+                    tokio::spawn(async move {
+                        let (code, payload) = match orx.await {
+                            Ok(Some(w)) => (
+                                RESPONSE_CODE_OK,
+                                TunnelTransportWanPortInfo::from(&w).serialize(),
+                            ),
+                            Ok(None) => (RESPONSE_CODE_ERROR, Vec::new()),
+                            Err(_) => return, // 上层未响应 → 不回（对端超时）
+                        };
+                        req.respond(code, payload);
+                    });
+                }
+                Ok(None) => {
+                    log::warn!("Info 请求载荷为 null（无法得知请求方机 ID），回 ERROR");
+                    req.respond(RESPONSE_CODE_ERROR, Vec::new());
+                }
+                Err(e) => {
+                    log::warn!(
+                        "Info 请求载荷解析失败（{} 字节）: {e}",
+                        req.wrap.payload.len()
+                    );
+                    req.respond(RESPONSE_CODE_ERROR, Vec::new());
+                }
+            }
+        }
+        tunnel_messenger_ids::BEGIN => match WireTunnelTransportInfo::deserialize(&req.wrap.payload) {
+            Ok(Some(w)) => {
+                let info = TunnelTransportInfo::from(&w);
+                if ev_tx.send(SignalEvent::Begin { info }).await.is_err() {
+                    log::debug!("Begin 事件无法送出（上层已退出）");
+                }
+            }
+            Ok(None) => log::warn!("Begin 请求载荷为 null"),
+            Err(e) => log::warn!(
+                "Begin 请求载荷解析失败（{} 字节）: {e}",
+                req.wrap.payload.len()
+            ),
+        },
+        tunnel_messenger_ids::FAIL => match WireTunnelTransportInfo::deserialize(&req.wrap.payload) {
+            Ok(Some(w)) => {
+                let info = TunnelTransportInfo::from(&w);
+                let from = info.local.machine_id.clone();
+                let _ = ev_tx.send(SignalEvent::Fail { from, info }).await;
+            }
+            Ok(None) => log::warn!("Fail 请求载荷为 null"),
+            Err(e) => log::warn!(
+                "Fail 请求载荷解析失败（{} 字节）: {e}",
+                req.wrap.payload.len()
+            ),
+        },
+        tunnel_messenger_ids::SUCCESS => {
+            match WireTunnelTransportInfo::deserialize(&req.wrap.payload) {
+                Ok(Some(w)) => {
+                    let info = TunnelTransportInfo::from(&w);
+                    let from = info.local.machine_id.clone();
+                    let _ = ev_tx.send(SignalEvent::Success { from, info }).await;
+                }
+                Ok(None) => log::warn!("Success 请求载荷为 null"),
+                Err(e) => log::warn!(
+                    "Success 请求载荷解析失败（{} 字节）: {e}",
+                    req.wrap.payload.len()
+                ),
+            }
+        }
+        other => {
+            log::warn!(
+                "收到未知 messenger 请求 messenger_id={other}（reply={}，{} 字节）",
+                req.wrap.reply,
+                req.wrap.payload.len()
+            );
+            // C# `MessengerResolver.Receive`：没这个插件且要求回复 → NOT_FOUND
+            if req.wrap.reply {
+                req.respond(RESPONSE_CODE_NOT_FOUND, Vec::new());
+            }
+        }
+    }
 }

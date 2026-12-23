@@ -25,9 +25,9 @@
 | 功能 | C# 源 | 我们现在的做法 | 差异 | 优先级 |
 |---|---|---|---|---|
 
-| **信令** | `linker.messenger.*`（`linker.messenger.tunnel` / `serializer.memorypack` 等，MemoryPack 序列化 + `ITunnelMessengerAdapter`） | **第 1~3 步**：帧层 + MemoryPack 子集 + 打洞消息体/整帧已 1:1；**第 4 步（部分）**：登录 `SignIn_V_1_3_1`(13) 的 `SignInfo` + `SignInResponseInfo`（JSON 字符串嵌 MemoryPack）已 1:1（37 条向量）；**`rt/signaling.rs` 与服务端仍是自创 JSON 帧、尚未切换** | 帧层 + 登录 + 打洞消息体/整帧一致；rt/signal 切换与 signin 服务端逻辑待做 | 高 |
+| **信令** | `linker.messenger.*`（`MessengerResolver` / `MessengerSender` / `SignInClientTransfer` / `SignInServerMessenger` / `TunnelServerMessenger` / `TunnelClientMessenger` / `TunnelClientMessengerAdapter`） | **第 1~4 步全部完成**（2026-12-23）：帧层 + MemoryPack 子集 + 打洞消息体/整帧 + 登录 `SignIn_V_1_3_1`（37 条向量）**且 `rt/signaling.rs` 与 `rlinker-signal` 服务端已切到 C# 协议**：首字节 `ResolverType.Messenger`(1) → TLS（不校链，同 C# 回调）→ `SignIn` 登录 → `messenger_id` 路由（2001~2008，服务端按同组查目标、填双方机名后重新序列化）；C# 黄金向量 37 行一致，`tools/smoke.ps1` 端到端通过 | 已知差异：① Rust 不携带客户端证书（C# 客户端会带；C# 服务端仅 Android 要求）；② 服务端证书为进程启动时 rcgen 自签（C# 是内嵌固定 RSA PEM；两边都不校链，不影响互认）；③ 仅实现了登录 + 打洞信令转发（`SignIn` 其余消息 `List`/`Version`/`CheckSuper` 等未做）；④ 登录 `Args` 校验（分组密码/白名单等 `SignInArgs*`）未实现 | 中（主链路已对齐） |
 | **端口转发多路复用** | `linker.forward\ForwardProxy` + `linker.messenger.forward\ForwardProxy.cs`（Packet / Channel 抽象） | 自有 mux 帧 `[stream_id:u16 LE][kind:u8][payload]` | 帧格式自创 | 高 |
-| **服务端 Relay** | `linker.messenger.relay`（22 文件 96KB） | 自有 `TcpRelay`（复用信令 TCP 通道转发） | 机制与协议不同 | 中 |
+| **服务端 Relay** | `linker.messenger.relay`（22 文件 96KB） | 自有 `TcpRelay`（**独立 TCP 连接**，首字节 `0x02` + 长度前缀 JSON 控制 + 中继数据帧；已与 messenger 通道分开） | 机制与协议不同（本轮把它从信令主通道拆出，不再污染 messenger 帧） | 中 |
 | **虚拟网卡 / 租约** | `linker.tun`（12 文件 90KB）+ `linker.messenger.tuntap`（22 文件 148KB） | 简化 L3 路由 + wintun / tun 直接配 IP | 缺 C# 的 DHCP 租约 / opcode / 多网段流程 | 中 |
 | **Web 配置** | `linker.libs\web\WebApiServer.cs` + 各 `*ApiController.cs` | agent 内嵌自有 HTTP `/api/*` | 接口集合与形状不一致（不参与端到端互通） | 低 |
 
@@ -73,8 +73,11 @@
      - 待做：把 `StickyPacketCodec`（129 行）也 1:1 移植，然后替换 `rt::connection` 的 `UdpMode::Fec` 并删 `crates/rlinker-core/src/fec.rs`。
    - **C# 侧发现（重要，不复制）**：C# `SymbolOperations` 的 GFNI SIMD 分支在支持 GFNI 的 CPU 上把 `AddScaled(dest,src,185)` 算成**全 0**
      （导致中间符号/编码符号/TryDecode 输出全 0，`repair_symbol != encoding_symbol`）；`DOTNET_EnableHWIntrinsic=0` 走标量分支后一切自洽。
-     黄金向量一律在标量路径生成（`tools/align-cs-fec.ps1` 里已设该环境变量）——两边比的是算法语义，不是某颗 CPU 的 SIMD 指令。2. **信令**：按 C# 的 messenger 消息（字段、类型、序列化）对齐，替换自有 JSON 帧。
-3. **转发 mux / relay / tuntap**：按 C# 实现逐个替换。
+     黄金向量一律在标量路径生成（`tools/align-cs-fec.ps1` 里已设该环境变量）——两边比的是算法语义，不是某颗 CPU 的 SIMD 指令。2. **信令** ✅（2026-12-23 第 4 步下半完成）：帧层 / MemoryPack / 消息体 / 登录 1:1 且 `rt/signaling.rs` 与 `rlinker-signal`
+   已切到 C# 协议（首字节 `1` → TLS → `SignIn_V_1_3_1` → `messenger_id` 2001~2008 转发）。
+   剩下的尾巴：`SignIn` 其它消息（`List`/`Names`/`Version`/`CheckSuper`/`Offlines` 等）、`SignInArgs*` 校验、`TunnelMessenger` 的
+   `RouteLevel`/`Network`/`TransportGet|Set`/`Upnp*`/`BindIps`——都属「非打洞主链路」的消息，按需再补。
+3. **转发 mux / relay / tuntap**：按 C# 实现逐个替换（下一步：`linker.forward` 转发 mux）。
 4. 在上述四项对齐之前：**Zig 端不再给自创实现加对齐向量**（避免把偏差固化）。
    （`zig/src/fec.zig` 的 GF(256) 草稿已移出仓库到 `artifacts/fec_gf256_not_committed.zig`，不入库。）
 5. 以后每轮「按推荐继续推进」的推荐顺序改为：**先补 C# 一致性缺口，再做新功能**。

@@ -1,47 +1,32 @@
-//! 信令消息结构（服务端中转）+ 控制通道分帧（长度前缀 JSON）。
+//! 旧的中继（Relay）控制通道：[长度前缀 JSON][中继数据帧]。
 //!
-//! 语义与 linker 的信令对应（Info/InfoForward、Begin/BeginForward、Success/Fail 等），
-//! 但序列化用 JSON（自有端到端，可读、易调试、Zig 易实现；不影响打洞逻辑）。
+//! **打洞信令已按 C# 对齐迁走**（`messenger.rs` / `tunnel_signal.rs` / `signin_signal.rs`，
+//! TLS + messenger 帧）。本模块**只剩自创的中继承载**，属于待办（审计文档：按 C# `linker.messenger.relay`
+//! 重做后删除）。
+//!
+//! 保留原因：P2P 兜底中继目前已能跑通（`tools/smoke-relay.ps1`），独立通道、与 messenger 帧互不干扰。
 
 use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
 
-use crate::model::{TunnelTransportInfo, WanPortInfo};
-
-/// 客户端 → 服务端。
+/// 客户端 → 服务端（仅中继）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t")]
 pub enum ClientToServer {
-    /// 登录 / 注册机 ID
+    /// 登录 / 注册机 ID（中继通道独立登录，用于给 `RelayOpen` 填发起方）
     Hello { machine_id: String },
-    /// 请求对端公网端点信息（`to` = 目标机 ID，`protocol` = 端口协议位）
-    GetInfo { to: String, protocol: u8 },
-    /// 回复对端的信息请求
-    InfoAnswer { to: String, info: WanPortInfo },
-    /// 打洞信令转发
-    Begin { to: String, info: Box<TunnelTransportInfo> },
-    Success { to: String, info: Box<TunnelTransportInfo> },
-    Fail { to: String, info: Box<TunnelTransportInfo> },
     /// 请求与对端建立服务端中继会话（P2P 兜底）
     RelayOpen { to: String, transaction_id: String },
     /// 关闭中继会话
     RelayClose { relay_id: u64 },
 }
 
-/// 服务端 → 客户端。
+/// 服务端 → 客户端（仅中继）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t")]
 pub enum ServerToClient {
     /// 登录成功
     HelloOk,
-    /// 转发来的信息请求（`from` = 请求方机 ID）
-    InfoRequest { from: String, protocol: u8 },
-    /// 转发来的信息回复
-    InfoReply { from: String, info: Option<WanPortInfo> },
-    /// 转发来的打洞信令
-    Begin { from: String, info: Box<TunnelTransportInfo> },
-    Success { from: String, info: Box<TunnelTransportInfo> },
-    Fail { from: String, info: Box<TunnelTransportInfo> },
     /// 中继会话已就绪（发给发起方 A）
     RelayReady { relay_id: u64, peer: String, transaction_id: String },
     /// 对端请求中继（发给应答方 B）
@@ -119,17 +104,17 @@ mod tests {
 
     #[test]
     fn control_roundtrip() {
-        let msg = ClientToServer::GetInfo {
+        let msg = ClientToServer::RelayOpen {
             to: "peer-1".into(),
-            protocol: 2,
+            transaction_id: "relay@1".into(),
         };
         let bytes = encode_control(&msg);
         let (decoded, used): (ClientToServer, usize) = decode_control(&bytes).unwrap();
         assert_eq!(used, bytes.len());
         match decoded {
-            ClientToServer::GetInfo { to, protocol } => {
+            ClientToServer::RelayOpen { to, transaction_id } => {
                 assert_eq!(to, "peer-1");
-                assert_eq!(protocol, 2);
+                assert_eq!(transaction_id, "relay@1");
             }
             _ => panic!("wrong variant"),
         }

@@ -427,6 +427,122 @@ pub fn response_frame(request_id: u32, code: u8, payload: &[u8]) -> Vec<u8> {
     .to_array()
 }
 
+// ---- 模型（`crate::model`）↔ 线上（MemoryPack）结构转换 ----
+// `crate::model::*` 是各模块内部使用的模型（SocketAddr / HashMap / 枚举）；
+// `tunnel_signal::*` 是 C# 线格式镜像（Option<IpEndPoint> / Vec<(String,String)> / u8 枚举）。
+// 字段一一对应，转换集中在这里，I/O 层不各自手写。
+// 枚举取值对齐 C# `ITunnelConnection.cs`：TunnelProtocolType{None=0,Tcp=1,Udp=2,All=255}、
+// TunnelDirection{Forward=0,Reverse=1}。
+
+use crate::model as mdl;
+use std::net::SocketAddr;
+
+fn addr_to_ep(addr: SocketAddr) -> IpEndPoint {
+    IpEndPoint {
+        addr: addr.ip(),
+        port: addr.port(),
+    }
+}
+
+fn ep_to_addr(ep: &IpEndPoint) -> SocketAddr {
+    SocketAddr::new(ep.addr, ep.port)
+}
+
+impl From<&mdl::WanPortInfo> for TunnelTransportWanPortInfo {
+    fn from(v: &mdl::WanPortInfo) -> Self {
+        Self {
+            local: Some(addr_to_ep(v.local)),
+            remote: Some(addr_to_ep(v.remote)),
+            local_ips: v.local_ips.clone(),
+            route_level: v.route_level,
+            machine_id: v.machine_id.clone(),
+            machine_name: v.machine_name.clone(),
+            port_map_wan: v.port_map_wan,
+            port_map_lan: v.port_map_lan,
+            predict_ports: v.predict_ports.iter().map(|p| *p as i32).collect(),
+        }
+    }
+}
+
+impl From<&TunnelTransportWanPortInfo> for mdl::WanPortInfo {
+    fn from(v: &TunnelTransportWanPortInfo) -> Self {
+        let zero: SocketAddr = "0.0.0.0:0".parse().unwrap();
+        Self {
+            local: v.local.as_ref().map(ep_to_addr).unwrap_or(zero),
+            remote: v.remote.as_ref().map(ep_to_addr).unwrap_or(zero),
+            local_ips: v.local_ips.clone(),
+            route_level: v.route_level,
+            machine_id: v.machine_id.clone(),
+            machine_name: v.machine_name.clone(),
+            port_map_lan: v.port_map_lan,
+            port_map_wan: v.port_map_wan,
+            predict_ports: v.predict_ports.iter().map(|p| *p as u16).collect(),
+        }
+    }
+}
+
+impl From<&mdl::TunnelTransportInfo> for TunnelTransportInfo {
+    fn from(v: &mdl::TunnelTransportInfo) -> Self {
+        Self {
+            local: Some(Box::new(TunnelTransportWanPortInfo::from(&v.local))),
+            remote: Some(Box::new(TunnelTransportWanPortInfo::from(&v.remote))),
+            transaction_id: v.transaction_id.clone(),
+            transport_type: match v.transport_type {
+                mdl::TunnelProtocolType::Tcp => 1,
+                mdl::TunnelProtocolType::Udp => 2,
+            },
+            transport_name: v.transport_name.clone(),
+            direction: match v.direction {
+                mdl::TunnelDirection::Forward => 0,
+                mdl::TunnelDirection::Reverse => 1,
+            },
+            ssl: v.ssl,
+            buffer_size: v.buffer_size,
+            flow_id: v.flow_id,
+            configure: v
+                .configure
+                .iter()
+                .map(|(k, val)| (k.clone(), val.clone()))
+                .collect(),
+        }
+    }
+}
+
+impl From<&TunnelTransportInfo> for mdl::TunnelTransportInfo {
+    fn from(v: &TunnelTransportInfo) -> Self {
+        Self {
+            local: v
+                .local
+                .as_deref()
+                .map(mdl::WanPortInfo::from)
+                .unwrap_or_default(),
+            remote: v
+                .remote
+                .as_deref()
+                .map(mdl::WanPortInfo::from)
+                .unwrap_or_default(),
+            transaction_id: v.transaction_id.clone(),
+            transport_type: if v.transport_type == 1 {
+                mdl::TunnelProtocolType::Tcp
+            } else {
+                mdl::TunnelProtocolType::Udp
+            },
+            transport_name: v.transport_name.clone(),
+            direction: if v.direction == 1 {
+                mdl::TunnelDirection::Reverse
+            } else {
+                mdl::TunnelDirection::Forward
+            },
+            ssl: v.ssl,
+            buffer_size: v.buffer_size,
+            flow_id: v.flow_id,
+            configure: v.configure.iter().cloned().collect(),
+            // 候选端点不在线上（C# formatter 没有 RemoteEndPoints），接收方自行 ParseRemoteEndPoint
+            remote_endpoints: Vec::new(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -572,5 +688,55 @@ mod tests {
         assert!(TunnelTransportInfo::deserialize(&[0xff]).unwrap().is_none());
         // 截断要报错
         assert!(TunnelTransportInfo::deserialize(&bytes[..bytes.len() - 3]).is_err());
+    }
+
+    #[test]
+    fn model_wire_roundtrip() {
+        use crate::model::{TunnelDirection, TunnelProtocolType, TunnelTransportInfo as ModelInfo, WanPortInfo};
+        let mut local = WanPortInfo {
+            local: "192.168.1.10:1024".parse().unwrap(),
+            remote: "1.2.3.4:1024".parse().unwrap(),
+            local_ips: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))],
+            route_level: 1,
+            machine_id: "A".into(),
+            machine_name: "A-pc".into(),
+            port_map_lan: 0,
+            port_map_wan: 0,
+            predict_ports: vec![5001, 5002],
+        };
+        let mut remote = local.clone();
+        remote.machine_id = "B".into();
+        remote.machine_name = "B-pc".into();
+        local.machine_name = "A-pc".into();
+        let mut model = ModelInfo::default();
+        model.local = local;
+        model.remote = remote;
+        model.transaction_id = "B@1".into();
+        model.transport_type = TunnelProtocolType::Tcp;
+        model.transport_name = "TcpP2PNAT".into();
+        model.direction = TunnelDirection::Reverse;
+        model.ssl = true;
+        model.buffer_size = 3;
+        model.flow_id = 7;
+        model.configure.insert("kcp".into(), "1".into());
+
+        let wire = TunnelTransportInfo::from(&model);
+        assert_eq!(wire.transport_type, 1, "Tcp -> 1");
+        assert_eq!(wire.direction, 1, "Reverse -> 1");
+        // 线上编码后解回来，字段语义一致（候选端点不在线上）
+        let bytes = wire.serialize();
+        let back_wire = TunnelTransportInfo::deserialize(&bytes).unwrap().unwrap();
+        let back = ModelInfo::from(&back_wire);
+        assert_eq!(back.local, model.local);
+        assert_eq!(back.remote, model.remote);
+        assert_eq!(back.transaction_id, model.transaction_id);
+        assert_eq!(back.transport_type, model.transport_type);
+        assert_eq!(back.transport_name, model.transport_name);
+        assert_eq!(back.direction, model.direction);
+        assert_eq!(back.ssl, model.ssl);
+        assert_eq!(back.buffer_size, model.buffer_size);
+        assert_eq!(back.flow_id, model.flow_id);
+        assert_eq!(back.configure, model.configure);
+        assert!(back.remote_endpoints.is_empty());
     }
 }

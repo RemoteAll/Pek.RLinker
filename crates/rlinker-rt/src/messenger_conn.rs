@@ -1,0 +1,309 @@
+//! messenger 连接层（C# `MessengerResolver` / `MessengerSender` 的 I/O 侧）。
+//!
+//! 帧格式见 `rlinker_core::messenger`（`[u32 LE len][body]`；请求/响应 body 见模块注释）。
+//! 本模块只做「流 ↔ 帧」与请求/响应配对：
+//! - 出站：`send_only`（C# `SendOnly`，`Reply=false`）/ `send_reply`（C# `SendReply`，`Reply=true` 并等响应）；
+//! - 入站：`RESPONSE` → 唤醒对应等待者；`REQUEST` → 交给上层（`incoming` 通道），
+//!   `Reply=true` 时上层回一个 `MessageResponseWrap`（C# `ReplyOnly`），`Reply=false` 无需回；
+//! - 请求 ID：与 C# `MessengerSender` 一致（`NumberSpaceUInt32(0)` 的 `Increment()`，从 1 起、跳过 0）。
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rlinker_core::messenger::{
+    split_frame, MessageRequestWrap, MessageResponseWrap, MESSAGE_TYPE_RESPONSE,
+    RESPONSE_CODE_NOT_CONNECT, RESPONSE_CODE_TIMEOUT,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot, Mutex};
+
+/// 入站请求（交给上层处理）。
+pub struct InboundRequest {
+    pub wrap: MessageRequestWrap,
+    /// `Reply = true` 时由上层回响应（`MessageResponseWrap`）；`Reply = false` 时为 `None`。
+    pub reply: Option<oneshot::Sender<MessageResponseWrap>>,
+}
+
+impl InboundRequest {
+    /// 回一个响应（C# `connection.Write(payload)`；`code` 见 `RESPONSE_CODE_*`）。
+    pub fn respond(self, code: u8, payload: Vec<u8>) {
+        if let Some(tx) = self.reply {
+            let _ = tx.send(MessageResponseWrap {
+                code,
+                request_id: self.wrap.request_id,
+                payload,
+            });
+        }
+    }
+}
+
+/// 一条 messenger 连接的发送端（可克隆）。
+#[derive(Clone)]
+pub struct MessengerConn {
+    tx: mpsc::Sender<Vec<u8>>,
+    pending: Arc<Mutex<HashMap<u32, oneshot::Sender<MessageResponseWrap>>>>,
+    next_id: Arc<AtomicU32>,
+}
+
+impl MessengerConn {
+    /// 启动读写任务。`incoming` 在连接断开时结束。
+    pub fn start<S>(stream: S) -> (Self, mpsc::Receiver<InboundRequest>)
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(1024);
+        let pending: Arc<Mutex<HashMap<u32, oneshot::Sender<MessageResponseWrap>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let next_id = Arc::new(AtomicU32::new(0));
+        let (incoming_tx, incoming_rx) = mpsc::channel::<InboundRequest>(256);
+
+        // 写任务
+        tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                if wr.write_all(&frame).await.is_err() {
+                    break;
+                }
+            }
+            let _ = wr.shutdown().await;
+        });
+
+        // 读任务
+        {
+            let pending = pending.clone();
+            let tx_reply = tx.clone();
+            tokio::spawn(async move {
+                let mut acc: Vec<u8> = Vec::new();
+                let mut tmp = [0u8; 16 * 1024];
+                'outer: loop {
+                    let n = match rd.read(&mut tmp).await {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) => {
+                            log::debug!("messenger 读失败（连接结束）: {e}");
+                            break;
+                        }
+                    };
+                    acc.extend_from_slice(&tmp[..n]);
+                    loop {
+                        let frame = match split_frame(&acc) {
+                            Ok(Some((body, used))) => {
+                                let body = body.to_vec();
+                                acc.drain(..used);
+                                body
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                log::warn!("messenger 帧非法（{} 字节缓冲）: {e}", acc.len());
+                                break 'outer;
+                            }
+                        };
+                        let Some(first) = frame.first().copied() else {
+                            continue;
+                        };
+                        if (first & 0x0f) == MESSAGE_TYPE_RESPONSE {
+                            let resp = match MessageResponseWrap::from_array(&frame) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    log::warn!("messenger 响应帧解析失败（{} 字节）: {e}", frame.len());
+                                    continue;
+                                }
+                            };
+                            let waiter = pending.lock().await.remove(&resp.request_id);
+                            match waiter {
+                                Some(w) => {
+                                    let _ = w.send(resp);
+                                }
+                                None => log::debug!(
+                                    "messenger 收到无等待者的响应 request_id={}",
+                                    resp.request_id
+                                ),
+                            }
+                        } else {
+                            let wrap = match MessageRequestWrap::from_array(&frame) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    log::warn!(
+                                        "messenger 请求帧解析失败（{} 字节）: {e}",
+                                        frame.len()
+                                    );
+                                    continue;
+                                }
+                            };
+                            let reply = if wrap.reply {
+                                let (rtx, rrx) = oneshot::channel::<MessageResponseWrap>();
+                                let tx2 = tx_reply.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(resp) = rrx.await {
+                                        let _ = tx2.send(resp.to_array()).await;
+                                    }
+                                });
+                                Some(rtx)
+                            } else {
+                                None
+                            };
+                            if incoming_tx
+                                .send(InboundRequest { wrap, reply })
+                                .await
+                                .is_err()
+                            {
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                // 连接结束：仍在等待的请求以 NOT_CONNECT 结束（对齐 C# `SendReply` 的 NOT_CONNECT 语义）
+                let mut map = pending.lock().await;
+                for (id, w) in map.drain() {
+                    let _ = w.send(MessageResponseWrap {
+                        code: RESPONSE_CODE_NOT_CONNECT,
+                        request_id: id,
+                        payload: Vec::new(),
+                    });
+                }
+            });
+        }
+
+        (
+            MessengerConn {
+                tx,
+                pending,
+                next_id,
+            },
+            incoming_rx,
+        )
+    }
+
+    fn alloc_id(&self) -> u32 {
+        loop {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            if id != 0 {
+                return id;
+            }
+        }
+    }
+
+    /// C# `SendOnly`：`Reply = false`，不等响应。
+    pub async fn send_only(&self, messenger_id: u16, payload: Vec<u8>) -> bool {
+        let wrap = MessageRequestWrap {
+            timeout: 0,
+            messenger_id,
+            request_id: self.alloc_id(),
+            reply: false,
+            payload,
+        };
+        self.tx.send(wrap.to_array()).await.is_ok()
+    }
+
+    /// C# `SendReply`：`Reply = true`，等响应（超时返回 `TIMEOUT`，发送失败返回 `NOT_CONNECT`）。
+    pub async fn send_reply(
+        &self,
+        messenger_id: u16,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> MessageResponseWrap {
+        let request_id = self.alloc_id();
+        let wrap = MessageRequestWrap {
+            timeout: 0,
+            messenger_id,
+            request_id,
+            reply: true,
+            payload,
+        };
+        let (otx, orx) = oneshot::channel();
+        self.pending.lock().await.insert(request_id, otx);
+        if self.tx.send(wrap.to_array()).await.is_err() {
+            self.pending.lock().await.remove(&request_id);
+            return MessageResponseWrap {
+                code: RESPONSE_CODE_NOT_CONNECT,
+                request_id,
+                payload: Vec::new(),
+            };
+        }
+        match tokio::time::timeout(timeout, orx).await {
+            Ok(Ok(r)) => r,
+            _ => {
+                self.pending.lock().await.remove(&request_id);
+                MessageResponseWrap {
+                    code: RESPONSE_CODE_TIMEOUT,
+                    request_id,
+                    payload: Vec::new(),
+                }
+            }
+        }
+    }
+
+    /// 连接是否已断开（写通道关闭）。
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rlinker_core::messenger::{RESPONSE_CODE_NOT_FOUND, RESPONSE_CODE_OK};
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// 真实 TCP + TLS 回环：验证 `SendReply` 配对、`SendOnly`、未知 id 回 `NOT_FOUND`、
+    /// 以及服务端 → 客户端的反向请求（客户端 `respond` 回执）。
+    #[tokio::test]
+    async fn messenger_conn_roundtrip_over_tls() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = crate::tls::acceptor().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(stream).await.unwrap();
+            let (conn, mut inbound) = MessengerConn::start(tls);
+            let mut got: Vec<Vec<u8>> = Vec::new();
+            while let Some(req) = inbound.recv().await {
+                match req.wrap.messenger_id {
+                    1 => req.respond(RESPONSE_CODE_OK, b"pong".to_vec()),
+                    2 => got.push(req.wrap.payload.clone()),
+                    3 => {
+                        // 服务端反向请求（回执来自客户端）
+                        let resp = conn
+                            .send_reply(9, b"ask".to_vec(), Duration::from_secs(5))
+                            .await;
+                        assert_eq!(resp.code, RESPONSE_CODE_OK);
+                        assert_eq!(resp.payload, b"answer");
+                        break;
+                    }
+                    _ => req.respond(RESPONSE_CODE_NOT_FOUND, Vec::new()),
+                }
+            }
+            (got, conn)
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let connector = crate::tls::connector().unwrap();
+        let tls = connector
+            .connect(crate::tls::server_name(), stream)
+            .await
+            .unwrap();
+        let (conn, mut inbound) = MessengerConn::start(tls);
+
+        let resp = conn.send_reply(1, b"ping".to_vec(), Duration::from_secs(5)).await;
+        assert_eq!(resp.code, RESPONSE_CODE_OK);
+        assert_eq!(resp.payload, b"pong");
+        assert!(conn.send_only(2, b"oneway".to_vec()).await);
+        let resp = conn.send_reply(0x77, Vec::new(), Duration::from_secs(5)).await;
+        assert_eq!(resp.code, RESPONSE_CODE_NOT_FOUND);
+
+        let client_inbound = tokio::spawn(async move {
+            while let Some(req) = inbound.recv().await {
+                if req.wrap.messenger_id == 9 {
+                    req.respond(RESPONSE_CODE_OK, b"answer".to_vec());
+                }
+            }
+        });
+        assert!(conn.send_only(3, Vec::new()).await);
+        let (got, _server_conn) = server.await.unwrap();
+        assert_eq!(got, vec![b"oneway".to_vec()]);
+        client_inbound.abort();
+    }
+}

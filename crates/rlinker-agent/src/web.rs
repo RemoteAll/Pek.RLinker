@@ -18,6 +18,12 @@ use rlinker_rt::tun::VnetDevice;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentConfig {
     pub machine_id: String,
+    /// 机名（登录 `SignInfo.MachineName`，默认 = `machine_id`）
+    #[serde(default)]
+    pub machine_name: String,
+    /// 分组编号（登录 `SignInfo.GroupId`，默认 `default`；服务端只在同组间转发打洞信令）
+    #[serde(default)]
+    pub group_id: String,
     pub server_host: String,
     pub control_port: u16,
     pub beacon_port: u16,

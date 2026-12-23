@@ -211,6 +211,16 @@ pub fn signin_response(request_id: u32, code: u8, resp: &SignInResponseInfo) -> 
     .to_array()
 }
 
+/// 新机 ID（对齐 C# `SignInServerStore.NewId()` → MongoDB `ObjectId.NewObjectId().ToString()`）：
+/// 24 位小写十六进制 = 4 字节秒级时间戳 + 5 字节进程随机 + 3 字节计数器（均大端）。
+pub fn new_object_id(now_secs: u32, random5: [u8; 5], counter: u32) -> String {
+    let c = counter & 0x00ff_ffff;
+    format!(
+        "{:08x}{:02x}{:02x}{:02x}{:02x}{:02x}{:06x}",
+        now_secs, random5[0], random5[1], random5[2], random5[3], random5[4], c
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,5 +302,15 @@ mod tests {
             SignInResponseInfo::from_csharp_json(&json).unwrap(),
             failed
         );
+    }
+
+    #[test]
+    fn new_object_id_is_24_hex() {
+        let id = new_object_id(0x65ab_cdef, [1, 2, 3, 4, 5], 0x0012_3456);
+        assert_eq!(id, "65abcdef0102030405123456");
+        assert_eq!(id.len(), 24);
+        // 计数器只取低 24 位
+        let id2 = new_object_id(1, [0xaa; 5], 0xff12_3456);
+        assert_eq!(id2, "00000001aaaaaaaaaa123456");
     }
 }

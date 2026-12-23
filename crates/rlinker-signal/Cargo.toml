@@ -10,7 +10,11 @@ path = "src/main.rs"
 
 [dependencies]
 rlinker-core = { path = "../rlinker-core" }
+rlinker-rt = { path = "../rlinker-rt" }
 tokio = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rcgen = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }

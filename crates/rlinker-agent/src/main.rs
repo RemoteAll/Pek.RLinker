@@ -11,9 +11,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rlinker_core::signaling::ServerToClient;
+use rlinker_core::signin_signal::SignInfo;
 use rlinker_rt::net;
-use rlinker_rt::signaling;
+use rlinker_rt::signaling::{self, SignalEvent};
 use rlinker_rt::stun_client::StunServer;
 use rlinker_rt::transfer::Transfer;
 
@@ -22,6 +22,8 @@ use web::{AgentConfig, AppState};
 fn parse_args() -> AgentConfig {
     let mut cfg = AgentConfig {
         machine_id: format!("agent-{:08x}", rand::random::<u32>()),
+        machine_name: String::new(),
+        group_id: "default".to_string(),
         server_host: "127.0.0.1".to_string(),
         control_port: 18080,
         beacon_port: 18081,
@@ -35,6 +37,8 @@ fn parse_args() -> AgentConfig {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--machine-id" => cfg.machine_id = args.next().unwrap_or(cfg.machine_id),
+            "--machine-name" => cfg.machine_name = args.next().unwrap_or(cfg.machine_name),
+            "--group" => cfg.group_id = args.next().unwrap_or(cfg.group_id),
             "--server" => cfg.server_host = args.next().unwrap_or(cfg.server_host),
             "--control-port" => {
                 cfg.control_port = args.next().and_then(|v| v.parse().ok()).unwrap_or(cfg.control_port)
@@ -157,9 +161,19 @@ async fn main() -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("无法解析信令服务器地址 {}", config.server_host))?;
     let control_addr = SocketAddr::new(server_ip, config.control_port);
 
-    // 连接信令服务
-    let (signal, mut incoming) =
-        signaling::connect(control_addr, config.machine_id.clone()).await?;
+    // 连接信令服务（C# 对齐：先 TLS 握手 + `SignIn_V_1_3_1` 登录，再建旧中继通道）
+    let sign_info = SignInfo {
+        machine_id: config.machine_id.clone(),
+        machine_name: if config.machine_name.is_empty() {
+            config.machine_id.clone()
+        } else {
+            config.machine_name.clone()
+        },
+        group_id: config.group_id.clone(),
+        version: format!("v{}", env!("CARGO_PKG_VERSION")),
+        args: Vec::new(),
+    };
+    let (signal, mut events) = signaling::connect(control_addr, &sign_info).await?;
     log::info!(
         "agent {} connected to signal {} (beacon udp/tcp port {})",
         config.machine_id,
@@ -175,6 +189,7 @@ async fn main() -> anyhow::Result<()> {
         config.beacon_port,
         Some(StunServer::new(server_ip.to_string(), config.beacon_port)),
     );
+    transfer.machine_name = sign_info.machine_name.clone();
     transfer.local_ip = net::egress_local_ip(control_addr).await;
     if let Some(ip) = transfer.local_ip {
         log::info!("egress local ip: {ip}");
@@ -333,23 +348,26 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    // 主循环：处理服务端推送
-    while let Some(msg) = incoming.recv().await {
-        match msg {
-            ServerToClient::HelloOk => log::info!("信令登录成功"),
-            ServerToClient::InfoRequest { from, protocol } => {
+    // 主循环：处理服务端推送 / 对端信令（messenger 事件 + 旧中继事件）
+    while let Some(ev) = events.recv().await {
+        match ev {
+            SignalEvent::InfoRequest {
+                from,
+                protocol,
+                respond,
+            } => {
                 let t = transfer.clone();
                 tokio::spawn(async move {
-                    t.handle_info_request(&from, protocol).await;
+                    t.handle_info_request(&from, protocol, respond).await;
                 });
             }
-            ServerToClient::InfoReply { .. } => {}
-            ServerToClient::Begin { from, info } => {
+            SignalEvent::Begin { info } => {
                 let t = transfer.clone();
                 let st = state.clone();
+                let from = info.local.machine_id.clone();
                 tokio::spawn(async move {
                     log::info!("收到 {from} 的打洞请求(Begin)，开始同时打开");
-                    if let Some((conn, rx)) = t.on_begin(*info).await {
+                    if let Some((conn, rx)) = t.on_begin(info).await {
                         log::info!(
                             "打洞成功(应答方) 对端={} 远端={} 协议={:?}",
                             conn.remote_machine_id,
@@ -362,15 +380,15 @@ async fn main() -> anyhow::Result<()> {
                     }
                 });
             }
-            ServerToClient::Success { from, .. } => log::info!("对端 {from} 打洞成功"),
-            ServerToClient::Fail { from, .. } => log::warn!("对端 {from} 打洞失败"),
-            ServerToClient::Error { message } => log::error!("服务端错误: {message}"),
-            ServerToClient::RelayReady {
+            SignalEvent::Success { from, .. } => log::info!("对端 {from} 打洞成功"),
+            SignalEvent::Fail { from, .. } => log::warn!("对端 {from} 打洞失败"),
+            SignalEvent::Error { message } => log::error!("服务端错误: {message}"),
+            SignalEvent::RelayReady {
                 relay_id, peer, ..
             } => {
                 log::debug!("服务端中继已就绪 relay_id={relay_id} peer={peer}");
             }
-            ServerToClient::RelayOffer {
+            SignalEvent::RelayOffer {
                 from,
                 relay_id,
                 transaction_id,
@@ -392,7 +410,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                 });
             }
-            ServerToClient::RelayClosed { relay_id } => {
+            SignalEvent::RelayClosed { relay_id } => {
                 log::info!("服务端中继已关闭 relay_id={relay_id}");
             }
         }

@@ -100,7 +100,7 @@ pub struct WanPortEndPoint {
 }
 
 /// 网络信息（linker `TunnelTransportWanPortInfo`）
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WanPortInfo {
     /// 本机（内网）端点
     pub local: SocketAddr,
@@ -115,6 +115,9 @@ pub struct WanPortInfo {
     /// 机 ID
     #[serde(default)]
     pub machine_id: String,
+    /// 机名（C# `TunnelTransportWanPortInfo.MachineName`；服务端转发打洞信令时填入双方机名）
+    #[serde(default)]
+    pub machine_name: String,
     /// 固定端口（内网，UPnP 映射）
     #[serde(default)]
     pub port_map_lan: i32,
@@ -135,6 +138,7 @@ impl Default for WanPortInfo {
             local_ips: Vec::new(),
             route_level: 0,
             machine_id: String::new(),
+            machine_name: String::new(),
             port_map_lan: 0,
             port_map_wan: 0,
             predict_ports: Vec::new(),
@@ -153,7 +157,7 @@ impl WanPortInfo {
 }
 
 /// 打洞传输实例信息（linker `TunnelTransportInfo`，用于信令传递）
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TunnelTransportInfo {
     pub local: WanPortInfo,
     pub remote: WanPortInfo,

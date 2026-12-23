@@ -26,6 +26,9 @@ libc = "0.2"
 anyhow = "1"
 log = "0.4"
 env_logger = "0.11"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
 
 # 规范要求：每个 Rust 项目自带 fast 档（继承 release、关 LTO、并行 codegen、增量）
 [profile.fast]
