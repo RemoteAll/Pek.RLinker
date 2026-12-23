@@ -23,6 +23,11 @@ MemoryPackFormatterProvider.Register(new IPEndPointFormatter());
 MemoryPackFormatterProvider.Register(new MastersRequestInfoFormatter());
 MemoryPackFormatterProvider.Register(new MasterConnInfoFormatter());
 MemoryPackFormatterProvider.Register(new MastersResponseInfoFormatter());
+MemoryPackFormatterProvider.Register(new MasterDenyStoreRequestInfoFormatter());
+MemoryPackFormatterProvider.Register(new MasterDenyStoreResponseInfoFormatter());
+MemoryPackFormatterProvider.Register(new MasterDenyStoreInfoFormatter());
+MemoryPackFormatterProvider.Register(new MasterDenyAddInfoFormatter());
+MemoryPackFormatterProvider.Register(new MasterDenyDelInfoFormatter());
 
 // ---- RelayMessageInfo{Type, FlowId, FromId, ToId, MasterId} ----
 {
@@ -207,6 +212,20 @@ MemoryPackFormatterProvider.Register(new MastersResponseInfoFormatter());
     Emit("relay.masterconn_null.hex", Hex(MemoryPackSerializer.Serialize(mcNull)));
     var resp = new MastersResponseInfo { Page = 1, Size = 10, Count = 1, List = new List<MasterConnInfo> { mc } };
     Emit("relay.mastersresp.hex", Hex(MemoryPackSerializer.Serialize(resp)));
+}
+
+// ---- Denys（2148~2153）：MasterDenyStore* / MasterDenyAddInfo / MasterDenyDelInfo ----
+{
+    var req = new MasterDenyStoreRequestInfo { NodeId = "node-1", Page = 1, Size = 10, Str = "1.2" };
+    Emit("relay.denyreq.hex", Hex(MemoryPackSerializer.Serialize(req)));
+    var info = new MasterDenyStoreInfo { Id = 3, Ip = 0x01020300u, Plus = 255, Str = "1.2.3.0/24", Remark = "rm" };
+    Emit("relay.denyinfo.hex", Hex(MemoryPackSerializer.Serialize(info)));
+    var resp = new MasterDenyStoreResponseInfo { Page = 1, Size = 10, Count = 1, List = new List<MasterDenyStoreInfo> { info } };
+    Emit("relay.denyresp.hex", Hex(MemoryPackSerializer.Serialize(resp)));
+    var add = new MasterDenyAddInfo { NodeId = "node-1", Id = 0, Str = "1.2.3.0/24", Remark = "rm" };
+    Emit("relay.denyadd.hex", Hex(MemoryPackSerializer.Serialize(add)));
+    var del = new MasterDenyDelInfo { NodeId = "node-1", Id = 3 };
+    Emit("relay.denydel.hex", Hex(MemoryPackSerializer.Serialize(del)));
 }
 
 static linker.libs.ISymmetricCrypto Core_Crypto() => CryptoFactory.CreateSymmetric(Helper.GlobalString);

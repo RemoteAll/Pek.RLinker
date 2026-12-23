@@ -29,11 +29,14 @@ use rlinker_core::tuntap_signal::{
 };
 use rlinker_core::relay_signal::{
     node_share_key, nodes_payload, parse_node_share_key, parse_relay_ask_request,
-    parse_relay_get_cache_request, parse_relay_signin_request, MasterConnInfo, MastersRequestInfo,
-    MastersResponseInfo, NodeShareInfo, RelayAskResultInfo, RelayCacheInfo,
-    RelayServerNodeReportInfo, RelayServerNodeStoreInfo, RELAY_ASK, RELAY_GET_CACHE, RELAY_IMPORT,
-    RELAY_MASTERS, RELAY_NODES, RELAY_REMOVE, RELAY_REPORT, RELAY_SHARE, RELAY_SHARE_FORWARD,
-    RELAY_SIGNIN, TUNNEL_PROTOCOL_TCP,
+    parse_relay_get_cache_request, parse_relay_signin_request, MasterConnInfo,
+    MasterDenyAddInfo, MasterDenyDelInfo, MasterDenyStoreInfo, MasterDenyStoreRequestInfo,
+    MasterDenyStoreResponseInfo, MastersRequestInfo, MastersResponseInfo, NodeShareInfo,
+    RelayAskResultInfo, RelayCacheInfo, RelayServerNodeReportInfo, RelayServerNodeStoreInfo,
+    RELAY_ASK, RELAY_DENYS, RELAY_DENYS_ADD, RELAY_DENYS_ADD_FORWARD, RELAY_DENYS_DEL,
+    RELAY_DENYS_DEL_FORWARD, RELAY_DENYS_FORWARD, RELAY_GET_CACHE, RELAY_IMPORT, RELAY_MASTERS,
+    RELAY_MASTERS_FORWARD, RELAY_NODES, RELAY_REMOVE, RELAY_REPORT, RELAY_SHARE,
+    RELAY_SHARE_FORWARD, RELAY_SIGNIN, TUNNEL_PROTOCOL_TCP,
 };
 use rlinker_core::tuntap_lease::LeaseServer;
 use rlinker_core::tuntap_signal::{
@@ -75,6 +78,19 @@ struct ClientEntry {
     kick: Arc<Notify>,
     /// C# `SignCacheInfo.Super`（登录 args 的 `signin-key/signin-password` 或 `signin-secretkey` 与配置比对）。
     super_: bool,
+}
+
+/// 解析 deny `Str`：`a.b.c.d`（无 `/` → /32）或 `a.b.c.d/N` → `(C# ToValue(ip), prefix)`。
+fn parse_deny_cidr(s: &str) -> Option<(u32, u8)> {
+    let (ip_s, prefix) = match s.split_once('/') {
+        Some((a, b)) => (a, b.parse::<u8>().ok()?),
+        None => (s, 32u8),
+    };
+    if prefix > 32 {
+        return None;
+    }
+    let ip: std::net::Ipv4Addr = ip_s.trim().parse().ok()?;
+    Some((u32::from_be_bytes(ip.octets()), prefix))
 }
 
 /// C# `Import` 里的 `Regex.Unescape(shareKey)`（`shareKey.Contains("\\u")` 时）：只处理 `\uXXXX`。
@@ -175,6 +191,10 @@ struct RelayMasterInner {
     nodes: HashMap<String, RelayServerNodeStoreInfo>,
     /// 节点 / Master 边连接表
     node_conns: HashMap<u64, NodeConn>,
+    /// C# `nodeMasterDenyStore`（`NodeMasterDenyStore`，LiteDB 集合 `relay_server_master_deny`；本项目进程内 Vec）
+    denys: Vec<MasterDenyStoreInfo>,
+    /// C# LiteDB 自增 `Id`
+    deny_next_id: i32,
 }
 
 impl RelayMaster {
@@ -212,6 +232,8 @@ impl RelayMaster {
                 share_key_manager: String::new(),
                 nodes: HashMap::new(),
                 node_conns: HashMap::new(),
+                denys: Vec::new(),
+                deny_next_id: 0,
             })),
         }
     }
@@ -343,9 +365,19 @@ impl RelayMaster {
         is_loopback: bool,
         addr: SocketAddr,
     ) -> bool {
+        // C# `NodeReportTransfer.SignIn`：deny 只挡 shareKey 分支（loopback 与 masterKey 不受限）
+        let denied = match addr.ip() {
+            std::net::IpAddr::V4(v4) => {
+                // `u32::from_be_bytes` = C# `NetworkHelper.ToValue`
+                self.deny_contains(u32::from_be_bytes(v4.octets()))
+            }
+            // C# `ToValue` 只认 IPv4
+            std::net::IpAddr::V6(_) => false,
+        };
         let mut g = self.inner.lock().unwrap();
         let share_ok = !share_key.is_empty()
-            && (share_key == g.share_key || share_key == g.share_key_manager);
+            && (share_key == g.share_key || share_key == g.share_key_manager)
+            && !denied;
         let result = is_loopback || master_key == g.master_key || share_ok;
         if !result {
             log::warn!(
@@ -508,6 +540,99 @@ impl RelayMaster {
     /// C# `NodeReportTransfer.Remove(nodeId)`（2139）。
     fn remove_node(&self, node_id: &str) -> bool {
         self.inner.lock().unwrap().nodes.remove(node_id).is_some()
+    }
+
+    /// `conn_id` 是否为「可管理的 Master 边」连接（C# `nodeConnectionTransfer.TryGet(Master, conn.Id) && Manageable`）。
+    fn master_conn_manageable(&self, conn_id: u64) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .node_conns
+            .get(&conn_id)
+            .map(|nc| nc.manageable)
+            .unwrap_or(false)
+    }
+
+    /// C# `NodeMasterDenyStore.Add(MasterDenyAddInfo)`：`Str` 为 `a.b.c.d`（无 `/` → /32）或 CIDR；
+    /// `Ip = ToValue(地址)`（**不掩码**，照拄 C#）、`Plus = broadcast - network`。
+    fn deny_add(&self, info: &MasterDenyAddInfo) -> bool {
+        let Some((ip, prefix)) = parse_deny_cidr(&info.str_) else {
+            log::warn!(
+                "deny Add：Str={:?} 不是合法 IP/CIDR，忽略（C# IPAddress.Parse 会抛异常）",
+                info.str_
+            );
+            return false;
+        };
+        let prefix_value: u32 = if prefix == 0 {
+            0
+        } else {
+            0xffff_ffffu32 << (32 - prefix)
+        };
+        let network = ip & prefix_value;
+        let broadcast = ip | !prefix_value;
+        let plus = broadcast.wrapping_sub(network);
+        let mut g = self.inner.lock().unwrap();
+        g.deny_next_id += 1;
+        let id = g.deny_next_id;
+        g.denys.push(MasterDenyStoreInfo {
+            id,
+            ip,
+            plus,
+            str_: info.str_.clone(),
+            remark: info.remark.clone(),
+        });
+        log::info!(
+            "deny Add：id={id} str={} ip={ip:#010x} plus={plus}",
+            info.str_
+        );
+        true
+    }
+
+    /// C# `NodeMasterDenyStore.Delete(MasterDenyDelInfo)`：按 `Id` 删。
+    fn deny_del(&self, info: &MasterDenyDelInfo) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        let before = g.denys.len();
+        g.denys.retain(|d| d.id != info.id);
+        let ok = g.denys.len() != before;
+        log::info!("deny Del：id={} 结果={ok}", info.id);
+        ok
+    }
+
+    /// C# `NodeMasterDenyStore.Get(MasterDenyStoreRequestInfo)`：`Str` 非空时按 `Str`/`Remark` 包含过滤 + 分页。
+    fn deny_get(&self, info: &MasterDenyStoreRequestInfo) -> MasterDenyStoreResponseInfo {
+        let g = self.inner.lock().unwrap();
+        let needle = info.str_.trim().to_string();
+        let q: Vec<MasterDenyStoreInfo> = g
+            .denys
+            .iter()
+            .filter(|c| {
+                if needle.is_empty() {
+                    true
+                } else {
+                    (!c.str_.trim().is_empty() && c.str_.contains(&needle))
+                        || (!c.remark.trim().is_empty() && c.remark.contains(&needle))
+                }
+            })
+            .cloned()
+            .collect();
+        let skip = ((info.page - 1) as i64 * info.size as i64).max(0) as usize;
+        let take = info.size.max(0) as usize;
+        MasterDenyStoreResponseInfo {
+            page: info.page,
+            size: info.size,
+            count: q.len() as i32,
+            list: q.into_iter().skip(skip).take(take).collect(),
+        }
+    }
+
+    /// C# `NodeMasterDenyStore.Get(uint ip, int plus)`：`c.Ip <= ip <= c.Ip + c.Plus`（第二个参没用）。
+    fn deny_contains(&self, ip: u32) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .denys
+            .iter()
+            .any(|c| ip >= c.ip && ip <= c.ip.wrapping_add(c.plus))
     }
 
     /// C# `RelayServerMasterTransfer.TryGetRelayCache(key, nodeid)`：
@@ -1429,6 +1554,103 @@ async fn handle_messenger(
                 };
                 send_resp(reply, request_id, RESPONSE_CODE_OK, payload);
             }
+            RELAY_MASTERS_FORWARD => {
+                // C# `RelayMessenger.MastersForward`（2146，主控侧，需 super）：向节点查 master 列表；
+                // 本项目尚无主控→节点 Node 边（SignInTask 未做）→ 空 `MastersResponseInfo`
+                let info = MastersRequestInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let is_super = machine_id
+                    .as_ref()
+                    .map(|m| state.is_super(m))
+                    .unwrap_or(false);
+                if is_super {
+                    log::debug!(
+                        "Relay MastersForward：node_id={} 无 Node 边（拨号未实现），回空",
+                        info.node_id
+                    );
+                }
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    MastersResponseInfo::default().serialize(),
+                );
+            }
+            RELAY_DENYS => {
+                // C# `RelayMessenger.Denys`（2149，节点侧）：不可管理 Master 边 → 空响应
+                let info = MasterDenyStoreRequestInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let resp = if state.relay_master.master_conn_manageable(conn_id) {
+                    state.relay_master.deny_get(&info)
+                } else {
+                    log::debug!("Relay Denys：conn_id={conn_id} 不是可管理 Master 边，回空");
+                    MasterDenyStoreResponseInfo::default()
+                };
+                send_resp(reply, request_id, RESPONSE_CODE_OK, resp.serialize());
+            }
+            RELAY_DENYS_ADD => {
+                // C# `RelayMessenger.DenysAdd`（2151，节点侧）：回 `[1]`/`[0]`
+                let info = MasterDenyAddInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let ok = state.relay_master.master_conn_manageable(conn_id)
+                    && state.relay_master.deny_add(&info);
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    if ok { HELPER_TRUE.to_vec() } else { HELPER_FALSE.to_vec() },
+                );
+            }
+            RELAY_DENYS_DEL => {
+                // C# `RelayMessenger.DenysDel`（2153，节点侧）：回 `[1]`/`[0]`
+                let info = MasterDenyDelInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let ok = state.relay_master.master_conn_manageable(conn_id)
+                    && state.relay_master.deny_del(&info);
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    if ok { HELPER_TRUE.to_vec() } else { HELPER_FALSE.to_vec() },
+                );
+            }
+            RELAY_DENYS_FORWARD => {
+                // C# `RelayMessenger.DenysForward`（2148，主控侧，需 super）：无 Node 边 → 空响应
+                let _info = MasterDenyStoreRequestInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let is_super = machine_id
+                    .as_ref()
+                    .map(|m| state.is_super(m))
+                    .unwrap_or(false);
+                if is_super {
+                    log::debug!("Relay DenysForward：无 Node 边（拨号未实现），回空");
+                }
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    MasterDenyStoreResponseInfo::default().serialize(),
+                );
+            }
+            RELAY_DENYS_ADD_FORWARD => {
+                // C# `RelayMessenger.DenysAddForward`（2150，主控侧，需 super）：无 Node 边 → `[0]`
+                let _info = MasterDenyAddInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                send_resp(reply, request_id, RESPONSE_CODE_OK, HELPER_FALSE.to_vec());
+            }
+            RELAY_DENYS_DEL_FORWARD => {
+                // C# `RelayMessenger.DenysDelForward`（2152，主控侧，需 super）：无 Node 边 → `[0]`
+                let _info = MasterDenyDelInfo::deserialize(&wrap.payload)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                send_resp(reply, request_id, RESPONSE_CODE_OK, HELPER_FALSE.to_vec());
+            }
             RELAY_MASTERS => {
                 // C# `RelayMessenger.Masters`（2147，节点侧）：payload = `MastersRequestInfo`；
                 // 不是可管理 Master 边连接 → 空 `MastersResponseInfo`；否则回分页的 Master 列表
@@ -1814,5 +2036,102 @@ mod tests {
         assert!(!m.remove_node("node-x"));
         // 删掉后可再次导入
         assert_eq!(m.import_share_key(&sk), "");
+    }
+
+    /// deny 存储对齐 C# `NodeMasterDenyStore`：Add 按 CIDR 存 Ip/Plus，Get 分页/过滤，Get(ip) 区间判断，Del 按 Id。
+    #[test]
+    fn deny_store_matches_csharp() {
+        let m = RelayMaster::new(Arc::new(rlinker_rt::relay_node::RelayNode::new()));
+        // 单 IP（/32）→ Plus = 0；CIDR /24 → Plus = 255
+        assert!(m.deny_add(&MasterDenyAddInfo {
+            node_id: String::new(),
+            id: 0,
+            str_: "10.0.0.7".into(),
+            remark: "single".into(),
+        }));
+        assert!(m.deny_add(&MasterDenyAddInfo {
+            node_id: String::new(),
+            id: 0,
+            str_: "1.2.3.0/24".into(),
+            remark: "cidr".into(),
+        }));
+        assert!(!m.deny_add(&MasterDenyAddInfo {
+            node_id: String::new(),
+            id: 0,
+            str_: "not-an-ip".into(),
+            remark: String::new(),
+        }));
+        {
+            let g = m.inner.lock().unwrap();
+            assert_eq!(g.denys.len(), 2);
+            assert_eq!(g.denys[0].id, 1);
+            assert_eq!(g.denys[0].ip, u32::from_be_bytes([10, 0, 0, 7]));
+            assert_eq!(g.denys[0].plus, 0);
+            assert_eq!(g.denys[1].id, 2);
+            assert_eq!(g.denys[1].ip, u32::from_be_bytes([1, 2, 3, 0]));
+            assert_eq!(g.denys[1].plus, 255);
+        }
+        // Get(ip)：区间判断
+        assert!(m.deny_contains(u32::from_be_bytes([10, 0, 0, 7])));
+        assert!(!m.deny_contains(u32::from_be_bytes([10, 0, 0, 8])));
+        assert!(m.deny_contains(u32::from_be_bytes([1, 2, 3, 255])));
+        assert!(!m.deny_contains(u32::from_be_bytes([1, 2, 4, 0])));
+        // 分页 + Str 过滤（C#：Str 或 Remark 包含）
+        let r = m.deny_get(&MasterDenyStoreRequestInfo {
+            node_id: String::new(),
+            page: 1,
+            size: 10,
+            str_: String::new(),
+        });
+        assert_eq!((r.page, r.size, r.count, r.list.len()), (1, 10, 2, 2));
+        let r = m.deny_get(&MasterDenyStoreRequestInfo {
+            node_id: String::new(),
+            page: 1,
+            size: 10,
+            str_: "single".into(),
+        });
+        assert_eq!((r.count, r.list.len()), (1, 1));
+        assert_eq!(r.list[0].id, 1);
+        let r = m.deny_get(&MasterDenyStoreRequestInfo {
+            node_id: String::new(),
+            page: 2,
+            size: 1,
+            str_: String::new(),
+        });
+        assert_eq!((r.count, r.list.len()), (2, 1));
+        assert_eq!(r.list[0].id, 2);
+        // Del 按 Id
+        assert!(m.deny_del(&MasterDenyDelInfo {
+            node_id: String::new(),
+            id: 1
+        }));
+        assert!(!m.deny_del(&MasterDenyDelInfo {
+            node_id: String::new(),
+            id: 1
+        }));
+        assert!(!m.deny_contains(u32::from_be_bytes([10, 0, 0, 7])));
+    }
+
+    /// SignIn 的 deny 校验：只挡 shareKey 分支（loopback 与 MasterKey 不受限）。
+    #[test]
+    fn sign_in_deny_only_blocks_share_key_branch() {
+        let m = RelayMaster::new(Arc::new(rlinker_rt::relay_node::RelayNode::new()));
+        m.set_host("127.0.0.1:1802");
+        // 屏蔽 127.0.0.0/8（loopback 地址也命中区间，但 loopback/masterKey 分支不受限制）
+        assert!(m.deny_add(&MasterDenyAddInfo {
+            node_id: String::new(),
+            id: 0,
+            str_: "127.0.0.0/8".into(),
+            remark: String::new(),
+        }));
+        let sk = m.inner.lock().unwrap().share_key.clone();
+        let addr: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        // loopback 分支 → 放行
+        assert!(m.node_sign_in(1, "M1", "", &sk, true, addr));
+        // 非 loopback 地址 + shareKey + 命中 deny → 拒
+        assert!(!m.node_sign_in(2, "M2", "", &sk, false, addr));
+        // masterKey 分支不受 deny 影响
+        let mk = m.inner.lock().unwrap().master_key.clone();
+        assert!(m.node_sign_in(3, "M3", &mk, "", false, addr));
     }
 }

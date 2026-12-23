@@ -807,6 +807,213 @@ impl MastersResponseInfo {
     }
 }
 
+/// C# `MasterDenyStoreRequestInfo`（formatter 4：NodeId, Page, Size, Str）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MasterDenyStoreRequestInfo {
+    pub node_id: String,
+    pub page: i32,
+    pub size: i32,
+    pub str_: String,
+}
+
+impl MasterDenyStoreRequestInfo {
+    pub fn serialize_into(&self, w: &mut MpWriter) {
+        w.object_header(Some(4));
+        w.string(Some(&self.node_id));
+        w.i32(self.page);
+        w.i32(self.size);
+        w.string(Some(&self.str_));
+    }
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.serialize_into(&mut w);
+        w.into_vec()
+    }
+    pub fn deserialize_from(r: &mut MpReader) -> Result<Option<Self>, String> {
+        if r.object_header()?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            node_id: r.string()?.unwrap_or_default(),
+            page: r.i32()?,
+            size: r.i32()?,
+            str_: r.string()?.unwrap_or_default(),
+        }))
+    }
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        Self::deserialize_from(&mut r)
+    }
+}
+
+/// C# `MasterDenyStoreInfo`（formatter 5：Id, Ip, Plus, Str, Remark）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MasterDenyStoreInfo {
+    pub id: i32,
+    pub ip: u32,
+    pub plus: u32,
+    pub str_: String,
+    pub remark: String,
+}
+
+impl MasterDenyStoreInfo {
+    pub fn serialize_into(&self, w: &mut MpWriter) {
+        w.object_header(Some(5));
+        w.i32(self.id);
+        w.u32(self.ip);
+        w.u32(self.plus);
+        w.string(Some(&self.str_));
+        w.string(Some(&self.remark));
+    }
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.serialize_into(&mut w);
+        w.into_vec()
+    }
+    pub fn deserialize_from(r: &mut MpReader) -> Result<Option<Self>, String> {
+        if r.object_header()?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            id: r.i32()?,
+            ip: r.u32()?,
+            plus: r.u32()?,
+            str_: r.string()?.unwrap_or_default(),
+            remark: r.string()?.unwrap_or_default(),
+        }))
+    }
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        Self::deserialize_from(&mut r)
+    }
+}
+
+/// C# `MasterDenyStoreResponseInfo`（formatter 4：Page, Size, Count, List<MasterDenyStoreInfo>）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MasterDenyStoreResponseInfo {
+    pub page: i32,
+    pub size: i32,
+    pub count: i32,
+    pub list: Vec<MasterDenyStoreInfo>,
+}
+
+impl MasterDenyStoreResponseInfo {
+    pub fn serialize_into(&self, w: &mut MpWriter) {
+        w.object_header(Some(4));
+        w.i32(self.page);
+        w.i32(self.size);
+        w.i32(self.count);
+        w.collection_header(Some(self.list.len()));
+        for it in &self.list {
+            it.serialize_into(w);
+        }
+    }
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.serialize_into(&mut w);
+        w.into_vec()
+    }
+    pub fn deserialize_from(r: &mut MpReader) -> Result<Option<Self>, String> {
+        if r.object_header()?.is_none() {
+            return Ok(None);
+        }
+        let page = r.i32()?;
+        let size = r.i32()?;
+        let count = r.i32()?;
+        let mut list = Vec::new();
+        if let Some(n) = r.collection_header()? {
+            list.reserve(n);
+            for _ in 0..n {
+                if let Some(v) = MasterDenyStoreInfo::deserialize_from(r)? {
+                    list.push(v);
+                }
+            }
+        }
+        Ok(Some(Self {
+            page,
+            size,
+            count,
+            list,
+        }))
+    }
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        Self::deserialize_from(&mut r)
+    }
+}
+
+/// C# `MasterDenyAddInfo`（formatter 4：NodeId, Id, Str, Remark）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MasterDenyAddInfo {
+    pub node_id: String,
+    pub id: i32,
+    pub str_: String,
+    pub remark: String,
+}
+
+impl MasterDenyAddInfo {
+    pub fn serialize_into(&self, w: &mut MpWriter) {
+        w.object_header(Some(4));
+        w.string(Some(&self.node_id));
+        w.i32(self.id);
+        w.string(Some(&self.str_));
+        w.string(Some(&self.remark));
+    }
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.serialize_into(&mut w);
+        w.into_vec()
+    }
+    pub fn deserialize_from(r: &mut MpReader) -> Result<Option<Self>, String> {
+        if r.object_header()?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            node_id: r.string()?.unwrap_or_default(),
+            id: r.i32()?,
+            str_: r.string()?.unwrap_or_default(),
+            remark: r.string()?.unwrap_or_default(),
+        }))
+    }
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        Self::deserialize_from(&mut r)
+    }
+}
+
+/// C# `MasterDenyDelInfo`（formatter 2：NodeId, Id）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MasterDenyDelInfo {
+    pub node_id: String,
+    pub id: i32,
+}
+
+impl MasterDenyDelInfo {
+    pub fn serialize_into(&self, w: &mut MpWriter) {
+        w.object_header(Some(2));
+        w.string(Some(&self.node_id));
+        w.i32(self.id);
+    }
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.serialize_into(&mut w);
+        w.into_vec()
+    }
+    pub fn deserialize_from(r: &mut MpReader) -> Result<Option<Self>, String> {
+        if r.object_header()?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            node_id: r.string()?.unwrap_or_default(),
+            id: r.i32()?,
+        }))
+    }
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        Self::deserialize_from(&mut r)
+    }
+}
+
 // ---------------- 载荷助手（列表 / Ask 请求体） ----------------
 
 /// `List<RelayServerNodeStoreInfo>`（`2105 Nodes` 响应）：i32 数量 + 每项。
@@ -1264,6 +1471,64 @@ mod tests {
         let b = resp.serialize();
         assert_eq!(b[0], 4, "对象头应为 4 个成员");
         assert_eq!(MastersResponseInfo::deserialize(&b).unwrap().unwrap(), resp);
+    }
+
+    #[test]
+    fn deny_dto_roundtrip() {
+        let req = MasterDenyStoreRequestInfo {
+            node_id: "node-1".into(),
+            page: 1,
+            size: 10,
+            str_: "1.2".into(),
+        };
+        let b = req.serialize();
+        assert_eq!(b[0], 4, "MasterDenyStoreRequestInfo 应为 4 个成员");
+        assert_eq!(
+            MasterDenyStoreRequestInfo::deserialize(&b).unwrap().unwrap(),
+            req
+        );
+
+        let info = MasterDenyStoreInfo {
+            id: 3,
+            ip: 0x0102_0300,
+            plus: 255,
+            str_: "1.2.3.0/24".into(),
+            remark: "rm".into(),
+        };
+        let b = info.serialize();
+        assert_eq!(b[0], 5, "MasterDenyStoreInfo 应为 5 个成员");
+        assert_eq!(MasterDenyStoreInfo::deserialize(&b).unwrap().unwrap(), info);
+
+        let resp = MasterDenyStoreResponseInfo {
+            page: 1,
+            size: 10,
+            count: 1,
+            list: vec![info],
+        };
+        let b = resp.serialize();
+        assert_eq!(b[0], 4, "MasterDenyStoreResponseInfo 应为 4 个成员");
+        assert_eq!(
+            MasterDenyStoreResponseInfo::deserialize(&b).unwrap().unwrap(),
+            resp
+        );
+
+        let add = MasterDenyAddInfo {
+            node_id: "node-1".into(),
+            id: 0,
+            str_: "1.2.3.0/24".into(),
+            remark: "rm".into(),
+        };
+        let b = add.serialize();
+        assert_eq!(b[0], 4, "MasterDenyAddInfo 应为 4 个成员");
+        assert_eq!(MasterDenyAddInfo::deserialize(&b).unwrap().unwrap(), add);
+
+        let del = MasterDenyDelInfo {
+            node_id: "node-1".into(),
+            id: 3,
+        };
+        let b = del.serialize();
+        assert_eq!(b[0], 2, "MasterDenyDelInfo 应为 2 个成员");
+        assert_eq!(MasterDenyDelInfo::deserialize(&b).unwrap().unwrap(), del);
     }
 
     #[test]

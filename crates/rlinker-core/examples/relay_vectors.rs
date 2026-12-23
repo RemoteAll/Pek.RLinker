@@ -289,4 +289,46 @@ fn main() {
         };
         emit("relay.mastersresp.hex", &hex(&resp.serialize()));
     }
+
+    // ---- Denys（2148~2153）：MasterDenyStore* / MasterDenyAddInfo / MasterDenyDelInfo ----
+    {
+        use rlinker_core::relay_signal::{
+            MasterDenyAddInfo, MasterDenyDelInfo, MasterDenyStoreInfo, MasterDenyStoreRequestInfo,
+            MasterDenyStoreResponseInfo,
+        };
+        let req = MasterDenyStoreRequestInfo {
+            node_id: "node-1".into(),
+            page: 1,
+            size: 10,
+            str_: "1.2".into(),
+        };
+        emit("relay.denyreq.hex", &hex(&req.serialize()));
+        let info = MasterDenyStoreInfo {
+            id: 3,
+            ip: 0x01020300,
+            plus: 255,
+            str_: "1.2.3.0/24".into(),
+            remark: "rm".into(),
+        };
+        emit("relay.denyinfo.hex", &hex(&info.serialize()));
+        let resp = MasterDenyStoreResponseInfo {
+            page: 1,
+            size: 10,
+            count: 1,
+            list: vec![info],
+        };
+        emit("relay.denyresp.hex", &hex(&resp.serialize()));
+        let add = MasterDenyAddInfo {
+            node_id: "node-1".into(),
+            id: 0,
+            str_: "1.2.3.0/24".into(),
+            remark: "rm".into(),
+        };
+        emit("relay.denyadd.hex", &hex(&add.serialize()));
+        let del = MasterDenyDelInfo {
+            node_id: "node-1".into(),
+            id: 3,
+        };
+        emit("relay.denydel.hex", &hex(&del.serialize()));
+    }
 }
