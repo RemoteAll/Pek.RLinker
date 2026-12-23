@@ -3,7 +3,6 @@
 //! Zig 侧对应 `zig/src/vectors.zig`（`zig build vectors`），两边输出必须逐行逐字节一致
 //! （由 `tools/align-core.ps1` 对比）。
 
-use rlinker_core::signaling::{encode_control, encode_relay_data, ClientToServer, ServerToClient};
 use rlinker_core::stun::{self, ChangeRequest, FilteringBehavior, MappingBehavior};
 use rlinker_core::{beacon, crypto, mux, packet, vnet};
 
@@ -75,30 +74,6 @@ fn main() {
     emit(
         "beacon.response([2001:db8::42]:3478)",
         &beacon::encode_response("[2001:db8::42]:3478".parse().unwrap()),
-    );
-
-    // signaling（控制 JSON 帧 + 中继数据帧）
-    emit(
-        "signaling.hello_ok",
-        &encode_control(&ServerToClient::HelloOk),
-    );
-    emit(
-        "signaling.hello(A)",
-        &encode_control(&ClientToServer::Hello {
-            machine_id: "A".to_string(),
-        }),
-    );
-    emit(
-        "signaling.relay_ready(7,B,tx1)",
-        &encode_control(&ServerToClient::RelayReady {
-            relay_id: 7,
-            peer: "B".to_string(),
-            transaction_id: "tx1".to_string(),
-        }),
-    );
-    emit(
-        "signaling.relay_data(7,deadbeef)",
-        &encode_relay_data(7, &[0xde, 0xad, 0xbe, 0xef]),
     );
 
     // stun

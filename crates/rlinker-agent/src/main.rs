@@ -532,37 +532,6 @@ async fn main() -> anyhow::Result<()> {
             }
             SignalEvent::Success { from, .. } => log::info!("对端 {from} 打洞成功"),
             SignalEvent::Fail { from, .. } => log::warn!("对端 {from} 打洞失败"),
-            SignalEvent::Error { message } => log::error!("服务端错误: {message}"),
-            SignalEvent::RelayReady {
-                relay_id, peer, ..
-            } => {
-                log::debug!("服务端中继已就绪 relay_id={relay_id} peer={peer}");
-            }
-            SignalEvent::RelayOffer {
-                from,
-                relay_id,
-                transaction_id,
-            } => {
-                let t = transfer.clone();
-                let st = state.clone();
-                tokio::spawn(async move {
-                    log::info!("收到 {from} 的中继请求(RelayOffer) relay_id={relay_id}");
-                    match t.on_relay_offer(relay_id, from.clone(), transaction_id).await {
-                        Some((conn, rx)) => {
-                            log::info!(
-                                "中继隧道已建立(应答方) 对端={} 传输={}",
-                                conn.remote_machine_id,
-                                conn.transport_name
-                            );
-                            st.register_tunnel(from.clone(), conn, rx);
-                        }
-                        None => log::warn!("中继隧道建立失败(应答方) 对端={from} relay_id={relay_id}"),
-                    }
-                });
-            }
-            SignalEvent::RelayClosed { relay_id } => {
-                log::info!("服务端中继已关闭 relay_id={relay_id}");
-            }
             SignalEvent::LeaseChange => {
                 // C# `TuntapClientMessenger.LeaseChange`（2211）→ `tuntapConfigTransfer.RefreshIP()`：重新申请 IP
                 let t = transfer.clone();

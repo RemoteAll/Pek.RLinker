@@ -96,7 +96,7 @@ async fn main() -> anyhow::Result<()> {
     let acceptor = rlinker_rt::tls::acceptor()?;
     let state = SignalState::new();
     let control_listener = TcpListener::bind((host.as_str(), control_port)).await?;
-    log::info!("control TCP listening on {host}:{control_port}（ResolverType 分流：1=messenger(TLS) 2=旧中继）");
+    log::info!("control TCP listening on {host}:{control_port}（ResolverType 分流：1=messenger(TLS)）");
     tokio::spawn(serve(control_listener, acceptor, state.clone()));
 
     // 中继节点（C# `RelayServerResolver`，`ResolverType.Relay = 2`）：`--relay-port` 非 0 才启用。

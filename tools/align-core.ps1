@@ -1,4 +1,4 @@
-# Cross-language alignment check (Rust rlinker-core  <->  Zig zig/src).
+﻿# Cross-language alignment check (Rust rlinker-core  <->  Zig zig/src).
 # Runs the same deterministic vectors in both languages and diffs the output line by line.
 # Also runs the Zig unit tests. Exit code 0 = aligned, 1 = mismatch / failure.
 $ErrorActionPreference = 'Continue'
@@ -35,7 +35,7 @@ Write-Output ("zig : exit=$zigExit testExit=$zigTestExit lines=" + $zigLines.Cou
 
 $ok = $true
 if ($rustExit -ne 0 -or $zigExit -ne 0 -or $zigTestExit -ne 0) { $ok = $false }
-if ($rustLines.Count -lt 30 -or $zigLines.Count -lt 30) { $ok = $false }
+if ($rustLines.Count -lt 27 -or $zigLines.Count -lt 27) { $ok = $false }
 
 if ($rustLines.Count -gt 0 -and $zigLines.Count -gt 0) {
     $diff = @(Compare-Object $rustLines $zigLines -SyncWindow 0)

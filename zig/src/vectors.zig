@@ -8,7 +8,6 @@ const crypto = @import("crypto.zig");
 const packet = @import("packet.zig");
 const mux = @import("mux.zig");
 const beacon = @import("beacon.zig");
-const signaling = @import("signaling.zig");
 const stun = @import("stun.zig");
 const nat = @import("nat.zig");
 const vnet = @import("vnet.zig");
@@ -92,23 +91,6 @@ pub fn writeAll(alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
     });
     defer alloc.free(r6);
     try emit(out, alloc, "beacon.response([2001:db8::42]:3478)", r6);
-
-    // signaling（控制 JSON 帧 + 中继数据帧）
-    const ok = try signaling.encodeHelloOk(alloc);
-    defer alloc.free(ok);
-    try emit(out, alloc, "signaling.hello_ok", ok);
-
-    const hello = try signaling.encodeHello(alloc, "A");
-    defer alloc.free(hello);
-    try emit(out, alloc, "signaling.hello(A)", hello);
-
-    const rr = try signaling.encodeRelayReady(alloc, 7, "B", "tx1");
-    defer alloc.free(rr);
-    try emit(out, alloc, "signaling.relay_ready(7,B,tx1)", rr);
-
-    const rd = try signaling.encodeRelayData(alloc, 7, &[_]u8{ 0xde, 0xad, 0xbe, 0xef });
-    defer alloc.free(rd);
-    try emit(out, alloc, "signaling.relay_data(7,deadbeef)", rd);
 
     // stun
     const tid9: [stun.TRANSACTION_ID_LENGTH]u8 = @splat(9);

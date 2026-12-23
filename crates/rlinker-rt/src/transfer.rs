@@ -15,7 +15,7 @@ use rlinker_core::relay_signal::RelayInfo;
 use tokio::sync::mpsc;
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::connection::{start_relay, start_stream, TunnelConn};
+use crate::connection::{start_stream, TunnelConn};
 use crate::relay_transport::{relay_connect_answerer, relay_connect_initiator};
 use crate::signaling::SignalClient;
 use crate::stun_client::{query_binding, StunServer};
@@ -60,15 +60,6 @@ fn relay_node_addr(ri: &RelayInfo, fallback: Option<SocketAddr>) -> Option<Socke
         return Some(a);
     }
     fallback
-}
-
-/// 旧中继的 `transaction_id` 形如 `relay@{通道}@{rand}`：取回通道名。
-fn relay_channel(transaction_id: &str) -> String {
-    transaction_id
-        .split('@')
-        .nth(1)
-        .unwrap_or(DEFAULT_CHANNEL)
-        .to_string()
 }
 
 /// 打洞编排器。
@@ -399,31 +390,6 @@ impl Transfer {
             }
         }
         None
-    }
-
-    /// 应答方：收到服务端 RelayOffer 后接通中继隧道（口令 = 本端机 ID，与 P2P 约定一致）。
-    pub async fn on_relay_offer(
-        &self,
-        relay_id: u64,
-        from: String,
-        transaction_id: String,
-    ) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
-        let relay_rx = self.signal.take_relay_rx(relay_id).await?;
-        let password = self.machine_id.clone();
-        let channel = relay_channel(&transaction_id);
-        let (mut conn, rx) = start_relay(
-            relay_rx,
-            self.signal.clone(),
-            relay_id,
-            from.clone(),
-            transaction_id,
-            true,
-            Some(password),
-        )
-        .await;
-        conn.transaction_id = channel.clone();
-        log::info!("服务端中继隧道已建立（应答方）relay_id={relay_id} 对端={from} 通道={channel}");
-        Some((conn, rx))
     }
 
     /// 收到对端 Begin：作为应答方同时打洞。

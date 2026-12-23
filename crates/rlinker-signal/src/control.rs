@@ -18,10 +18,6 @@ use rlinker_core::messenger::{
     tunnel_messenger_ids, MessageResponseWrap, RESPONSE_CODE_ERROR, RESPONSE_CODE_NOT_FOUND,
     RESPONSE_CODE_OK,
 };
-use rlinker_core::signaling::{
-    decode_control_body, decode_relay_data, encode_control, next_frame, ClientToServer,
-    ServerToClient,
-};
 use rlinker_core::signin_signal::{
     new_object_id, SignInResponseInfo, SignInfo, SIGNIN_V_1_3_1,
 };
@@ -45,15 +41,13 @@ use rlinker_core::tunnel_signal::{
     TunnelTransportInfo as WireTunnelTransportInfo, HELPER_TRUE,
 };
 use rlinker_rt::messenger_conn::{InboundRequest, MessengerConn};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{oneshot, Notify};
 use tokio_rustls::TlsAcceptor;
 
 /// 首字节：C# `ResolverType.Messenger` = 1。
 const RESOLVER_TYPE_MESSENGER: u8 = 1;
-/// 首字节：旧中继通道（自创）。
-const RESOLVER_TYPE_RELAY_LEGACY: u8 = 2;
 /// C# `MessengerSender.ValidateTimeout`：<= 0 → 15000ms。
 const SIGNAL_TIMEOUT: Duration = Duration::from_millis(15000);
 
@@ -85,25 +79,7 @@ struct DecenterCache {
 /// decenter 缓存（对齐 C# `DecenterServerMessenger.decenters`）：name → (机 ID → 条目)。
 type Decenters = Arc<Mutex<HashMap<String, HashMap<String, DecenterCache>>>>;
 
-/// 旧中继：机 ID → 控制帧/数据帧发送端。
-type RelayRegistry = Arc<Mutex<HashMap<String, mpsc::Sender<Out>>>>;
-type Relays = Arc<Mutex<HashMap<u64, RelaySession>>>;
-
-/// 旧中继写任务的输出：控制消息（JSON 帧）或中继数据原始帧（已含长度前缀）。
-pub enum Out {
-    Control(ServerToClient),
-    Raw(Vec<u8>),
-}
-
-struct RelaySession {
-    a_id: String,
-    b_id: String,
-    a_tx: mpsc::Sender<Out>,
-    b_tx: mpsc::Sender<Out>,
-}
-
 static CONN_SEQ: AtomicU64 = AtomicU64::new(1);
-static RELAY_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEW_ID_SEQ: AtomicU32 = AtomicU32::new(1);
 
 /// 中继主控（C# `RelayServerMasterTransfer` + `RelayMessenger.Ask/Nodes`）的最小实现：
@@ -181,8 +157,6 @@ impl RelayMaster {
 #[derive(Clone)]
 pub struct SignalState {
     clients: Clients,
-    relay: RelayRegistry,
-    relays: Relays,
     /// 中继主控（`2103 Ask` / `2105 Nodes`）
     relay_master: RelayMaster,
     /// decenter 缓存（Push/Pull/Check/Notify）
@@ -208,8 +182,6 @@ impl SignalState {
         let relay_master = RelayMaster::new(Arc::new(rlinker_rt::relay_node::RelayNode::new()));
         Self {
             clients: Arc::new(Mutex::new(HashMap::new())),
-            relay: Arc::new(Mutex::new(HashMap::new())),
-            relays: Arc::new(Mutex::new(HashMap::new())),
             relay_master,
             decenters: Arc::new(Mutex::new(HashMap::new())),
             lease: Arc::new(Mutex::new(LeaseServer::new())),
@@ -334,7 +306,6 @@ async fn handle_client(stream: TcpStream, peer: SocketAddr, acceptor: TlsAccepto
     }
     match first[0] {
         RESOLVER_TYPE_MESSENGER => handle_messenger(stream, peer, acceptor, state).await,
-        RESOLVER_TYPE_RELAY_LEGACY => handle_relay_legacy(stream, peer, state).await,
         other => log::warn!("control 连接 {peer} 的 ResolverType 首字节 {other} 未知，断开"),
     }
 }
@@ -1127,195 +1098,5 @@ async fn handle_messenger(
         }
     } else {
         log::debug!("messenger 连接 conn_id={conn_id}（{peer}，未登录）已断开");
-    }
-}
-
-// ---------------- 旧中继（自创，待按 C# linker.messenger.relay 重做） ----------------
-
-async fn handle_relay_legacy(stream: TcpStream, peer: SocketAddr, state: SignalState) {
-    let (mut rd, mut wr) = stream.into_split();
-    let (tx, mut rx) = mpsc::channel::<Out>(1024);
-
-    // 写任务
-    tokio::spawn(async move {
-        while let Some(out) = rx.recv().await {
-            let ok = match out {
-                Out::Control(msg) => {
-                    let bytes = encode_control(&msg);
-                    wr.write_all(&bytes).await.is_ok()
-                }
-                Out::Raw(bytes) => wr.write_all(&bytes).await.is_ok(),
-            };
-            if !ok {
-                break;
-            }
-        }
-        let _ = wr.shutdown().await;
-    });
-
-    let mut machine_id: Option<String> = None;
-    let mut acc: Vec<u8> = Vec::new();
-    let mut tmp = [0u8; 16 * 1024];
-    loop {
-        let n = match rd.read(&mut tmp).await {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) => {
-                log::debug!("旧中继连接 {peer} 读失败: {e}");
-                break;
-            }
-        };
-        acc.extend_from_slice(&tmp[..n]);
-        loop {
-            let Some((body, used)) = next_frame(&acc) else {
-                break;
-            };
-            let body = body.to_vec();
-            acc.drain(..used);
-            if body.first() == Some(&b'{') {
-                match decode_control_body::<ClientToServer>(&body) {
-                    Some(ClientToServer::Hello { machine_id: id }) => {
-                        state.relay.lock().unwrap().insert(id.clone(), tx.clone());
-                        machine_id = Some(id);
-                        let _ = tx.send(Out::Control(ServerToClient::HelloOk)).await;
-                    }
-                    Some(ClientToServer::RelayOpen { to, transaction_id }) => {
-                        let Some(from) = machine_id.clone() else {
-                            log::warn!("relay open 未登录（{peer}），已忽略");
-                            continue;
-                        };
-                        let to_tx = {
-                            let map = state.relay.lock().unwrap();
-                            map.get(&to).cloned()
-                        };
-                        let Some(to_tx) = to_tx else {
-                            let _ = tx
-                                .send(Out::Control(ServerToClient::Error {
-                                    message: format!("中继建立失败：对端 {to} 不在线（发起方 {from}）"),
-                                }))
-                                .await;
-                            continue;
-                        };
-                        let relay_id = loop {
-                            let id = RELAY_SEQ.fetch_add(1, Ordering::Relaxed);
-                            if id != 0 && !state.relays.lock().unwrap().contains_key(&id) {
-                                break id;
-                            }
-                        };
-                        state.relays.lock().unwrap().insert(
-                            relay_id,
-                            RelaySession {
-                                a_id: from.clone(),
-                                b_id: to.clone(),
-                                a_tx: tx.clone(),
-                                b_tx: to_tx.clone(),
-                            },
-                        );
-                        log::info!(
-                            "relay open relay_id={relay_id} {from} <-> {to} transaction={transaction_id}"
-                        );
-                        let _ = tx
-                            .send(Out::Control(ServerToClient::RelayReady {
-                                relay_id,
-                                peer: to.clone(),
-                                transaction_id: transaction_id.clone(),
-                            }))
-                            .await;
-                        let _ = to_tx
-                            .send(Out::Control(ServerToClient::RelayOffer {
-                                from,
-                                relay_id,
-                                transaction_id,
-                            }))
-                            .await;
-                    }
-                    Some(ClientToServer::RelayClose { relay_id }) => {
-                        let Some(from) = machine_id.clone() else {
-                            continue;
-                        };
-                        let removed = state.relays.lock().unwrap().remove(&relay_id);
-                        if let Some(s) = removed {
-                            let peer_tx = if s.a_id == from {
-                                Some(s.b_tx)
-                            } else if s.b_id == from {
-                                Some(s.a_tx)
-                            } else {
-                                None
-                            };
-                            if let Some(ptx) = peer_tx {
-                                let _ = ptx
-                                    .send(Out::Control(ServerToClient::RelayClosed { relay_id }))
-                                    .await;
-                            }
-                            log::info!("relay close relay_id={relay_id} by {from}");
-                        }
-                    }
-                    // 旧的控制消息已随信令第 4 步（C# messenger 对齐）删除
-                    _ => {
-                        log::warn!("旧中继通道收到不支持的控制帧（{} 字节），忽略", body.len());
-                    }
-                }
-            } else if let Some((relay_id, data)) = decode_relay_data(&body) {
-                let peer_tx = {
-                    let map = state.relays.lock().unwrap();
-                    map.get(&relay_id).and_then(|s| match machine_id.as_deref() {
-                        Some(id) if id == s.a_id => Some(s.b_tx.clone()),
-                        Some(id) if id == s.b_id => Some(s.a_tx.clone()),
-                        _ => None,
-                    })
-                };
-                match peer_tx {
-                    Some(ptx) => {
-                        // 原样转发中继数据帧（重建长度前缀帧）
-                        let body_len = 1 + 8 + data.len();
-                        let mut frame = Vec::with_capacity(4 + body_len);
-                        frame.extend_from_slice(&(body_len as u32).to_le_bytes());
-                        frame.extend_from_slice(&body);
-                        if ptx.send(Out::Raw(frame)).await.is_err() {
-                            log::warn!(
-                                "relay_id={relay_id} 转发失败（对端写通道已关闭，{} 字节）",
-                                data.len()
-                            );
-                        }
-                    }
-                    None => log::debug!(
-                        "relay_id={relay_id} 无会话或本方未绑定，丢弃 {} 字节",
-                        data.len()
-                    ),
-                }
-            } else {
-                log::debug!(
-                    "未知控制帧首字节 {:?}，忽略（{} 字节）",
-                    body.first(),
-                    body.len()
-                );
-            }
-        }
-    }
-
-    // 清理：移除注册与中继会话，通知对端
-    if let Some(id) = machine_id {
-        state.relay.lock().unwrap().remove(&id);
-        let removed: Vec<(u64, mpsc::Sender<Out>)> = {
-            let mut map = state.relays.lock().unwrap();
-            let ids: Vec<u64> = map
-                .iter()
-                .filter(|(_, s)| s.a_id == id || s.b_id == id)
-                .map(|(k, _)| *k)
-                .collect();
-            ids.into_iter()
-                .filter_map(|rid| {
-                    map.remove(&rid).map(|s| {
-                        let peer = if s.a_id == id { s.b_tx } else { s.a_tx };
-                        (rid, peer)
-                    })
-                })
-                .collect()
-        };
-        for (rid, ptx) in removed {
-            let _ = ptx
-                .send(Out::Control(ServerToClient::RelayClosed { relay_id: rid }))
-                .await;
-        }
     }
 }
