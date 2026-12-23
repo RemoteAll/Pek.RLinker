@@ -27,13 +27,14 @@
 | decenter 同步 | **第 12~13 步完成**（2026-12-23）：`core::decenter_signal`（id 2800/2812/2813/2814/2816/2899、`DecenterSyncInfo`、`DecenterPullPageInfo`/`ResultInfo`、Pull 的 `KeyValuePair<string,bool>`、`List<Memory<byte>>`、`Helper.TrueArray/FalseArray`，**18 条 C# 向量一致**）；`rlinker-signal` 处理 2812/2813/2816 + 广播 2814（同组在线、排除自己）；agent 挂 `TuntapDecenter`（`own_tuntap_info`/`peer_infos`、300ms 变化即 Push+Pull、30s Check）→ `parse_ips` 自动拿到各端 `TuntapInfo`（`smoke-decenter.ps1` DECENTER-OK） |
 | SOCKS5 | **已按 C# 对齐**（2026-12-23）：`core::socks5` 1:1 移植 C# `Socks5Parser.cs`（向量 32 条）+ `rt::forward_proxy` 的 `ListenMode::Socks5` / `start_socks5`（rt 单测 2 个）+ agent 接线（独立 `socks5_proxy`、`socks5` 通道、`/api/socks5`）；旧 mux socks5 已删（旧 `TunnelMux` 只剩虚拟网卡） |
 | 更新（updater） | **第 50 步**：`core::updater_signal`（2601~2620 常量 + 6 个 DTO，向量 `relay.upd.*`）+ signal 按 C# `UpdaterServerMessenger` 实现服务端侧（查询 2607/2617/2619/2620、2614 Msg、2608 ConfirmServer、2609 ExitServer、2603/2601/2615/2605/2611/2613 转发）；`UpdaterHelper` 下载/安装未移植（`SignalState.updater`：Status=Checked、Version=null） |
+| 内网穿透（reverse） | **第 51 步**：`core::reverse_signal`（2305~2361 全部 41 个 id + `ReverseServerNodeReportInfo`(17) / `ReverseServerNodeStoreInfo`(22；`Delay`/`ShareKey` 不上线) + `reverse_nodes_payload`/`parse_reverse_nodes_payload`，向量 `relay.rev.*`）+ signal `2328 Nodes` （`SignalState.reverse_nodes` + `reverse_get_nodes`：过滤/排序/清 ShareKey·MasterKey/`LastTicks=|now-last|`，白名单表未移植→非 super 恒空）|
 | Web 配置 | `rlinker-agent` 内嵌 HTTP 配置面 + `/api/*` 令牌鉴权；前端禁止原生 `alert/confirm/prompt` |
 | 依赖镜像 | `.cargo/config.toml` 已配 rsproxy-sparse |
 
 ## 常用命令
 
 ```powershell
-cargo test -p rlinker-core           # 纯逻辑单测（当前 128 个）
+cargo test -p rlinker-core           # 纯逻辑单测（当前 130 个）
 cargo test -p rlinker-rt             # 运行时单测（当前 26 个）
 cargo check --workspace              # 工作区编译
 cargo build --workspace --bins       # 出信令服务端 / agent 二进制
@@ -48,7 +49,7 @@ cargo build --workspace --bins       # 出信令服务端 / agent 二进制
 .\tools\align-cs-tuntapmsg.ps1        # C# <-> Rust tuntap 消息体 MemoryPack 向量对比（CS-TUNTAPMSG-ALIGN-OK，21 行）
 .\tools\align-cs-tuntapcidr.ps1       # C# <-> Rust tuntap CIDR 分发向量对比（CS-TUNTAPCIDR-ALIGN-OK，17 行）
 .\tools\align-cs-decenter.ps1        # C# <-> Rust decenter 同步消息向量对比（CS-DECENTER-ALIGN-OK，18 行）
-.\tools\align-cs-relay.ps1           # C# <-> Rust relay 线格式向量逐行对比（CS-RELAY-ALIGN-OK，20 行）
+.\tools\align-cs-relay.ps1           # C# <-> Rust relay 线格式向量逐行对比（CS-RELAY-ALIGN-OK，45 行）
 .\tools\smoke-vnet-auto.ps1            # 虚拟网卡按需建 tuntap 通道冒烟（VNET-AUTO-OK）
 .\tools\smoke-vnet-route.ps1           # 3 节点网对网前缀路由 + TTL 递减冒烟（VNET-ROUTE-OK）
 .\tools\smoke-vnet-lan.ps1             # 对端 LAN 上报 → ParseIPs 派生路由冒烟（VNET-LAN-OK）

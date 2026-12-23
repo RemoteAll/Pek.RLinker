@@ -3,6 +3,7 @@
 
 use rlinker_core::memorypack::MpWriter;
 use rlinker_core::updater_signal::{UpdaterInfo, UpdaterInfo170, UPDATER_STATUS_CHECKED};
+use rlinker_core::reverse_signal::{ReverseServerNodeReportInfo, ReverseServerNodeStoreInfo};
 use rlinker_core::relay_signal::{
     parse_relay_handshake_frame, relay_decode, relay_encode, relay_handshake_frame,
     RelayAskResultInfo, RelayMessageInfo, RelayServerNodeStoreInfo, RELAY_PASSWORD, RELAY_TYPE_ASK,
@@ -375,5 +376,55 @@ fn main() {
             ..Default::default()
         };
         emit("relay.upd.info.hex", &hex(&u.serialize()));
+    }
+    // ---- reverse（2300~2399）：2328 Nodes 的 ReverseServerNodeStoreInfo（22）/ ReverseServerNodeReportInfo（17）----
+    {
+        let n = ReverseServerNodeStoreInfo {
+            node_id: "N1".to_string(),
+            name: "n1".to_string(),
+            host: "1.2.3.4:1802".to_string(),
+            domain: "d".to_string(),
+            web_port: 8080,
+            tunnel_ports: "1024-65535".to_string(),
+            connections: 3,
+            bandwidth: 100,
+            data_each_month: 1024,
+            data_remain: 1099511627776,
+            url: "https://u".to_string(),
+            logo: "https://l".to_string(),
+            master_key: "k".to_string(),
+            version: "v2.0.22".to_string(),
+            connections_ratio: 1,
+            bandwidth_ratio: 0.5,
+            master_count: 2,
+            id: 7,
+            bandwidth_each: 50,
+            public: true,
+            last_ticks: 123456,
+            manageable: false,
+            share_key: "SHOULD-NOT-APPEAR".to_string(),
+            delay: 99,
+        };
+        emit("relay.rev.node.hex", &hex(&n.serialize()));
+        let r = ReverseServerNodeReportInfo {
+            node_id: "N1".to_string(),
+            name: "n1".to_string(),
+            host: "h".to_string(),
+            domain: "d".to_string(),
+            web_port: 80,
+            tunnel_ports: "1024-65535".to_string(),
+            connections: 1,
+            bandwidth: 2,
+            data_each_month: 3,
+            data_remain: 4,
+            url: "u".to_string(),
+            logo: "l".to_string(),
+            master_key: "k".to_string(),
+            version: "v".to_string(),
+            connections_ratio: 5,
+            bandwidth_ratio: 0.25,
+            master_count: 6,
+        };
+        emit("relay.rev.report.hex", &hex(&r.serialize()));
     }
 }

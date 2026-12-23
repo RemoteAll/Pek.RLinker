@@ -48,6 +48,9 @@ use rlinker_core::updater_signal::{
     updater_messenger_ids as upd, UpdaterClientInfo, UpdaterClientInfo170, UpdaterConfirmInfo,
     UpdaterConfirmServerInfo, UpdaterInfo, UpdaterInfo170, UPDATER_STATUS_CHECKED,
 };
+use rlinker_core::reverse_signal::{
+    reverse_messenger_ids as rev, reverse_nodes_payload, ReverseServerNodeStoreInfo,
+};
 use rlinker_core::tunnel_signal::{
     IpEndPoint, TunnelTransportWanPortInfo, TunnelWanPortProtocolInfo,
     TunnelTransportInfo as WireTunnelTransportInfo, HELPER_TRUE,
@@ -959,6 +962,9 @@ pub struct SignalState {
     offline: Arc<Mutex<HashMap<String, String>>>,
     /// C# `UpdaterServerTransfer.updateInfo`：未配更新源时 `Status = Checked`、`Version = null`。
     updater: Arc<Mutex<UpdaterState>>,
+    /// C# `IReverseNodeStore`（`ReverseServerNodeReportTransfer.GetNodes` 的节点表，`2328 Nodes` 用）。
+    /// 本轮只做**进程内**空表：节点 `2336 SignIn` / `2337 Report` 尚未接，等后续步骤填。
+    reverse_nodes: Arc<Mutex<Vec<ReverseServerNodeStoreInfo>>>,
 }
 
 /// C# `UpdaterInfo` 的服务端状态（字段取 `UpdaterServerTransfer.updateInfo` 的四个）。
@@ -999,6 +1005,7 @@ impl SignalState {
                 length: 0,
                 current: 0,
             })),
+            reverse_nodes: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -1012,6 +1019,72 @@ impl SignalState {
             .filter(|(id, e)| e.group_id == f.group_id && id.as_str() != except)
             .map(|(id, e)| (id.clone(), e.conn.clone()))
             .collect()
+    }
+
+    /// C# `ReverseServerNodeReportTransfer.GetNodes(super, userid, machineId)`（`2328 Nodes`）。
+    ///
+    /// 逐行照抄：先按 `Environment.TickCount64 - LastTicks < 15000`（非 super）过滤，
+    /// 再按 `Public && (白名单.Contains(NodeId) || 白名单.Contains("*"))` 过滤 ——
+    /// `IReverseServerWhiteListStore` 本项目尚未移植（表恒空）→ 非 super 必为空；
+    /// 排序 `LastTicks` 降序 → `BandwidthRatio` 升 → `BandwidthEach`/`Bandwidth`/`DataEachMonth`/`DataRemain`
+    /// 各降（`0` 当最大值）；输出前清 `ShareKey`/`MasterKey`，`LastTicks = |now - LastTicks|`。
+    fn reverse_get_nodes(&self, is_super: bool) -> Vec<ReverseServerNodeStoreInfo> {
+        fn key_f(v: i32) -> f64 {
+            if v == 0 {
+                f64::MAX
+            } else {
+                v as f64
+            }
+        }
+        fn key_l(v: i64) -> i64 {
+            if v == 0 {
+                i64::MAX
+            } else {
+                v
+            }
+        }
+        let now = tick_ms();
+        let whitelist: Vec<String> = Vec::new(); // C# `ReverseServerWhiteListStore.GetNodes(userid, machineId)`
+        let mut list: Vec<ReverseServerNodeStoreInfo> = self
+            .reverse_nodes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| is_super || now - c.last_ticks < 15000)
+            .filter(|c| is_super || (c.public && (whitelist.contains(&c.node_id) || whitelist.contains(&"*".to_string()))))
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| {
+            b.last_ticks
+                .cmp(&a.last_ticks)
+                .then(
+                    a.bandwidth_ratio
+                        .partial_cmp(&b.bandwidth_ratio)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                )
+                .then(
+                    key_f(b.bandwidth_each)
+                        .partial_cmp(&key_f(a.bandwidth_each))
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                )
+                .then(
+                    key_f(b.bandwidth)
+                        .partial_cmp(&key_f(a.bandwidth))
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                )
+                .then(
+                    key_f(b.data_each_month)
+                        .partial_cmp(&key_f(a.data_each_month))
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                )
+                .then(key_l(b.data_remain).cmp(&key_l(a.data_remain)))
+        });
+        for c in list.iter_mut() {
+            c.share_key.clear();
+            c.master_key.clear();
+            c.last_ticks = (now - c.last_ticks).abs();
+        }
+        list
     }
 
     /// 设定 super 密钥（C# `SignInServerStore.SetSuper`）。
@@ -2644,6 +2717,18 @@ async fn handle_messenger(
                     if has { HELPER_TRUE.to_vec() } else { HELPER_FALSE.to_vec() },
                 );
             }
+            rev::NODES => {
+                // C# `ReverseMessenger.Nodes`（2328）：未登录回空列表，否则
+                // `GetNodes(cache.Super, cache.UserId, cache.MachineId)` —— 非 super 恒空（白名单表恒空）
+                let payload = match machine_id.as_ref() {
+                    Some(m) => reverse_nodes_payload(&state.reverse_get_nodes(state.is_super(m))),
+                    None => {
+                        log::warn!("Reverse Nodes 未登录（conn_id={conn_id}），回空列表");
+                        reverse_nodes_payload(&[])
+                    }
+                };
+                send_resp(reply, request_id, RESPONSE_CODE_OK, payload);
+            }
             upd::UPDATE_SERVER | upd::UPDATE_SERVER170 | upd::UPDATE_SERVER184 | upd::UPDATE_SERVER186 => {
                 // C# `UpdaterServerMessenger.UpdateServer / UpdateServer170 / UpdateServer184 / UpdateServer186`：
                 // 四个都是「回当前服务器更新状态」的查询，字段取自 `updaterServerTransfer.Get()`；
@@ -3426,5 +3511,69 @@ mod tests {
         assert_eq!(all.len(), 4);
         assert_eq!(all[0].node_id, m.node_id(), "Connections=0 当最大值 → 降序排第一");
         assert!(all.iter().all(|n| n.share_key.is_empty() && n.master_key.is_empty()));
+    }
+
+    /// `2328 Nodes` 的服务端取数：照 C# `ReverseServerNodeReportTransfer.GetNodes` ——
+    /// `LastTicks` 降序 → `BandwidthRatio` 升 → `BandwidthEach`/`Bandwidth`/`DataEachMonth`/`DataRemain` 各降
+    /// （`0` 当最大值）；清 `ShareKey`/`MasterKey`；`LastTicks` 换成 `|now - LastTicks|`；
+    /// 非 super 因白名单表恒空 → 恒空。
+    #[test]
+    fn reverse_nodes_sort_filter_and_scrub_like_csharp() {
+        let st = SignalState::new();
+        let now = tick_ms();
+        let mk = |node: &str, last: i64, ratio: f64, bw_each: i32, bw: i32, public: bool| {
+            ReverseServerNodeStoreInfo {
+                node_id: node.to_string(),
+                bandwidth_ratio: ratio,
+                bandwidth_each: bw_each,
+                bandwidth: bw,
+                data_each_month: 1,
+                data_remain: 1,
+                public,
+                last_ticks: last,
+                share_key: "SHARE".to_string(),
+                master_key: "MASTER".to_string(),
+                ..Default::default()
+            }
+        };
+        {
+            let mut g = st.reverse_nodes.lock().unwrap();
+            // 3 必在 2 前：LastTicks 更大
+            *g = vec![
+                mk("A", now - 1000, 0.5, 10, 10, true),
+                mk("B", now - 2000, 0.1, 10, 10, true),
+                mk("C", now - 500, 0.9, 10, 10, true),
+            ];
+        }
+        // 非 super：白名单恒空 → 一条都不给
+        assert!(st.reverse_get_nodes(false).is_empty(), "非 super 恒空（白名单表恒空）");
+        // super：全给，LastTicks 降序
+        let all = st.reverse_get_nodes(true);
+        let ids: Vec<&str> = all.iter().map(|n| n.node_id.as_str()).collect();
+        assert_eq!(ids, vec!["C", "A", "B"], "按 LastTicks 降序");
+        assert!(all.iter().all(|n| n.share_key.is_empty() && n.master_key.is_empty()), "清 ShareKey/MasterKey");
+        // LastTicks 换成 |now - last|（≈1000 / 500 / 2000）
+        assert!((all[0].last_ticks - 500).abs() < 300, "C ≈ 500（实测 {}）", all[0].last_ticks);
+        assert!((all[2].last_ticks - 2000).abs() < 300, "B ≈ 2000（实测 {}）", all[2].last_ticks);
+        // LastTicks 相等 → BandwidthRatio 升序
+        {
+            let mut g = st.reverse_nodes.lock().unwrap();
+            *g = vec![
+                mk("X", now - 1000, 0.8, 10, 10, true),
+                mk("Y", now - 1000, 0.2, 10, 10, true),
+            ];
+        }
+        let ids: Vec<String> = st.reverse_get_nodes(true).into_iter().map(|n| n.node_id).collect();
+        assert_eq!(ids, vec!["Y", "X"], "LastTicks 同 → BandwidthRatio 升序");
+        // BandwidthRatio 也同 → BandwidthEach=0 当最大值 → 降序排前
+        {
+            let mut g = st.reverse_nodes.lock().unwrap();
+            *g = vec![
+                mk("P", now - 1000, 0.5, 10, 10, true),
+                mk("Q", now - 1000, 0.5, 0, 10, true),
+            ];
+        }
+        let ids: Vec<String> = st.reverse_get_nodes(true).into_iter().map(|n| n.node_id).collect();
+        assert_eq!(ids, vec!["Q", "P"], "BandwidthEach=0 当最大值 → 降序排前");
     }
 }

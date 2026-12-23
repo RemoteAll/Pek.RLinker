@@ -30,6 +30,8 @@ MemoryPackFormatterProvider.Register(new MasterDenyAddInfoFormatter());
 MemoryPackFormatterProvider.Register(new MasterDenyDelInfoFormatter());
 MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.UpdaterInfoFormatter());
 MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.UpdaterInfo170Formatter());
+MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.ReverseServerNodeReportInfoFormatter());
+MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.ReverseServerNodeStoreInfoFormatter());
 
 // ---- RelayMessageInfo{Type, FlowId, FromId, ToId, MasterId} ----
 {
@@ -263,3 +265,55 @@ MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.
 }
 
 static linker.libs.ISymmetricCrypto Core_Crypto() => CryptoFactory.CreateSymmetric(Helper.GlobalString);
+// ---- reverse（2300~2399）：2328 Nodes 的 ReverseServerNodeStoreInfo（22）+ ReverseServerNodeReportInfo（17）----
+{
+    var n = new linker.messenger.reverse.server.ReverseServerNodeStoreInfo
+    {
+        NodeId = "N1",
+        Name = "n1",
+        Host = "1.2.3.4:1802",
+        Domain = "d",
+        WebPort = 8080,
+        TunnelPorts = "1024-65535",
+        Connections = 3,
+        Bandwidth = 100,
+        DataEachMonth = 1024,
+        DataRemain = 1099511627776L,
+        Url = "https://u",
+        Logo = "https://l",
+        MasterKey = "k",
+        Version = "v2.0.22",
+        ConnectionsRatio = 1,
+        BandwidthRatio = 0.5,
+        MasterCount = 2,
+        Id = 7,
+        BandwidthEach = 50,
+        Public = true,
+        LastTicks = 123456,
+        Manageable = false,
+        ShareKey = "SHOULD-NOT-APPEAR",
+        Delay = 99,
+    };
+    Emit("relay.rev.node.hex", Hex(MemoryPackSerializer.Serialize(n)));
+    var r = new linker.messenger.reverse.server.ReverseServerNodeReportInfo
+    {
+        NodeId = "N1",
+        Name = "n1",
+        Host = "h",
+        Domain = "d",
+        WebPort = 80,
+        TunnelPorts = "1024-65535",
+        Connections = 1,
+        Bandwidth = 2,
+        DataEachMonth = 3,
+        DataRemain = 4,
+        Url = "u",
+        Logo = "l",
+        MasterKey = "k",
+        Version = "v",
+        ConnectionsRatio = 5,
+        BandwidthRatio = 0.25,
+        MasterCount = 6,
+    };
+    Emit("relay.rev.report.hex", Hex(MemoryPackSerializer.Serialize(r)));
+}
