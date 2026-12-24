@@ -664,4 +664,10 @@ fn main() {
             ),
         );
     }
+
+    // ---- RelayDefault 同步：KeyValuePair<string, TunnelProtocolType> ----
+    let kv = rlinker_core::relay_signal::kv_protocol_payload("NODE-1", TUNNEL_PROTOCOL_UDP);
+    emit("relay.defaultkv.hex", &hex(&kv));
+    let (k, pr) = rlinker_core::relay_signal::parse_kv_protocol_payload(&kv).unwrap();
+    emit("relay.defaultkv.roundtrip", &format!("{k}/{pr}"));
 }

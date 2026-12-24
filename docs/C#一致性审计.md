@@ -67,7 +67,7 @@
 
 - 内嵌 HTTP 配置 `/api/*`（令牌鉴权），主要端点已按 C# `*ApiController` 逐一补齐
   （signin / updater / tunnel / forward / wakeup / plan / access / socks5 / firewall / action / flow / relay / reverse / vnet / lease / tuntap / mesh / sync）。
-- 登录重试（10s）、`7 Version`、`19 CheckSuper`、10s `Exp()`、`ReSignIn` 未做（见 §三）。
+- 登录重试（10s）、`7 Version`、`19 CheckSuper`、10s `Exp()` 已做；`ReSignIn` 第 104 步补上（`MessengerConn` 连接可替换 + agent `resign_in`）。
 
 ## 二、仍然存在的偏差（如实记录，均已写入 `docs/决策记录.md`）
 
@@ -98,17 +98,17 @@
 
 | # | 项 | C# 依据 | 说明（含难点/依赖） |
 |---|---|---|---|
-| 1 | **`ReSignIn`** | `SignInClientTransfer.cs:108`（`SignOut(); _ = SignIn(host)`）、`SignInApiController.SetName` 自己分支 | agent 目前 `setname` 自己分支回「需要重新登录（未移植）」。**难点**：C# 的 `SignInClientState` 是可变的共享对象，重登后所有组件自动看到新连接；本项目 `SignalClient` 是被各处 `clone` 的值（`Transfer`、updater 任务、`Exp` 定时器、decenter 循环…），要换连接得先把这些持有者改成"共享单元"（或把 `main()` 里登录→建 state→起任务→跑事件循环 包成可重入的 supervisor 循环，但 web 监听端口会在第二轮冲突，需要复用同一个 listener）。**这一项是一次架构级重构，建议单独一轮做** |
+| 1 | ~~`ReSignIn`~~ ✅ 第 104 步 | `SignInClientTransfer.cs:108`（`SignOut(); _ = SignIn(host)`）、`SignInApiController.SetName` 自己分支 | agent 目前 `setname` 自己分支回「需要重新登录（未移植）」。**难点**：C# 的 `SignInClientState` 是可变的共享对象，重登后所有组件自动看到新连接；本项目 `SignalClient` 是被各处 `clone` 的值（`Transfer`、updater 任务、`Exp` 定时器、decenter 循环…），要换连接得先把这些持有者改成"共享单元"（或把 `main()` 里登录→建 state→起任务→跑事件循环 包成可重入的 supervisor 循环，但 web 监听端口会在第二轮冲突，需要复用同一个 listener）。**这一项是一次架构级重构，建议单独一轮做** |
 | 2 | ~~`SignInArgsNet`（`tunnelNet`）~~ ✅ 第 96 步 | `SignInArgsNet.cs`、`TunnelNetworkTransfer.GetIsp/GetPosition` | `core::net_info`（解析 + JSON）+ `signin_client_args` 末位 `tunnelNet` + `rt::net_info::spawn_refresh_net`（`UploadNet` → `15 PushArg`）；`smoke-netinfo.ps1` 实测 isp/city/nat 三路均成功 |
 | 3 | ~~`Refresh()`~~ ✅ 第 95/96/97 步（`RefreshRouteLevel` / `RefreshNet` / `tunnelTransfer.Refresh`）；★ `UdpPortMap`/`TcpPortMap` 两种传输已写并接进 `Transfer`（第 101/102 步，偏差：默认端口被占时独占顺延） | `TunnelNetworkTransfer.cs:72~140` | `RefreshNet` = 并发 `GetIsp`/`GetPosition`/`GetNat`（外网 + STUN）→ `UploadNet`；`RefreshRouteLevel` = `NetworkHelper.GetRouteLevel(host)`（**本机 traceroute**：Windows 用 TTL 1..5 的 ICMP `Ping`（`PingOptions{Ttl, DontFragment}`），Linux 用 `traceroute -4 -m 5 -w 1`）→ 写 `Network.RouteLevel/RouteIPs/LocalIPs` → `SetNetwork`。**依赖**：`rt::icmp` 现有 `ping` 不暴露 TTL/状态/来源地址，要加一个扩展（`IcmpSendEcho` 传 `IP_OPTION_INFORMATION{Ttl,Flags=DF}`，读 `ICMP_ECHO_REPLY.Status/Address`）；Linux 分支要起子进程 |
 | 4 | ~~`Network.Routes`~~ ✅ 第 95 步（`Network.Net` ✅ 第 96 步）（`route_level` 探测 + 2013 的 `routes` 填真值 + `POST /api/tunnel/refresh`） | `TunnelNetworkTransfer.cs:263`（`Routes = tunnelClientStore.Network.RouteIPs`） | 由 `rt::route_level::get_route_level` 填 `TunnelDirectState.route_ips` |
-| 5 | relay 余项 | `NodeReportTransfer` / `RelayMessenger` | 逐条读 C# 后再定（`2128 NodeReport` 等）；主链路（2103/2105/2112/2134/2135/2136~2153）已对齐并有互通脚本 |
+| 5 | relay 余项（客户端侧 ✅ 第 105 步） | `client\RelayApiController.cs`、`client\RelaySync.cs` | 第 105 步补了客户端 7 个 `*Forward`（2140/2142/2144/2146/2148/2150/2152）+ `/api/relay/*` 9 端点 + `RelayDefault` 配置同步；**仍缺**：`RelayClientTestTransfer`（3s 拉 2105 + 逐节点 ping 填 `Delay`、`/api/relay/Subscribe` 返回缓存表）、`RelayServerReportResolver` / `FlowExternal` 两个 `IFlow`（见 §二.3） |
 | 6 | ~~flow `Tunnel` 的 `Direction/Mode`~~ ✅ 第 93 步完成 | `ITunnelConnection.Direction/Mode` | `TunnelConn` 加 `direction/mode/type_` 并在 `Transfer` 回填 |
 | 7 | **Zig 端** | `zig/` | 用户 2026-12-23 口径：**后置**，先把 Rust↔C# 对齐与互通做好 |
 
 > **进度（第 95/96 步已落地）**：④ `Network.Routes`（第 95 步）、③ 的 `RefreshRouteLevel`（第 95 步）、
 > ② `SignInArgsNet` 与 ③ 的 `RefreshNet`（第 96 步）都已完成；
-> 剩下：① `ReSignIn`（**架构级重构**，连接所有权）、⑤ relay 余项、⑦ Zig 端；
+> 剩下：⑤ relay 余项的两项（`RelayClientTestTransfer` 订阅/ping、`RelayServerReportResolver`/`FlowExternal` 两个 `IFlow`）、⑦ Zig 端；① `ReSignIn` 第 104 步完成、⑤ 客户端侧 7 个 `*Forward` 第 105 步完成；
 > `InIp` 参与 `GetWanPortAsync`。（`UdpPortMap`/`TcpPortMap` 两种传输已在第 101/102 步补齐并接线）
 
 ## 四、处理原则（长期有效）

@@ -31,9 +31,12 @@ use rlinker_core::reverse_signal::{
     reverse_infos_payload, reverse_messenger_ids as rev, ReverseProxyInfo,
 };
 use rlinker_core::relay_signal::{
-    parse_nodes_payload, relay_ask_request, relay_get_cache_request, RelayAskResultInfo,
-    RelayCacheInfo, RelayServerNodeStoreInfo, RELAY_ASK, RELAY_GET_CACHE, RELAY_IMPORT,
-    RELAY_NODES, RELAY_REMOVE, RELAY_SHARE_FORWARD,
+    parse_nodes_payload, relay_ask_request, relay_get_cache_request, MasterDenyAddInfo,
+    MasterDenyDelInfo, MasterDenyStoreRequestInfo, MasterDenyStoreResponseInfo,
+    MastersRequestInfo, MastersResponseInfo, RelayAskResultInfo, RelayCacheInfo,
+    RelayServerNodeStoreInfo, RELAY_ASK, RELAY_DENYS_ADD_FORWARD, RELAY_DENYS_DEL_FORWARD,
+    RELAY_DENYS_FORWARD, RELAY_EXIT_FORWARD, RELAY_GET_CACHE, RELAY_IMPORT, RELAY_MASTERS_FORWARD,
+    RELAY_NODES, RELAY_REMOVE, RELAY_SHARE_FORWARD, RELAY_UPDATE_FORWARD, RELAY_UPGRADE_FORWARD,
 };
 use rlinker_core::updater_signal::{
     updater_messenger_ids as upd, UpdaterClientInfo, UpdaterClientInfo170, UpdaterConfirmInfo,
@@ -1410,6 +1413,111 @@ impl SignalClient {
                 None
             }
         }
+    }
+
+    /// 中继 `UpdateForward`（2140，`SendReply`，C# `RelayApiController.Update`）：
+    /// payload = `RelayServerNodeStoreInfo`；回 `[1]`/`[0]`（需 super；主控改节点表 + SendOnly `2141 Update` 给节点）。
+    pub async fn relay_update_forward(&self, info: &RelayServerNodeStoreInfo) -> bool {
+        let resp = self
+            .messenger
+            .send_reply(RELAY_UPDATE_FORWARD, info.serialize(), SIGNAL_TIMEOUT)
+            .await;
+        resp.code == RESPONSE_CODE_OK && resp.payload.as_slice() == HELPER_TRUE
+    }
+
+    /// 中继 `UpgradeForward`（2144，`SendReply`，C# `RelayApiController.Upgrade`）：
+    /// payload = `KeyValuePair<string,string>`(nodeId, version)；回 `[1]`/`[0]`（需 super）。
+    pub async fn relay_upgrade_forward(&self, node_id: &str, version: &str) -> bool {
+        let resp = self
+            .messenger
+            .send_reply(
+                RELAY_UPGRADE_FORWARD,
+                rlinker_core::white_list::kv_string_string_payload(node_id, version),
+                SIGNAL_TIMEOUT,
+            )
+            .await;
+        resp.code == RESPONSE_CODE_OK && resp.payload.as_slice() == HELPER_TRUE
+    }
+
+    /// 中继 `ExitForward`（2142，`SendReply`，C# `RelayApiController.Exit`）：
+    /// payload = `nodeId`（string）；回 `[1]`/`[0]`（需 super；节点收到 `2143 Exit` 会退出进程）。
+    pub async fn relay_exit_forward(&self, node_id: &str) -> bool {
+        let resp = self
+            .messenger
+            .send_reply(RELAY_EXIT_FORWARD, string_payload(node_id), SIGNAL_TIMEOUT)
+            .await;
+        resp.code == RESPONSE_CODE_OK && resp.payload.as_slice() == HELPER_TRUE
+    }
+
+    /// 中继 `MastersForward`（2146，`SendReply`，C# `RelayApiController.Masters`）：
+    /// payload = `MastersRequestInfo`；回 `MastersResponseInfo`（非 super / 无 Node 边 → 默认空表）。
+    pub async fn relay_masters_forward(&self, info: &MastersRequestInfo) -> MastersResponseInfo {
+        let resp = self
+            .messenger
+            .send_reply(RELAY_MASTERS_FORWARD, info.serialize(), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK {
+            log::debug!("relay MastersForward 失败：code={}", resp.code);
+            return MastersResponseInfo::default();
+        }
+        match MastersResponseInfo::deserialize(&resp.payload) {
+            Ok(Some(v)) => v,
+            Ok(None) => MastersResponseInfo::default(),
+            Err(e) => {
+                log::warn!(
+                    "relay MastersForward 响应解析失败（{} 字节）: {e}",
+                    resp.payload.len()
+                );
+                MastersResponseInfo::default()
+            }
+        }
+    }
+
+    /// 中继 `DenysForward`（2148，`SendReply`，C# `RelayApiController.Denys`）：
+    /// payload = `MasterDenyStoreRequestInfo`；回 `MasterDenyStoreResponseInfo`。
+    pub async fn relay_denys_forward(
+        &self,
+        info: &MasterDenyStoreRequestInfo,
+    ) -> MasterDenyStoreResponseInfo {
+        let resp = self
+            .messenger
+            .send_reply(RELAY_DENYS_FORWARD, info.serialize(), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK {
+            log::debug!("relay DenysForward 失败：code={}", resp.code);
+            return MasterDenyStoreResponseInfo::default();
+        }
+        match MasterDenyStoreResponseInfo::deserialize(&resp.payload) {
+            Ok(Some(v)) => v,
+            Ok(None) => MasterDenyStoreResponseInfo::default(),
+            Err(e) => {
+                log::warn!(
+                    "relay DenysForward 响应解析失败（{} 字节）: {e}",
+                    resp.payload.len()
+                );
+                MasterDenyStoreResponseInfo::default()
+            }
+        }
+    }
+
+    /// 中继 `DenysAddForward`（2150，`SendReply`，C# `RelayApiController.DenysAdd`）：
+    /// payload = `MasterDenyAddInfo`；回 `[1]`/`[0]`。
+    pub async fn relay_denys_add_forward(&self, info: &MasterDenyAddInfo) -> bool {
+        let resp = self
+            .messenger
+            .send_reply(RELAY_DENYS_ADD_FORWARD, info.serialize(), SIGNAL_TIMEOUT)
+            .await;
+        resp.code == RESPONSE_CODE_OK && resp.payload.as_slice() == HELPER_TRUE
+    }
+
+    /// 中继 `DenysDelForward`（2152，`SendReply`，C# `RelayApiController.DenysDel`）：
+    /// payload = `MasterDenyDelInfo`；回 `[1]`/`[0]`。
+    pub async fn relay_denys_del_forward(&self, info: &MasterDenyDelInfo) -> bool {
+        let resp = self
+            .messenger
+            .send_reply(RELAY_DENYS_DEL_FORWARD, info.serialize(), SIGNAL_TIMEOUT)
+            .await;
+        resp.code == RESPONSE_CODE_OK && resp.payload.as_slice() == HELPER_TRUE
     }
 
     /// 中继 `ShareForward`（2137，`SendReply`，C# `RelayApiController.Share`）：

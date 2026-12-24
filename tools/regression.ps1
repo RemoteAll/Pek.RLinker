@@ -4,10 +4,10 @@ $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 $fail = 0
-$minCore = 157
+$minCore = 158
 $minRt = 52
 $minAgent = 12
-$minSignal = 45
+$minSignal = 46
 
 function Run-Tests($pkg, $minPassed, $label) {
     $out = & cargo test -p $pkg 2>&1

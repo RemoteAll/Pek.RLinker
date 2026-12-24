@@ -421,6 +421,8 @@ async fn main() -> anyhow::Result<()> {
     socks5_proxy.set_flow_stats(flow_socks5.clone());
     let state = Arc::new(AppState {
         config: Mutex::new(config.clone()),
+        // C# `IRelayClientStore`（`DefaultNodeId` 默认空 / `DefaultProtocol` 默认 `None`=0）
+        relay_default: Mutex::new((String::new(), 0u8)),
         // C# `SignInClientTransfer.ReSignIn()` 要重组的登录上下文（第 104 步）
         signin_ctx: Mutex::new(Some(web::SignInCtx {
             control_addr,
@@ -1624,6 +1626,21 @@ async fn main() -> anyhow::Result<()> {
                             &info.data,
                         );
                         log::info!("配置同步 ConfigSync：TunnelTransports 已更新 {n} 项");
+                    }
+                    // C# `RelaySyncDefault`（`ISync` 名 = "RelayDefault"）：`SetData` = 改默认中继节点/协议
+                    "RelayDefault" => {
+                        match rlinker_core::relay_signal::parse_kv_protocol_payload(&info.data) {
+                            Ok((key, protocol)) => {
+                                *state.relay_default.lock().unwrap() = (key.clone(), protocol);
+                                log::info!(
+                                    "配置同步 ConfigSync：RelayDefault → node_id={key} protocol={protocol}"
+                                );
+                            }
+                            Err(e) => log::warn!(
+                                "配置同步 ConfigSync：RelayDefault 载荷解析失败（{} 字节）: {e}",
+                                info.data.len()
+                            ),
+                        }
                     }
                     other => log::info!(
                         "配置同步 ConfigSync：忽略未注册的同步项 {other}（{} 字节）",

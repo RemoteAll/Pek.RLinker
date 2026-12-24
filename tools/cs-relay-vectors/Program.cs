@@ -513,4 +513,13 @@ static linker.libs.ISymmetricCrypto Core_Crypto() => CryptoFactory.CreateSymmetr
     Emit("relay.reportold.roundtrip",
         $"{oldBack.Id}/{oldBack.Name}/{oldBack.MaxConnection}/{oldBack.MaxBandwidth}/{oldBack.MaxBandwidthTotal}/{oldBack.MaxGbTotal}/{oldBack.MaxGbTotalLastBytes}/{oldBack.ConnectionRatio}/{oldBack.BandwidthRatio}/{(oldBack.Public ? 1 : 0)}/{oldBack.Delay}/{oldBack.EndPoint}/{oldBack.LastTicks}/{oldBack.Url}/{(byte)oldBack.AllowProtocol}/{(oldBack.Sync2Server ? 1 : 0)}/{oldBack.Version}");
 }
+
+// ---- RelayDefault 同步：KeyValuePair<string, TunnelProtocolType>（RelaySyncDefault.GetData） ----
+{
+    var defKv = new KeyValuePair<string, TunnelProtocolType>("NODE-1", TunnelProtocolType.Udp);
+    byte[] kvBytes = MemoryPackSerializer.Serialize(defKv);
+    Emit("relay.defaultkv.hex", Hex(kvBytes));
+    var kvBack = MemoryPackSerializer.Deserialize<KeyValuePair<string, TunnelProtocolType>>(kvBytes);
+    Emit("relay.defaultkv.roundtrip", $"{kvBack.Key}/{(byte)kvBack.Value}");
+}
 }

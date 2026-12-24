@@ -7934,6 +7934,176 @@ mod tests {
     /// 第 69 步：rt 客户端侧 signin 方法（`SignalClient::signin_*`）对着本服务的端到端往返
     /// （`CheckSuper` / `Names` / `Ids` / `List` / `Online` / `NewId` / `Exp` / `Offlines` /
     /// `Exists` / `UserIds` / `SetOrder` / `Delete`）。
+    /// 第 105 步：relay 客户端 6 个 Forward（`2140 UpdateForward` / `2144 UpgradeForward` /
+    /// `2146 MastersForward` / `2148 DenysForward` / `2150 DenysAddForward` / `2152 DenysDelForward`）——
+    /// 客户端（rt `SignalClient::relay_*_forward`）登入**主控** → 主控经可管理 Node 边转发到**节点**。
+    /// （`2142 ExitForward` 会让节点 `std::process::exit(-1)`，这里不测。）
+    #[tokio::test]
+    async fn relay_client_forward_methods_roundtrip() {
+        use rlinker_core::relay_signal::{
+            MasterDenyAddInfo, MasterDenyDelInfo, MasterDenyStoreRequestInfo, MastersRequestInfo,
+        };
+        use rlinker_rt::signaling::connect as signaling_connect;
+
+        // 节点 B
+        let acceptor = rlinker_rt::tls::acceptor().unwrap();
+        let node_state = SignalState::new();
+        node_state.set_relay_host("127.0.0.1:1802");
+        let node_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_port = node_listener.local_addr().unwrap().port();
+        let ns = node_state.clone();
+        tokio::spawn(async move {
+            serve(node_listener, acceptor, ns).await;
+        });
+
+        let b_id = node_state.relay_master.node_id();
+        let share_key = node_state
+            .relay_master
+            .inner
+            .lock()
+            .unwrap()
+            .share_key_manager
+            .clone();
+
+        // 主控 A：导入 shareKey + 拨节点（Manageable=true）
+        let master = SignalState::new();
+        assert_eq!(master.relay_master.import_share_key(&share_key), "");
+        dial_node(
+            master.clone(),
+            b_id.clone(),
+            format!("127.0.0.1:{node_port}"),
+            String::new(),
+            share_key,
+            true,
+        )
+        .await;
+
+        // 主控再 serve 一个端口给客户端登入
+        let acceptor2 = rlinker_rt::tls::acceptor().unwrap();
+        let ml = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mport = ml.local_addr().unwrap().port();
+        let ms = master.clone();
+        tokio::spawn(async move {
+            serve(ml, acceptor2, ms).await;
+        });
+        let maddr: std::net::SocketAddr = format!("127.0.0.1:{mport}").parse().unwrap();
+
+        let sign = |key: &str, pwd: &str| SignInfo {
+            machine_id: "C".to_string(),
+            machine_name: "C-pc".to_string(),
+            group_id: "default".to_string(),
+            version: APP_VERSION.to_string(),
+            args: vec![
+                ("signin-key".to_string(), key.to_string()),
+                ("signin-password".to_string(), pwd.to_string()),
+            ],
+        };
+
+        // super 客户端
+        let (client, _ev) = signaling_connect(maddr, &sign("snltty", "snltty"))
+            .await
+            .expect("客户端登录主控应成功");
+
+        // 2146 MastersForward → 节点上有 1 条 Master 边
+        let m = client
+            .relay_masters_forward(&MastersRequestInfo {
+                node_id: b_id.clone(),
+                page: 1,
+                size: 10,
+            })
+            .await;
+        assert_eq!(m.count, 1, "节点上应有 1 条 Master 边：{m:?}");
+
+        // 2150 DenysAddForward → true
+        assert!(
+            client
+                .relay_denys_add_forward(&MasterDenyAddInfo {
+                    node_id: b_id.clone(),
+                    id: 0,
+                    str_: "10.0.0.0/24".into(),
+                    remark: "t".into(),
+                })
+                .await,
+            "2150 DenysAddForward 应回 [1]"
+        );
+        // 2148 DenysForward → count 1
+        let d = client
+            .relay_denys_forward(&MasterDenyStoreRequestInfo {
+                node_id: b_id.clone(),
+                page: 1,
+                size: 10,
+                str_: String::new(),
+            })
+            .await;
+        assert_eq!(d.count, 1, "2148 DenysForward 应回 1 条 deny：{d:?}");
+        // 2152 DenysDelForward → true
+        assert!(
+            client
+                .relay_denys_del_forward(&MasterDenyDelInfo {
+                    node_id: b_id.clone(),
+                    id: 1,
+                })
+                .await,
+            "2152 DenysDelForward 应回 [1]"
+        );
+
+        // 2140 UpdateForward → true（主控节点表 Public/Host/BandwidthEach 被改）
+        let mut info = master
+            .relay_master
+            .inner
+            .lock()
+            .unwrap()
+            .nodes
+            .get(&b_id)
+            .cloned()
+            .unwrap();
+        info.public = true;
+        info.host = "127.0.0.1:1802".into();
+        info.bandwidth_each = 88;
+        assert!(client.relay_update_forward(&info).await, "2140 应回 [1]");
+        {
+            let g = master.relay_master.inner.lock().unwrap();
+            let n = &g.nodes[&b_id];
+            assert!(n.public, "2140 应改主控节点表 Public");
+            assert_eq!(n.host, "127.0.0.1:1802");
+            assert_eq!(n.bandwidth_each, 88);
+        }
+
+        // 2144 UpgradeForward → true
+        assert!(
+            client.relay_upgrade_forward(&b_id, "v2.0.22").await,
+            "2144 UpgradeForward 应回 [1]"
+        );
+
+        // 非 super 客户端：Masters 空表、DenysAdd / Update 一律 false
+        let (plain, _ev2) = signaling_connect(maddr, &sign("wrong", "wrong"))
+            .await
+            .expect("非 super 客户端也应能登录");
+        let m2 = plain
+            .relay_masters_forward(&MastersRequestInfo {
+                node_id: b_id.clone(),
+                page: 1,
+                size: 10,
+            })
+            .await;
+        assert_eq!(m2.count, 0, "非 super 的 MastersForward 应回空表：{m2:?}");
+        assert!(
+            !plain
+                .relay_denys_add_forward(&MasterDenyAddInfo {
+                    node_id: b_id.clone(),
+                    id: 0,
+                    str_: "10.0.0.0/24".into(),
+                    remark: "t".into(),
+                })
+                .await,
+            "非 super 的 DenysAddForward 应回 [0]"
+        );
+        assert!(
+            !plain.relay_update_forward(&info).await,
+            "非 super 的 UpdateForward 应回 [0]"
+        );
+    }
+
     #[tokio::test]
     async fn signin_client_methods_roundtrip() {
         use rlinker_core::signin_signal::{

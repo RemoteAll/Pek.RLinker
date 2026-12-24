@@ -1196,6 +1196,23 @@ pub fn parse_relay_get_cache_request(data: &[u8]) -> Result<(String, String), St
     Ok((key, node))
 }
 
+/// `RelayDefault` 配置同步（C# `RelaySyncDefault.GetData`）的载荷：
+/// `KeyValuePair<string, TunnelProtocolType>` → MemoryPack 只写 Key 串 + Value（枚举底层 `byte`）。
+pub fn kv_protocol_payload(node_id: &str, protocol: u8) -> Vec<u8> {
+    let mut w = MpWriter::new();
+    w.string(Some(node_id));
+    w.u8(protocol);
+    w.into_vec()
+}
+
+/// 解析 `RelayDefault` 同步载荷 → `(nodeId, protocol)`。
+pub fn parse_kv_protocol_payload(data: &[u8]) -> Result<(String, u8), String> {
+    let mut r = MpReader::new(data);
+    let key = r.string()?.unwrap_or_default();
+    let protocol = r.u8()?;
+    Ok((key, protocol))
+}
+
 /// `2134 SignIn` 请求体：C# `(string serverId, string masterKey, string shareKey)` 的 MemoryPack
 /// （ValueTuple 无对象头：3 个字符串）。节点用 `MasterKey` 或 `ShareKey` 向主控自报身份。
 pub fn relay_signin_request(server_id: &str, master_key: &str, share_key: &str) -> Vec<u8> {
@@ -1493,6 +1510,20 @@ mod tests {
             parse_relay_ask_request(&req).unwrap(),
             ("B".to_string(), "tuntap@1".to_string(), 0x0506_0708)
         );
+    }
+
+    #[test]
+    fn relay_default_kv_matches_csharp_vector() {
+        // C# 向量（`tools/cs-relay-vectors` 的 `relay.defaultkv.hex`）："NODE-1" + Udp(2)
+        let b = kv_protocol_payload("NODE-1", TUNNEL_PROTOCOL_UDP);
+        let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        assert_eq!(hex, "f9ffffff060000004e4f44452d3102");
+        let (k, p) = parse_kv_protocol_payload(&b).unwrap();
+        assert_eq!((k.as_str(), p), ("NODE-1", TUNNEL_PROTOCOL_UDP));
+        // 空串 + None(0)
+        let b0 = kv_protocol_payload("", 0);
+        let (k0, p0) = parse_kv_protocol_payload(&b0).unwrap();
+        assert_eq!((k0.as_str(), p0), ("", 0));
     }
 
     #[test]
