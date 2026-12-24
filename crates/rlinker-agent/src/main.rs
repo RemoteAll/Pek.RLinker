@@ -410,6 +410,11 @@ async fn main() -> anyhow::Result<()> {
         signal_ip: Mutex::new(None),
         socks5_version: std::sync::atomic::AtomicU64::new(0),
         socks5_push_seq: std::sync::atomic::AtomicU64::new(0),
+        action_arg: Mutex::new(String::new()),
+        action_dyn_arg: Mutex::new(String::new()),
+        firewall_rules: Mutex::new(Vec::new()),
+        firewall_state: std::sync::atomic::AtomicI32::new(1),
+        firewall_checked: Mutex::new(std::collections::HashSet::new()),
         token,
     });
     // 虚拟网卡收包任务（TuntapProxy 的 ip_sink → 写设备 / 网对网转发）
@@ -1110,6 +1115,160 @@ async fn main() -> anyhow::Result<()> {
                     info.lans.len(),
                     info.status
                 );
+            }
+            SignalEvent::ActionGet { respond } => {
+                // C# `ActionClientMessenger.Get`(3601)：`connection.Write(serialize(GetActionStaticArg()))`
+                let arg = state.action_arg.lock().unwrap().clone();
+                log::info!("Action Get：回静态验证参数（{} 字符）", arg.len());
+                let _ = respond.send(Some(rlinker_core::tuntap_signal::string_payload(&arg)));
+            }
+            SignalEvent::ActionSet { arg } => {
+                // C# `ActionClientMessenger.Set`(3603)：`SetActionStaticArg(...)`
+                log::info!("Action Set：收到新的静态验证参数（{} 字符）", arg.len());
+                *state.action_arg.lock().unwrap() = arg;
+            }
+            SignalEvent::FlowRequest {
+                id,
+                payload,
+                respond,
+            } => {
+                // C# `FlowClientMessenger` 7 个本地 handler（本实现未做逐 flow 字节统计 → 计数一律 0，
+                // 分页一律回空 `Data`，Page/PageSize 原样回显）
+                use rlinker_core::flow_signal as fl;
+                let out: Option<Vec<u8>> = match id {
+                    fl::FLOW_LIST => Some(
+                        fl::FlowInfo {
+                            items: Vec::new(),
+                            start: fl::process_start_binary(),
+                            now: fl::now_datetime_binary(),
+                        }
+                        .serialize(),
+                    ),
+                    fl::FLOW_MESSENGER | fl::FLOW_STOPWATCH => {
+                        Some(fl::flow_usize_dict_payload(&[]))
+                    }
+                    fl::FLOW_REVERSE => {
+                        let i = fl::ReverseFlowRequestInfo::deserialize(&payload)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
+                        Some(
+                            fl::ReverseFlowResponseInfo {
+                                page: i.page,
+                                page_size: i.page_size,
+                                count: 0,
+                                data: Vec::new(),
+                            }
+                            .serialize(),
+                        )
+                    }
+                    fl::FLOW_FORWARD => {
+                        let i = fl::ForwardFlowRequestInfo::deserialize(&payload)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
+                        Some(
+                            fl::ForwardFlowResponseInfo {
+                                page: i.page,
+                                page_size: i.page_size,
+                                count: 0,
+                                data: Vec::new(),
+                            }
+                            .serialize(),
+                        )
+                    }
+                    fl::FLOW_SOCKS5 => {
+                        let i = fl::Socks5FlowRequestInfo::deserialize(&payload)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
+                        Some(
+                            fl::Socks5FlowResponseInfo {
+                                page: i.page,
+                                page_size: i.page_size,
+                                count: 0,
+                                data: Vec::new(),
+                            }
+                            .serialize(),
+                        )
+                    }
+                    fl::FLOW_TUNNEL => {
+                        let i = fl::TunnelFlowRequestInfo::deserialize(&payload)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
+                        Some(
+                            fl::TunnelFlowResponseInfo {
+                                page: i.page,
+                                page_size: i.page_size,
+                                count: 0,
+                                data: Vec::new(),
+                            }
+                            .serialize(),
+                        )
+                    }
+                    other => {
+                        log::warn!("Flow 未知请求 id={other}");
+                        None
+                    }
+                };
+                let _ = respond.send(out);
+            }
+            SignalEvent::FirewallRequest {
+                id,
+                payload,
+                respond,
+            } => {
+                let out: Option<Vec<u8>> = if id == rlinker_core::firewall_signal::FIREWALL_GET {
+                    let search = rlinker_core::firewall_signal::FirewallSearchInfo::deserialize(&payload)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    let list = web::firewall_get_list(&state, &search);
+                    log::info!(
+                        "Firewall Get：回 {} 条规则（state={}，protocol={} action={} disabled={} str={:?}）",
+                        list.list.len(),
+                        list.state,
+                        search.protocol,
+                        search.action,
+                        search.disabled,
+                        search.str_
+                    );
+                    Some(list.serialize())
+                } else {
+                    log::warn!("Firewall 未知请求 id={id}");
+                    None
+                };
+                let _ = respond.send(out);
+            }
+            SignalEvent::FirewallNotify { id, payload } => {
+                // C# `FirewallClientMessenger.{Add,Remove,State}`（都不回包）
+                if id == rlinker_core::firewall_signal::FIREWALL_ADD {
+                    match rlinker_core::firewall_signal::FirewallRuleInfo::deserialize(&payload) {
+                        Ok(Some(rule)) => {
+                            let (rid, cidr, disabled) =
+                                (rule.id.clone(), rule.dst_cidr.clone(), rule.disabled);
+                            let ok = web::firewall_add(&state, rule);
+                            log::info!("Firewall Add：id={rid:?} dst={cidr} disabled={disabled} → {ok}");
+                        }
+                        _ => log::warn!("Firewall Add 载荷解析失败（{} 字节）", payload.len()),
+                    }
+                } else if id == rlinker_core::firewall_signal::FIREWALL_REMOVE {
+                    match rlinker_core::tuntap_signal::parse_string_payload(&payload) {
+                        Ok(rid) => {
+                            let ok = web::firewall_remove(&state, &rid);
+                            log::info!("Firewall Remove：id={rid} → {ok}");
+                        }
+                        Err(e) => log::warn!("Firewall Remove 载荷解析失败（{} 字节）: {e}", payload.len()),
+                    }
+                } else if id == rlinker_core::firewall_signal::FIREWALL_STATE {
+                    if payload.len() >= 4 {
+                        let st = i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                        web::firewall_set_state(&state, st);
+                    } else {
+                        log::warn!("Firewall State 载荷长度不足：{} 字节", payload.len());
+                    }
+                }
             }
             SignalEvent::ForwardRequest {
                 id,

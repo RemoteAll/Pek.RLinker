@@ -47,6 +47,12 @@ use rlinker_core::tuntap_signal::{
     TT_SUBSCRIBE_FORWARD_TEST_FORWARD, TT_UPDATE, TT_UPDATE_FORWARD,
 };
 use rlinker_core::socks5_signal::{self as s5, Socks5Info};
+use rlinker_core::action_signal as act;
+use rlinker_core::flow_signal as fl;
+use rlinker_core::firewall_signal::{
+    self as fw, FirewallAddForwardInfo, FirewallListInfo, FirewallRemoveForwardInfo,
+    FirewallSearchForwardInfo, FirewallSearchInfo, FirewallStateForwardInfo,
+};
 use rlinker_core::forward_signal::{
     self as fd, forward_test_dict_payload, parse_forward_list, parse_forward_test_dict,
     ForwardAddForwardInfo, ForwardItemInfo, ForwardRemoveForwardInfo, ForwardTestInfo,
@@ -154,6 +160,25 @@ pub enum SignalEvent {
     SetApiPassword { password: String },
     /// AccessMessenger `AccessStrUpdate`(3009)：同组某端下发权限位图（C# `accessStore.SetAccess`）
     AccessBitsUpdate { info: AccessBitsUpdateInfo },
+    /// ActionMessenger `Get`（3601）：回静态验证参数（`string` 载荷）
+    ActionGet { respond: oneshot::Sender<Option<Vec<u8>>> },
+    /// ActionMessenger `Set`（3603）：写静态验证参数（C# `Set` 不回包）
+    ActionSet { arg: String },
+    /// FirewallMessenger 的「要回包」消息（`3301 Get`）
+    FirewallRequest {
+        id: u16,
+        payload: Vec<u8>,
+        respond: oneshot::Sender<Option<Vec<u8>>>,
+    },
+    /// FirewallMessenger 的「不回包」消息（`3303 Add` / `3305 Remove` / `3307 State`）
+    FirewallNotify { id: u16, payload: Vec<u8> },
+    /// FlowMessenger 的「要回包」直连消息（客户端侧 7 个：`2701 List` / `2702 Messenger` /
+    /// `2704 Reverse` / `2707 Stopwatch` / `2709 Forward` / `2715 Socks5` / `2719 Tunnel`）
+    FlowRequest {
+        id: u16,
+        payload: Vec<u8>,
+        respond: oneshot::Sender<Option<Vec<u8>>>,
+    },
     /// ForwardMessenger 的「要回包」直连消息（`2404 Get` / `2409 Test`）
     ForwardRequest {
         id: u16,
@@ -308,6 +333,343 @@ impl SignalClient {
         self.messenger
             .send_only(s5::SOCKS5_UPDATE_FORWARD, info.serialize())
             .await
+    }
+
+    /// `ActionMessengerIds.GetForward`（3602）：载荷 `string(目标)` → 对端回 `string`（静态验证参数）。
+    pub async fn action_get_forward(&self, to: &str) -> Option<String> {
+        let resp = self
+            .messenger
+            .send_reply(
+                act::ACTION_GET_FORWARD,
+                rlinker_core::tuntap_signal::string_payload(to),
+                SIGNAL_TIMEOUT,
+            )
+            .await;
+        if resp.code != RESPONSE_CODE_OK || resp.payload.is_empty() {
+            log::debug!("Action GetForward 无数据：对端={to} 响应码={}", resp.code);
+            return None;
+        }
+        rlinker_core::tuntap_signal::parse_string_payload(&resp.payload).ok()
+    }
+
+    /// `ActionMessengerIds.SetForward`（3604）：载荷 `KeyValuePair<string,string>`(目标, 参数)。
+    /// C# 对端 `Set` 不回包 → 这里基本会超时返回 false（同 C#）。
+    pub async fn action_set_forward(&self, to: &str, arg: &str) -> bool {
+        let resp = self
+            .messenger
+            .send_reply(
+                act::ACTION_SET_FORWARD,
+                rlinker_core::white_list::kv_string_string_payload(to, arg),
+                SIGNAL_TIMEOUT,
+            )
+            .await;
+        resp.code == RESPONSE_CODE_OK && resp.payload.as_slice() == HELPER_TRUE
+    }
+
+    /// `FirewallMessengerIds.GetForward`（3302）→ 对端回 `FirewallListInfo`。
+    pub async fn firewall_get_forward(&self, to: &str, search: &FirewallSearchInfo) -> FirewallListInfo {
+        let wire = FirewallSearchForwardInfo {
+            machine_id: to.to_string(),
+            data: Some(Box::new(search.clone())),
+        };
+        let resp = self
+            .messenger
+            .send_reply(fw::FIREWALL_GET_FORWARD, wire.serialize(), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK {
+            log::debug!("Firewall GetForward 失败：对端={to} 响应码={}", resp.code);
+            return FirewallListInfo::default();
+        }
+        match FirewallListInfo::deserialize(&resp.payload) {
+            Ok(Some(v)) => v,
+            Ok(None) => FirewallListInfo::default(),
+            Err(e) => {
+                log::warn!(
+                    "Firewall GetForward 响应解析失败（对端={to}，{} 字节）: {e}",
+                    resp.payload.len()
+                );
+                FirewallListInfo::default()
+            }
+        }
+    }
+
+    /// `FirewallMessengerIds.AddForward`（3304，`SendOnly`，不回包）。
+    pub async fn firewall_add_forward(&self, to: &str, rule: &rlinker_core::firewall_signal::FirewallRuleInfo) -> bool {
+        let wire = FirewallAddForwardInfo {
+            machine_id: to.to_string(),
+            data: Some(Box::new(rule.clone())),
+        };
+        self.messenger
+            .send_only(fw::FIREWALL_ADD_FORWARD, wire.serialize())
+            .await
+    }
+
+    /// `FirewallMessengerIds.RemoveForward`（3306，`SendOnly`，不回包）。
+    pub async fn firewall_remove_forward(&self, to: &str, id: &str) -> bool {
+        let wire = FirewallRemoveForwardInfo {
+            machine_id: to.to_string(),
+            id: id.to_string(),
+        };
+        self.messenger
+            .send_only(fw::FIREWALL_REMOVE_FORWARD, wire.serialize())
+            .await
+    }
+
+    /// `FirewallMessengerIds.StateForward`（3308，`SendOnly`，不回包）。
+    pub async fn firewall_state_forward(&self, to: &str, state: i32) -> bool {
+        let wire = FirewallStateForwardInfo {
+            machine_id: to.to_string(),
+            state,
+        };
+        self.messenger
+            .send_only(fw::FIREWALL_STATE_FORWARD, wire.serialize())
+            .await
+    }
+
+    // ---- FlowMessenger（2701~2719，C# `FlowMessenger` / `FlowClientMessenger`）----
+
+    /// `SendReply` 一个 flow 消息并返回原始载荷（非 OK 或空 → 空 Vec，由调用方给默认值）。
+    async fn flow_reply(&self, id: u16, payload: Vec<u8>, label: &str) -> Vec<u8> {
+        let resp = self.messenger.send_reply(id, payload, SIGNAL_TIMEOUT).await;
+        if resp.code != RESPONSE_CODE_OK || resp.payload.is_empty() {
+            log::debug!(
+                "Flow {label}：响应码={}（{} 字节）",
+                resp.code,
+                resp.payload.len()
+            );
+            return Vec::new();
+        }
+        resp.payload
+    }
+
+    /// `FlowMessengerIds.List`（2701）：`FlowInfo`（本机各 flow 汇总 + Start/Now）。
+    pub async fn flow_list(&self) -> fl::FlowInfo {
+        let data = self.flow_reply(fl::FLOW_LIST, Vec::new(), "List").await;
+        fl::FlowInfo::deserialize(&data).ok().flatten().unwrap_or_default()
+    }
+
+    /// `FlowMessengerIds.ListForward`（2710）：让别人 `List`（载荷 = `string(目标机 ID)`）。
+    pub async fn flow_list_forward(&self, to: &str) -> fl::FlowInfo {
+        let data = self
+            .flow_reply(fl::FLOW_LIST_FORWARD, rlinker_core::tuntap_signal::string_payload(to), "ListForward")
+            .await;
+        fl::FlowInfo::deserialize(&data).ok().flatten().unwrap_or_default()
+    }
+
+    /// `FlowMessengerIds.Messenger`（2702）：`Dictionary<ushort, FlowItemInfo>`。
+    pub async fn flow_messenger(&self) -> Vec<(u16, fl::FlowItemInfo)> {
+        let data = self.flow_reply(fl::FLOW_MESSENGER, Vec::new(), "Messenger").await;
+        fl::parse_flow_usize_dict(&data).unwrap_or_default()
+    }
+
+    /// `FlowMessengerIds.MessengerForward`（2713）。
+    pub async fn flow_messenger_forward(&self, to: &str) -> Vec<(u16, fl::FlowItemInfo)> {
+        let data = self
+            .flow_reply(
+                fl::FLOW_MESSENGER_FORWARD,
+                rlinker_core::tuntap_signal::string_payload(to),
+                "MessengerForward",
+            )
+            .await;
+        fl::parse_flow_usize_dict(&data).unwrap_or_default()
+    }
+
+    /// `FlowMessengerIds.StopwatchServer`（2706）：服务端 messenger 秒表（`Dictionary<ushort, FlowItemInfo>`）。
+    pub async fn flow_stopwatch_server(&self) -> Vec<(u16, fl::FlowItemInfo)> {
+        let data = self
+            .flow_reply(fl::FLOW_STOPWATCH_SERVER, Vec::new(), "StopwatchServer")
+            .await;
+        fl::parse_flow_usize_dict(&data).unwrap_or_default()
+    }
+
+    /// `FlowMessengerIds.Stopwatch`（2707）：本机 messenger 秒表。
+    pub async fn flow_stopwatch(&self) -> Vec<(u16, fl::FlowItemInfo)> {
+        let data = self.flow_reply(fl::FLOW_STOPWATCH, Vec::new(), "Stopwatch").await;
+        fl::parse_flow_usize_dict(&data).unwrap_or_default()
+    }
+
+    /// `FlowMessengerIds.StopwatchForward`（2708）：让别人 `Stopwatch`。
+    pub async fn flow_stopwatch_forward(&self, to: &str) -> Vec<(u16, fl::FlowItemInfo)> {
+        let data = self
+            .flow_reply(
+                fl::FLOW_STOPWATCH_FORWARD,
+                rlinker_core::tuntap_signal::string_payload(to),
+                "StopwatchForward",
+            )
+            .await;
+        fl::parse_flow_usize_dict(&data).unwrap_or_default()
+    }
+
+    /// `FlowMessengerIds.Citys`（2705）：`List<FlowReportNetInfo>`（服务端 `flowResolver.GetCitys()`）。
+    pub async fn flow_citys(&self) -> Vec<fl::FlowReportNetInfo> {
+        let data = self.flow_reply(fl::FLOW_CITYS, Vec::new(), "Citys").await;
+        fl::parse_flow_citys(&data).unwrap_or_default()
+    }
+
+    /// `FlowMessengerIds.Relay`（2703）：中继流量分页（服务端 `relayFlow.GetFlows(info)`）。
+    pub async fn flow_relay(&self, info: &fl::RelayFlowRequestInfo) -> fl::RelayFlowResponseInfo {
+        let data = self.flow_reply(fl::FLOW_RELAY, info.serialize(), "Relay").await;
+        fl::RelayFlowResponseInfo::deserialize(&data)
+            .ok()
+            .flatten()
+            .unwrap_or(fl::RelayFlowResponseInfo {
+                page: info.page,
+                page_size: info.page_size,
+                count: 0,
+                data: Vec::new(),
+            })
+    }
+
+    /// `FlowMessengerIds.Reverse`（2704）。
+    pub async fn flow_reverse(&self, info: &fl::ReverseFlowRequestInfo) -> fl::ReverseFlowResponseInfo {
+        let data = self.flow_reply(fl::FLOW_REVERSE, info.serialize(), "Reverse").await;
+        fl::ReverseFlowResponseInfo::deserialize(&data)
+            .ok()
+            .flatten()
+            .unwrap_or(fl::ReverseFlowResponseInfo {
+                page: info.page,
+                page_size: info.page_size,
+                count: 0,
+                data: Vec::new(),
+            })
+    }
+
+    /// `FlowMessengerIds.ReverseFlowForward`（2711）：让别人 `Reverse`（载荷 = 同一份请求）。
+    pub async fn flow_reverse_forward(
+        &self,
+        to: &str,
+        info: &fl::ReverseFlowRequestInfo,
+    ) -> fl::ReverseFlowResponseInfo {
+        let wire = fl::ReverseFlowRequestInfo {
+            machine_id: to.to_string(),
+            ..info.clone()
+        };
+        let data = self
+            .flow_reply(fl::FLOW_REVERSE_FLOW_FORWARD, wire.serialize(), "ReverseFlowForward")
+            .await;
+        fl::ReverseFlowResponseInfo::deserialize(&data)
+            .ok()
+            .flatten()
+            .unwrap_or(fl::ReverseFlowResponseInfo {
+                page: info.page,
+                page_size: info.page_size,
+                count: 0,
+                data: Vec::new(),
+            })
+    }
+
+    /// `FlowMessengerIds.Forward`（2709）。
+    pub async fn flow_forward(&self, info: &fl::ForwardFlowRequestInfo) -> fl::ForwardFlowResponseInfo {
+        let data = self.flow_reply(fl::FLOW_FORWARD, info.serialize(), "Forward").await;
+        fl::ForwardFlowResponseInfo::deserialize(&data)
+            .ok()
+            .flatten()
+            .unwrap_or(fl::ForwardFlowResponseInfo {
+                page: info.page,
+                page_size: info.page_size,
+                count: 0,
+                data: Vec::new(),
+            })
+    }
+
+    /// `FlowMessengerIds.ForwardForward`（2712）。
+    pub async fn flow_forward_forward(
+        &self,
+        to: &str,
+        info: &fl::ForwardFlowRequestInfo,
+    ) -> fl::ForwardFlowResponseInfo {
+        let wire = fl::ForwardFlowRequestInfo {
+            machine_id: to.to_string(),
+            ..info.clone()
+        };
+        let data = self
+            .flow_reply(fl::FLOW_FORWARD_FORWARD, wire.serialize(), "ForwardForward")
+            .await;
+        fl::ForwardFlowResponseInfo::deserialize(&data)
+            .ok()
+            .flatten()
+            .unwrap_or(fl::ForwardFlowResponseInfo {
+                page: info.page,
+                page_size: info.page_size,
+                count: 0,
+                data: Vec::new(),
+            })
+    }
+
+    /// `FlowMessengerIds.Socks5`（2715）。
+    pub async fn flow_socks5(&self, info: &fl::Socks5FlowRequestInfo) -> fl::Socks5FlowResponseInfo {
+        let data = self.flow_reply(fl::FLOW_SOCKS5, info.serialize(), "Socks5").await;
+        fl::Socks5FlowResponseInfo::deserialize(&data)
+            .ok()
+            .flatten()
+            .unwrap_or(fl::Socks5FlowResponseInfo {
+                page: info.page,
+                page_size: info.page_size,
+                count: 0,
+                data: Vec::new(),
+            })
+    }
+
+    /// `FlowMessengerIds.Socks5Forward`（2714）。
+    pub async fn flow_socks5_forward(
+        &self,
+        to: &str,
+        info: &fl::Socks5FlowRequestInfo,
+    ) -> fl::Socks5FlowResponseInfo {
+        let wire = fl::Socks5FlowRequestInfo {
+            machine_id: to.to_string(),
+            ..info.clone()
+        };
+        let data = self
+            .flow_reply(fl::FLOW_SOCKS5_FORWARD, wire.serialize(), "Socks5Forward")
+            .await;
+        fl::Socks5FlowResponseInfo::deserialize(&data)
+            .ok()
+            .flatten()
+            .unwrap_or(fl::Socks5FlowResponseInfo {
+                page: info.page,
+                page_size: info.page_size,
+                count: 0,
+                data: Vec::new(),
+            })
+    }
+
+    /// `FlowMessengerIds.Tunnel`（2719）。
+    pub async fn flow_tunnel(&self, info: &fl::TunnelFlowRequestInfo) -> fl::TunnelFlowResponseInfo {
+        let data = self.flow_reply(fl::FLOW_TUNNEL, info.serialize(), "Tunnel").await;
+        fl::TunnelFlowResponseInfo::deserialize(&data)
+            .ok()
+            .flatten()
+            .unwrap_or(fl::TunnelFlowResponseInfo {
+                page: info.page,
+                page_size: info.page_size,
+                count: 0,
+                data: Vec::new(),
+            })
+    }
+
+    /// `FlowMessengerIds.TunnelForward`（2718）。
+    pub async fn flow_tunnel_forward(
+        &self,
+        to: &str,
+        info: &fl::TunnelFlowRequestInfo,
+    ) -> fl::TunnelFlowResponseInfo {
+        let wire = fl::TunnelFlowRequestInfo {
+            machine_id: to.to_string(),
+            ..info.clone()
+        };
+        let data = self
+            .flow_reply(fl::FLOW_TUNNEL_FORWARD, wire.serialize(), "TunnelForward")
+            .await;
+        fl::TunnelFlowResponseInfo::deserialize(&data)
+            .ok()
+            .flatten()
+            .unwrap_or(fl::TunnelFlowResponseInfo {
+                page: info.page,
+                page_size: info.page_size,
+                count: 0,
+                data: Vec::new(),
+            })
     }
 
     /// `ForwardMessengerIds.GetForward`（2403）：载荷 `string(目标)` → 对端回 `List<ForwardInfo>`。
@@ -1852,6 +2214,92 @@ async fn handle_inbound(
                 };
                 req.respond(code, payload);
             });
+        }
+        act::ACTION_GET => {
+            // C# `ActionClientMessenger.Get`(3601)：`connection.Write(serialize(GetActionStaticArg()))`
+            let (otx, orx) = oneshot::channel();
+            if ev_tx
+                .send(SignalEvent::ActionGet { respond: otx })
+                .await
+                .is_err()
+            {
+                req.respond(RESPONSE_CODE_ERROR, Vec::new());
+                return;
+            }
+            tokio::spawn(async move {
+                let (code, payload) = match orx.await {
+                    Ok(Some(p)) => (RESPONSE_CODE_OK, p),
+                    Ok(None) => (RESPONSE_CODE_ERROR, Vec::new()),
+                    Err(_) => return,
+                };
+                req.respond(code, payload);
+            });
+        }
+        act::ACTION_SET => {
+            // C# `ActionClientMessenger.Set`(3603)：`SetActionStaticArg(deserialize<string>(payload))`
+            // —— C# 不 `connection.Write` → 服务端 `Reply` 就不发（对端超时），这里同样不回包
+            let arg = rlinker_core::tuntap_signal::parse_string_payload(&req.wrap.payload)
+                .unwrap_or_default();
+            let _ = ev_tx.send(SignalEvent::ActionSet { arg }).await;
+        }
+        fw::FIREWALL_GET => {
+            // C# `FirewallClientMessenger.Get`(3301)：`connection.Write(serialize(FirewallListInfo))`
+            let (otx, orx) = oneshot::channel();
+            if ev_tx
+                .send(SignalEvent::FirewallRequest {
+                    id: req.wrap.messenger_id,
+                    payload: req.wrap.payload.clone(),
+                    respond: otx,
+                })
+                .await
+                .is_err()
+            {
+                req.respond(RESPONSE_CODE_ERROR, Vec::new());
+                return;
+            }
+            tokio::spawn(async move {
+                let (code, payload) = match orx.await {
+                    Ok(Some(p)) => (RESPONSE_CODE_OK, p),
+                    Ok(None) => (RESPONSE_CODE_ERROR, Vec::new()),
+                    Err(_) => return,
+                };
+                req.respond(code, payload);
+            });
+        }
+        fl::FLOW_LIST | fl::FLOW_MESSENGER | fl::FLOW_REVERSE | fl::FLOW_STOPWATCH
+        | fl::FLOW_FORWARD | fl::FLOW_SOCKS5 | fl::FLOW_TUNNEL => {
+            // C# `FlowClientMessenger`（2701/2702/2704/2707/2709/2715/2719）都是
+            // `connection.Write(serialize(...))` → 要回包
+            let (otx, orx) = oneshot::channel();
+            if ev_tx
+                .send(SignalEvent::FlowRequest {
+                    id: req.wrap.messenger_id,
+                    payload: req.wrap.payload.clone(),
+                    respond: otx,
+                })
+                .await
+                .is_err()
+            {
+                req.respond(RESPONSE_CODE_ERROR, Vec::new());
+                return;
+            }
+            tokio::spawn(async move {
+                let (code, payload) = match orx.await {
+                    Ok(Some(p)) => (RESPONSE_CODE_OK, p),
+                    Ok(None) => (RESPONSE_CODE_ERROR, Vec::new()),
+                    Err(_) => return,
+                };
+                req.respond(code, payload);
+            });
+        }
+        fw::FIREWALL_ADD | fw::FIREWALL_REMOVE | fw::FIREWALL_STATE => {
+            // C# `FirewallClientMessenger.{Add,Remove,State}`：都不回包
+            let _ = ev_tx
+                .send(SignalEvent::FirewallNotify {
+                    id: req.wrap.messenger_id,
+                    payload: req.wrap.payload.clone(),
+                })
+                .await;
         }
         fd::FORWARD_GET | fd::FORWARD_TEST => {
             // C# `ForwardClientMessenger.Get`(2404) / `Test`(2409)：`connection.Write(...)` 回包

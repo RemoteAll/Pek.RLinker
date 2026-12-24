@@ -52,7 +52,7 @@ fn read_ipv4(r: &mut MpReader) -> Result<Option<[u8; 4]>, String> {
 }
 
 /// `IPEndPoint`（C# `IPEndPointFormatter`：`collection_header(len+4)` + `span([v4len, ip.., portLE])`）。
-fn write_end_point(w: &mut MpWriter, ep: Option<([u8; 4], u16)>) {
+pub(crate) fn write_end_point(w: &mut MpWriter, ep: Option<([u8; 4], u16)>) {
     match ep {
         Some((ip, port)) => {
             let mut span = Vec::with_capacity(7);
@@ -66,7 +66,7 @@ fn write_end_point(w: &mut MpWriter, ep: Option<([u8; 4], u16)>) {
     }
 }
 
-fn read_end_point(r: &mut MpReader) -> Result<Option<([u8; 4], u16)>, String> {
+pub(crate) fn read_end_point(r: &mut MpReader) -> Result<Option<([u8; 4], u16)>, String> {
     if r.collection_header()?.is_none() {
         return Ok(None);
     }

@@ -1278,6 +1278,16 @@ pub struct AppState {
     pub socks5_version: std::sync::atomic::AtomicU64,
     /// C# `Socks5Decenter.Refresh()` → `PushVersion.Increment()`（`/api/socks5/refresh` 递增，循环据此强制推一次）
     pub socks5_push_seq: std::sync::atomic::AtomicU64,
+    /// C# `IActionClientStore.SetActionStaticArg`（静态验证参数，键 = 信令服务器 host；本项目单服务器 → 单串）
+    pub action_arg: Mutex<String>,
+    /// C# `IActionClientStore.SetActionDynamicArg`（动态验证参数，优先使用）
+    pub action_dyn_arg: Mutex<String>,
+    /// C# `IFirewallClientStore`（规则表）
+    pub firewall_rules: Mutex<Vec<rlinker_core::firewall_signal::FirewallRuleInfo>>,
+    /// C# `IFirewallClientStore.State`（`LinkerFirewallState`：0 Enabled / 1 Disabled）
+    pub firewall_state: std::sync::atomic::AtomicI32,
+    /// C# `FirewallRuleInfo.Checked`（`FirewallCheckInfo` 批量选中）
+    pub firewall_checked: Mutex<std::collections::HashSet<String>>,
     pub token: String,
 }
 
@@ -4261,6 +4271,381 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
 
+    // ---- /api/action/*（C# `ActionApiController`；权限位 `AccessValue.Action` = 29）----
+    if method == "POST" && path == "/api/action/setargs" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        if !has_access(&state, 29) {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"no access"}"#).await;
+        }
+        let content = body.trim().trim_matches('"').to_string();
+        *state.action_dyn_arg.lock().unwrap() = content;
+        return respond_json(&mut stream, 200, r#"{"ok":true}"#).await;
+    }
+    if method == "GET" && path == "/api/action/getserverargs" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        if !has_access(&state, 29) {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"no access"}"#).await;
+        }
+        let target = query_param(query, "machine_id").unwrap_or_default();
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let arg = if target.is_empty() || target == my_id {
+            state.action_arg.lock().unwrap().clone()
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.action_get_forward(&target).await.unwrap_or_default(),
+                None => String::new(),
+            }
+        };
+        let resp = serde_json::json!({"ok": true, "arg": arg});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/action/setserverargs" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        if !has_access(&state, 29) {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"no access"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let key = v.get("Key").or_else(|| v.get("key")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let value = v.get("Value").or_else(|| v.get("value")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let ok = if key.is_empty() || key == my_id {
+            *state.action_arg.lock().unwrap() = value;
+            true
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.action_set_forward(&key, &value).await,
+                None => false,
+            }
+        };
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+
+    // ---- /api/firewall/*（C# `FirewallApiController`；权限位 FirewallSelf=44 / FirewallOther=45）----
+    // ---- Flow（C# `FlowApiController` 9 入口）----
+    if path.starts_with("/api/flow/") {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let content_str = flow_content_str(body.as_str());
+        let content_val = flow_content_value(body.as_str());
+        match path {
+            "/api/flow/getflows" => {
+                // C# `GetFlows`：Content = 目标机 ID（空 → 服务端 List；= 自己 → 本机）
+                let info = if content_str.is_empty() {
+                    match state.get_transfer() {
+                        Some(t) => t.signal.flow_list().await,
+                        None => rlinker_core::flow_signal::FlowInfo::default(),
+                    }
+                } else if content_str == my_id {
+                    rlinker_core::flow_signal::FlowInfo {
+                        items: Vec::new(),
+                        start: rlinker_core::flow_signal::process_start_binary(),
+                        now: rlinker_core::flow_signal::now_datetime_binary(),
+                    }
+                } else {
+                    match state.get_transfer() {
+                        Some(t) => t.signal.flow_list_forward(&content_str).await,
+                        None => rlinker_core::flow_signal::FlowInfo::default(),
+                    }
+                };
+                return respond_json(&mut stream, 200, &flow_info_json(&info).to_string()).await;
+            }
+            "/api/flow/getcitys" => {
+                let list = match state.get_transfer() {
+                    Some(t) => t.signal.flow_citys().await,
+                    None => Vec::new(),
+                };
+                let arr: Vec<serde_json::Value> = list
+                    .iter()
+                    .map(|c| {
+                        serde_json::json!({"City": c.city, "Lat": c.lat, "Lon": c.lon, "Count": c.count})
+                    })
+                    .collect();
+                return respond_json(&mut stream, 200, &serde_json::Value::Array(arr).to_string()).await;
+            }
+            "/api/flow/getmessengerflows" | "/api/flow/getstopwatch" => {
+                // Content = 目标机 ID（空 → 服务端 / 自己 → 本机）；本实现无统计 → 空字典
+                let items: Vec<(u16, rlinker_core::flow_signal::FlowItemInfo)> =
+                    if content_str.is_empty() || content_str == my_id {
+                        Vec::new()
+                    } else {
+                        match state.get_transfer() {
+                            Some(t) => {
+                                if path == "/api/flow/getmessengerflows" {
+                                    t.signal.flow_messenger_forward(&content_str).await
+                                } else {
+                                    t.signal.flow_stopwatch_forward(&content_str).await
+                                }
+                            }
+                            None => Vec::new(),
+                        }
+                    };
+                return respond_json(&mut stream, 200, &flow_usize_dict_json(&items).to_string()).await;
+            }
+            "/api/flow/getreverseflows" => {
+                if !has_access(&state, 30) {
+                    return respond_json(&mut stream, 200, &flow_page_json(0, 0, 0, Vec::new()).to_string()).await;
+                }
+                let mut req = rlinker_core::flow_signal::ReverseFlowRequestInfo::default();
+                req.key = gs(&content_val, "Key");
+                req.machine_id = gs(&content_val, "MachineId");
+                req.page = gi(&content_val, "Page");
+                req.page_size = gi(&content_val, "PageSize");
+                let resp = if req.machine_id.is_empty() || req.machine_id == my_id {
+                    rlinker_core::flow_signal::ReverseFlowResponseInfo {
+                        page: req.page,
+                        page_size: req.page_size,
+                        count: 0,
+                        data: Vec::new(),
+                    }
+                } else {
+                    match state.get_transfer() {
+                        Some(t) => t.signal.flow_reverse_forward(&req.machine_id, &req).await,
+                        None => rlinker_core::flow_signal::ReverseFlowResponseInfo::default(),
+                    }
+                };
+                return respond_json(&mut stream, 200, &flow_page_json(resp.page, resp.page_size, resp.count, Vec::new()).to_string()).await;
+            }
+            "/api/flow/getforwardflows" | "/api/flow/getsocks5flows" | "/api/flow/gettunnelflows" => {
+                let need = if path == "/api/flow/getforwardflows" { 50 } else if path == "/api/flow/getsocks5flows" { 51 } else { 52 };
+                if !has_access(&state, need) {
+                    return respond_json(&mut stream, 200, &flow_page_json(0, 0, 0, Vec::new()).to_string()).await;
+                }
+                let mid = gs(&content_val, "MachineId");
+                let page = gi(&content_val, "Page");
+                let page_size = gi(&content_val, "PageSize");
+                let (rp, rps) = if mid.is_empty() || mid == my_id {
+                    (page, page_size)
+                } else {
+                    match state.get_transfer() {
+                        Some(t) => {
+                            if path == "/api/flow/getforwardflows" {
+                                let req = rlinker_core::flow_signal::ForwardFlowRequestInfo {
+                                    machine_id: mid.clone(),
+                                    page,
+                                    page_size,
+                                    ..Default::default()
+                                };
+                                let r = t.signal.flow_forward_forward(&mid, &req).await;
+                                (r.page, r.page_size)
+                            } else if path == "/api/flow/getsocks5flows" {
+                                let req = rlinker_core::flow_signal::Socks5FlowRequestInfo {
+                                    machine_id: mid.clone(),
+                                    page,
+                                    page_size,
+                                    ..Default::default()
+                                };
+                                let r = t.signal.flow_socks5_forward(&mid, &req).await;
+                                (r.page, r.page_size)
+                            } else {
+                                let req = rlinker_core::flow_signal::TunnelFlowRequestInfo {
+                                    machine_id: mid.clone(),
+                                    page,
+                                    page_size,
+                                    ..Default::default()
+                                };
+                                let r = t.signal.flow_tunnel_forward(&mid, &req).await;
+                                (r.page, r.page_size)
+                            }
+                        }
+                        None => (page, page_size),
+                    }
+                };
+                return respond_json(&mut stream, 200, &flow_page_json(rp, rps, 0, Vec::new()).to_string()).await;
+            }
+            "/api/flow/getrelayflows" => {
+                if !has_access(&state, 31) {
+                    return respond_json(&mut stream, 200, &flow_page_json(0, 0, 0, Vec::new()).to_string()).await;
+                }
+                let mut req = rlinker_core::flow_signal::RelayFlowRequestInfo::default();
+                req.key = gs(&content_val, "Key");
+                req.secret_key = gs(&content_val, "SecretKey");
+                req.page = gi(&content_val, "Page");
+                req.page_size = gi(&content_val, "PageSize");
+                let resp = match state.get_transfer() {
+                    Some(t) => t.signal.flow_relay(&req).await,
+                    None => rlinker_core::flow_signal::RelayFlowResponseInfo::default(),
+                };
+                return respond_json(&mut stream, 200, &flow_page_json(resp.page, resp.page_size, resp.count, Vec::new()).to_string()).await;
+            }
+            _ => {
+                return respond_json(&mut stream, 404, r#"{"ok":false,"error":"not found"}"#).await;
+            }
+        }
+    }
+    if method == "POST" && path == "/api/firewall/get" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = serde_json::from_str(body.as_str()).unwrap_or(serde_json::Value::Null);
+        let target = v.get("MachineId").or_else(|| v.get("machine_id")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let data = v.get("Data").or_else(|| v.get("data")).cloned().unwrap_or(v.clone());
+        let mut search = firewall_search_from_json(&data);
+        if search.group_id.is_empty() {
+            search.group_id = state.config.lock().unwrap().group_id.clone();
+        }
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let list = if target.is_empty() || target == my_id {
+            if !has_access(&state, 44) {
+                rlinker_core::firewall_signal::FirewallListInfo::default()
+            } else {
+                firewall_get_list(&state, &search)
+            }
+        } else if !has_access(&state, 45) {
+            rlinker_core::firewall_signal::FirewallListInfo::default()
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.firewall_get_forward(&target, &search).await,
+                None => rlinker_core::firewall_signal::FirewallListInfo::default(),
+            }
+        };
+        let resp = firewall_list_json(&list);
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/firewall/add" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let target = v.get("MachineId").or_else(|| v.get("machine_id")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let data = v.get("Data").or_else(|| v.get("data")).cloned().unwrap_or(v.clone());
+        let rule = firewall_rule_from_json(&data);
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let ok = if target.is_empty() || target == my_id {
+            if !has_access(&state, 44) { false } else { firewall_add(&state, rule) }
+        } else if !has_access(&state, 45) {
+            false
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.firewall_add_forward(&target, &rule).await,
+                None => false,
+            }
+        };
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/firewall/remove" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let target = v.get("MachineId").or_else(|| v.get("machine_id")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let id = v.get("Id").or_else(|| v.get("id")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let ok = if target.is_empty() || target == my_id {
+            if !has_access(&state, 44) { false } else { firewall_remove(&state, &id) }
+        } else if !has_access(&state, 45) {
+            false
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.firewall_remove_forward(&target, &id).await,
+                None => false,
+            }
+        };
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/firewall/state" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let target = v.get("MachineId").or_else(|| v.get("machine_id")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let st = v.get("State").or_else(|| v.get("state")).and_then(|x| x.as_i64()).unwrap_or(1) as i32;
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let ok = if target.is_empty() || target == my_id {
+            if !has_access(&state, 44) { false } else { firewall_set_state(&state, st) }
+        } else if !has_access(&state, 45) {
+            false
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.firewall_state_forward(&target, st).await,
+                None => false,
+            }
+        };
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/firewall/check" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let ids: Vec<String> = v
+            .get("Ids")
+            .or_else(|| v.get("ids"))
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+        let is_checked = v
+            .get("IsChecked")
+            .or_else(|| v.get("is_checked"))
+            .or_else(|| v.get("checked"))
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        let ok = firewall_check(&state, &ids, is_checked);
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+
     // ---- /api/socks5/*（C# `Socks5ApiController`：get / refresh / run / stop / update）----
     if method == "GET" && path == "/api/socks5/get" {
         if !authorized(&headers, query, &state.token) {
@@ -4903,6 +5288,282 @@ pub fn route_exclusion_ips(state: &AppState, my_id: &str) -> Vec<u32> {
         }
     }
     out
+}
+
+/// C# `FirewallClientStore.GetAll(FirewallSearchInfo)` 的筛选（1:1）。
+pub fn firewall_get_list(
+    state: &AppState,
+    info: &rlinker_core::firewall_signal::FirewallSearchInfo,
+) -> rlinker_core::firewall_signal::FirewallListInfo {
+    use std::sync::atomic::Ordering;
+    let mut list: Vec<rlinker_core::firewall_signal::FirewallRuleInfo> = {
+        let g = state.firewall_rules.lock().unwrap();
+        g.iter()
+            .filter(|c| c.group_id == info.group_id)
+            .filter(|c| (c.protocol & info.protocol) > 0)
+            .filter(|c| (c.action & info.action) > 0)
+            .filter(|c| {
+                info.disabled == -1 || c.disabled == (info.disabled != 0)
+            })
+            .filter(|c| {
+                info.str_.trim().is_empty()
+                    || c.src_name.contains(&info.str_)
+                    || c.dst_cidr.contains(&info.str_)
+                    || c.dst_port.contains(&info.str_)
+                    || c.remark.contains(&info.str_)
+            })
+            .cloned()
+            .collect()
+    };
+    list.sort_by_key(|c| c.order_by);
+    rlinker_core::firewall_signal::FirewallListInfo {
+        state: state.firewall_state.load(Ordering::Relaxed),
+        list,
+    }
+}
+
+/// C# `FirewallClientStore.Add`：`Id` 空白 → 新 Id 插入；否则按 Id 改 10 字段（命中才 true）。
+pub fn firewall_add(
+    state: &AppState,
+    mut rule: rlinker_core::firewall_signal::FirewallRuleInfo,
+) -> bool {
+    // C# `FirewallTransfer.Add`：`info.GroupId = signInClientStore.Group.Id`
+    rule.group_id = state.config.lock().unwrap().group_id.clone();
+    let mut g = state.firewall_rules.lock().unwrap();
+    if rule.id.trim().is_empty() {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(0);
+        let rnd = rand::random::<u64>().to_le_bytes();
+        rule.id = rlinker_core::signin_signal::new_object_id(
+            now_secs,
+            [rnd[0], rnd[1], rnd[2], rnd[3], rnd[4]],
+            rand::random::<u32>(),
+        );
+        g.push(rule);
+        return true;
+    }
+    let mut hit = false;
+    for x in g.iter_mut() {
+        if x.id == rule.id {
+            x.src_id = rule.src_id.clone();
+            x.src_name = rule.src_name.clone();
+            x.group_id = rule.group_id.clone();
+            x.dst_cidr = rule.dst_cidr.clone();
+            x.dst_port = rule.dst_port.clone();
+            x.protocol = rule.protocol;
+            x.action = rule.action;
+            x.order_by = rule.order_by;
+            x.disabled = rule.disabled;
+            x.remark = rule.remark.clone();
+            hit = true;
+        }
+    }
+    hit
+}
+
+/// C# `FirewallClientStore.Remove(string id)`：删到才 true。
+pub fn firewall_remove(state: &AppState, id: &str) -> bool {
+    let mut g = state.firewall_rules.lock().unwrap();
+    let before = g.len();
+    g.retain(|c| c.id != id);
+    g.len() != before
+}
+
+/// C# `FirewallTransfer.State(state)`：记状态（C# 另 `BuildRules` + `linkerFirewall.SetState`，规则引擎未移植）。
+pub fn firewall_set_state(state: &AppState, st: i32) -> bool {
+    state
+        .firewall_state
+        .store(st, std::sync::atomic::Ordering::Relaxed);
+    log::info!("Firewall State：{st}（0=Enabled / 1=Disabled；规则引擎未移植，仅记状态）");
+    true
+}
+
+/// C# `FirewallClientStore.Check(info)`：`info.Ids` 的 `Checked` 全设成 `IsChecked`，命中才 true。
+pub fn firewall_check(state: &AppState, ids: &[String], is_checked: bool) -> bool {
+    let mut hit = false;
+    {
+        let g = state.firewall_rules.lock().unwrap();
+        for r in g.iter() {
+            if ids.iter().any(|i| *i == r.id) {
+                hit = true;
+                break;
+            }
+        }
+    }
+    if hit {
+        let mut c = state.firewall_checked.lock().unwrap();
+        for id in ids {
+            if is_checked {
+                c.insert(id.clone());
+            } else {
+                c.remove(id);
+            }
+        }
+    }
+    hit
+}
+
+/// `FirewallRuleInfo` → JSON（字段名照 C# PascalCase）。
+fn firewall_rule_json(r: &rlinker_core::firewall_signal::FirewallRuleInfo) -> serde_json::Value {
+    serde_json::json!({
+        "Id": r.id,
+        "SrcId": r.src_id,
+        "SrcName": r.src_name,
+        "GroupId": r.group_id,
+        "DstCIDR": r.dst_cidr,
+        "DstPort": r.dst_port,
+        "Protocol": r.protocol,
+        "Action": r.action,
+        "Disabled": r.disabled,
+        "OrderBy": r.order_by,
+        "Remark": r.remark,
+    })
+}
+
+/// JSON → `FirewallRuleInfo`（C# PascalCase；缺字段用 C# 默认）。
+fn firewall_rule_from_json(
+    v: &serde_json::Value,
+) -> rlinker_core::firewall_signal::FirewallRuleInfo {
+    let gs = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let mut r = rlinker_core::firewall_signal::FirewallRuleInfo::default();
+    r.id = gs("Id");
+    r.src_id = gs("SrcId");
+    r.src_name = gs("SrcName");
+    r.group_id = gs("GroupId");
+    if v.get("DstCIDR").is_some() {
+        r.dst_cidr = gs("DstCIDR");
+    }
+    if v.get("DstPort").is_some() {
+        r.dst_port = gs("DstPort");
+    }
+    r.protocol = v.get("Protocol").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+    r.action = v.get("Action").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+    r.disabled = v.get("Disabled").and_then(|x| x.as_bool()).unwrap_or(false);
+    r.order_by = v.get("OrderBy").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+    r.remark = gs("Remark");
+    r
+}
+
+fn firewall_list_json(l: &rlinker_core::firewall_signal::FirewallListInfo) -> serde_json::Value {
+    serde_json::json!({
+        "State": l.state,
+        "List": l.list.iter().map(firewall_rule_json).collect::<Vec<_>>(),
+    })
+}
+
+/// Flow 端点：`param.Content`（C# `ApiControllerParamsInfo.Content` 是字符串）→ 取出来。
+fn flow_content_str(body: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+    if let Some(c) = v.get("Content").or_else(|| v.get("content")) {
+        if let Some(s) = c.as_str() {
+            return s.to_string();
+        }
+        return c.to_string();
+    }
+    "" .to_string()
+}
+
+/// Flow 端点：`param.Content` 当 JSON 解析（`GetReverseFlows` 等传请求体 JSON 字符串）。
+fn flow_content_value(body: &str) -> serde_json::Value {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+    match v.get("Content").or_else(|| v.get("content")) {
+        Some(serde_json::Value::String(s)) => serde_json::from_str(s).unwrap_or(serde_json::Value::Null),
+        Some(other) => other.clone(),
+        None => v,
+    }
+}
+
+fn gs(v: &serde_json::Value, k: &str) -> String {
+    v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+}
+
+fn gi(v: &serde_json::Value, k: &str) -> i32 {
+    v.get(k).and_then(|x| x.as_i64()).unwrap_or(0) as i32
+}
+
+/// `.NET DateTime.ToBinary()` → `YYYY-MM-DDTHH:MM:SSZ`（UTC；C# `System.Text.Json` 用本地 `DateTime.Now`）。
+fn dt_iso(b: i64) -> String {
+    let ticks = rlinker_core::white_list::DotNetDateTime::from_binary(b).ticks;
+    let secs = (ticks - rlinker_core::white_list::DOTNET_EPOCH_TICKS) / 10_000_000;
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y0 = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y0 + 1 } else { y0 };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        y,
+        m,
+        d,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// `FlowInfo` → JSON（`Items` = 按 flow 名的字典 + `Start` + `Now`）。
+fn flow_info_json(i: &rlinker_core::flow_signal::FlowInfo) -> serde_json::Value {
+    let mut items = serde_json::Map::new();
+    for (k, v) in &i.items {
+        items.insert(
+            k.clone(),
+            serde_json::json!({"ReceiveBytes": v.receive_bytes, "SendtBytes": v.sendt_bytes}),
+        );
+    }
+    serde_json::json!({
+        "Items": serde_json::Value::Object(items),
+        "Start": dt_iso(i.start),
+        "Now": dt_iso(i.now),
+    })
+}
+
+/// `Dictionary<ushort, FlowItemInfo>` → JSON（键是 id 字符串）。
+fn flow_usize_dict_json(items: &[(u16, rlinker_core::flow_signal::FlowItemInfo)]) -> serde_json::Value {
+    let mut m = serde_json::Map::new();
+    for (k, v) in items {
+        m.insert(
+            k.to_string(),
+            serde_json::json!({"ReceiveBytes": v.receive_bytes, "SendtBytes": v.sendt_bytes}),
+        );
+    }
+    serde_json::Value::Object(m)
+}
+
+/// `*FlowResponseInfo` → JSON（`Page`/`PageSize`/`Count`/`Data`）。
+fn flow_page_json(page: i32, page_size: i32, count: i32, data: Vec<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({
+        "Page": page,
+        "PageSize": page_size,
+        "Count": count,
+        "Data": serde_json::Value::Array(data),
+    })
+}
+
+fn firewall_search_from_json(
+    v: &serde_json::Value,
+) -> rlinker_core::firewall_signal::FirewallSearchInfo {
+    let gs = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    rlinker_core::firewall_signal::FirewallSearchInfo {
+        group_id: gs("GroupId"),
+        str_: v
+            .get("Str")
+            .or_else(|| v.get("str"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        disabled: v.get("Disabled").and_then(|x| x.as_i64()).unwrap_or(-1) as i32,
+        protocol: v.get("Protocol").and_then(|x| x.as_u64()).unwrap_or(3) as u8,
+        action: v.get("Action").and_then(|x| x.as_i64()).unwrap_or(3) as i32,
+    }
 }
 
 /// `/api/socks5/{run,stop}` 的目标机：body 可以是裸串、带引号串或 `{"machine_id": "..."}`。
