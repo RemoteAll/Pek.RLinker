@@ -93,6 +93,8 @@ pub struct TunnelShare {
     pub map_info: Option<MapInfo>,
     /// C# `TunnelUpnpTransfer.WanIp`（PMP 设备的 WAN IP；没有则 `Any`）→ 拼进 `LocalIps`
     pub wan_ip: Option<IpAddr>,
+    /// C# `SignInClientStore.Name`（登录名）：跟 `Transfer` 的 clone 共享，`ReSignIn` 改名后各处一起变
+    pub machine_name: String,
 }
 
 /// C# `TunnelTransfer.RefreshNetwork` 里的局部函数 `GetLocalIP(server)`：
@@ -156,8 +158,6 @@ fn wan_port_fields_of(
 #[derive(Clone)]
 pub struct Transfer {
     pub machine_id: String,
-    /// 机名（作为 `SignInfo.MachineName` 登录，并经服务端填到 `TunnelTransportWanPortInfo.MachineName`）
-    pub machine_name: String,
     pub signal: SignalClient,
     pub server_ip: IpAddr,
     pub beacon_port: u16,
@@ -181,6 +181,22 @@ pub struct Transfer {
 }
 
 impl Transfer {
+    /// C# `SignInClientStore.Name`（登录名 / 隧道报文的 `MachineName`）：存共享的 [`TunnelShare`]，
+    /// 因此 `ReSignIn` 改名后**所有 clone 一起变**（空则回落机 ID，等价 C# 末尾默认值）。
+    pub fn machine_name(&self) -> String {
+        let s = self.share.lock().unwrap().machine_name.clone();
+        if s.is_empty() {
+            self.machine_id.clone()
+        } else {
+            s
+        }
+    }
+
+    /// 设置登录名（登录时 / `ReSignIn` 改名后调）。
+    pub fn set_machine_name(&self, name: &str) {
+        self.share.lock().unwrap().machine_name = name.to_string();
+    }
+
     pub fn new(
         machine_id: String,
         signal: SignalClient,
@@ -200,7 +216,6 @@ impl Transfer {
             });
         }
         Self {
-            machine_name: machine_id.clone(),
             machine_id,
             signal,
             server_ip,
@@ -491,7 +506,7 @@ impl Transfer {
             local_ips,
             route_level,
             machine_id: self.machine_id.clone(),
-            machine_name: self.machine_name.clone(),
+            machine_name: self.machine_name(),
             port_map_lan,
             port_map_wan,
             predict_ports,
@@ -885,7 +900,7 @@ impl Transfer {
                 ..TunnelTransportInfo::default()
             };
             info.local.machine_id = self.machine_id.clone();
-            info.local.machine_name = self.machine_name.clone();
+            info.local.machine_name = self.machine_name();
             info.remote.machine_id = remote_machine_id.to_string();
             info.configure
                 .insert("relay".to_string(), ri.to_csharp_json());

@@ -332,7 +332,7 @@ async fn main() -> anyhow::Result<()> {
         config.beacon_port,
         Some(StunServer::new(server_ip.to_string(), config.beacon_port)),
     );
-    transfer.machine_name = machine_name.clone();
+    transfer.set_machine_name(&machine_name);
     // C# `TunnelClientStore` + `networkInfo` + `TunnelUpnpTransfer` 的共享单元（`Transfer` 是 `Clone` 的，
     // 跨 clone 共享靠这个 `Arc`；agent 的 `TunnelDirectState.share` 也是它）
     let tunnel_share = transfer.share.clone();
@@ -421,6 +421,13 @@ async fn main() -> anyhow::Result<()> {
     socks5_proxy.set_flow_stats(flow_socks5.clone());
     let state = Arc::new(AppState {
         config: Mutex::new(config.clone()),
+        // C# `SignInClientTransfer.ReSignIn()` 要重组的登录上下文（第 104 步）
+        signin_ctx: Mutex::new(Some(web::SignInCtx {
+            control_addr,
+            machine_key: machine_key.clone(),
+            machine_str: machine_str.clone(),
+            net_state: net_state.clone(),
+        })),
         updater,
         connected: AtomicBool::new(true),
         super_: AtomicBool::new(is_super),
@@ -1579,6 +1586,26 @@ async fn main() -> anyhow::Result<()> {
                     info.full_access
                 );
                 *state.access_bits.lock().unwrap() = info.access;
+            }
+            SignalEvent::SignInSetName(info) => {
+                // C# `SignInClientMessenger.Name`（客户端收 `3 SetName`）：改本机名/头像 → `ReSignIn()`
+                let st = state.clone();
+                tokio::spawn(async move {
+                    {
+                        let mut c = st.config.lock().unwrap();
+                        c.machine_name = info.name.clone();
+                        c.avatar = info.avatar.clone();
+                    }
+                    log::info!(
+                        "收到 3 SetName（id={} name={}）：改名后重新登录",
+                        info.id,
+                        info.name
+                    );
+                    match st.resign_in().await {
+                        Ok(id) => log::info!("3 SetName → ReSignIn 成功：machine_id={id}"),
+                        Err(e) => log::warn!("3 SetName → ReSignIn 失败：{e}"),
+                    }
+                });
             }
             SignalEvent::MeshNodes { respond } => {
                 // C# `MeshClientMessenger.Nodes`：`connection.Write(serialize(MeshHistory.History))`

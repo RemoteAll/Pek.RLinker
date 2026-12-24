@@ -8,6 +8,7 @@
 //! - 打洞信令（服务端→本端）：`Info`(2001, 需回 `TunnelTransportWanPortInfo`)、`Begin`(2003)、`Fail`(2005)、`Success`(2007)。
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rlinker_core::decenter_signal::{
@@ -22,7 +23,8 @@ use rlinker_core::signin_signal::{
     SignInUserIdsResponseItemInfo, SignInfo, parse_signin_names_payload,
     parse_signin_user_ids_payload, SIGNIN_CHECK_SUPER, SIGNIN_DELETE, SIGNIN_EXP,
     SIGNIN_EXISTS, SIGNIN_IDS, SIGNIN_LIST, SIGNIN_NAMES, SIGNIN_NEW_ID, SIGNIN_OFFLINES,
-    SIGNIN_ONLINE, SIGNIN_PUSH_ARG, SIGNIN_SET_NAME_FORWARD, SIGNIN_SET_ORDER, SIGNIN_USERIDS,
+    SIGNIN_ONLINE, SIGNIN_PUSH_ARG, SIGNIN_SET_NAME, SIGNIN_SET_NAME_FORWARD, SIGNIN_SET_ORDER,
+    SIGNIN_USERIDS,
     SIGNIN_V_1_3_1, SIGNIN_VERSION,
 };
 use rlinker_core::reverse_signal::{
@@ -215,23 +217,30 @@ pub enum SignalEvent {
     Socks5Stop,
     /// Socks5Messenger `Update`(2904)：下发 `Socks5Info`（C# `Socks5Transfer.UpdateConfig`）
     Socks5Update { info: Socks5Info },
+    /// C# `SignInClientMessenger.Name`（客户端收 `3 SetName`）：改本机名/头像后 `ReSignIn()`
+    SignInSetName(rlinker_core::signin_signal::SignInConfigSetNameInfo),
 }
 
-/// 信令客户端句柄。
+/// 信令客户端句柄（内部状态全在 `Arc` 里：`ReSignIn` 换连接后**所有旧 clone 一起走新连接**）。
 #[derive(Clone)]
 pub struct SignalClient {
-    /// C# 对齐的 messenger 通道（TLS）。
+    /// C# 对齐的 messenger 通道（TLS）；内部写通道可替换（见 `resign_in`）
     messenger: MessengerConn,
     /// Reverse（内网穿透）客户端侧状态（C# `ReverseClientStore`：`2306/2307/2309/2311/2313/2315/2352`）
     reverse: ReverseClient,
-    /// C# `SignInClientState.WanAddress`（登录响应 `IP`：服务端观测到的本端公网端点取其 IP）
-    local_wan: Option<IpAddr>,
+    /// C# `SignInClientState.WanAddress`（登录响应 `IP`：服务端观测到的本端公网端点取其 IP；
+    /// `ReSignIn` 后随新响应更新）
+    local_wan: Arc<std::sync::Mutex<Option<IpAddr>>>,
+    /// 登录事件通道（`ReSignIn` 换连接时复用同一个 → 上层事件循环不必重启）
+    ev_tx: mpsc::Sender<SignalEvent>,
+    /// 当前登录的服务器地址（C# `SignInClientState.Connection.Address`；`ReSignIn(None)` 用它）
+    server: Arc<std::sync::Mutex<SocketAddr>>,
 }
 
 impl SignalClient {
     /// C# `SignInClientState.WanAddress`（本项目只留 IP，端口不用）。
     pub fn local_wan_ip(&self) -> Option<IpAddr> {
-        self.local_wan
+        *self.local_wan.lock().unwrap()
     }
 
     /// Reverse 客户端状态（`/api/reverse/*` 与入站消息共用）。
@@ -1948,88 +1957,123 @@ pub async fn connect(
     addr: SocketAddr,
     sign: &SignInfo,
 ) -> std::io::Result<(SignalClient, mpsc::Receiver<SignalEvent>)> {
-    use tokio::io::AsyncWriteExt;
-
-    // ---- 1) messenger 通道（C# 对齐）----
-    let mut stream = TcpStream::connect(addr).await?;
-    stream.write_all(&[RESOLVER_TYPE_MESSENGER]).await?;
-    let connector = crate::tls::connector()?;
-    let tls = connector
-        .connect(crate::tls::server_name(), stream)
-        .await
-        .map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("与信令服务 {addr} 的 TLS 握手失败: {e}"),
-            )
-        })?;
-    let (messenger, mut inbound) = MessengerConn::start(tls);
-
-    // 登录（C# `SignInClientTransfer.SignIn2Server` → `SignIn_V_1_3_1`）
-    let resp = messenger
-        .send_reply(SIGNIN_V_1_3_1, sign.serialize(), SIGNAL_TIMEOUT)
-        .await;
-    if resp.code != RESPONSE_CODE_OK {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!(
-                "信令登录失败：SignIn_V_1_3_1 响应码 {}（载荷 {} 字节）",
-                resp.code,
-                resp.payload.len()
-            ),
-        ));
-    }
-    let sign_resp = SignInResponseInfo::deserialize_payload(&resp.payload).map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("信令登录响应解析失败: {e}"),
-        )
-    })?;
-    if !sign_resp.status {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!(
-                "信令登录被拒：{}（machine_id={}）",
-                sign_resp.msg, sign_resp.machine_id
-            ),
-        ));
-    }
-    log::info!(
-        "信令登录成功：machine_id={} 服务端观测端点={}",
-        sign_resp.machine_id,
-        sign_resp
-            .ip
-            .as_ref()
-            .map(rlinker_core::signin_signal::ip_endpoint_to_string)
-            .unwrap_or_else(|| "null".to_string())
-    );
-
     let (ev_tx, ev_rx) = mpsc::channel::<SignalEvent>(256);
-    // Reverse 客户端（C# `ReverseClientStore`）：入站消息与 API 共用同一份
-    let reverse = ReverseClient::new();
-    let conn_addr: IpAddr = addr.ip();
+    let client = SignalClient {
+        messenger: MessengerConn::new_idle(),
+        reverse: ReverseClient::new(),
+        local_wan: Arc::new(std::sync::Mutex::new(None)),
+        ev_tx,
+        server: Arc::new(std::sync::Mutex::new(addr)),
+    };
+    client.dial_login(addr, sign).await?;
+    Ok((client, ev_rx))
+}
 
-    // 入站：服务端 → 本端的 messenger 请求（Info / Begin / Fail / Success / Tuntap* / Reverse*）
-    {
-        let ev_tx = ev_tx.clone();
-        let reverse = reverse.clone();
-        let messenger = messenger.clone();
+impl SignalClient {
+    /// 拨号 → TLS → 在**共享的** `messenger` 上装连接 → `SignIn_V_1_3_1` → 起入站循环。
+    /// `ReSignIn` 也走这里（同一份 `messenger` / `reverse` / 事件通道，只是换了一条连接）。
+    async fn dial_login(
+        &self,
+        addr: SocketAddr,
+        sign: &SignInfo,
+    ) -> std::io::Result<SignInResponseInfo> {
+        use tokio::io::AsyncWriteExt;
+
+        // ---- 1) messenger 通道（C# 对齐）----
+        let mut stream = TcpStream::connect(addr).await?;
+        stream.write_all(&[RESOLVER_TYPE_MESSENGER]).await?;
+        let connector = crate::tls::connector()?;
+        let tls = connector
+            .connect(crate::tls::server_name(), stream)
+            .await
+            .map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!("与信令服务 {addr} 的 TLS 握手失败: {e}"),
+                )
+            })?;
+        let mut inbound = self.messenger.attach(tls);
+
+        // 登录（C# `SignInClientTransfer.SignIn2Server` → `SignIn_V_1_3_1`）
+        let resp = self
+            .messenger
+            .send_reply(SIGNIN_V_1_3_1, sign.serialize(), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK {
+            // C# `connection?.Dispose(6)`：登录没成 → 别留着这条连接
+            self.messenger.close();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "信令登录失败：SignIn_V_1_3_1 响应码 {}（载荷 {} 字节）",
+                    resp.code,
+                    resp.payload.len()
+                ),
+            ));
+        }
+        let sign_resp = match SignInResponseInfo::deserialize_payload(&resp.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                self.messenger.close();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("信令登录响应解析失败: {e}"),
+                ));
+            }
+        };
+        if !sign_resp.status {
+            self.messenger.close();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "信令登录被拒：{}（machine_id={}）",
+                    sign_resp.msg, sign_resp.machine_id
+                ),
+            ));
+        }
+        log::info!(
+            "信令登录成功：machine_id={} 服务端观测端点={}",
+            sign_resp.machine_id,
+            sign_resp
+                .ip
+                .as_ref()
+                .map(rlinker_core::signin_signal::ip_endpoint_to_string)
+                .unwrap_or_else(|| "null".to_string())
+        );
+        // C# `SignIn2Server`：`clientSignInState.WanAddress = signResp.IP`
+        *self.local_wan.lock().unwrap() = sign_resp.ip.as_ref().map(|e| e.addr);
+        *self.server.lock().unwrap() = addr;
+
+        // 入站：服务端 → 本端的 messenger 请求（Info / Begin / Fail / Success / Tuntap* / Reverse*）
+        let ev_tx = self.ev_tx.clone();
+        let reverse = self.reverse.clone();
+        let messenger = self.messenger.clone();
+        let conn_addr = addr.ip();
         tokio::spawn(async move {
             while let Some(req) = inbound.recv().await {
                 handle_inbound(&ev_tx, req, &reverse, &messenger, conn_addr).await;
             }
             log::info!("信令 messenger 通道已断开");
         });
+
+        Ok(sign_resp)
     }
 
-    Ok((
-        SignalClient {
-            messenger,
-            reverse,
-            local_wan: sign_resp.ip.as_ref().map(|e| e.addr),
-        },
-        ev_rx,
-    ))
+    /// C# `SignInClientTransfer.ReSignIn()`：`SignOut()`（关掉当前连接）→ `SignIn(host)`。
+    /// `host` 为 `None` 时用当前登录的服务器地址（C# `signInClientStore.Server.Host`）。
+    /// 成功后这个 `SignalClient`（以及所有 clone）直接走新连接，上层事件循环不用重启。
+    pub async fn resign_in(
+        &self,
+        host: Option<SocketAddr>,
+        sign: &SignInfo,
+    ) -> std::io::Result<SignInResponseInfo> {
+        self.messenger.close();
+        let addr = match host {
+            Some(a) => a,
+            None => *self.server.lock().unwrap(),
+        };
+        self.dial_login(addr, sign).await
+    }
 }
 
 /// 处理服务端 → 本端的 messenger 请求（对齐 C# `TunnelClientMessenger`：`Info`/`Begin`/`Fail`/`Success`）。
@@ -2754,6 +2798,19 @@ async fn handle_inbound(
                 log::debug!("UpdaterCheck 事件无法送出（上层已退出）");
             }
         }
+        // C# `SignInClientMessenger.Name`（`3 SetName`）：服务端转发来的改名通知 → 改本机名 + ReSignIn
+        SIGNIN_SET_NAME => match SignInConfigSetNameInfo::deserialize(&req.wrap.payload) {
+            Ok(Some(info)) => {
+                if ev_tx.send(SignalEvent::SignInSetName(info)).await.is_err() {
+                    log::debug!("SignInSetName 事件无法送出（上层已退出）");
+                }
+            }
+            Ok(None) => log::warn!("SetName 请求载荷为 null"),
+            Err(e) => log::warn!(
+                "SetName 请求载荷解析失败（{} 字节）: {e}",
+                req.wrap.payload.len()
+            ),
+        },
         other => {
             log::warn!(
                 "收到未知 messenger 请求 messenger_id={other}（reply={}，{} 字节）",

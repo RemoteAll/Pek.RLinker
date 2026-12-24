@@ -8114,6 +8114,75 @@ mod tests {
     }
 
     /// 第 71 步：TunnelMessenger 其余 `*Forward` 服务端分支（2012/2014/2016/2018/2020/2022/2024/2026/2028）。
+    /// 第 104 步：C# `SignInClientTransfer.ReSignIn()`（`SignOut()` + `SignIn(host)`）——
+    /// 同一个 `SignalClient` 换连接后请求照走；服务端只留一条在线记录；`MachineName` 已按新值重登。
+    #[tokio::test]
+    async fn resign_in_replaces_connection_and_renames() {
+        use rlinker_core::signin_signal::SignInfo;
+        use rlinker_rt::signaling::connect as signaling_connect;
+
+        let acceptor = rlinker_rt::tls::acceptor().unwrap();
+        let state = SignalState::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let st = state.clone();
+        tokio::spawn(async move {
+            serve(listener, acceptor, st).await;
+        });
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+        let sign = |name: &str| SignInfo {
+            machine_id: "A".to_string(),
+            machine_name: name.to_string(),
+            group_id: "default".to_string(),
+            version: APP_VERSION.to_string(),
+            args: vec![
+                ("signin-key".to_string(), "no-key".to_string()),
+                ("signin-password".to_string(), "no-pwd".to_string()),
+                ("userid".to_string(), "u1".to_string()),
+            ],
+        };
+
+        let (a, mut ev) = signaling_connect(addr, &sign("A-pc"))
+            .await
+            .expect("A 登录应成功");
+        assert_eq!(
+            a.signin_names().await[0].machine_name,
+            "A-pc",
+            "首次登录名应为 A-pc"
+        );
+
+        // ReSignIn：关旧连接 + 用新机名重登
+        let resp = a
+            .resign_in(Some(addr), &sign("A-new"))
+            .await
+            .expect("ReSignIn 应成功");
+        assert_eq!(resp.machine_id, "A", "机 ID 不变");
+        assert!(resp.status, "登录应成功");
+        assert!(
+            a.local_wan_ip().is_some(),
+            "WanAddress 应随新登录响应更新（本次是回环 IP）"
+        );
+
+        // 同一个句柄在新连接上照常用
+        assert_eq!(
+            a.signin_server_version().await.as_deref(),
+            Some(APP_VERSION),
+            "换连接后 `7 Version` 仍应通"
+        );
+        let names = a.signin_names().await;
+        assert_eq!(names.len(), 1, "服务端只应有一条 A 的记录：{names:?}");
+        assert_eq!(names[0].machine_name, "A-new", "机名应已更新");
+        assert!(names[0].online, "应仍在线");
+
+        // 新连接上的入站事件也走原来那个事件通道（事件循环不用重启）
+        let got = tokio::time::timeout(std::time::Duration::from_millis(300), ev.recv()).await;
+        assert!(
+            got.is_err(),
+            "无入站请求时不应有事件（旧连接已关，事件通道仍归本句柄）"
+        );
+    }
+
     #[tokio::test]
     async fn tunnel_forward_messages_match_csharp() {
         use rlinker_core::messenger::tunnel_messenger_ids as tm;

@@ -1209,6 +1209,9 @@ fn from_hex(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// `ReSignIn` 失败后的重试间隔（C# `SignInClientTransfer.SignInTask` 的 `SetIntervalLong(..., 10000)`）。
+const RESIGN_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub struct AppState {
     pub config: Mutex<AgentConfig>,
     pub connected: AtomicBool,
@@ -1298,7 +1301,22 @@ pub struct AppState {
     pub firewall_state: std::sync::atomic::AtomicI32,
     /// C# `FirewallRuleInfo.Checked`（`FirewallCheckInfo` 批量选中）
     pub firewall_checked: Mutex<std::collections::HashSet<String>>,
+    /// `ReSignIn`（C# `SignInClientTransfer.ReSignIn`）用的登录上下文（第 104 步）
+    pub signin_ctx: Mutex<Option<SignInCtx>>,
     pub token: String,
+}
+
+/// `ReSignIn` 重建 `SignInfo` 需要的那些「启动时算一次」的值
+/// （C# 是 `SignInClientStore` + `SignInArgsTransfer` 里现取；本项目只有单信令地址，故存在这里）。
+#[derive(Clone)]
+pub struct SignInCtx {
+    pub control_addr: std::net::SocketAddr,
+    /// C# `SignInArgsTransfer` 的 `machineKey`（`SystemIdHelper.SystemId`）
+    pub machine_key: String,
+    /// C# `SignInArgsTransfer` 的 `machineStr`
+    pub machine_str: String,
+    /// C# `SignInArgsNet` 的 `tunnelNet` 快照来源（`TunnelNetworkTransfer` 的后台刷新状态）
+    pub net_state: Arc<Mutex<rlinker_core::net_info::TunnelNetInfo>>,
 }
 
 /// 端口映射状态：本轮发现到的网关设备与最近一次枚举/添加的映射。
@@ -1316,6 +1334,139 @@ impl AppState {
     }
     pub fn set_transfer(&self, t: Transfer) {
         *self.transfer.lock().unwrap() = Some(t);
+    }
+
+    /// C# `SignInClientTransfer.ReSignIn()`：`SignOut()`（关连接）→ `SignIn(Server.Host)`。
+    /// 用**当前配置**（机名/头像/分组/口令）重新组 `SignInfo` 登录；成功后同一个 `SignalClient`
+    /// （含所有 clone）直接走新连接，上层事件循环不必重启。
+    /// 首次失败 → 后台每 10s 重试（等价 C# `SignInTask` 的「未连接 → 重试」分支）。
+    pub async fn resign_in(self: &Arc<Self>) -> Result<String, String> {
+        let Some(t) = self.get_transfer() else {
+            return Err("尚未连接信令".to_string());
+        };
+        let Some(ctx) = self.signin_ctx.lock().unwrap().clone() else {
+            return Err("缺少登录上下文（ReSignIn 不可用）".to_string());
+        };
+        let cfg = self.config.lock().unwrap().clone();
+        let name = if cfg.machine_name.is_empty() {
+            cfg.machine_id.clone()
+        } else {
+            cfg.machine_name.clone()
+        };
+        let net_json = ctx.net_state.lock().unwrap().args_net_json();
+        let args = rlinker_core::signin_signal::signin_client_args(
+            &cfg.group_password,
+            &cfg.super_key,
+            &cfg.super_password,
+            &ctx.machine_key,
+            &ctx.machine_str,
+            &cfg.userid,
+            &cfg.avatar,
+            &net_json,
+        )?;
+        let sign = rlinker_core::signin_signal::SignInfo {
+            machine_id: cfg.machine_id.clone(),
+            machine_name: name.clone(),
+            group_id: cfg.group_id.clone(),
+            version: rlinker_core::signin_signal::APP_VERSION.to_string(),
+            args,
+        };
+        match t.signal.resign_in(Some(ctx.control_addr), &sign).await {
+            Ok(resp) => {
+                log::info!("ReSignIn 成功：machine_id={}", resp.machine_id);
+                self.after_sign_in(&t, &cfg, &name, &resp).await;
+                Ok(resp.machine_id)
+            }
+            Err(e) => {
+                log::warn!(
+                    "ReSignIn 失败（{}s 后重试）：{e}",
+                    RESIGN_RETRY_INTERVAL.as_secs()
+                );
+                let st = self.clone();
+                let t2 = t.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(RESIGN_RETRY_INTERVAL).await;
+                        let cfg = st.config.lock().unwrap().clone();
+                        let name = if cfg.machine_name.is_empty() {
+                            cfg.machine_id.clone()
+                        } else {
+                            cfg.machine_name.clone()
+                        };
+                        let Some(ctx) = st.signin_ctx.lock().unwrap().clone() else {
+                            break;
+                        };
+                        let net_json = ctx.net_state.lock().unwrap().args_net_json();
+                        let args = match rlinker_core::signin_signal::signin_client_args(
+                            &cfg.group_password,
+                            &cfg.super_key,
+                            &cfg.super_password,
+                            &ctx.machine_key,
+                            &ctx.machine_str,
+                            &cfg.userid,
+                            &cfg.avatar,
+                            &net_json,
+                        ) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                log::warn!("ReSignIn 重试：登录参数组装失败：{e}");
+                                continue;
+                            }
+                        };
+                        let sign = rlinker_core::signin_signal::SignInfo {
+                            machine_id: cfg.machine_id.clone(),
+                            machine_name: name.clone(),
+                            group_id: cfg.group_id.clone(),
+                            version: rlinker_core::signin_signal::APP_VERSION.to_string(),
+                            args,
+                        };
+                        match t2.signal.resign_in(Some(ctx.control_addr), &sign).await {
+                            Ok(resp) => {
+                                log::info!("ReSignIn 重试成功：machine_id={}", resp.machine_id);
+                                st.after_sign_in(&t2, &cfg, &name, &resp).await;
+                                break;
+                            }
+                            Err(e) => log::warn!(
+                                "ReSignIn 重试失败（{}s 后再试）：{e}",
+                                RESIGN_RETRY_INTERVAL.as_secs()
+                            ),
+                        }
+                    }
+                });
+                Err(format!(
+                    "重新登录失败：{e}（已转入后台每 {}s 重试）",
+                    RESIGN_RETRY_INTERVAL.as_secs()
+                ))
+            }
+        }
+    }
+
+    /// 登录成功后的公共动作（C# `SignInClientTransfer.SignIn` 尾部 + `SignIn2Server`）：
+    /// 新机 ID、`WanAddress`、机名，以及 `7 Version` / `19 CheckSuper`。
+    async fn after_sign_in(
+        &self,
+        t: &Transfer,
+        cfg: &AgentConfig,
+        name: &str,
+        resp: &rlinker_core::signin_signal::SignInResponseInfo,
+    ) {
+        // C# `SignIn2Server`：`signInClientStore.SetId(signResp.MachineId)` / `WanAddress = signResp.IP`
+        if !resp.machine_id.is_empty() {
+            self.config.lock().unwrap().machine_id = resp.machine_id.clone();
+        }
+        *self.wan_ip.lock().unwrap() = resp.ip.as_ref().map(|e| e.addr);
+        // 登录名（C# 各处从 `SignInClientStore` 现读）→ 存共享 share，所有 `Transfer` clone 一起变
+        t.set_machine_name(name);
+        if let Some(v) = t.signal.signin_server_version().await {
+            log::info!("get server version:{v}");
+        }
+        let is_super = t
+            .signal
+            .signin_check_super(&cfg.super_key, &cfg.super_password)
+            .await;
+        self.super_
+            .store(is_super, std::sync::atomic::Ordering::Relaxed);
+        log::info!("CheckSuper：super={is_super}");
     }
     /// C# `ForwardClientStore.Add`（同组同机同端口冲突且 Id 不同 → 拒；Id≠0 只改 9 字段；否则自分配 Id 插入）。
     pub fn forward_item_add(&self, mut info: rlinker_core::forward_signal::ForwardItemInfo) -> bool {
@@ -3080,7 +3231,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         return respond_json(&mut stream, 200, r#"{"ok":true}"#).await;
     }
     if method == "POST" && path == "/api/signin/setname" {
-        // C# `SignInApiController.SetName`：自己 → 改本机名并 `ReSignIn`（本项目未移植 ReSignIn）；
+        // C# `SignInApiController.SetName`：自己 → 改本机名/头像并 `ReSignIn`；
         // 非自己 → SendOnly `4 SetNameForward`（服务端转发 `3 SetName` 给目标）。
         if !authorized(&headers, query, &state.token) {
             return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
@@ -3103,12 +3254,22 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         };
         let my_id = state.config.lock().unwrap().machine_id.clone();
         if info.id == my_id {
-            return respond_json(
-                &mut stream,
-                200,
-                r#"{"ok":false,"error":"改本机名需要重新登录（C# ReSignIn 未移植）"}"#,
-            )
-            .await;
+            // C# `SignInApiController.SetName` 自己分支：`SetName` + `SetAvatar` → `ReSignIn()`（第 104 步）
+            {
+                let mut c = state.config.lock().unwrap();
+                c.machine_name = info.name.clone();
+                c.avatar = info.avatar.clone();
+            }
+            return match state.resign_in().await {
+                Ok(machine_id) => {
+                    let body = serde_json::json!({"ok": true, "machine_id": machine_id}).to_string();
+                    respond_json(&mut stream, 200, &body).await
+                }
+                Err(e) => {
+                    let body = serde_json::json!({"ok": false, "error": e}).to_string();
+                    respond_json(&mut stream, 200, &body).await
+                }
+            };
         }
         let Some(t) = state.get_transfer() else {
             return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
