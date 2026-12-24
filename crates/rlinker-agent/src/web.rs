@@ -482,13 +482,10 @@ pub(crate) async fn relay_node_ping_delay(
         },
         other => other,
     };
-    match ip {
-        std::net::IpAddr::V4(v4) => match rlinker_rt::icmp::ping(v4, 1000).await {
-            Some(rtt) => rtt as i32,
-            None => -1,
-        },
-        // C# `Ping` 支持 v6；本项目 `rt::icmp::ping` 只有 v4 → 记 -1（等同 ping 不通）
-        std::net::IpAddr::V6(_) => -1,
+    // C# `Ping.SendPingAsync(ip, 1000)` 双栈（第 107 步起 `icmp::ping_ip` 支持 v6）
+    match rlinker_rt::icmp::ping_ip(ip, 1000).await {
+        Some(rtt) => rtt as i32,
+        None => -1,
     }
 }
 

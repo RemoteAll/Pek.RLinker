@@ -102,13 +102,13 @@
 | 2 | ~~`SignInArgsNet`（`tunnelNet`）~~ ✅ 第 96 步 | `SignInArgsNet.cs`、`TunnelNetworkTransfer.GetIsp/GetPosition` | `core::net_info`（解析 + JSON）+ `signin_client_args` 末位 `tunnelNet` + `rt::net_info::spawn_refresh_net`（`UploadNet` → `15 PushArg`）；`smoke-netinfo.ps1` 实测 isp/city/nat 三路均成功 |
 | 3 | ~~`Refresh()`~~ ✅ 第 95/96/97 步（`RefreshRouteLevel` / `RefreshNet` / `tunnelTransfer.Refresh`）；★ `UdpPortMap`/`TcpPortMap` 两种传输已写并接进 `Transfer`（第 101/102 步，偏差：默认端口被占时独占顺延） | `TunnelNetworkTransfer.cs:72~140` | `RefreshNet` = 并发 `GetIsp`/`GetPosition`/`GetNat`（外网 + STUN）→ `UploadNet`；`RefreshRouteLevel` = `NetworkHelper.GetRouteLevel(host)`（**本机 traceroute**：Windows 用 TTL 1..5 的 ICMP `Ping`（`PingOptions{Ttl, DontFragment}`），Linux 用 `traceroute -4 -m 5 -w 1`）→ 写 `Network.RouteLevel/RouteIPs/LocalIPs` → `SetNetwork`。**依赖**：`rt::icmp` 现有 `ping` 不暴露 TTL/状态/来源地址，要加一个扩展（`IcmpSendEcho` 传 `IP_OPTION_INFORMATION{Ttl,Flags=DF}`，读 `ICMP_ECHO_REPLY.Status/Address`）；Linux 分支要起子进程 |
 | 4 | ~~`Network.Routes`~~ ✅ 第 95 步（`Network.Net` ✅ 第 96 步）（`route_level` 探测 + 2013 的 `routes` 填真值 + `POST /api/tunnel/refresh`） | `TunnelNetworkTransfer.cs:263`（`Routes = tunnelClientStore.Network.RouteIPs`） | 由 `rt::route_level::get_route_level` 填 `TunnelDirectState.route_ips` |
-| 5 | ~~relay 余项~~ ✅ 第 105/106 步 | `client\RelayApiController.cs`、`client\RelaySync.cs`、`client\RelayClientTestTransfer.cs`、`flow\FlowExternal.cs`、`flow\FlowRelayReport.cs` | 第 105 步：客户端 7 个 `*Forward` + `/api/relay/*` 9 端点 + `RelayDefault` 同步；第 106 步：节点订阅/`Delay` ping（`/api/relay/subscribe` 缓存表）+ `ResolverType.Wan`(0) 与 `ResolverType.RelayReport`(7) 两个 resolver + `FlowExternal`/`RelayReportFlow` 两个 IFlow；**残留偏差**：`rt::icmp::ping` 只做 v4（C# `Ping` 双栈） |
+| 5 | ~~relay 余项~~ ✅ 第 105/106 步 | `client\RelayApiController.cs`、`client\RelaySync.cs`、`client\RelayClientTestTransfer.cs`、`flow\FlowExternal.cs`、`flow\FlowRelayReport.cs` | 第 105 步：客户端 7 个 `*Forward` + `/api/relay/*` 9 端点 + `RelayDefault` 同步；第 106 步：节点订阅/`Delay` ping（`/api/relay/subscribe` 缓存表）+ `ResolverType.Wan`(0) 与 `ResolverType.RelayReport`(7) 两个 resolver + `FlowExternal`/`RelayReportFlow` 两个 IFlow；第 107 步：`rt::icmp` 补 IPv6（`ping_ip`/`ping6`，C# `Ping` 双栈）→ 无残留偏差 |
 | 6 | ~~flow `Tunnel` 的 `Direction/Mode`~~ ✅ 第 93 步完成 | `ITunnelConnection.Direction/Mode` | `TunnelConn` 加 `direction/mode/type_` 并在 `Transfer` 回填 |
 | 7 | **Zig 端** | `zig/` | 用户 2026-12-23 口径：**后置**，先把 Rust↔C# 对齐与互通做好 |
 
 > **进度（第 95/96 步已落地）**：④ `Network.Routes`（第 95 步）、③ 的 `RefreshRouteLevel`（第 95 步）、
 > ② `SignInArgsNet` 与 ③ 的 `RefreshNet`（第 96 步）都已完成；
-> 剩下：⑦ Zig 端（用户口径后置）、Tauri 打包；① `ReSignIn` 第 104 步、⑤ relay 余项 第 105/106 步均已清零；
+> 剩下：⑦ Zig 端（用户口径后置）、Tauri 打包；① `ReSignIn` 第 104 步、⑤ relay 余项 第 105/106 步、`rt::icmp` IPv6 第 107 步均已清零；
 > `InIp` 参与 `GetWanPortAsync`。（`UdpPortMap`/`TcpPortMap` 两种传输已在第 101/102 步补齐并接线）
 
 ## 四、处理原则（长期有效）

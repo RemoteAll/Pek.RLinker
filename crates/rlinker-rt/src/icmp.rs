@@ -7,7 +7,27 @@
 //! - Windows：`iphlpapi.dll` 的 `IcmpSendEcho`（.NET `Ping` 走的同一条路，**不需要管理员权限**）；
 //! - Unix：`SOCK_DGRAM` ICMP（Linux/macOS 的非特权 ping）；建不出来再退回 `SOCK_RAW`（需要 root / `CAP_NET_RAW`）。
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+/// 发一次 ICMP Echo（**v4 / v6 双栈**，对应 C# `Ping.SendPingAsync(IPAddress, timeout)`）。
+pub async fn ping_ip(ip: IpAddr, timeout_ms: u64) -> Option<u32> {
+    match ip {
+        IpAddr::V4(v4) => ping(v4, timeout_ms).await,
+        IpAddr::V6(v6) => ping6(v6, timeout_ms).await,
+    }
+}
+
+/// 发一次 ICMPv6 Echo（Windows `Icmp6SendEcho2` / Unix `SOCK_DGRAM` ICMPv6）。
+/// 成功返回往返毫秒，超时/失败返回 `None`。
+pub async fn ping6(ip: Ipv6Addr, timeout_ms: u64) -> Option<u32> {
+    match tokio::task::spawn_blocking(move || ping6_blocking(ip, timeout_ms)).await {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("ICMPv6 ping 任务异常（{ip}）: {e}");
+            None
+        }
+    }
+}
 
 /// 发一次 ICMP Echo（`timeout_ms` 毫秒超时）。成功返回往返毫秒，超时/失败返回 `None`。
 ///
@@ -43,6 +63,175 @@ pub async fn ping_ttl(ip: Ipv4Addr, timeout_ms: u64, ttl: u8) -> Option<PingTtlR
             None
         }
     }
+}
+
+#[cfg(windows)]
+fn ping6_blocking(ip: Ipv6Addr, timeout_ms: u64) -> Option<u32> {
+    use std::ffi::c_void;
+    type Handle = *mut c_void;
+
+    #[repr(C)]
+    struct SockAddrIn6 {
+        sin6_family: u16,
+        sin6_port: u16,
+        sin6_flowinfo: u32,
+        sin6_addr: [u8; 16],
+        sin6_scope_id: u32,
+    }
+    /// `IPV6_ADDRESS_EX`：sin6_port(2) + sin6_flowinfo(4，对齐后有 2 字节填充) + sin6_addr(16) + scope(4)
+    #[repr(C)]
+    struct Ipv6AddressEx {
+        sin6_port: u16,
+        sin6_flowinfo: u32,
+        sin6_addr: [u16; 8],
+        sin6_scope_id: u32,
+    }
+    /// `ICMPV6_ECHO_REPLY`
+    #[repr(C)]
+    struct Icmp6EchoReply {
+        address: Ipv6AddressEx,
+        status: u32,
+        round_trip_time: u32,
+    }
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn Icmp6CreateFile() -> Handle;
+        fn Icmp6SendEcho2(
+            icmp_handle: Handle,
+            event: Handle,
+            apc_routine: *mut c_void,
+            apc_context: *mut c_void,
+            source_address: *mut SockAddrIn6,
+            destination_address: *mut SockAddrIn6,
+            request_data: *mut c_void,
+            request_size: u16,
+            request_options: *mut c_void,
+            reply_buffer: *mut c_void,
+            reply_size: u32,
+            timeout: u32,
+        ) -> u32;
+        fn IcmpCloseHandle(icmp_handle: Handle) -> i32;
+    }
+
+    let handle = unsafe { Icmp6CreateFile() };
+    if handle.is_null() || handle as isize == -1 {
+        log::warn!("ICMPv6 ping {ip}：Icmp6CreateFile 失败");
+        return None;
+    }
+
+    let mut data = *b"rlinker-ping";
+    #[repr(C, align(8))]
+    struct Aligned([u8; 256]);
+    let mut reply = Aligned([0u8; 256]);
+    // `AF_INET6` = 23；源地址用未指定 `::`（.NET `Ping` 同样不带 source）
+    let mut src = SockAddrIn6 {
+        sin6_family: 23,
+        sin6_port: 0,
+        sin6_flowinfo: 0,
+        sin6_addr: [0u8; 16],
+        sin6_scope_id: 0,
+    };
+    let mut dst = SockAddrIn6 {
+        sin6_family: 23,
+        sin6_port: 0,
+        sin6_flowinfo: 0,
+        sin6_addr: ip.octets(),
+        sin6_scope_id: 0,
+    };
+    let n = unsafe {
+        Icmp6SendEcho2(
+            handle,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut src,
+            &mut dst,
+            data.as_mut_ptr() as *mut c_void,
+            data.len() as u16,
+            std::ptr::null_mut(),
+            reply.0.as_mut_ptr() as *mut c_void,
+            reply.0.len() as u32,
+            timeout_ms.min(u32::MAX as u64) as u32,
+        )
+    };
+    unsafe {
+        IcmpCloseHandle(handle);
+    }
+    if n == 0 {
+        log::debug!("ICMPv6 ping {ip}：超时或无回包（{}ms）", timeout_ms);
+        return None;
+    }
+    let r = unsafe { &*(reply.0.as_ptr() as *const Icmp6EchoReply) };
+    if r.status == 0 {
+        Some(r.round_trip_time)
+    } else {
+        log::debug!("ICMPv6 ping {ip} 失败：status={}", r.status);
+        None
+    }
+}
+
+#[cfg(unix)]
+fn ping6_blocking(ip: Ipv6Addr, timeout_ms: u64) -> Option<u32> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    use std::net::SocketAddrV6;
+    use std::time::{Duration, Instant};
+
+    let sock = match Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::ICMPV6)) {
+        Ok(s) => s,
+        Err(e) => {
+            log::debug!("SOCK_DGRAM ICMPv6 不可用（{e}），改用 SOCK_RAW（校验和需自行处理）");
+            match Socket::new(Domain::IPV6, Type::RAW, Some(Protocol::ICMPV6)) {
+                Ok(s) => s,
+                Err(e) => {
+                    log::warn!("ICMPv6 ping {ip}：建套接字失败（{e}）");
+                    return None;
+                }
+            }
+        }
+    };
+    let id = (std::process::id() & 0xffff) as u16;
+    // ICMPv6 Echo Request：type=128、code=0；校验和由内核（DGRAM 套接字）补齐
+    let mut pkt = vec![128u8, 0, 0, 0];
+    pkt.extend_from_slice(&id.to_be_bytes());
+    pkt.extend_from_slice(&1u16.to_be_bytes());
+    pkt.extend_from_slice(b"rlinker-ping");
+    let dest = socket2::SockAddr::from(SocketAddrV6::new(ip, 0, 0, 0));
+    let t0 = Instant::now();
+    if let Err(e) = sock.send_to(&pkt, &dest) {
+        log::debug!("ICMPv6 ping {ip}：发送失败（{e}）");
+        return None;
+    }
+    if let Err(e) = sock.set_read_timeout(Some(Duration::from_millis(timeout_ms))) {
+        log::debug!("ICMPv6 ping {ip}：设置超时失败（{e}）");
+        return None;
+    }
+    let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 256];
+    let n = match sock.recv_from(&mut buf) {
+        Ok((n, _)) => n,
+        Err(e) => {
+            log::debug!("ICMPv6 ping {ip}：收包超时/失败（{e}）");
+            return None;
+        }
+    };
+    let data = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, n) };
+    // RAW 套接字收到的是「IPv6 头(40) + ICMPv6」；DGRAM 收到的是纯 ICMPv6
+    let icmp = if data.first().map(|b| b >> 4) == Some(6) && n >= 40 {
+        &data[40..]
+    } else {
+        data
+    };
+    if icmp.len() >= 8 && icmp[0] == 129 {
+        Some(t0.elapsed().as_millis() as u32)
+    } else {
+        log::debug!("ICMPv6 ping {ip}：收到非 Echo Reply（{} 字节）", icmp.len());
+        None
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn ping6_blocking(_ip: Ipv6Addr, _timeout_ms: u64) -> Option<u32> {
+    None
 }
 
 #[cfg(windows)]
@@ -356,5 +545,18 @@ mod tests {
     async fn ping_loopback_returns_rtt() {
         let r = ping(Ipv4Addr::new(127, 0, 0, 1), 500).await;
         assert!(r.is_some(), "回环地址 127.0.0.1 应能 ping 通（拿到往返毫秒）");
+    }
+
+    /// 第 107 步：ICMPv6（C# `Ping.SendPingAsync` 双栈）—— `::1` 应能 ping 通；
+    /// `ping_ip` 按地址族分发。
+    #[tokio::test]
+    async fn ping6_loopback_returns_rtt_and_ping_ip_dispatches() {
+        let r = ping6(Ipv6Addr::LOCALHOST, 500).await;
+        assert!(
+            r.is_some(),
+            "回环地址 ::1 应能 ping 通（走 Icmp6SendEcho2 / SOCK_DGRAM ICMPv6）"
+        );
+        assert!(ping_ip(IpAddr::V6(Ipv6Addr::LOCALHOST), 500).await.is_some());
+        assert!(ping_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), 500).await.is_some());
     }
 }
