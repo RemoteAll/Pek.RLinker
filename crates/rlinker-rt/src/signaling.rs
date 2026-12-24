@@ -256,6 +256,12 @@ impl SignalClient {
         self.messenger.clone()
     }
 
+    /// C# `SignInClientState.Connected`（`Connection != null && Connection.Connected`）：
+    /// messenger 通道是否还活着 —— agent 的 10s `SignInTask` 用它决定「`Exp` 续期」还是「重登」。
+    pub fn is_connected(&self) -> bool {
+        !self.messenger.is_closed()
+    }
+
     /// 请求对端公网端点信息（C# `TunnelMessengerIds.InfoForward`=2002；`protocol` 为端口协议位：1=TCP,2=UDP）。
     pub async fn get_remote_wan_port(&self, to: &str, protocol: u8) -> Option<WanPortInfo> {
         let info = TunnelWanPortProtocolInfo {

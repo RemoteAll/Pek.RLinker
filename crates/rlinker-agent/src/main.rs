@@ -47,6 +47,29 @@ fn parse_args() -> AgentConfig {
         userid: String::new(),
         avatar: String::new(),
     };
+    // 运行期配置（面板「保存配置」写的 `rlinker-agent.config.json`，exe 同目录）：
+    // 先读文件作默认，下面的命令行参数再覆盖（对齐 C# 启动时读配置 + 命令行优先）。
+    // 文件不存在 / 读不动 → 用上面的默认值（能自生成、自愈）。
+    {
+        let cfg_path = web::agent_config_path();
+        match std::fs::read_to_string(&cfg_path) {
+            Ok(text) => match serde_json::from_str::<AgentConfig>(&text) {
+                Ok(saved) => {
+                    cfg = saved;
+                    log::info!("已加载配置：{}", cfg_path.display());
+                }
+                Err(e) => log::warn!(
+                    "配置文件解析失败（{}），改用命令行/默认值：{e}",
+                    cfg_path.display()
+                ),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => log::warn!(
+                "读配置文件失败（{}），改用命令行/默认值：{e}",
+                cfg_path.display()
+            ),
+        }
+    }
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -310,20 +333,6 @@ async fn main() -> anyhow::Result<()> {
         .signin_check_super(&config.super_key, &config.super_password)
         .await;
     log::info!("CheckSuper：super={is_super}");
-    // C# `SignInClientTransfer.SignInTask` 已连接分支：每 10s `Exp()`（续期，回 `Hosts`；本项目恒空）
-    {
-        let sig = signal.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(SIGNIN_RETRY_INTERVAL).await;
-                let hosts = sig.signin_exp().await;
-                if !hosts.is_empty() {
-                    log::info!("Exp 回备用信令地址（Hosts）：{hosts:?}");
-                }
-            }
-        });
-    }
-
     // 组建打洞编排器
     let mut transfer = Transfer::new(
         config.machine_id.clone(),
@@ -440,6 +449,7 @@ async fn main() -> anyhow::Result<()> {
         })),
         updater,
         connected: AtomicBool::new(true),
+        resign_retrying: AtomicBool::new(false),
         super_: AtomicBool::new(is_super),
         transfer: Mutex::new(None),
         connections: Mutex::new(Vec::new()),
@@ -492,6 +502,35 @@ async fn main() -> anyhow::Result<()> {
     // 虚拟网卡收包任务（TuntapProxy 的 ip_sink → 写设备 / 网对网转发）
     state.spawn_vnet_rx();
     state.set_transfer(transfer.clone());
+    // C# `SignInClientTransfer.SignInTask`（`SetIntervalLong(..., 10000)`）：
+    // 已连接 → `Exp()`（续期，回 `Hosts`；本项目恒空）；**未连接 → 重新 `SignIn`**
+    // （C# `clientSignInState.Connected == false` 分支；本项目只有一个信令地址 → `resign_in`，
+    //   它失败时自己在后台每 10s 重试，`resign_retrying` 防重复 spawn）
+    {
+        let st = state.clone();
+        let sig = signal.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(SIGNIN_RETRY_INTERVAL).await;
+                if !sig.is_connected() {
+                    st.connected.store(false, std::sync::atomic::Ordering::SeqCst);
+                    log::warn!("信令连接已断开（C# SignInTask 未连接分支）：重新登录");
+                    match st.resign_in().await {
+                        Ok(id) => {
+                            log::info!("重新登录成功：machine_id={id}");
+                        }
+                        Err(e) => log::warn!("重新登录失败：{e}"),
+                    }
+                    continue;
+                }
+                st.connected.store(true, std::sync::atomic::Ordering::SeqCst);
+                let hosts = sig.signin_exp().await;
+                if !hosts.is_empty() {
+                    log::info!("Exp 回备用信令地址（Hosts）：{hosts:?}");
+                }
+            }
+        });
+    }
     // C# `SignInClientState.Connection.Address`（`SignInRouteExclusionPolicy` 用）
     *state.signal_ip.lock().unwrap() = Some(server_ip);
     // C# `SignInClientState.OnSignInSuccessBefore`：`RefreshRouteLevel()` + `tunnelTransfer.Refresh()`

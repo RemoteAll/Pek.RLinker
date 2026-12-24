@@ -68,6 +68,10 @@
 - 内嵌 HTTP 配置 `/api/*`（令牌鉴权），主要端点已按 C# `*ApiController` 逐一补齐
   （signin / updater / tunnel / forward / wakeup / plan / access / socks5 / firewall / action / flow / relay / reverse / vnet / lease / tuntap / mesh / sync）。
 - 登录重试（10s）、`7 Version`、`19 CheckSuper`、10s `Exp()` 已做；`ReSignIn` 第 104 步补上（`MessengerConn` 连接可替换 + agent `resign_in`）。
+- 第 108 步：10s 任务按 C# `SignInClientTransfer.SignInTask` 分 支（**未连接 → 重登**；已连接 → `Exp`；
+  `SignalClient::is_connected()` = C# `SignInClientState.Connected`），`/api/status` 的 `connected` 取实时通道；
+  内嵌 Web 面板按生态范式重做（9 个页签 + 唯一对话框范式，零原生弹窗）；`/api/config` 写 exe 目录
+  `rlinker-agent.config.json` 且**启动先读**（CLI 覆盖）。
 
 ## 二、仍然存在的偏差（如实记录，均已写入 `docs/决策记录.md`）
 
@@ -93,6 +97,8 @@
    wintun 真实网卡（需管理员 + `RLINKER_WINTUN_DLL`，`smoke-vnet-tun.ps1`/`smoke-vnet-os.ps1` 已备）；
    updater 的下载/解压/安装未真装（本地 HTTP 单测覆盖流程）；
    ifdian 下单的网络路径未实测；Linux `/dev/net/tun` 只做交叉编译检查（未实机）。
+10. **Web 面板覆盖范围**：第 108 步只做 9 个主要页签（概览/打洞/转发/SOCKS5/虚拟网卡/端口映射/中继/流量/配置），
+    C# 的 `UpdaterApiController` / `AccessApiController` / `WakeupApiController` 等仍有 HTTP 接口但面板未给入口（API 本身已有）。
 
 ## 三、待做（批 D 余项，按优先级）
 
@@ -108,7 +114,8 @@
 
 > **进度（第 95/96 步已落地）**：④ `Network.Routes`（第 95 步）、③ 的 `RefreshRouteLevel`（第 95 步）、
 > ② `SignInArgsNet` 与 ③ 的 `RefreshNet`（第 96 步）都已完成；
-> 剩下：⑦ Zig 端（用户口径后置）、Tauri 打包；① `ReSignIn` 第 104 步、⑤ relay 余项 第 105/106 步、`rt::icmp` IPv6 第 107 步均已清零；
+> 剩下：⑦ Zig 端（用户口径后置）、Tauri 打包；① `ReSignIn` 第 104 步、⑤ relay 余项 第 105/106 步、`rt::icmp` IPv6 第 107 步、
+> 内嵌面板与 `SignInTask` 未连接分支（第 108 步）均已清零；
 > `InIp` 参与 `GetWanPortAsync`。（`UdpPortMap`/`TcpPortMap` 两种传输已在第 101/102 步补齐并接线）
 
 ## 四、处理原则（长期有效）

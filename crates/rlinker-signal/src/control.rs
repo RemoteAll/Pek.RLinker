@@ -8543,6 +8543,13 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(state.signs.get("B").is_none(), "B 的记录应被删");
         assert!(!state.clients.lock().unwrap().contains_key("B"), "B 的在线条目也应被摘");
+
+        // 第 108 步：C# `SignInClientState.Connected`（`SignalClient::is_connected`）——
+        // 登录后 true；通道关掉（`MessengerConn::close`）后 false
+        // （agent 的 10s `SignInTask` 就靠它在「Exp 续期」与「未连接 → 重登」之间分支）
+        assert!(a.is_connected(), "登录后 is_connected 应为 true");
+        a.messenger().close();
+        assert!(!a.is_connected(), "关掉通道后 is_connected 应为 false");
     }
 
     /// 第 71 步：TunnelMessenger 其余 `*Forward` 服务端分支（2012/2014/2016/2018/2020/2022/2024/2026/2028）。

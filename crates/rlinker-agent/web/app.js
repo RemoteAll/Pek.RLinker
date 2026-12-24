@@ -1,0 +1,741 @@
+'use strict';
+/* Pek.RLinker agent 管理面板（对齐同生态面板范式：RPanlServer / RDbProxy / RAgent）
+ * - 禁止原生 alert/confirm/prompt：一律 dialogOpen / dlgConfirm / dlgPrompt / dlgAlert
+ * - 鉴权：访问令牌（启动参数 --token），走 X-Token 头
+ * - 轮询：仅在概览页可见时 3s 刷新（document.hidden 守卫） */
+const $ = id => document.getElementById(id);
+const TOKEN_KEY = 'rlinker_agent_token';
+const THEME_KEY = 'rlinker_agent_theme';
+
+let token = '';
+let pollTimer = null;
+let curPanel = 'overview';
+let statusData = null;
+let lastConnect = null;
+
+/* ── 基础工具 ─────────────────────────────────────────── */
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function toast(msg, type = 'info') {
+  const t = $('toast');
+  t.textContent = msg;
+  t.className = 'toast ' + type + ' show';
+  clearTimeout(t._tid);
+  t._tid = setTimeout(() => t.classList.remove('show'), 3500);
+}
+function copyText(t) {
+  if (!t) { toast('没有可复制的内容', 'error'); return; }
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(t).then(() => toast('已复制到剪贴板', 'success'), () => fallbackCopy(t));
+  } else fallbackCopy(t);
+}
+function fallbackCopy(t) {
+  const ta = document.createElement('textarea');
+  ta.value = t; ta.style.position = 'fixed'; ta.style.opacity = '0';
+  document.body.appendChild(ta); ta.focus(); ta.select();
+  try { document.execCommand('copy'); toast('已复制到剪贴板', 'success'); }
+  catch (e) { toast('复制失败，请手动选择文本', 'error'); }
+  ta.remove();
+}
+
+async function api(url, opt) {
+  opt = opt || {};
+  const h = Object.assign({}, opt.headers || {});
+  if (token) h['X-Token'] = token;
+  if (opt.body && typeof opt.body === 'string') h['Content-Type'] = 'application/json';
+  let r;
+  try {
+    r = await fetch(url, Object.assign({}, opt, { headers: h }));
+  } catch (e) {
+    return { ok: false, error: '网络请求失败（' + (e && e.message ? e.message : e) + '）' };
+  }
+  let j = null;
+  try { j = await r.json(); } catch (e) { j = { ok: false, error: '响应不是 JSON（HTTP ' + r.status + '）' }; }
+  if (r.status === 401) {
+    if ($('login').style.display !== 'none') throw new Error(j && j.error ? j.error : '访问令牌错误');
+    logout();
+    toast('访问令牌无效或已失效，请重新输入', 'error');
+    throw new Error('unauthorized');
+  }
+  return j;
+}
+
+/* ── 通用对话框（替代原生 prompt / confirm / alert） ───────── */
+let dlgResolve = null, dlgValidate = null, dlgOnOk = null;
+function dialogOpen(opts) {
+  return new Promise(resolve => {
+    dlgResolve = resolve;
+    dlgValidate = opts.validate || null;
+    dlgOnOk = opts.onOk || null;
+    $('dlg-title').textContent = opts.title || '提示';
+    $('dlg-body').innerHTML = opts.body || '';
+    $('dlg-ok').textContent = opts.okLabel || '确定';
+    $('dlg-ok').className = opts.danger ? 'btn btn-primary danger' : 'btn btn-primary';
+    $('dlg-ok').disabled = false;
+    $('dlg-cancel').style.display = opts.hideCancel ? 'none' : '';
+    $('dlg-msg').textContent = '';
+    $('dlg-overlay').classList.remove('hidden');
+    const inp = $('dlg-input');
+    if (inp) setTimeout(() => { inp.focus(); if (inp.select) inp.select(); }, 30);
+  });
+}
+function dialogClose(val) {
+  $('dlg-overlay').classList.add('hidden');
+  const r = dlgResolve; dlgResolve = null; dlgValidate = null; dlgOnOk = null;
+  if (r) r(val);
+}
+function dlgOk() {
+  if (!dlgResolve) return;
+  const btn = $('dlg-ok');
+  if (btn && btn.disabled) return;
+  if (dlgOnOk) {
+    if (btn) btn.disabled = true;
+    Promise.resolve(dlgOnOk()).then(function (ok) {
+      if (btn) btn.disabled = false;
+      if (ok === false) return;
+      dialogClose(true);
+    }).catch(function (e) {
+      if (btn) btn.disabled = false;
+      $('dlg-msg').textContent = (e && e.message) ? e.message : '操作失败';
+    });
+    return;
+  }
+  const inp = $('dlg-input');
+  const val = inp ? inp.value : true;
+  if (dlgValidate) { const err = dlgValidate(val); if (err) { $('dlg-msg').textContent = err; return; } }
+  dialogClose(val);
+}
+function dlgConfirm(title, message, okLabel, danger) {
+  return dialogOpen({
+    title,
+    body: '<div class="muted" style="white-space:pre-wrap">' + esc(message) + '</div>',
+    okLabel, danger
+  });
+}
+function dlgAlert(title, message, okLabel) {
+  return dialogOpen({
+    title,
+    body: '<div class="muted" style="white-space:pre-wrap">' + esc(message) + '</div>',
+    okLabel: okLabel || '知道了',
+    hideCancel: true
+  });
+}
+function dlgPrompt(title, message, opts) {
+  opts = opts || {};
+  let body = '<div class="muted" style="white-space:pre-wrap">' + esc(message) + '</div>'
+    + '<input id="dlg-input" type="' + (opts.password ? 'password' : 'text') + '" value="' + esc(opts.value || '')
+    + '" placeholder="' + esc(opts.placeholder || '') + '">';
+  if (opts.password) {
+    body += '<label style="display:flex;align-items:center;gap:6px;margin-top:10px;font-size:13px;cursor:pointer">'
+      + '<input type="checkbox" onchange="dlgTogglePwd(this)"> 显示</label>';
+  }
+  return dialogOpen({ title, body, okLabel: opts.okLabel || '确定', validate: opts.validate });
+}
+function dlgTogglePwd(cb) { const inp = $('dlg-input'); if (inp) inp.type = cb.checked ? 'text' : 'password'; }
+document.addEventListener('keydown', function (e) {
+  const ov = $('dlg-overlay');
+  if (!ov || ov.classList.contains('hidden')) return;
+  if (e.key === 'Escape') dialogClose(null);
+  else if (e.key === 'Enter' && e.target && e.target.id === 'dlg-input') { e.preventDefault(); dlgOk(); }
+});
+
+/* ── 登录 / 会话 ───────────────────────────────────────── */
+function readToken() {
+  try { return localStorage.getItem(TOKEN_KEY) || sessionStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; }
+}
+function storeToken(t, remember) {
+  try {
+    if (remember) { localStorage.setItem(TOKEN_KEY, t); sessionStorage.removeItem(TOKEN_KEY); }
+    else { sessionStorage.setItem(TOKEN_KEY, t); localStorage.removeItem(TOKEN_KEY); }
+  } catch (e) { /* 忽略隐私模式写入失败 */ }
+}
+function clearToken() {
+  try { localStorage.removeItem(TOKEN_KEY); sessionStorage.removeItem(TOKEN_KEY); } catch (e) { }
+}
+async function doLogin() {
+  const t = ($('ltoken').value || '').trim();
+  const err = $('lerr');
+  err.classList.remove('show'); err.textContent = '';
+  if (!t) { err.textContent = '请输入访问令牌'; err.classList.add('show'); return; }
+  token = t;
+  try {
+    const j = await api('/api/status');
+    if (!j || j.connected === undefined) throw new Error((j && j.error) || '访问令牌错误');
+    storeToken(t, $('lremember').checked);
+    $('ltoken').value = '';
+    enterApp();
+  } catch (e) {
+    token = '';
+    err.textContent = (e && e.message) ? e.message : '访问令牌错误';
+    err.classList.add('show');
+  }
+}
+function logout() {
+  clearToken();
+  token = '';
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  $('app').style.display = 'none';
+  $('login').style.display = '';
+  $('ltoken').value = '';
+}
+function enterApp() {
+  $('login').style.display = 'none';
+  $('app').style.display = 'block';
+  switchPanel(panelFromHash());
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(() => {
+    if (curPanel === 'overview' && !document.hidden) loadStatus(true);
+  }, 3000);
+}
+
+/* ── 导航 / 主题 ───────────────────────────────────────── */
+function panelFromHash() {
+  const h = (location.hash || '').replace('#', '');
+  const ok = ['overview', 'connect', 'forward', 'socks5', 'vnet', 'portmap', 'relay', 'flow', 'config'];
+  return ok.includes(h) ? h : 'overview';
+}
+function bindNav() {
+  document.querySelectorAll('#nav-bar a').forEach(a => {
+    a.onclick = () => { location.hash = a.dataset.panel; switchPanel(a.dataset.panel); };
+  });
+}
+function switchPanel(name) {
+  curPanel = name;
+  document.querySelectorAll('#nav-bar a').forEach(a => a.classList.toggle('active', a.dataset.panel === name));
+  document.querySelectorAll('main .panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + name));
+  refreshAll();
+}
+function refreshAll() {
+  if (!token) return;
+  if (curPanel === 'overview') loadStatus();
+  else if (curPanel === 'connect') loadStatus();
+  else if (curPanel === 'forward') loadForwards();
+  else if (curPanel === 'socks5') loadStatus();
+  else if (curPanel === 'vnet') loadVnet();
+  else if (curPanel === 'portmap') renderPortmap();
+  else if (curPanel === 'relay') loadRelay();
+  else if (curPanel === 'flow') loadFlows();
+  else if (curPanel === 'config') loadConfig();
+}
+function toggleTheme() {
+  const cur = document.documentElement.classList.contains('light') ? 'light' : 'dark';
+  const next = cur === 'light' ? 'dark' : 'light';
+  document.documentElement.classList.toggle('light', next === 'light');
+  try { localStorage.setItem(THEME_KEY, next); } catch (e) { }
+}
+
+/* ── 状态与概览 ────────────────────────────────────────── */
+async function loadStatus(silent) {
+  try {
+    const [st, nm] = await Promise.all([
+      api('/api/status'),
+      api('/api/signin/names').catch(() => null)
+    ]);
+    statusData = st || {};
+    statusData._names = (nm && nm.list) ? nm.list : [];
+    renderHeader();
+    if (curPanel === 'overview') renderOverview();
+    if (curPanel === 'connect') renderConnect();
+    if (curPanel === 'socks5') { renderSocks5(); const el = $('sk-state'); if (el) el.innerHTML = socks5StateHtml(); }
+  } catch (e) {
+    if (!silent) toast('加载状态失败：' + (e && e.message ? e.message : e), 'error');
+  }
+}
+function renderHeader() {
+  const s = statusData || {};
+  $('status-dot-header').className = 'dot ' + (s.connected ? 'on' : 'off');
+  $('header-meta').textContent = (s.machine_id ? ('本机 ' + s.machine_id + ' · ') : '')
+    + (s.connected ? ('已连接 ' + (s.server || '')) : '未连接信令');
+}
+function renderOverview() {
+  const s = statusData || {};
+  const conns = s.connections || [];
+  const names = s._names || [];
+  const fwd = s.forward || {};
+  const socks = s.socks5 || {};
+  const online = names.filter(n => n.online).length;
+  let html = `
+  <div class="stats-grid mb-16">
+    <div class="stat"><div class="stat-val ${s.connected ? 'ok-txt' : 'bad-txt'}">${s.connected ? '已连接' : '未连接'}</div><div class="stat-lbl">信令服务</div></div>
+    <div class="stat"><div class="stat-val">${conns.length}</div><div class="stat-lbl">隧道连接</div></div>
+    <div class="stat"><div class="stat-val">${online} / ${names.length}</div><div class="stat-lbl">同组在线设备</div></div>
+    <div class="stat"><div class="stat-val">${(fwd.listeners || []).length}</div><div class="stat-lbl">转发监听</div></div>
+    <div class="stat"><div class="stat-val">${(socks.listeners || []).length}</div><div class="stat-lbl">SOCKS5 监听</div></div>
+  </div>
+  <div class="card mb-16">
+    <div class="section-title">当前隧道连接（点对端打洞成功后出现）</div>`;
+  if (!conns.length) html += '<div class="empty-state"><div class="empty-icon">🔗</div>暂无隧道连接：到「打洞连接」页输入对端机 ID 发起打洞</div>';
+  else {
+    html += '<table class="svc-table"><tr><th>对端</th><th>传输</th><th>协议</th><th>对端地址</th><th>KCP / FEC</th></tr>';
+    for (const c of conns) {
+      html += `<tr><td class="svc-name">${esc(c.peer)}</td><td>${esc(c.transport || '')}</td><td>${esc(c.protocol || '')}</td>`
+        + `<td class="mono">${esc(c.remote_addr || '')}</td><td>${c.kcp ? 'KCP ' : ''}${c.fec ? 'FEC' : ''}${(!c.kcp && !c.fec) ? '—' : ''}</td></tr>`;
+    }
+    html += '</table>';
+  }
+  html += '</div>';
+
+  html += '<div class="card"><div class="section-title">同组设备（信令名单）</div>';
+  if (!names.length) html += '<div class="empty-state"><div class="empty-icon">👥</div>名单为空（未登录信令或无同组设备）</div>';
+  else {
+    html += '<table class="svc-table"><tr><th>机 ID</th><th>名称</th><th>状态</th><th style="text-align:right">操作</th></tr>';
+    for (const n of names) {
+      const me = n.machine_id === s.machine_id;
+      html += `<tr><td class="svc-name mono">${esc(n.machine_id)}${me ? ' <span class="badge badge-gray">本机</span>' : ''}</td>`
+        + `<td>${esc(n.machine_name || '')}</td>`
+        + `<td>${n.online ? '<span class="badge badge-green">在线</span>' : '<span class="badge badge-gray">离线</span>'}</td>`
+        + `<td style="text-align:right">${(!me && n.online)
+          ? `<button class="btn btn-primary btn-sm" onclick="doConnect('${esc(n.machine_id)}')">打洞</button>` : ''}</td></tr>`;
+    }
+    html += '</table>';
+  }
+  html += '</div>';
+  $('panel-overview').innerHTML = html;
+}
+
+/* ── 打洞连接 ──────────────────────────────────────────── */
+function renderConnect() {
+  const s = statusData || {};
+  const conns = s.connections || [];
+  let html = `
+  <div class="card mb-16">
+    <div class="section-title">发起打洞</div>
+    <div class="toolbar">
+      <input id="peer-id" type="text" placeholder="对端机 ID（如 B）">
+      <button class="btn btn-primary" id="btn-connect" onclick="doConnect($('peer-id').value.trim())">发起打洞连接</button>
+    </div>
+    <div class="muted">会按传输项顺序尝试（UdpPortMap → TcpPortMap → UdpP2PNAT → TcpP2PNAT），失败时按配置回退服务端中继。</div>`;
+  if (lastConnect) {
+    html += `<div style="margin-top:12px">最近一次结果：<span class="${lastConnect.ok ? 'ok-txt' : 'bad-txt'}">`
+      + `${lastConnect.ok ? ('成功 · ' + esc(lastConnect.connection.transport) + ' · ' + esc(lastConnect.connection.remote_addr)) : esc(lastConnect.error || '失败')}</span></div>`;
+  }
+  html += '</div>';
+  html += '<div class="card"><div class="section-title">当前隧道连接</div>';
+  if (!conns.length) html += '<div class="empty-state"><div class="empty-icon">🔗</div>暂无隧道连接</div>';
+  else {
+    html += '<table class="svc-table"><tr><th>对端</th><th>传输</th><th>协议</th><th>对端地址</th></tr>';
+    for (const c of conns) {
+      html += `<tr><td class="svc-name">${esc(c.peer)}</td><td>${esc(c.transport || '')}</td><td>${esc(c.protocol || '')}</td><td class="mono">${esc(c.remote_addr || '')}</td></tr>`;
+    }
+    html += '</table>';
+  }
+  html += '</div>';
+  $('panel-connect').innerHTML = html;
+}
+async function doConnect(peer) {
+  if (!peer) { toast('请输入对端机 ID', 'error'); return; }
+  const btn = $('btn-connect');
+  if (btn) { btn.disabled = true; btn.textContent = '正在打洞…'; }
+  toast('正在与 ' + peer + ' 打洞，请稍候…');
+  try {
+    const j = await api('/api/connect', { method: 'POST', body: JSON.stringify({ to: peer }) });
+    lastConnect = j;
+    if (j && j.ok) { toast('打洞成功：' + j.connection.transport + ' ' + j.connection.remote_addr, 'success'); }
+    else { toast('打洞失败：' + ((j && j.error) || '未知原因'), 'error'); }
+  } catch (e) {
+    lastConnect = { ok: false, error: (e && e.message) ? e.message : String(e) };
+  }
+  if (curPanel !== 'connect') {
+    curPanel = 'connect';
+    location.hash = 'connect';
+    document.querySelectorAll('#nav-bar a').forEach(a => a.classList.toggle('active', a.dataset.panel === 'connect'));
+    document.querySelectorAll('main .panel').forEach(p => p.classList.toggle('active', p.id === 'panel-connect'));
+  }
+  await loadStatus();
+  renderConnect();
+}
+
+/* ── 端口转发 ──────────────────────────────────────────── */
+async function loadForwards() {
+  renderForward();
+  const j = await api('/api/forward/list');
+  if (curPanel !== 'forward') return;
+  const list = (j && j.list) ? j.list : [];
+  const box = $('fwd-list');
+  if (!box) return;
+  if (!list.length) { box.innerHTML = '<div class="empty-state"><div class="empty-icon">🔀</div>暂无转发规则</div>'; return; }
+  let html = '<table class="svc-table"><tr><th>ID</th><th>对端</th><th>本机监听端口</th><th>目标</th><th>名称</th><th>状态</th><th style="text-align:right">操作</th></tr>';
+  for (const f of list) {
+    html += `<tr><td>${esc(f.Id)}</td><td class="svc-name">${esc(f.MachineId || f.MachineName || '')}</td>`
+      + `<td class="mono">${esc(f.Port)}</td><td class="mono">${esc(f.TargetEP || '')}</td><td>${esc(f.Name || '')}</td>`
+      + `<td>${f.Started ? '<span class="badge badge-green">运行中</span>' : '<span class="badge badge-gray">未启动</span>'}</td>`
+      + `<td style="text-align:right"><button class="btn btn-danger btn-sm" onclick="fwdRemove(${esc(f.Id)}, '${esc(f.MachineId || '')}')">删除</button></td></tr>`;
+  }
+  html += '</table>';
+  box.innerHTML = html;
+}
+function renderForward() {
+  if ($('panel-forward').innerHTML) return;
+  $('panel-forward').innerHTML = `
+  <div class="card mb-16">
+    <div class="section-title">新增转发规则</div>
+    <div class="toolbar">
+      <input id="fw-peer" type="text" placeholder="对端机 ID（本机规则留空）">
+      <input id="fw-port" type="number" placeholder="本机监听端口">
+      <input id="fw-target" type="text" placeholder="目标 IP:端口（对端侧）">
+      <input id="fw-name" type="text" placeholder="名称（可选）">
+      <button class="btn btn-primary" onclick="fwdAdd()">添加</button>
+      <button class="btn btn-ghost" onclick="loadForwards()">刷新</button>
+    </div>
+    <div class="muted">添加后自动起监听（对端侧目标须可达）；删除为不可逆操作。</div>
+  </div>
+  <div class="card"><div class="section-title">转发规则（/api/forward/list）</div><div id="fwd-list"><div class="muted">加载中…</div></div></div>`;
+}
+async function fwdAdd() {
+  const peer = ($('fw-peer').value || '').trim();
+  const port = Number(($('fw-port').value || '0'));
+  const target = ($('fw-target').value || '').trim();
+  const name = ($('fw-name').value || '').trim();
+  if (!port || port < 1 || port > 65535) { toast('请输入 1-65535 的监听端口', 'error'); return; }
+  if (!/^\d+\.\d+\.\d+\.\d+:\d+$/.test(target)) { toast('目标须为 IPv4:端口', 'error'); return; }
+  const body = {
+    machine_id: peer, MachineId: peer, MachineName: peer, Name: name || ('fwd-' + port),
+    Port: port, TargetEP: target, Started: true, BufferSize: 3, BindIPAddress: '0.0.0.0'
+  };
+  const j = await api('/api/forward/add', { method: 'POST', body: JSON.stringify(body) });
+  if (j && j.ok) { toast('已添加转发规则', 'success'); loadForwards(); }
+  else { toast('添加失败：' + ((j && j.error) || (j && j.ok === false ? '被拒绝（见服务端日志）' : '未知原因')), 'error'); }
+}
+async function fwdRemove(id, machineId) {
+  const ok = await dlgConfirm('删除转发规则', '确定删除规则 #' + id + '（对端 ' + (machineId || '本机') + '）吗？删除后本机监听会停止。', '删除', true);
+  if (!ok) return;
+  const j = await api('/api/forward/remove', { method: 'POST', body: JSON.stringify({ machine_id: machineId || '', Id: id }) });
+  if (j && j.ok) { toast('已删除', 'success'); loadForwards(); }
+  else { toast('删除失败：' + ((j && j.error) || '未知原因'), 'error'); }
+}
+
+/* ── SOCKS5 ────────────────────────────────────────────── */
+function renderSocks5() {
+  if ($('panel-socks5').innerHTML) return;
+  $('panel-socks5').innerHTML = `
+  <div class="card mb-16">
+    <div class="section-title">通过隧道启用 SOCKS5 代理</div>
+    <div class="toolbar">
+      <input id="sk-peer" type="text" placeholder="出口对端机 ID（如 B）">
+      <input id="sk-port" type="number" value="1080" placeholder="本地端口">
+      <button class="btn btn-primary" onclick="socksStart()">启用 SOCKS5</button>
+    </div>
+    <div class="muted">启用后本机 127.0.0.1:端口 走 SOCKS5，出口从对端机发出（会先确保 socks5 通道隧道）。</div>
+  </div>
+  <div class="card"><div class="section-title">当前 SOCKS5 状态</div><div id="sk-state"><div class="muted">加载中…</div></div></div>`;
+}
+async function socksStart() {
+  const peer = ($('sk-peer').value || '').trim();
+  const port = Number(($('sk-port').value || '0'));
+  if (!peer) { toast('请输入出口对端机 ID', 'error'); return; }
+  if (!port || port < 1 || port > 65535) { toast('请输入 1-65535 的端口', 'error'); return; }
+  const j = await api('/api/socks5', { method: 'POST', body: JSON.stringify({ peer: peer, local_port: port }) });
+  if (j && j.ok) { toast('SOCKS5 已启用 127.0.0.1:' + j.local_port + ' → ' + peer, 'success'); loadStatus(); }
+  else { toast('启用失败：' + ((j && j.error) || '未知原因'), 'error'); }
+}
+function socks5StateHtml() {
+  const s = (statusData && statusData.socks5) || {};
+  const ls = s.listeners || [], ps = s.peers || [];
+  if (!ls.length) return '<div class="empty-state"><div class="empty-icon">🧦</div>没有运行中的 SOCKS5 监听</div>';
+  return `<table class="svc-table"><tr><th>监听端口</th><th>活动连接</th><th>对端</th></tr>`
+    + `<tr><td class="mono">${ls.map(esc).join(', ')}</td><td>${esc(s.active_streams || 0)}</td><td class="mono">${ps.map(esc).join(', ')}</td></tr></table>`;
+}
+// renderSocks5 会在 loadStatus 后刷新 #sk-state（见 loadStatus）
+
+/* ── 虚拟网卡 ──────────────────────────────────────────── */
+async function loadVnet() {
+  renderVnet();
+  const j = await api('/api/vnet');
+  if (curPanel !== 'vnet' || !j) return;
+  if ($('vn-vip')) {
+    $('vn-vip').value = j.vip ? (j.vip + '/' + j.prefix) : '';
+    $('vn-peers').value = Object.entries(j.peers || {}).map(([k, v]) => k + '=' + v).join(',');
+  }
+  const box = $('vn-state');
+  if (!box) return;
+  let html = '<table class="info-table">'
+    + `<tr><td>本机虚拟 IP</td><td class="mono">${esc(j.vip ? (j.vip + '/' + j.prefix) : '（未配置）')}</td></tr>`
+    + `<tr><td>虚拟网卡</td><td>${j.device ? ('<span class="badge badge-green">运行中</span> ' + esc(j.device.name || '')) : '<span class="badge badge-gray">未启动</span>'}</td></tr>`
+    + `<tr><td>对端 VIP</td><td class="mono">${Object.entries(j.peers || {}).map(([k, v]) => esc(k + '=' + v)).join(' ') || '—'}</td></tr>`
+    + '</table>';
+  const routes = (j.routes || []).concat(j.lan_routes || []);
+  if (routes.length) {
+    html += '<div class="section-title" style="margin-top:12px">路由</div><table class="svc-table"><tr><th>网段</th><th>经对端</th></tr>';
+    for (const r of routes) html += `<tr><td class="mono">${esc(r.cidr)}</td><td>${esc(r.peer)}</td></tr>`;
+    html += '</table>';
+  }
+  const delays = j.delays || {};
+  const dks = Object.keys(delays);
+  if (dks.length) {
+    html += '<div class="section-title" style="margin-top:12px">对端延迟</div><table class="svc-table"><tr><th>机 ID</th><th>延迟(ms)</th></tr>';
+    for (const k of dks) html += `<tr><td class="mono">${esc(k)}</td><td>${delays[k] < 0 ? '<span class="bad-txt">不通</span>' : esc(delays[k])}</td></tr>`;
+    html += '</table>';
+  }
+  box.innerHTML = html;
+}
+function renderVnet() {
+  if ($('panel-vnet').innerHTML) return;
+  $('panel-vnet').innerHTML = `
+  <div class="card mb-16">
+    <div class="section-title">虚拟组网配置</div>
+    <div class="row-2">
+      <div><div class="form-group"><label>本机虚拟 IP（如 10.0.0.1/24）</label><input id="vn-vip" type="text" placeholder="10.0.0.1/24"></div></div>
+      <div><div class="form-group"><label>对端 VIP（如 10.0.0.2=B，多个逗号分隔）</label><input id="vn-peers" type="text" placeholder="10.0.0.2=B"></div></div>
+    </div>
+    <div class="toolbar">
+      <button class="btn btn-primary" onclick="saveVnet()">保存虚拟组网</button>
+      <button class="btn btn-secondary" onclick="vnetDevice(true)">启动虚拟网卡</button>
+      <button class="btn btn-ghost" onclick="vnetDevice(false)">关闭虚拟网卡</button>
+      <button class="btn btn-ghost" onclick="vnetPing()">Ping 对端</button>
+      <button class="btn btn-ghost" onclick="loadVnet()">刷新</button>
+    </div>
+    <div class="muted">「启动虚拟网卡」需要系统已安装 wintun.dll（或 Linux /dev/net/tun）且以管理员身份运行。</div>
+  </div>
+  <div class="card"><div class="section-title">虚拟网卡状态</div><div id="vn-state"><div class="muted">加载中…</div></div></div>`;
+}
+function parsePeersText(t) {
+  const o = {};
+  (t || '').split(',').forEach(p => {
+    const i = p.indexOf('=');
+    if (i > 0) o[p.slice(0, i).trim()] = p.slice(i + 1).trim();
+  });
+  return o;
+}
+async function saveVnet() {
+  const vip = ($('vn-vip').value || '').trim();
+  if (!vip) { toast('请填本机虚拟 IP', 'error'); return; }
+  const j = await api('/api/vnet', { method: 'POST', body: JSON.stringify({ vip: vip, peers: parsePeersText($('vn-peers').value) }) });
+  if (j && j.ok) { toast('虚拟组网已保存', 'success'); loadVnet(); }
+  else { toast('保存失败：' + ((j && j.error) || '未知原因'), 'error'); }
+}
+async function vnetDevice(start) {
+  if (start) {
+    const j = await api('/api/vnet/device', { method: 'POST', body: JSON.stringify({ kind: 'os', name: 'rlinker' }) });
+    if (j && j.ok) toast('虚拟网卡已启动：' + ((j.device && j.device.name) || ''), 'success');
+    else toast('启动失败：' + ((j && j.error) || '未知原因'), 'error');
+  } else {
+    const ok = await dlgConfirm('关闭虚拟网卡', '关闭后虚拟组网流量会中断，确定继续？', '关闭', true);
+    if (!ok) return;
+    const j = await api('/api/vnet/device/close', { method: 'POST', body: '{}' });
+    toast(j && j.closed ? '虚拟网卡已关闭' : '没有运行中的虚拟网卡');
+  }
+  loadVnet();
+}
+async function vnetPing() {
+  const j = await api('/api/tuntap/subscribeping', { method: 'POST', body: '{}' });
+  if (j && j.ok) { toast('已发起对端延迟探测', 'success'); loadVnet(); }
+  else toast('探测失败：' + ((j && j.error) || '未知原因'), 'error');
+}
+
+/* ── 端口映射 ──────────────────────────────────────────── */
+function renderPortmap() {
+  if ($('panel-portmap').innerHTML) return;
+  $('panel-portmap').innerHTML = `
+  <div class="card mb-16">
+    <div class="section-title">UPnP IGD / NAT-PMP 端口映射</div>
+    <div class="toolbar">
+      <button class="btn btn-secondary" onclick="pmAct('discover')">扫描网关</button>
+      <button class="btn btn-ghost" onclick="pmAct('list')">查看映射</button>
+    </div>
+    <div class="toolbar">
+      <input id="pm-in" type="number" placeholder="内网端口">
+      <input id="pm-out" type="number" placeholder="外网端口（留空=同内网）">
+      <select id="pm-proto"><option value="udp">UDP</option><option value="tcp">TCP</option></select>
+      <button class="btn btn-primary" onclick="pmAdd()">添加映射</button>
+    </div>
+    <div class="muted">用于让对端能主动连到本机（P2P 打洞更稳）；网关不支持时提示失败。</div>
+  </div>
+  <div class="card"><div class="section-title">结果</div><div id="pm-out-box"><div class="muted">点上面按钮</div></div></div>`;
+}
+async function pmAct(action, extra) {
+  const body = Object.assign({ action: action }, extra || {});
+  const j = await api('/api/portmap', { method: 'POST', body: JSON.stringify(body) });
+  const box = $('pm-out-box');
+  if (!box) return;
+  if (!j) { box.innerHTML = '<div class="bad-txt">请求失败</div>'; return; }
+  if (action === 'discover') {
+    const ds = j.devices || [];
+    if (!ds.length) { box.innerHTML = `<div class="muted">${esc(j.error || '没有发现 UPnP / NAT-PMP 网关')}</div>`; return; }
+    box.innerHTML = '<table class="svc-table"><tr><th>类型</th><th>名称/型号</th><th>地址</th></tr>'
+      + ds.map(d => `<tr><td>${esc(d.kind || '')}</td><td>${esc(d.name || d.model || '')}</td><td class="mono">${esc(d.addr || '')}</td></tr>`).join('')
+      + '</table>';
+  } else if (action === 'list') {
+    const ms = j.mappings || [];
+    if (!ms.length) { box.innerHTML = `<div class="muted">${esc(j.error || '网关上没有映射条目')}</div>`; return; }
+    box.innerHTML = '<table class="svc-table"><tr><th>协议</th><th>内网</th><th>外网</th></tr>'
+      + ms.map(m => `<tr><td>${esc(m.protocol || '')}</td><td class="mono">${esc(m.internal_port || '')}</td><td class="mono">${esc(m.external_port || '')}</td></tr>`).join('')
+      + '</table>';
+  } else {
+    box.innerHTML = `<div class="muted">${esc(JSON.stringify(j))}</div>`;
+  }
+}
+async function pmAdd() {
+  const internal = Number(($('pm-in').value || '0'));
+  const external = Number(($('pm-out').value || '0')) || internal;
+  if (!internal) { toast('请填内网端口', 'error'); return; }
+  const j = await api('/api/portmap', { method: 'POST', body: JSON.stringify({ action: 'add', protocol: $('pm-proto').value, internal_port: internal, external_port: external }) });
+  const box = $('pm-out-box');
+  if (j && j.ok) { toast('端口映射已添加', 'success'); if (box) box.innerHTML = '<div class="ok-txt">已添加：' + esc(String(internal)) + ' → ' + esc(String(external)) + '</div>'; }
+  else {
+    const errs = (j && j.errors && j.errors.length) ? j.errors.join('；') : ((j && j.error) || '未知原因');
+    toast('添加失败：' + errs, 'error');
+    if (box) box.innerHTML = '<div class="bad-txt">' + esc(errs) + '</div>';
+  }
+}
+
+/* ── 中继节点 ──────────────────────────────────────────── */
+function renderRelay() {
+  if ($('panel-relay').innerHTML) return;
+  $('panel-relay').innerHTML = `
+  <div class="card mb-16">
+    <div class="section-title">中继节点（/api/relay/subscribe 缓存表，含 ping 延迟）</div>
+    <div class="toolbar">
+      <button class="btn btn-ghost" onclick="loadRelay()">刷新</button>
+      <button class="btn btn-secondary" onclick="relayImport()">导入节点（shareKey）</button>
+      <button class="btn btn-ghost" onclick="relaySetDefault()">设为默认节点</button>
+    </div>
+    <div id="rl-nodes"><div class="muted">加载中…</div></div>
+  </div>
+  <div class="card"><div class="section-title">默认中继节点（RelayDefault 同步）</div><div id="rl-default" class="muted">—</div></div>`;
+}
+async function loadRelay() {
+  renderRelay();
+  const [sub, def] = await Promise.all([api('/api/relay/subscribe'), api('/api/relay/getdefault')]);
+  const box = $('rl-nodes');
+  if (box) {
+    const ns = (sub && sub.nodes) || [];
+    if (!ns.length) box.innerHTML = '<div class="empty-state"><div class="empty-icon">🛰</div>暂无中继节点（可导入节点 shareKey，或由主控编排）</div>';
+    else {
+      box.innerHTML = '<table class="svc-table"><tr><th>节点 ID</th><th>名称</th><th>地址</th><th>协议</th><th>延迟(ms)</th><th style="text-align:right">操作</th></tr>'
+        + ns.map(n => `<tr><td class="mono">${esc(n.node_id)}</td><td>${esc(n.name || '')}</td><td class="mono">${esc(n.host || '')}</td>`
+          + `<td>${n.protocol === 1 ? 'TCP' : (n.protocol === 2 ? 'UDP' : esc(n.protocol))}</td>`
+          + `<td>${n.delay < 0 ? '<span class="bad-txt">不通</span>' : esc(n.delay)}</td>`
+          + `<td style="text-align:right"><button class="btn btn-ghost btn-sm" onclick="relayShare('${esc(n.node_id)}')">分享</button> `
+          + `<button class="btn btn-danger btn-sm" onclick="relayRemove('${esc(n.node_id)}')">移除</button></td></tr>`).join('')
+        + '</table>';
+    }
+  }
+  const dbox = $('rl-default');
+  if (dbox && def) dbox.textContent = (def.key || '（未设）') + ' / 协议 ' + (def.value === 1 ? 'TCP' : (def.value === 2 ? 'UDP' : String(def.value)));
+}
+async function relayImport() {
+  const v = await dlgPrompt('导入中继节点', '粘贴节点分享的 shareKey（base64）：', { placeholder: 'shareKey' });
+  if (!v) return;
+  const j = await api('/api/relay/import', { method: 'POST', body: JSON.stringify({ share_key: v.trim() }) });
+  if (j && j.ok && j.result === '') { toast('导入成功', 'success'); loadRelay(); }
+  else { toast('导入失败：' + ((j && j.result) || (j && j.error) || '未知原因'), 'error'); }
+}
+async function relayShare(nodeId) {
+  const j = await api('/api/relay/share', { method: 'POST', body: JSON.stringify({ node_id: nodeId }) });
+  if (j && j.ok && j.result) {
+    const ok = await dlgConfirm('节点 shareKey', '节点 ' + nodeId + ' 的 shareKey：\n\n' + j.result, '复制', false);
+    if (ok) copyText(j.result);
+  } else { toast('获取 shareKey 失败：' + ((j && j.result) || (j && j.error) || '未知原因'), 'error'); }
+}
+async function relayRemove(nodeId) {
+  const ok = await dlgConfirm('移除中继节点', '确定从节点表移除 ' + nodeId + ' 吗？', '移除', true);
+  if (!ok) return;
+  const j = await api('/api/relay/remove', { method: 'POST', body: JSON.stringify({ node: nodeId }) });
+  if (j && j.ok) { toast('已移除', 'success'); loadRelay(); }
+  else { toast('移除失败：' + ((j && j.result) || (j && j.error) || '未知原因'), 'error'); }
+}
+async function relaySetDefault() {
+  const keys = ((statusData && statusData._names) || []).map(n => n.machine_id);
+  const v = await dlgPrompt('设为默认中继节点', '输入节点 ID（或留空表示清空默认）：', { placeholder: 'node-id' });
+  if (v === null) return;
+  const j = await api('/api/relay/syncdefault', { method: 'POST', body: JSON.stringify({ Ids: [], Data: { Key: (v || '').trim(), Value: 1 } }) });
+  if (j && j.ok) { toast('默认中继节点已更新', 'success'); loadRelay(); }
+  else { toast('更新失败：' + ((j && j.error) || '未知原因'), 'error'); }
+}
+
+/* ── 流量统计 ──────────────────────────────────────────── */
+async function loadFlows() {
+  if (!$('panel-flow').innerHTML) {
+    $('panel-flow').innerHTML = `<div class="card mb-16"><div class="section-title">各 flow 汇总（/api/flow/getflows）</div><div id="fl-items"><div class="muted">加载中…</div></div></div>
+    <div class="card"><div class="section-title">Messenger 按 ID 收发（/api/flow/getmessengerflows）</div><div id="fl-mid"><div class="muted">加载中…</div></div></div>`;
+  }
+  const j = await api('/api/flow/getflows');
+  if (curPanel !== 'flow') return;
+  const items = (j && j.Items) || {};
+  const box = $('fl-items');
+  if (box) {
+    const rows = Object.entries(items).map(([k, v]) => `<tr><td class="svc-name">${esc(k)}</td><td>${esc(v.ReceiveBytes)}</td><td>${esc(v.SendtBytes)}</td></tr>`).join('');
+    box.innerHTML = '<table class="svc-table"><tr><th>flow</th><th>ReceiveBytes</th><th>SendtBytes</th></tr>' + rows + '</table>'
+      + `<div class="muted" style="margin-top:8px">Start ${esc(j.Start || '')} · Now ${esc(j.Now || '')}</div>`;
+  }
+  const m = await api('/api/flow/getmessengerflows', { method: 'POST', body: '{}' }).catch(() => null);
+  const mbox = $('fl-mid');
+  if (mbox && m) {
+    const items2 = (m && m.Items) || {};
+    const rows2 = Object.entries(items2).map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td>${esc(v.ReceiveBytes)}</td><td>${esc(v.SendtBytes)}</td></tr>`).join('');
+    mbox.innerHTML = rows2 ? '<table class="svc-table"><tr><th>messenger id</th><th>ReceiveBytes</th><th>SendtBytes</th></tr>' + rows2 + '</table>'
+      : '<div class="muted">暂无数据</div>';
+  }
+}
+
+/* ── 配置 ──────────────────────────────────────────────── */
+async function loadConfig() {
+  renderConfig();
+  const j = await api('/api/config');
+  if (!j || curPanel !== 'config') return;
+  $('cfg-host').value = j.server_host || '';
+  $('cfg-cport').value = j.control_port || '';
+  $('cfg-bport').value = j.beacon_port || '';
+  $('cfg-kcp').checked = !!j.kcp;
+  $('cfg-fec').checked = !!j.fec;
+  $('cfg-relay').checked = !!j.relay;
+  $('cfg-relayonly').checked = !!j.relay_only;
+  $('cfg-meta').textContent = '机 ID ' + (j.machine_id || '') + ' · 机名 ' + (j.machine_name || '（默认）') + ' · 分组 ' + (j.group_id || '');
+}
+function renderConfig() {
+  if ($('panel-config').innerHTML) return;
+  $('panel-config').innerHTML = `
+  <div class="card">
+    <div class="section-title">运行配置（/api/config）</div>
+    <div class="muted mb-16" id="cfg-meta"></div>
+    <div class="row-2">
+      <div class="form-group"><label>信令服务器地址</label><input id="cfg-host" type="text" placeholder="1.2.3.4"></div>
+      <div class="form-group"><label>控制端口</label><input id="cfg-cport" type="number" placeholder="1802"></div>
+      <div class="form-group"><label>信标端口</label><input id="cfg-bport" type="number" placeholder="1802"></div>
+    </div>
+    <div class="form-group"><label><input id="cfg-kcp" type="checkbox"> UDP 隧道启用 KCP 可靠层</label></div>
+    <div class="form-group"><label><input id="cfg-fec" type="checkbox"> UDP 隧道启用块级 FEC（优先于 KCP）</label></div>
+    <div class="form-group"><label><input id="cfg-relay" type="checkbox"> P2P 失败时回退服务端中继</label></div>
+    <div class="form-group"><label><input id="cfg-relayonly" type="checkbox"> 跳过 P2P，直接走服务端中继</label></div>
+    <div class="toolbar">
+      <button class="btn btn-primary" onclick="saveConfig()">保存配置</button>
+      <button class="btn btn-ghost" onclick="loadConfig()">重新读取</button>
+    </div>
+    <div class="muted">保存会写 rlinker-agent.config.json 并热更新 kcp/fec/relay 开关；地址/端口需重启生效。</div>
+  </div>`;
+}
+async function saveConfig() {
+  const body = {
+    server_host: ($('cfg-host').value || '').trim(),
+    control_port: Number(($('cfg-cport').value || '0')),
+    beacon_port: Number(($('cfg-bport').value || '0')),
+    kcp: $('cfg-kcp').checked, fec: $('cfg-fec').checked,
+    relay: $('cfg-relay').checked, relay_only: $('cfg-relayonly').checked
+  };
+  const j = await api('/api/config', { method: 'POST', body: JSON.stringify(body) });
+  if (j && j.ok) { toast(j.note || '已保存', 'success'); loadConfig(); }
+  else { toast('保存失败：' + ((j && j.error) || '未知原因'), 'error'); }
+}
+
+/* ── 启动 ─────────────────────────────────────────────── */
+(function init() {
+  try {
+    const th = localStorage.getItem(THEME_KEY);
+    if (th) document.documentElement.classList.toggle('light', th === 'light');
+  } catch (e) { }
+  bindNav();
+  window.addEventListener('hashchange', () => { if (token) switchPanel(panelFromHash()); });
+  $('login').style.display = '';
+  $('app').style.display = 'none';
+  const t = readToken();
+  if (t) {
+    token = t;
+    api('/api/status').then(j => {
+      if (j && j.connected !== undefined) enterApp();
+      else logout();
+    }).catch(() => { token = ''; logout(); });
+  }
+})();

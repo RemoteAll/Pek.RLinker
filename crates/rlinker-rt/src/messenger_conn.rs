@@ -289,9 +289,13 @@ impl MessengerConn {
                         }
                     }
                 }
-                // 连接结束：仍在等待的请求以 NOT_CONNECT 结束（对齐 C# `SendReply` 的 NOT_CONNECT 语义）。
-                // 只有「还是自己这一代」才清 —— 已 `attach` 新连接时不能动新连接的等待者。
+                // 连接结束（对端关了 / 读失败）：本代连接作废 —— 先清写通道，
+                // 让 `is_closed()`（= C# `IConnection.Connected`）**立刻**为 true，
+                // 不必等写任务在下一个 3s 心跳里写失败才发现；
+                // 仍在等待的请求以 NOT_CONNECT 结束（对齐 C# `SendReply` 的 NOT_CONNECT 语义）。
+                // 只有「还是自己这一代」才清 —— 已 `attach` 新连接时不能动新连接的写通道与等待者。
                 if inner.generation.load(Ordering::SeqCst) == gen {
+                    *inner.tx.lock().unwrap() = None;
                     inner.drain_pending();
                 }
             })

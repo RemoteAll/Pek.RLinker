@@ -1300,6 +1300,9 @@ const RESIGN_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_sec
 pub struct AppState {
     pub config: Mutex<AgentConfig>,
     pub connected: AtomicBool,
+    /// C# `SignInClientTransfer.SignInTask` 的「未连接 → 重登」是否已有后台重试在跑
+    /// （避免 10s 定时与 `ResignIn` 失败分支各 spawn 一条，互相抢登录）
+    pub resign_retrying: AtomicBool,
     /// C# `SignInClientState.Super`（登录后 `19 CheckSuper` 的结果）
     pub super_: AtomicBool,
     pub transfer: Mutex<Option<Transfer>>,
@@ -1424,6 +1427,14 @@ impl AppState {
     pub fn get_transfer(&self) -> Option<Transfer> {
         self.transfer.lock().unwrap().clone()
     }
+    /// C# `SignInClientState.Connected`（`Connection != null && Connection.Connected`）：
+    /// 直接看 messenger 通道是否还活着（不等 10s `SignInTask` 刷新 `connected` 标志）。
+    pub fn is_signal_connected(&self) -> bool {
+        match self.get_transfer() {
+            Some(t) => t.signal.is_connected(),
+            None => false,
+        }
+    }
     pub fn set_transfer(&self, t: Transfer) {
         *self.transfer.lock().unwrap() = Some(t);
     }
@@ -1466,6 +1477,7 @@ impl AppState {
         match t.signal.resign_in(Some(ctx.control_addr), &sign).await {
             Ok(resp) => {
                 log::info!("ReSignIn 成功：machine_id={}", resp.machine_id);
+                self.connected.store(true, Ordering::SeqCst);
                 self.after_sign_in(&t, &cfg, &name, &resp).await;
                 Ok(resp.machine_id)
             }
@@ -1474,6 +1486,10 @@ impl AppState {
                     "ReSignIn 失败（{}s 后重试）：{e}",
                     RESIGN_RETRY_INTERVAL.as_secs()
                 );
+                // 后台已有重试在跑就不叠一条（`SignInTask` 每 10s 也会来调本函数）
+                if self.resign_retrying.swap(true, Ordering::SeqCst) {
+                    return Err(format!("重新登录失败：{e}（后台已有重试在跑）"));
+                }
                 let st = self.clone();
                 let t2 = t.clone();
                 tokio::spawn(async move {
@@ -1486,6 +1502,7 @@ impl AppState {
                             cfg.machine_name.clone()
                         };
                         let Some(ctx) = st.signin_ctx.lock().unwrap().clone() else {
+                            st.resign_retrying.store(false, Ordering::SeqCst);
                             break;
                         };
                         let net_json = ctx.net_state.lock().unwrap().args_net_json();
@@ -1515,6 +1532,8 @@ impl AppState {
                         match t2.signal.resign_in(Some(ctx.control_addr), &sign).await {
                             Ok(resp) => {
                                 log::info!("ReSignIn 重试成功：machine_id={}", resp.machine_id);
+                                st.connected.store(true, Ordering::SeqCst);
+                                st.resign_retrying.store(false, Ordering::SeqCst);
                                 st.after_sign_in(&t2, &cfg, &name, &resp).await;
                                 break;
                             }
@@ -2192,6 +2211,12 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
     if method == "GET" && (path == "/" || path == "/index.html") {
         return respond_html(&mut stream, INDEX_HTML).await;
     }
+    if method == "GET" && path == "/assets/app.css" {
+        return respond_asset(&mut stream, "text/css; charset=utf-8", APP_CSS).await;
+    }
+    if method == "GET" && path == "/assets/app.js" {
+        return respond_asset(&mut stream, "application/javascript; charset=utf-8", APP_JS).await;
+    }
     if method == "GET" && path == "/api/config" {
         if !authorized(&headers, query, &state.token) {
             return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
@@ -2243,8 +2268,25 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
                     }
                     serde_json::to_string_pretty(&*cfg).unwrap_or_default()
                 };
-                let _ = std::fs::write("rlinker-agent.config.json", saved);
-                return respond_json(&mut stream, 200, r#"{"ok":true,"note":"已保存到 rlinker-agent.config.json，部分项需重启生效"}"#).await;
+                let cfg_path = agent_config_path();
+                if let Err(e) = std::fs::write(&cfg_path, saved) {
+                    log::warn!(
+                        "保存配置失败（写 {}）：{e}",
+                        cfg_path.display()
+                    );
+                    let msg = serde_json::json!({
+                        "ok": false,
+                        "error": format!("写配置文件失败（{}）：{e}", cfg_path.display())
+                    });
+                    return respond_json(&mut stream, 200, &msg.to_string()).await;
+                }
+                log::info!("配置已保存：{}", cfg_path.display());
+                let note = format!(
+                    "已保存到 {}（地址/端口需重启生效，kcp/fec/relay 已热更新）",
+                    cfg_path.display()
+                );
+                let msg = serde_json::json!({ "ok": true, "note": note, "path": cfg_path.display().to_string() });
+                return respond_json(&mut stream, 200, &msg.to_string()).await;
             }
             Err(e) => {
                 let msg = format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#);
@@ -2272,7 +2314,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
             .collect::<Vec<_>>();
         let body = serde_json::json!({
             "machine_id": cfg.machine_id,
-            "connected": state.connected.load(Ordering::Relaxed),
+            "connected": state.is_signal_connected(),
             "server": format!("{}:{}", cfg.server_host, cfg.control_port),
             "beacon_port": cfg.beacon_port,
             "kcp": cfg.kcp,
@@ -3394,7 +3436,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
                 "machine_name": cfg.machine_name,
                 "group_id": cfg.group_id,
                 "version": rlinker_core::signin_signal::APP_VERSION,
-                "connected": state.connected.load(std::sync::atomic::Ordering::Relaxed),
+                "connected": state.is_signal_connected(),
                 "super": state.super_.load(std::sync::atomic::Ordering::Relaxed),
             })
         };
@@ -6864,6 +6906,16 @@ async fn portmap_action(
     }
 }
 
+/// 运行期配置文件路径：**exe 所在目录**（C# `SetCurrentDirectory(AppContext.BaseDirectory)`；
+/// 与 updater 的工作目录一致）。文件缺失时按命令行/默认值跑，`/api/config` 保存会生成它。
+pub(crate) fn agent_config_path() -> std::path::PathBuf {
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")));
+    dir.join("rlinker-agent.config.json")
+}
+
 fn authorized(headers: &str, query: &str, token: &str) -> bool {
     if token.is_empty() {
         return true;
@@ -6901,6 +6953,21 @@ async fn respond_json(stream: &mut TcpStream, code: u16, body: &str) -> std::io:
     stream.shutdown().await
 }
 
+/// 静态资源（面板 css / js）：不缓存（面板随二进制更新）。
+async fn respond_asset(
+    stream: &mut TcpStream,
+    content_type: &str,
+    body: &str,
+) -> std::io::Result<()> {
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    stream.write_all(resp.as_bytes()).await?;
+    stream.shutdown().await
+}
+
 async fn respond_html(stream: &mut TcpStream, html: &str) -> std::io::Result<()> {
     let resp = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -6911,146 +6978,10 @@ async fn respond_html(stream: &mut TcpStream, html: &str) -> std::io::Result<()>
     stream.shutdown().await
 }
 
-const INDEX_HTML: &str = r##"<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Pek.RLinker 配置</title>
-<style>
-body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:24px}
-.card{max-width:760px;margin:0 auto;background:#1e293b;border-radius:12px;padding:20px}
-h1{font-size:18px;margin:0 0 16px}
-label{display:block;font-size:13px;color:#94a3b8;margin:10px 0 4px}
-input{width:100%;box-sizing:border-box;background:#0f172a;border:1px solid #334155;border-radius:8px;color:#e2e8f0;padding:8px}
-button{background:#3b82f6;border:0;color:#fff;border-radius:8px;padding:8px 14px;cursor:pointer;margin-top:12px}
-button.secondary{background:#475569}
-.row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-pre{background:#0f172a;border-radius:8px;padding:12px;overflow:auto;font-size:12px}
-.status{font-size:13px;color:#94a3b8;margin-top:8px}
-</style></head><body>
-<div class="card">
-<h1>Pek.RLinker 配置（Web）</h1>
-<label>访问令牌（若服务未设 token 可留空）</label>
-<input id="token" placeholder="token" />
-<label>信令服务器地址</label>
-<input id="server_host" placeholder="1.2.3.4" />
-<div class="row">
-<div><label>控制端口</label><input id="control_port" type="number" /></div>
-<div><label>信标端口</label><input id="beacon_port" type="number" /></div>
-</div>
-<label style="display:flex;align-items:center;gap:8px"><input id="kcp" type="checkbox" style="width:auto" />UDP 隧道启用 KCP 可靠层（对后续新建的隧道生效）</label>
-<label style="display:flex;align-items:center;gap:8px"><input id="fec" type="checkbox" style="width:auto" />UDP 隧道启用块级 FEC（10 源 + 4 修复，抗丢包；优先于 KCP）</label>
-<label style="display:flex;align-items:center;gap:8px"><input id="relay" type="checkbox" style="width:auto" />P2P 失败时回退到服务端中继（TcpRelay，带宽经服务端）</label>
-<label style="display:flex;align-items:center;gap:8px"><input id="relay_only" type="checkbox" style="width:auto" />跳过 P2P，直接走服务端中继（relay-only）</label>
-<button onclick="saveConfig()">保存配置</button>
-<button class="secondary" onclick="loadAll()">刷新</button>
-<label>连接到对端机 ID</label>
-<input id="peer" placeholder="peer-machine-id" />
-<button onclick="connectPeer()">发起打洞连接</button>
-<label>SOCKS5 代理本地端口（经当前对端出口）</label>
-<input id="socks_port" type="number" value="1080" />
-<button class="secondary" onclick="enableSocks5()">启用 SOCKS5</button>
-<label>虚拟组网：本机虚拟 IP（如 10.0.0.1/24）</label>
-<input id="vnet_vip" placeholder="10.0.0.1/24" />
-<label>虚拟组网：对端 VIP（如 10.0.0.2=B，多个用逗号分隔）</label>
-<input id="vnet_peers" placeholder="10.0.0.2=B" />
-<button class="secondary" onclick="saveVnet()">保存虚拟组网</button>
-<button onclick="startVnet()">启动虚拟网卡</button>
-<button class="secondary" onclick="stopVnet()">关闭虚拟网卡</button>
-<label>端口映射（UPnP IGD / NAT-PMP）：内网端口</label>
-<input id="pm_internal" type="number" placeholder="18082" />
-<label>外网端口（留空则与内网端口相同）</label>
-<input id="pm_external" type="number" placeholder="18082" />
-<button class="secondary" onclick="pmDiscover()">扫描 UPnP / NAT-PMP 网关</button>
-<button onclick="pmAdd()">添加端口映射</button>
-<button class="secondary" onclick="pmList()">查看网关映射</button>
-<div class="status" id="status"></div>
-<pre id="out">{"..."}</pre>
-</div>
-<script>
-const $=id=>document.getElementById(id);
-function token(){return $('token').value.trim();}
-async function api(path,opt){
-  opt=opt||{};opt.headers=Object.assign({'Content-Type':'application/json','X-Token':token()},opt.headers||{});
-  const r=await fetch(path,opt);return await r.json();
-}
-async function loadAll(){
-  try{
-    const cfg=await api('/api/config');
-    $('server_host').value=cfg.server_host||'';$('control_port').value=cfg.control_port||'';
-    $('beacon_port').value=cfg.beacon_port||'';
-    $('kcp').checked=!!cfg.kcp;
-    $('fec').checked=!!cfg.fec;
-    $('relay').checked=!!cfg.relay;
-    $('relay_only').checked=!!cfg.relay_only;
-    const st=await api('/api/status');
-    $('out').textContent=JSON.stringify(st,null,2);
-    $('status').textContent=st.connected?('已连接信令服务 '+st.server+'，隧道数 '+st.connections.length):'未连接信令服务';
-    const vn=await api('/api/vnet');
-    $('vnet_vip').value=vn.vip?(vn.vip+(vn.vip.indexOf(':')<0?('/'+vn.prefix):'')):'';
-    $('vnet_peers').value=Object.entries(vn.peers||{}).map(([k,v])=>k+'='+v).join(',');
-  }catch(e){$('status').textContent='加载失败: '+e;}
-}
-async function saveConfig(){
-  const body={server_host:$('server_host').value.trim(),control_port:+$('control_port').value,beacon_port:+$('beacon_port').value,kcp:$('kcp').checked,fec:$('fec').checked,relay:$('relay').checked,relay_only:$('relay_only').checked};
-  const r=await api('/api/config',{method:'POST',body:JSON.stringify(body)});
-  $('out').textContent=JSON.stringify(r,null,2);$('status').textContent=r.ok?'已保存':'保存失败: '+(r.error||'');
-}
-async function pmDiscover(){
-  $('status').textContent='正在扫描 UPnP / NAT-PMP 网关...';
-  const r=await api('/api/portmap',{method:'POST',body:JSON.stringify({action:'discover'})});
-  $('out').textContent=JSON.stringify(r,null,2);
-  $('status').textContent=r.ok?('发现端口映射设备 '+(r.devices||[]).length+' 个'):('扫描失败: '+(r.error||''));
-}
-async function pmAdd(){
-  const internal=+$('pm_internal').value, external=+$('pm_external').value||internal;
-  if(!internal){$('status').textContent='请填内网端口';return;}
-  const r=await api('/api/portmap',{method:'POST',body:JSON.stringify({action:'add',protocol:'udp',internal_port:internal,external_port:external})});
-  $('out').textContent=JSON.stringify(r,null,2);
-  $('status').textContent=r.ok?'端口映射已添加':'添加失败: '+((r.errors||[]).join('；')||r.error||'');
-}
-async function pmList(){
-  const r=await api('/api/portmap',{method:'POST',body:JSON.stringify({action:'list'})});
-  $('out').textContent=JSON.stringify(r,null,2);
-  $('status').textContent=r.ok?('网关映射 '+(r.mappings||[]).length+' 条'):('查询失败: '+(r.error||''));
-}
-async function connectPeer(){
-  const to=$('peer').value.trim();if(!to){$('status').textContent='请输入对端机 ID';return;}
-  $('status').textContent='正在打洞...';
-  const r=await api('/api/connect',{method:'POST',body:JSON.stringify({to})});
-  $('out').textContent=JSON.stringify(r,null,2);
-  $('status').textContent=r.ok?('打洞成功: '+r.connection.transport+' '+r.connection.remote_addr):('打洞失败: '+(r.error||''));
-}
-async function enableSocks5(){
-  const to=$('peer').value.trim();if(!to){$('status').textContent='请先填对端机 ID';return;}
-  const r=await api('/api/socks5',{method:'POST',body:JSON.stringify({peer:to,local_port:+$('socks_port').value})});
-  $('out').textContent=JSON.stringify(r,null,2);
-  $('status').textContent=r.ok?('SOCKS5 已启用 127.0.0.1:'+r.local_port+' -> '+to):('启用失败: '+(r.error||''));
-}
-function parsePeers(){
-  const o={};
-  ($('vnet_peers').value||'').split(',').forEach(p=>{
-    const i=p.indexOf('=');
-    if(i>0){o[p.slice(0,i).trim()]=p.slice(i+1).trim();}
-  });
-  return o;
-}
-async function saveVnet(){
-  const r=await api('/api/vnet',{method:'POST',body:JSON.stringify({vip:$('vnet_vip').value.trim(),peers:parsePeers()})});
-  $('out').textContent=JSON.stringify(r,null,2);
-  $('status').textContent=r.ok?'虚拟组网已保存':'保存失败: '+(r.error||'');
-}
-async function startVnet(){
-  $('status').textContent='正在启动虚拟网卡...';
-  const r=await api('/api/vnet/device',{method:'POST',body:JSON.stringify({kind:'os',name:'rlinker'})});
-  $('out').textContent=JSON.stringify(r,null,2);
-  $('status').textContent=r.ok?('虚拟网卡已启动: '+r.device.name):('启动失败: '+(r.error||''));
-}
-async function stopVnet(){
-  const r=await api('/api/vnet/device/close',{method:'POST',body:'{}'});
-  $('out').textContent=JSON.stringify(r,null,2);
-  $('status').textContent=r.closed?'虚拟网卡已关闭':'没有运行中的虚拟网卡';
-}
-loadAll();
-</script></body></html>"##;
+/// 管理面板静态资源（与同生态面板同套主题/弹窗范式：`Pek.RDbProxy/res`、`Pek.RPanlServer/web`）
+const INDEX_HTML: &str = include_str!("../web/index.html");
+const APP_CSS: &str = include_str!("../web/app.css");
+const APP_JS: &str = include_str!("../web/app.js");
 
 
 #[cfg(test)]
