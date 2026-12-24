@@ -20,6 +20,9 @@ use rlinker_rt::transfer::Transfer;
 
 use web::{AgentConfig, AppState};
 
+/// C# `SignInClientTransfer.SignInTask` 的定时器间隔（`SetIntervalLong(..., 10000)`）。
+const SIGNIN_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+
 fn parse_args() -> AgentConfig {
     let mut cfg = AgentConfig {
         machine_id: format!("agent-{:08x}", rand::random::<u32>()),
@@ -220,13 +223,53 @@ async fn main() -> anyhow::Result<()> {
             ("signin-password".to_string(), config.super_password.clone()),
         ],
     };
-    let (signal, mut events) = signaling::connect(control_addr, &sign_info).await?;
+    // C# `SignInClientTransfer.SignInTask`（`SetIntervalLong(..., 10000)`）未连接分支：连不上就每 10s 重试，
+    // 直到成功（此前本项目首次失败直接 `?` 退出，服务端晚起就再也连不上）
+    let (signal, mut events) = {
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            match signaling::connect(control_addr, &sign_info).await {
+                Ok(v) => break v,
+                Err(e) => {
+                    log::warn!(
+                        "连接信令服务 {control_addr} 失败（第 {attempt} 次）：{e}；{}s 后重试",
+                        SIGNIN_RETRY_INTERVAL.as_secs()
+                    );
+                    tokio::time::sleep(SIGNIN_RETRY_INTERVAL).await;
+                }
+            }
+        }
+    };
     log::info!(
         "agent {} connected to signal {} (beacon udp/tcp port {})",
         config.machine_id,
         control_addr,
         config.beacon_port
     );
+
+    // C# `SignInClientTransfer.SignIn` 登录成功后：`GetServerVersion()`（`7 Version`）+ `CheckSuper()`（`19`）
+    match signal.signin_server_version().await {
+        Some(v) => log::info!("get server version:{v}"),
+        None => log::warn!("取服务端版本失败（`7 Version` 无响应）"),
+    }
+    let is_super = signal
+        .signin_check_super(&config.super_key, &config.super_password)
+        .await;
+    log::info!("CheckSuper：super={is_super}");
+    // C# `SignInClientTransfer.SignInTask` 已连接分支：每 10s `Exp()`（续期，回 `Hosts`；本项目恒空）
+    {
+        let sig = signal.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(SIGNIN_RETRY_INTERVAL).await;
+                let hosts = sig.signin_exp().await;
+                if !hosts.is_empty() {
+                    log::info!("Exp 回备用信令地址（Hosts）：{hosts:?}");
+                }
+            }
+        });
+    }
 
     // 组建打洞编排器
     let mut transfer = Transfer::new(
@@ -299,6 +342,7 @@ async fn main() -> anyhow::Result<()> {
         config: Mutex::new(config.clone()),
         updater,
         connected: AtomicBool::new(true),
+        super_: AtomicBool::new(is_super),
         transfer: Mutex::new(None),
         connections: Mutex::new(Vec::new()),
         tuntap,

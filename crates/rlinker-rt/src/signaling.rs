@@ -23,6 +23,7 @@ use rlinker_core::signin_signal::{
     parse_signin_user_ids_payload, SIGNIN_CHECK_SUPER, SIGNIN_DELETE, SIGNIN_EXP,
     SIGNIN_EXISTS, SIGNIN_IDS, SIGNIN_LIST, SIGNIN_NAMES, SIGNIN_NEW_ID, SIGNIN_OFFLINES,
     SIGNIN_ONLINE, SIGNIN_SET_NAME_FORWARD, SIGNIN_SET_ORDER, SIGNIN_USERIDS, SIGNIN_V_1_3_1,
+    SIGNIN_VERSION,
 };
 use rlinker_core::reverse_signal::{
     reverse_infos_payload, reverse_messenger_ids as rev, ReverseProxyInfo,
@@ -449,6 +450,26 @@ impl SignalClient {
 
 
     // ---- 第 69 步：C# `SignInClientTransfer` / `SignInApiController` 的客户端侧 signin 消息 ----
+
+    /// `7 Version`（`SendReply`，C# `SignInClientTransfer.GetServerVersion`）：回服务端版本串
+    /// （C# `VersionHelper.Version`；本项目 = `APP_VERSION`）。
+    pub async fn signin_server_version(&self) -> Option<String> {
+        let resp = self
+            .messenger
+            .send_reply(SIGNIN_VERSION, Vec::new(), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK {
+            log::debug!("Version 失败：code={}", resp.code);
+            return None;
+        }
+        match parse_string_payload(&resp.payload) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                log::warn!("Version 响应解析失败（{} 字节）: {e}", resp.payload.len());
+                None
+            }
+        }
+    }
 
     /// `19 CheckSuper`（`SendReply`，C# `SignInClientTransfer.CheckSuper`）：
     /// payload = `KeyValuePair<string,string>` 两串无对象头；服务端回 `[1]`/`[0]` → 是否 super。

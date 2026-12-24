@@ -1203,6 +1203,8 @@ fn from_hex(s: &str) -> Option<Vec<u8>> {
 pub struct AppState {
     pub config: Mutex<AgentConfig>,
     pub connected: AtomicBool,
+    /// C# `SignInClientState.Super`（登录后 `19 CheckSuper` 的结果）
+    pub super_: AtomicBool,
     pub transfer: Mutex<Option<Transfer>>,
     pub connections: Mutex<Vec<ConnInfo>>,
     /// 虚拟网卡数据面代理（对齐 C# `linker.messenger.tuntap.client.TuntapProxy`，`tuntap` 通道，跑原始 IP 包）
@@ -2495,6 +2497,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
                 "group_id": cfg.group_id,
                 "version": rlinker_core::signin_signal::APP_VERSION,
                 "connected": state.connected.load(std::sync::atomic::Ordering::Relaxed),
+                "super": state.super_.load(std::sync::atomic::Ordering::Relaxed),
             })
         };
         return respond_json(&mut stream, 200, &resp.to_string()).await;

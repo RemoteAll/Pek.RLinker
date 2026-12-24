@@ -6009,6 +6009,13 @@ mod tests {
         .await
         .expect("B 登录应成功");
 
+        // 7 Version（C# `GetServerVersion`）：回服务端版本串
+        assert_eq!(
+            a.signin_server_version().await.as_deref(),
+            Some(APP_VERSION),
+            "`7 Version` 应回 APP_VERSION"
+        );
+
         // 19 CheckSuper：错的值 false、对的值 true
         assert!(!a.signin_check_super("wrong", "wrong").await, "错口令应 false");
         assert!(b.signin_check_super("snltty", "snltty").await, "对口令应 true");
