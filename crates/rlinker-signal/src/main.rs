@@ -201,6 +201,24 @@ async fn main() -> anyhow::Result<()> {
     rlinker_core::flow_signal::set_local_tz_offset(rlinker_rt::tz::local_tz_offset_seconds());
     let state = SignalState::new();
     state.set_super(&super_key, &super_password);
+    // C# `SignInConfigServerInfo.Enabled` / `.Anonymous`（默认都 true，同 `Config.cs:62-63`）；
+    // 用环境变量开关：`RLINKER_SIGNIN_ENABLED=0` / `RLINKER_SIGNIN_ANONYMOUS=0`
+    {
+        let env_bool = |k: &str, d: bool| -> bool {
+            std::env::var(k)
+                .map(|v| {
+                    !matches!(
+                        v.to_ascii_lowercase().as_str(),
+                        "0" | "false" | "off" | "no"
+                    )
+                })
+                .unwrap_or(d)
+        };
+        state.set_sign_in_flags(
+            env_bool("RLINKER_SIGNIN_ENABLED", true),
+            env_bool("RLINKER_SIGNIN_ANONYMOUS", true),
+        );
+    }
     state.set_white_list_config(&wlist_type, &wlist_value);
     // SQLite 持久化（C# 用一个 LiteDB `configs/db.db`；这里一个 SQLite 文件，走 Pek.RCode）。
     // 没传 `--db` 或传空串 → 用默认路径 `signal.db`（不提供「关闭持久化」开关）

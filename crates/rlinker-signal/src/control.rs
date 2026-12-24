@@ -1104,6 +1104,10 @@ pub struct SignalState {
     flow_messenger: Arc<rlinker_core::flow_stats::MessengerFlowStats>,
     /// C# `FlowResolver`（其它服务器上报的城市汇总：2705 Citys 用）
     flow_resolver: Arc<rlinker_core::flow_stats::FlowResolverStats>,
+    /// C# `SignInConfigServerInfo.Enabled`（`SignInArgsSuperServer.Validate`：false → 拒所有登录 `"sign in disabled"`）
+    sign_in_enabled: Arc<std::sync::atomic::AtomicBool>,
+    /// C# `SignInConfigServerInfo.Anonymous`（false 且非 super → `"need sign key and password"`）
+    sign_in_anonymous: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for SignalState {
@@ -1162,7 +1166,28 @@ impl SignalState {
             flow_reverse,
             flow_messenger,
             flow_resolver,
+            // C# `Config.cs:62-63` 默认都是 true
+            sign_in_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            sign_in_anonymous: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
+    }
+
+    /// C# `ISignInServerStore.Enabled` / `.Anonymous` 两个开关（默认都 true，同 `Config.cs:62-63`）。
+    pub fn set_sign_in_flags(&self, enabled: bool, anonymous: bool) {
+        self.sign_in_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        self.sign_in_anonymous
+            .store(anonymous, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn sign_in_enabled(&self) -> bool {
+        self.sign_in_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn sign_in_anonymous(&self) -> bool {
+        self.sign_in_anonymous
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// 某机 ID 的 `UserId`（C# `SignCacheInfo.UserId`：`SignInArgsUserIdServer.Validate` 取登录 args
@@ -2015,7 +2040,26 @@ async fn handle_messenger(
                 // Default：`SignInArgsUserIdServer` → `userid` 写 `UserId`（下面 `user_id` 取的就是它）；
                 // Low：`SignInArgsLimitServer` → 空实现。
                 let reject: Option<String> = {
-                    if signin_version_compare(&info.version, "v1.9.8", false) < 0 {
+                    // Default：`SignInArgsSuperServer.Validate`（C# 注册顺序在 `MachineKey` / `Version` 之前）：
+                    // ① `Enabled == false` → `"sign in disabled"`；② 有 `signin-key`+`signin-password`（或
+                    // `signin-secretkey`）就比对 super 凭据；③ 非 super 且 `Anonymous == false` →
+                    // `"need sign key and password"`
+                    let pre: Option<String> = if !state.sign_in_enabled() {
+                        Some("sign in disabled".to_string())
+                    } else {
+                        let super_ok = {
+                            let (sk, sp) = state.super_cred.lock().unwrap().clone();
+                            super_from_args(&info.args, &sk, &sp)
+                        };
+                        if !super_ok && !state.sign_in_anonymous() {
+                            Some("need sign key and password".to_string())
+                        } else {
+                            None
+                        }
+                    };
+                    if pre.is_some() {
+                        pre
+                    } else if signin_version_compare(&info.version, "v1.9.8", false) < 0 {
                         Some("need v1.9.8+".to_string())
                     } else {
                         let online = state.clients.lock().unwrap().contains_key(&machine_id_new);
@@ -7548,6 +7592,43 @@ mod tests {
         )
         .await;
         assert!(resp.status, "旧记录无 machineKey → 放行：msg={}", resp.msg);
+
+        // ---- `SignInArgsSuperServer.Validate`：`Enabled` / `Anonymous` 两个开关（C# 默认都 true）----
+        state.set_sign_in_flags(true, false);
+        let (_sa, _sa_in, resp) =
+            login(port, "SA", "SA-pc", "default", APP_VERSION, Vec::new()).await;
+        assert!(!resp.status, "Anonymous=false 时非 super 应被拒");
+        assert_eq!(resp.msg, "need sign key and password");
+        let (_sb, _sb_in, resp) = login(
+            port,
+            "SB",
+            "SB-pc",
+            "default",
+            APP_VERSION,
+            vec![
+                ("signin-key".to_string(), "snltty".to_string()),
+                ("signin-password".to_string(), "snltty".to_string()),
+            ],
+        )
+        .await;
+        assert!(resp.status, "super 应放行：msg={}", resp.msg);
+        // Enabled=false：连 super 也拒（`"sign in disabled"`）
+        state.set_sign_in_flags(false, false);
+        let (_sc, _sc_in, resp) = login(
+            port,
+            "SC",
+            "SC-pc",
+            "default",
+            APP_VERSION,
+            vec![
+                ("signin-key".to_string(), "snltty".to_string()),
+                ("signin-password".to_string(), "snltty".to_string()),
+            ],
+        )
+        .await;
+        assert!(!resp.status);
+        assert_eq!(resp.msg, "sign in disabled");
+        state.set_sign_in_flags(true, true);
     }
 
     /// 第 68 步：`SignInMessengerIds` 其余消息（1 List / 2 Delete / 4 SetNameForward / 8 Ids / 9 Exists /
