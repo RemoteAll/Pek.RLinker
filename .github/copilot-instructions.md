@@ -86,6 +86,7 @@
 | 默认端口 / 部署文档 | **第 112 步**：默认端口改为 **控制 61802 / 信标 61803 / 面板 61804**（`rlinker-signal` 与 `rlinker-agent` 同号；`--relay-port`/`--reverse-web-port` 默认 0 关；打洞传输仍是 `18180+ip[3]` UDP+TCP）。服务端要开：TCP 61802、UDP+TCP 61803（UDP 61802 可选）；客户端：TCP 61804（面板，同端口 http+https）、UDP+TCP `18180+ip[3]`。**端口/防火墙/启动命令/排错见 `docs/部署文档.md`** |
 | 打包 | **第 113 步**：`tools\pack.ps1`（`-Profile fast|release`、`-SkipLinux`）→ `dist\win-x64` + `dist\linux-x64`（含 `部署文档.md`）→ zip `dist\rlinker-<ver>-{win,linux}-x64.zip`；结尾**反向自检**（不得出现 `*.config.json`/`*.db`/`panel.pem|key`/`panel-sessions.json`/`Config\keys`）；`dist/` 已 gitignore |
 | 星尘托管 | **第 114 步**：`-RegisterAgent` / `-UnregisterAgent <StarAgent.config>`（+ `-AgentName`）在 agent/signal 两个 bin 都接 → 复用 `dhrust::staragent`（`Mode=11` 影子 + `ReloadOnChange`）；条目名 `RLinkerAgent` / `RLinkerSignal`；脚本 `tools\register-agent.ps1`（`-Which agent|signal`）与 `tools\register-agent.sh`（`-w`）**从 HaiLinXCom 复制改**，勿自写 |
+| 启停脚本 | **第 115 步**：照生态 `DH.IOT\deploy\single` 范式加仓库根 **`启动.bat`/`停止.bat`/`状态.bat`/`重启.bat`** + `tools\rlinker.ps1`（`start|stop|restart|status`；`Find-BinDir` 顺序 包根→`target\debug`→`target\fast`→`dist\win-x64`；首次自动生成 `rlinker-agent.config.json`（61802/61803/61804 + 随机口令 + web_tls=true）、PID 表 `run\pids.json`、日志 `Log\{signal,agent}.out.log`）；★ PS 5.1 坑：`Start-Process -ArgumentList @()` 报「参数为空」→ 用 splatting 且空参数不传；`pack.ps1` win stage 已把 4 个 bat + `tools\rlinker.ps1` 打进 `dist\win-x64` |
 | 依赖镜像 | `.cargo/config.toml` 已配 rsproxy-sparse |
 
 ## 常用命令

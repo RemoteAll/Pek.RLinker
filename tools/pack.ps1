@@ -30,6 +30,15 @@ foreach ($f in @('rlinker-signal.exe', 'rlinker-agent.exe')) {
     Copy-Item $p $winStage -Force
 }
 Copy-Item (Join-Path $root 'docs\部署文档.md') (Join-Path $winStage '部署文档.md') -Force
+# 双击启停脚本（照 DH.IOT deploy\single 范式）：包根 4 个 .bat + tools\rlinker.ps1
+foreach ($b in @('启动.bat', '停止.bat', '状态.bat', '重启.bat')) {
+    $src = Join-Path $root $b
+    if (-not (Test-Path $src)) { Write-Output ("MISSING " + $src); exit 1 }
+    Copy-Item $src $winStage -Force
+}
+$winTools = Join-Path $winStage 'tools'
+New-Item -ItemType Directory -Force -Path $winTools | Out-Null
+Copy-Item (Join-Path $root 'tools\rlinker.ps1') $winTools -Force
 Write-Output 'WIN-STAGE-OK'
 
 # 2) Linux 交叉构建（zig cc；见 docs\部署文档.md §6）
