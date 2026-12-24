@@ -3,6 +3,7 @@
 //! 嵌入式/服务器/桌面共用：连接信令服务、与其他 agent 打洞、建立隧道并回显验证；
 //! 同时启动 Web 配置面板（HTTP）供浏览器 / Tauri / 手机端统一配置。
 
+mod updater;
 mod web;
 
 use std::collections::HashMap;
@@ -62,6 +63,43 @@ fn parse_args() -> AgentConfig {
         }
     }
     cfg
+}
+
+/// Updater 客户端命令行参数（C# `ConfigCommonInfo` 默认值；`--no-update-check` 关掉服务端检查）。
+struct UpdateCli {
+    url: String,
+    interval: u64,
+    check: bool,
+    sync2_server: bool,
+}
+
+fn parse_update_cli() -> UpdateCli {
+    let mut cli = UpdateCli {
+        url: rlinker_rt::updater::DEFAULT_UPDATE_URL.to_string(),
+        interval: rlinker_rt::updater::DEFAULT_UPDATE_INTERVAL_SECONDS,
+        check: true,
+        sync2_server: false,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--update-url" => {
+                if let Some(v) = args.next() {
+                    cli.url = v;
+                }
+            }
+            "--update-interval" => {
+                if let Some(v) = args.next().and_then(|v| v.parse().ok()) {
+                    cli.interval = v;
+                }
+            }
+            "--no-update-check" => cli.check = false,
+            // C# `UpdaterConfigClientInfo.Sync2Server`（默认 false；客户端 Web 接口可改）
+            "--sync2server" => cli.sync2_server = true,
+            _ => {}
+        }
+    }
+    cli
 }
 
 async fn resolve_ip(host: &str) -> Option<IpAddr> {
@@ -241,8 +279,25 @@ async fn main() -> anyhow::Result<()> {
         log::info!("FEC 已启用：转发读块降为 1200 字节（对齐 FEC 单符号容量）");
     }
     let tuntap = rlinker_rt::tuntap_proxy::TuntapProxy::new(config.machine_id.clone());
+    // Updater 客户端（C# `UpdaterClientTransfer` + `UpdaterHelper`：共用同一份 `updateInfo`）
+    let upd_cli = parse_update_cli();
+    let updater_state = Arc::new(Mutex::new(rlinker_rt::updater::UpdaterState::default()));
+    let updater_config = Arc::new(Mutex::new(rlinker_rt::updater::UpdaterConfig {
+        update_url: upd_cli.url,
+        interval_seconds: upd_cli.interval,
+        check_update: upd_cli.check,
+    }));
+    let updater_helper = rlinker_rt::updater::UpdaterHelper::new(
+        updater_state.clone(),
+        updater_config.clone(),
+        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+    );
+    let updater =
+        updater::UpdaterClient::new(updater_state.clone(), updater_helper, config.machine_id.clone());
+    updater.set_sync2_server(upd_cli.sync2_server);
     let state = Arc::new(AppState {
         config: Mutex::new(config.clone()),
+        updater,
         connected: AtomicBool::new(true),
         transfer: Mutex::new(None),
         connections: Mutex::new(Vec::new()),
@@ -262,6 +317,10 @@ async fn main() -> anyhow::Result<()> {
     // 虚拟网卡收包任务（TuntapProxy 的 ip_sink → 写设备 / 网对网转发）
     state.spawn_vnet_rx();
     state.set_transfer(transfer.clone());
+    // C# `UpdaterClientTransfer.Init`（首次登录成功）：`UpdateTask()`（先跑一次 2620 再按 3s/15s 定时）
+    // + `updateInfo.Update()`
+    state.updater.spawn_update_task(signal.clone());
+    state.updater.touch();
 
     // 启动 Web 配置
     {
@@ -688,32 +747,46 @@ async fn main() -> anyhow::Result<()> {
                     ),
                 }
             }
-            // Updater 客户端事件（C# `UpdaterClientMessenger`：2604/2602/2616/2606/2610/2612）——
-            // 落到 agent 的 `UpdaterClient`（第 62 步接），现在先记日志不丢事件。
-            SignalEvent::UpdaterConfirm { info } => log::info!(
-                "UpdaterConfirm：version={:?} machine_id={:?}（UpdaterClient 未接，忽略）",
-                info.version,
-                info.machine_id
-            ),
-            SignalEvent::UpdaterUpdate { info } => log::debug!(
-                "UpdaterUpdate：machine_id={:?} status={}",
-                info.machine_id,
-                info.status
-            ),
-            SignalEvent::UpdaterUpdate170 { info } => log::debug!(
-                "UpdaterUpdate170：machine_id={:?} status={}",
-                info.machine_id,
-                info.status
-            ),
+            // Updater 客户端事件（C# `UpdaterClientMessenger`：2604/2602/2616/2606/2610/2612）
+            SignalEvent::UpdaterConfirm { info } => {
+                log::info!(
+                    "UpdaterConfirm：version={:?} machine_id={:?}",
+                    info.version,
+                    info.machine_id
+                );
+                state
+                    .updater
+                    .confirm(info.version.as_deref().unwrap_or_default());
+            }
+            SignalEvent::UpdaterUpdate { info } => {
+                log::debug!(
+                    "UpdaterUpdate：machine_id={:?} status={}",
+                    info.machine_id,
+                    info.status
+                );
+                state.updater.update(&info);
+            }
+            SignalEvent::UpdaterUpdate170 { info } => {
+                log::debug!(
+                    "UpdaterUpdate170：machine_id={:?} status={}",
+                    info.machine_id,
+                    info.status
+                );
+                state.updater.update170(&info);
+            }
             SignalEvent::UpdaterExit => {
                 log::warn!("UpdaterExit：收到重启指令（C# `Helper.AppExit(1)`）");
                 std::process::exit(1);
             }
             SignalEvent::UpdaterSubscribe { machine_id } => {
                 log::debug!("UpdaterSubscribe：{machine_id} 订阅了本机更新状态");
+                state.updater.subscribe_machine(&machine_id);
             }
             SignalEvent::UpdaterCheck => {
                 log::debug!("UpdaterCheck：服务端让本机马上查更新");
+                if let Some(t) = state.get_transfer() {
+                    state.updater.check(&t.signal);
+                }
             }
         }
     }

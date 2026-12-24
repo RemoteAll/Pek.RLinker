@@ -1149,6 +1149,8 @@ pub struct AppState {
     pub vnet: Mutex<VnetState>,
     /// 端口映射（UPnP IGD / NAT-PMP）状态
     pub portmap: Mutex<PortMapState>,
+    /// 更新客户端（C# `UpdaterClientTransfer`：`/api/updater/*` 与 2615/2620 状态机，第 62 步）
+    pub updater: crate::updater::UpdaterClient,
     pub token: String,
 }
 

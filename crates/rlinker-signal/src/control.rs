@@ -3529,6 +3529,12 @@ async fn handle_messenger(
                 // 四个都是「回当前服务器更新状态」的查询，字段取自 `updaterServerTransfer.Get()`；
                 // 170 起是 `UpdaterInfo170`，184 起补 `ServerVersion = VersionHelper.Version`，186 再补 `Sync2Server`。
                 let u = state.updater.lock().unwrap().clone();
+                log::debug!(
+                    "updater UpdateServer 查询 id={}：status={} version={:?}",
+                    wrap.messenger_id,
+                    u.status,
+                    u.version
+                );
                 let payload = if wrap.messenger_id == upd::UPDATE_SERVER {
                     UpdaterInfo {
                         version: u.version,
