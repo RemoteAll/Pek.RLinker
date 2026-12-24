@@ -46,6 +46,16 @@ use rlinker_core::tuntap_signal::{
     TT_SET_ID, TT_SET_ID_FORWARD, TT_STOP, TT_STOP_FORWARD, TT_SUBSCRIBE_FORWARD_TEST,
     TT_SUBSCRIBE_FORWARD_TEST_FORWARD, TT_UPDATE, TT_UPDATE_FORWARD,
 };
+use rlinker_core::socks5_signal::{self as s5, Socks5Info};
+use rlinker_core::access_signal::{
+    self as acc, AccessBitsUpdateInfo, AccessUpdateInfo, ApiPasswordUpdateInfo,
+};
+use rlinker_core::mesh_signal::{
+    parse_mesh_nodes_payload, MESH_NODES, MESH_NODES_FORWARD,
+};
+use rlinker_core::sync_signal::{
+    SyncInfo, CONFIG_SYNC, CONFIG_SYNC_184, CONFIG_SYNC_184_FORWARD, CONFIG_SYNC_FORWARD,
+};
 use rlinker_core::tunnel_signal::{
     kvp_port_del_payload, kvp_port_mapping_payload, parse_ip_strings, PortMappingInfo,
     TunnelLocalNetworkInfo, TunnelSetRouteLevelInfo, TunnelTransportInfo as WireTunnelTransportInfo,
@@ -120,6 +130,22 @@ pub enum SignalEvent {
         payload: Vec<u8>,
         respond: oneshot::Sender<Option<Vec<u8>>>,
     },
+    /// ConfigMessenger `Sync`(2507) / `Sync184`(2509)：同组某端把配置数据同步过来
+    /// （C# `SyncClientMessenger.Sync/Sync184` → `SyncTreansfer.Sync(info)` → `ISync.SetData`）。
+    ConfigSync { info: SyncInfo },
+    /// MeshMessenger `Nodes`(3107)：同组某端问本机的 mesh 节点历史（应答 = `List<string>`）
+    MeshNodes {
+        respond: oneshot::Sender<Option<Vec<u8>>>,
+    },
+    /// AccessMessenger `SetApiPassword`(3007)：同组某端下发 API 口令（C# `apiStore.SetApiPassword` + `apiServer.SetPassword`）
+    SetApiPassword { password: String },
+    /// AccessMessenger `AccessStrUpdate`(3009)：同组某端下发权限位图（C# `accessStore.SetAccess`）
+    AccessBitsUpdate { info: AccessBitsUpdateInfo },
+    /// Socks5Messenger `Run`(2900) / `Stop`(2902)：同组某端让本机启/停 SOCKS5 监听（C# `Socks5Transfer.Retstart/Stop`）
+    Socks5Run,
+    Socks5Stop,
+    /// Socks5Messenger `Update`(2904)：下发 `Socks5Info`（C# `Socks5Transfer.UpdateConfig`）
+    Socks5Update { info: Socks5Info },
 }
 
 /// 信令客户端句柄。
@@ -211,6 +237,111 @@ impl SignalClient {
     }
 
     // ---- TunnelMessenger 发起侧（9 条 `*Forward`，C# `TunnelApiController`）----
+
+    /// `Socks5MessengerIds.RunForward`（2901，`SendOnly`）：载荷 = `string(目标机 ID)` → 让对端启动 SOCKS5 监听。
+    pub async fn socks5_run_forward(&self, to: &str) -> bool {
+        self.messenger
+            .send_only(s5::SOCKS5_RUN_FORWARD, string_payload(to))
+            .await
+    }
+
+    /// `Socks5MessengerIds.StopForward`（2903，`SendOnly`）：让对端停掉 SOCKS5 监听。
+    pub async fn socks5_stop_forward(&self, to: &str) -> bool {
+        self.messenger
+            .send_only(s5::SOCKS5_STOP_FORWARD, string_payload(to))
+            .await
+    }
+
+    /// `Socks5MessengerIds.UpdateForward`（2905，`SendOnly`）：载荷 = `Socks5Info`（`machine_id` = 目标）。
+    pub async fn socks5_update_forward(&self, info: &Socks5Info) -> bool {
+        self.messenger
+            .send_only(s5::SOCKS5_UPDATE_FORWARD, info.serialize())
+            .await
+    }
+
+    /// `AccessMessengerIds.AccessForward`（3004，`SendReply`）：载荷 = `AccessUpdateInfo`
+    /// （服务端把 `FromMachineId` 改成请求方）→ 回对端的原始回包（通常是 `[1]`）。
+    pub async fn access_forward(&self, info: &AccessUpdateInfo) -> Vec<u8> {
+        let resp = self
+            .messenger
+            .send_reply(acc::ACCESS_FORWARD, info.serialize(), SIGNAL_TIMEOUT)
+            .await;
+        resp.payload
+    }
+
+    /// `AccessMessengerIds.AccessUpdateForward`（3006，`SendReply`）：同上。
+    pub async fn access_update_forward(&self, info: &AccessUpdateInfo) -> Vec<u8> {
+        let resp = self
+            .messenger
+            .send_reply(acc::ACCESS_UPDATE_FORWARD, info.serialize(), SIGNAL_TIMEOUT)
+            .await;
+        resp.payload
+    }
+
+    /// `AccessMessengerIds.AccessStrUpdateForward`（3010，`SendReply`）：载荷 = `AccessBitsUpdateInfo`。
+    pub async fn access_str_update_forward(&self, info: &AccessBitsUpdateInfo) -> Vec<u8> {
+        let resp = self
+            .messenger
+            .send_reply(acc::ACCESS_STR_UPDATE_FORWARD, info.serialize(), SIGNAL_TIMEOUT)
+            .await;
+        resp.payload
+    }
+
+    /// `AccessMessengerIds.SetApiPasswordForward`（3008，`SendReply`）：载荷 = `ApiPasswordUpdateInfo`
+    /// → 服务端回 `[1]`（找到目标）/ `[0]`（找不到）。
+    pub async fn set_api_password_forward(&self, machine_id: &str, password: &str) -> bool {
+        let info = ApiPasswordUpdateInfo {
+            machine_id: machine_id.to_string(),
+            password: password.to_string(),
+        };
+        let resp = self
+            .messenger
+            .send_reply(acc::SET_API_PASSWORD_FORWARD, info.serialize(), SIGNAL_TIMEOUT)
+            .await;
+        resp.code == RESPONSE_CODE_OK && resp.payload.as_slice() == HELPER_TRUE
+    }
+
+    /// `MeshMessengerIds.NodesForward`（3108，`SendReply`）：载荷 = `string(目标机 ID)` →
+    /// 服务端 `SendReply 3107` 到对端 → 对端回 `List<string>`（mesh 节点历史）。
+    pub async fn mesh_nodes_forward(&self, to: &str) -> Vec<String> {
+        let resp = self
+            .messenger
+            .send_reply(MESH_NODES_FORWARD, string_payload(to), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK || resp.payload.is_empty() {
+            log::debug!(
+                "Mesh NodesForward 无数据：对端={to} 响应码={} 载荷={} 字节",
+                resp.code,
+                resp.payload.len()
+            );
+            return Vec::new();
+        }
+        match parse_mesh_nodes_payload(&resp.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!(
+                    "Mesh NodesForward 响应解析失败（对端={to}，{} 字节）: {e}",
+                    resp.payload.len()
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    /// `ConfigMessengerIds.SyncForward`（2508，`SendOnly`）：把配置数据同步给同组其它在线端
+    /// （C# `SyncTreansfer.Sync(name, ids, data)` / `Sync(names, ids)`）。
+    pub async fn config_sync_forward(&self, info: &SyncInfo) -> bool {
+        self.messenger
+            .send_only(CONFIG_SYNC_FORWARD, info.serialize())
+            .await
+    }
+
+    /// `ConfigMessengerIds.Sync184Forward`（2510，`SendOnly`）：同上，`ids` 非空时只发给命中的端。
+    pub async fn config_sync184_forward(&self, info: &SyncInfo) -> bool {
+        self.messenger
+            .send_only(CONFIG_SYNC_184_FORWARD, info.serialize())
+            .await
+    }
 
     /// `RouteLevelForward`（2012，`SendOnly`）：把 `TunnelSetRouteLevelInfo` 转给对端（C# `SetRouteLevel` 的 else 分支）。
     pub async fn send_route_level_forward(&self, info: &TunnelSetRouteLevelInfo) -> bool {
@@ -1382,6 +1513,97 @@ async fn handle_inbound(
                 req.respond(code, payload);
             });
         }
+        s5::SOCKS5_RUN | s5::SOCKS5_STOP => {
+            // C# `Socks5ClientMessenger.Run/Stop`：无载荷、不回包
+            let ev = if req.wrap.messenger_id == s5::SOCKS5_RUN {
+                SignalEvent::Socks5Run
+            } else {
+                SignalEvent::Socks5Stop
+            };
+            if ev_tx.send(ev).await.is_err() {
+                log::debug!("Socks5 事件无法送出（上层已退出）");
+            }
+        }
+        s5::SOCKS5_UPDATE => match Socks5Info::deserialize(&req.wrap.payload) {
+            Ok(Some(info)) => {
+                let _ = ev_tx.send(SignalEvent::Socks5Update { info }).await;
+            }
+            Ok(None) => log::warn!("Socks5 Update 载荷为 null"),
+            Err(e) => log::warn!(
+                "Socks5 Update 载荷解析失败（{} 字节）: {e}",
+                req.wrap.payload.len()
+            ),
+        },
+        acc::ACCESS | acc::ACCESS_UPDATE => {
+            // C# `AccessClientMessenger.AccessUpdate` / `AccessClientMessenger.Access`：什么都不做，回 `[1]`
+            req.respond(RESPONSE_CODE_OK, HELPER_TRUE.to_vec());
+        }
+        acc::SET_API_PASSWORD => match rlinker_core::tuntap_signal::parse_string_payload(
+            &req.wrap.payload,
+        ) {
+            Ok(pw) => {
+                let _ = ev_tx
+                    .send(SignalEvent::SetApiPassword { password: pw })
+                    .await;
+                req.respond(RESPONSE_CODE_OK, HELPER_TRUE.to_vec());
+            }
+            Err(e) => {
+                log::warn!(
+                    "SetApiPassword 载荷解析失败（{} 字节）: {e}",
+                    req.wrap.payload.len()
+                );
+                req.respond(RESPONSE_CODE_ERROR, Vec::new());
+            }
+        },
+        acc::ACCESS_STR_UPDATE => match AccessBitsUpdateInfo::deserialize(&req.wrap.payload) {
+            Ok(Some(info)) => {
+                let _ = ev_tx.send(SignalEvent::AccessBitsUpdate { info }).await;
+                req.respond(RESPONSE_CODE_OK, HELPER_TRUE.to_vec());
+            }
+            Ok(None) => {
+                log::warn!("AccessStrUpdate 载荷为 null");
+                req.respond(RESPONSE_CODE_ERROR, Vec::new());
+            }
+            Err(e) => {
+                log::warn!(
+                    "AccessStrUpdate 载荷解析失败（{} 字节）: {e}",
+                    req.wrap.payload.len()
+                );
+                req.respond(RESPONSE_CODE_ERROR, Vec::new());
+            }
+        },
+        MESH_NODES => {
+            // C# `MeshClientMessenger.Nodes`：`connection.Write(serialize(meshStore.MeshHistory.History))`
+            let (otx, orx) = oneshot::channel();
+            if ev_tx
+                .send(SignalEvent::MeshNodes { respond: otx })
+                .await
+                .is_err()
+            {
+                req.respond(RESPONSE_CODE_ERROR, Vec::new());
+                return;
+            }
+            tokio::spawn(async move {
+                let (code, payload) = match orx.await {
+                    Ok(Some(p)) => (RESPONSE_CODE_OK, p),
+                    Ok(None) => (RESPONSE_CODE_ERROR, Vec::new()),
+                    Err(_) => return,
+                };
+                req.respond(code, payload);
+            });
+        }
+        CONFIG_SYNC | CONFIG_SYNC_184 => match SyncInfo::deserialize(&req.wrap.payload) {
+            Ok(Some(info)) => {
+                if ev_tx.send(SignalEvent::ConfigSync { info }).await.is_err() {
+                    log::debug!("ConfigSync 事件无法送出（上层已退出）");
+                }
+            }
+            Ok(None) => log::warn!("ConfigSync 载荷为 null"),
+            Err(e) => log::warn!(
+                "ConfigSync 载荷解析失败（{} 字节）: {e}",
+                req.wrap.payload.len()
+            ),
+        },
         TT_RUN => {
             // C# `TuntapClientMessenger.Run`（2200）：重启虚拟网卡设备
             if ev_tx.send(SignalEvent::TuntapRun).await.is_err() {

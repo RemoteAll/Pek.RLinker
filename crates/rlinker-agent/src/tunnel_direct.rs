@@ -462,6 +462,33 @@ pub fn network_json(n: &TunnelLocalNetworkInfo) -> serde_json::Value {
     })
 }
 
+/// C# `TunnelSyncTransports.GetData()`：`serialize(GetTunnelTransports(Helper.GlobalString))`。
+pub fn sync_transports_data(st: &TunnelDirectState) -> Vec<u8> {
+    transport_items_payload(&st.get_tunnel_transports(GLOBAL_STRING))
+}
+
+/// C# `TunnelSyncTransports.SetData(data)`：`SetTunnelTransports(Helper.GlobalString, Deserialize(data))`。
+pub fn sync_set_transports_data(st: &mut TunnelDirectState, data: &[u8]) -> bool {
+    let items = parse_transport_items_payload(data);
+    st.transports.insert(GLOBAL_STRING.to_string(), items);
+    true
+}
+
+/// 解析 `List<TunnelTransportItemInfo>`（配置同步 `TunnelTransports` 的数据）。
+pub fn parse_transport_items_payload(data: &[u8]) -> Vec<TunnelTransportItemInfo> {
+    let mut r = MpReader::new(data);
+    let mut out = Vec::new();
+    if let Ok(Some(n)) = r.collection_header() {
+        for _ in 0..n {
+            match TunnelTransportItemInfo::deserialize_from(&mut r) {
+                Ok(Some(v)) => out.push(v),
+                _ => break,
+            }
+        }
+    }
+    out
+}
+
 /// 解析 `List<PortMappingInfo>`（本机分支：`TunnelDirectState::request` 的输出再解回来）。
 pub fn parse_port_mappings_payload(data: &[u8]) -> Vec<PortMappingInfo> {
     let mut r = MpReader::new(data);

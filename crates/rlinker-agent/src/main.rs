@@ -386,6 +386,11 @@ async fn main() -> anyhow::Result<()> {
         vnet: Mutex::new(web::VnetState::default()),
         portmap: Mutex::new(web::PortMapState::default()),
         tunnel_direct: Mutex::new(tunnel_direct::TunnelDirectState::new()),
+        mesh_history: Mutex::new(Vec::new()),
+        access_bits: Mutex::new(None),
+        api_password: Mutex::new(None),
+        socks5_port: Mutex::new(1804),
+        socks5_running: AtomicBool::new(false),
         token,
     });
     // 虚拟网卡收包任务（TuntapProxy 的 ip_sink → 写设备 / 网对网转发）
@@ -857,6 +862,74 @@ async fn main() -> anyhow::Result<()> {
             SignalEvent::UpdaterSubscribe { machine_id } => {
                 log::debug!("UpdaterSubscribe：{machine_id} 订阅了本机更新状态");
                 state.updater.subscribe_machine(&machine_id);
+            }
+            SignalEvent::Socks5Run => {
+                // C# `Socks5ClientMessenger.Run` → `Socks5Transfer.Retstart()`（`tunnelProxy.Start(port)`）
+                state.socks5_running.store(true, std::sync::atomic::Ordering::Relaxed);
+                let port = *state.socks5_port.lock().unwrap();
+                log::info!("Socks5 Run：同组节点要求启动监听（port={port}；CIDR→机 ID 映射未移植，见决策记录）");
+            }
+            SignalEvent::Socks5Stop => {
+                // C# `Socks5ClientMessenger.Stop` → `Socks5Transfer.Stop()`
+                state.socks5_running.store(false, std::sync::atomic::Ordering::Relaxed);
+                log::info!("Socks5 Stop：同组节点要求停止监听");
+            }
+            SignalEvent::Socks5Update { info } => {
+                // C# `Socks5ClientMessenger.Update` → `Socks5Transfer.UpdateConfig(info)`：
+                // 记 port/lans，端口变了且正在跑（或该跑却没跑）→ 重启
+                let old_port = *state.socks5_port.lock().unwrap();
+                *state.socks5_port.lock().unwrap() = info.port;
+                log::info!(
+                    "Socks5 Update：来自 {} 的配置 port={}（原 {old_port}）lans={} status={}",
+                    info.machine_id,
+                    info.port,
+                    info.lans.len(),
+                    info.status
+                );
+            }
+            SignalEvent::SetApiPassword { password } => {
+                // C# `AccessClientMessenger.SetApiPassword` → `apiStore.SetApiPassword` + `apiServer.SetPassword`
+                log::info!("Access SetApiPassword：收到新的 API 口令（{} 字符）", password.len());
+                *state.api_password.lock().unwrap() = Some(password);
+            }
+            SignalEvent::AccessBitsUpdate { info } => {
+                // C# `AccessClientMessenger.AccessStrUpdate` → `accessStore.SetAccess(info)`
+                let words = info
+                    .access
+                    .as_ref()
+                    .map(|b| b.words.len())
+                    .unwrap_or(0);
+                log::info!(
+                    "Access AccessStrUpdate：来自 {} 的权限位图（{} 个有效 word，full_access={}）",
+                    info.from_machine_id,
+                    words,
+                    info.full_access
+                );
+                *state.access_bits.lock().unwrap() = info.access;
+            }
+            SignalEvent::MeshNodes { respond } => {
+                // C# `MeshClientMessenger.Nodes`：`connection.Write(serialize(MeshHistory.History))`
+                let list = state.mesh_history.lock().unwrap().clone();
+                let _ = respond.send(Some(rlinker_core::mesh_signal::mesh_nodes_payload(&list)));
+            }
+            SignalEvent::ConfigSync { info } => {
+                // C# `SyncClientMessenger.Sync/Sync184` → `SyncTreansfer.Sync(info)` → `ISync.SetData`
+                // （本项目已接的 `ISync`：`TunnelTransports`，对齐 C# `TunnelSyncTransports`）
+                match info.name.as_str() {
+                    "TunnelTransports" => {
+                        let items = tunnel_direct::parse_transport_items_payload(&info.data);
+                        let n = items.len();
+                        tunnel_direct::sync_set_transports_data(
+                            &mut state.tunnel_direct.lock().unwrap(),
+                            &info.data,
+                        );
+                        log::info!("配置同步 ConfigSync：TunnelTransports 已更新 {n} 项");
+                    }
+                    other => log::info!(
+                        "配置同步 ConfigSync：忽略未注册的同步项 {other}（{} 字节）",
+                        info.data.len()
+                    ),
+                }
             }
             SignalEvent::TunnelDirectNotify { id, payload } => {
                 // C# `TunnelClientMessenger` 的通知类直连消息（2011 RouteLevel / 2023 UpnpAdd / 2025 UpnpDel）

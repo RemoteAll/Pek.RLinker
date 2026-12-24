@@ -10,6 +10,7 @@
 //! - 壳：`src-tauri`（桌面/App）、`rlinker-agent`（嵌入式/无头 + Web 配置）
 
 pub mod beacon;
+pub mod access_signal;
 pub mod candidates;
 pub mod cidr;
 pub mod crypto;
@@ -19,6 +20,7 @@ pub mod forward;
 pub mod kcp;
 pub mod memorypack;
 pub mod messenger;
+pub mod mesh_signal;
 pub mod model;
 pub mod mux;
 pub mod packet;
@@ -28,7 +30,9 @@ pub mod relay_signal;
 pub mod reverse_signal;
 pub mod signin_signal;
 pub mod socks5;
+pub mod socks5_signal;
 pub mod stun;
+pub mod sync_signal;
 pub mod tunnel_signal;
 pub mod updater_signal;
 pub mod tuntap;

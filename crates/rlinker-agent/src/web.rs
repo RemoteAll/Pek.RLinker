@@ -1238,6 +1238,16 @@ pub struct AppState {
     pub updater: crate::updater::UpdaterClient,
     /// TunnelMessenger **直连**消息状态（C# `TunnelClientStore` 的路由层级/传输项表 + `PortMappingUtility` 本地映射表）
     pub tunnel_direct: Mutex<crate::tunnel_direct::TunnelDirectState>,
+    /// Mesh 历史（C# `IMeshStore.MeshHistory.History`：连过的对端机 ID，`3107 Nodes` 的应答）
+    pub mesh_history: Mutex<Vec<String>>,
+    /// 本机权限位（C# `IAccessStore.AccessBits`，由 `3009 AccessStrUpdate` 下发）
+    pub access_bits: Mutex<Option<rlinker_core::access_signal::BitArrayWire>>,
+    /// API 口令（C# `IApiStore.ApiPassword`，由 `3007 SetApiPassword` 下发）
+    pub api_password: Mutex<Option<String>>,
+    /// SOCKS5 监听端口（C# `ISocks5Store.Port`，由 `2904 Update` 下发）
+    pub socks5_port: Mutex<i32>,
+    /// SOCKS5 是否在跑（C# `ISocks5Store.Running`，由 `2900 Run` / `2902 Stop` 改）
+    pub socks5_running: AtomicBool,
     pub token: String,
 }
 
@@ -1273,6 +1283,13 @@ impl AppState {
             fec: conn.fec,
         };
         self.connections.lock().unwrap().push(info.clone());
+        // C# `MeshNodeTransfer.OnConnected`：把连上的对端机 ID 记进 mesh 历史
+        {
+            let mut h = self.mesh_history.lock().unwrap();
+            if !h.iter().any(|x| x == &peer) {
+                h.push(peer.clone());
+            }
+        }
         // 通道分流（对齐 C# `Channel`）：`forward` / `socks5` / `tuntap` 各归自己的代理；
         // `default`（`/api/connect` 建的隧道）也挂在虚拟网卡代理上（兼容旧用法）
         let channel = conn.transaction_id.clone();
@@ -3777,6 +3794,99 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
             }
         };
         let resp = serde_json::json!({"ok": true, "list": ips});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+
+    // ---- /api/sync/*（C# `SyncApiController`：`SyncTreansfer.GetNames/Sync`）----
+    if method == "GET" && path == "/api/sync/names" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        // 已注册的 `ISync`（目前只有 `TunnelTransports`，对齐 C# `TunnelSyncTransports`）
+        let resp = serde_json::json!({"ok": true, "list": ["TunnelTransports"]});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/sync/sync" {
+        // C# `SyncApiController.Sync`：body `{"Names":["TunnelTransports"],"Ids":[]}`
+        // → 对每个名字取本机数据 → `2510 Sync184Forward`（SendOnly）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let names: Vec<String> = v
+            .get("Names")
+            .or_else(|| v.get("names"))
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ids: Vec<String> = v
+            .get("Ids")
+            .or_else(|| v.get("ids"))
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let mut sent = Vec::new();
+        for name in &names {
+            if name != "TunnelTransports" {
+                log::warn!("配置同步 Sync：忽略未注册的同步项 {name}");
+                continue;
+            }
+            let data = crate::tunnel_direct::sync_transports_data(&state.tunnel_direct.lock().unwrap());
+            let info = rlinker_core::sync_signal::SyncInfo {
+                name: name.clone(),
+                data,
+                ids: ids.clone(),
+            };
+            if t.signal.config_sync184_forward(&info).await {
+                sent.push(name.clone());
+            } else {
+                log::warn!("配置同步 Sync：{name} 发送失败（未连接信令？）");
+            }
+        }
+        let resp = serde_json::json!({"ok": true, "sent": sent});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+
+    // ---- /api/mesh/*（C# `MeshMessengerIds` 3107/3108 的发起侧）----
+    if method == "GET" && path == "/api/mesh/nodes" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let target = query_param(query, "machine_id").unwrap_or_default();
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let list: Vec<String> = if target.is_empty() || target == my_id {
+            state.mesh_history.lock().unwrap().clone()
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.mesh_nodes_forward(&target).await,
+                None => {
+                    return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#)
+                        .await
+                }
+            }
+        };
+        let resp = serde_json::json!({"ok": true, "list": list});
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
 

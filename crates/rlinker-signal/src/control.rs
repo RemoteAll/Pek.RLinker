@@ -18,6 +18,12 @@ use rlinker_core::messenger::{
     tunnel_messenger_ids, MessageResponseWrap, RESPONSE_CODE_ERROR, RESPONSE_CODE_NOT_FOUND,
     RESPONSE_CODE_OK,
 };
+use rlinker_core::socks5_signal::{self as s5, Socks5Info};
+use rlinker_core::access_signal::{
+    self as acc, AccessBitsUpdateInfo, AccessUpdateInfo, ApiPasswordUpdateInfo,
+};
+use rlinker_core::mesh_signal;
+use rlinker_core::sync_signal::{self, SyncInfo};
 use rlinker_core::signin_signal::{
     ip_endpoint_to_string, new_object_id, signin_names_payload, signin_user_ids_payload,
     signin_version_compare,
@@ -2631,6 +2637,287 @@ async fn handle_messenger(
                         );
                     }
                 });
+            }
+            s5::SOCKS5_RUN_FORWARD | s5::SOCKS5_STOP_FORWARD => {
+                // C# `Socks5ServerMessenger.RunForward`(2901) / `StopForward`(2903)：载荷 = `string(目标机 ID)`
+                // → `SendOnly 2900 Run` / `2902 Stop`（空载荷，C# `Timeout = 3000`），不回包
+                let is_run = wrap.messenger_id == s5::SOCKS5_RUN_FORWARD;
+                let label = if is_run { "Socks5 RunForward" } else { "Socks5 StopForward" };
+                let target_mid = if is_run { s5::SOCKS5_RUN } else { s5::SOCKS5_STOP };
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("{label} 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let target = match parse_string_payload(&wrap.payload) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        log::warn!(
+                            "{label} 载荷解析失败（来自 {from}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        continue;
+                    }
+                };
+                let Some((_, _, to)) = state.lookup(&from, &target) else {
+                    log::warn!("{label} 找不到目标：{from} → {target}（不在线或不同组），忽略");
+                    continue;
+                };
+                tokio::spawn(async move {
+                    to.conn
+                        .send_only(target_mid, Vec::new())
+                        .await;
+                });
+            }
+            s5::SOCKS5_UPDATE_FORWARD => {
+                // C# `Socks5ServerMessenger.UpdateForward`(2905)：载荷 = `Socks5Info`（`MachineId` 是目标）
+                // → `SendOnly 2904 Update`（**原样载荷**），不回包
+                let info = match Socks5Info::deserialize(&wrap.payload) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => {
+                        log::warn!("Socks5 UpdateForward 载荷为 null");
+                        continue;
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Socks5 UpdateForward 载荷解析失败（{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        continue;
+                    }
+                };
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("Socks5 UpdateForward 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let Some((_, _, to)) = state.lookup(&from, &info.machine_id) else {
+                    log::warn!(
+                        "Socks5 UpdateForward 找不到目标：{from} → {}（不在线或不同组），忽略",
+                        info.machine_id
+                    );
+                    continue;
+                };
+                let payload = wrap.payload.clone();
+                tokio::spawn(async move {
+                    to.conn.send_only(s5::SOCKS5_UPDATE, payload).await;
+                });
+            }
+            acc::ACCESS_FORWARD | acc::ACCESS_UPDATE_FORWARD | acc::ACCESS_STR_UPDATE_FORWARD => {
+                // C# `AccessServerMessenger.AccessForward`(3004) / `AccessUpdateForward`(3006) /
+                // `AccessStrUpdateForward`(3010)：`FromMachineId` 改成请求方 → `SendReply` 对端
+                // 3003/3005/3009（C# `Timeout = 3000`）→ 对端回包**原样**回给请求方（C# 无条件 ReplyOnly）
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("Access Forward 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let (label, target_mid, to_machine, raw) =
+                    if wrap.messenger_id == acc::ACCESS_FORWARD {
+                        let mut info = match AccessUpdateInfo::deserialize(&wrap.payload) {
+                            Ok(Some(v)) => v,
+                            Ok(None) => {
+                                log::warn!("AccessForward 载荷为 null");
+                                continue;
+                            }
+                            Err(e) => {
+                                log::warn!(
+                                    "AccessForward 载荷解析失败（{} 字节）: {e}",
+                                    wrap.payload.len()
+                                );
+                                continue;
+                            }
+                        };
+                        info.from_machine_id = from.clone();
+                        let mid = info.to_machine_id.clone();
+                        ("AccessForward", acc::ACCESS, mid, info.serialize())
+                    } else if wrap.messenger_id == acc::ACCESS_UPDATE_FORWARD {
+                        let mut info = match AccessUpdateInfo::deserialize(&wrap.payload) {
+                            Ok(Some(v)) => v,
+                            Ok(None) => {
+                                log::warn!("AccessUpdateForward 载荷为 null");
+                                continue;
+                            }
+                            Err(e) => {
+                                log::warn!(
+                                    "AccessUpdateForward 载荷解析失败（{} 字节）: {e}",
+                                    wrap.payload.len()
+                                );
+                                continue;
+                            }
+                        };
+                        info.from_machine_id = from.clone();
+                        let mid = info.to_machine_id.clone();
+                        ("AccessUpdateForward", acc::ACCESS_UPDATE, mid, info.serialize())
+                    } else {
+                        let mut info = match AccessBitsUpdateInfo::deserialize(&wrap.payload) {
+                            Ok(Some(v)) => v,
+                            Ok(None) => {
+                                log::warn!("AccessStrUpdateForward 载荷为 null");
+                                continue;
+                            }
+                            Err(e) => {
+                                log::warn!(
+                                    "AccessStrUpdateForward 载荷解析失败（{} 字节）: {e}",
+                                    wrap.payload.len()
+                                );
+                                continue;
+                            }
+                        };
+                        info.from_machine_id = from.clone();
+                        let mid = info.to_machine_id.clone();
+                        (
+                            "AccessStrUpdateForward",
+                            acc::ACCESS_STR_UPDATE,
+                            mid,
+                            info.serialize(),
+                        )
+                    };
+                let Some((_, _, to)) = state.lookup(&from, &to_machine) else {
+                    log::warn!("{label} 找不到目标：{from} → {to_machine}（不在线或不同组），忽略");
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let resp = to
+                        .conn
+                        .send_reply(target_mid, raw, std::time::Duration::from_millis(3000))
+                        .await;
+                    send_resp(reply, request_id, RESPONSE_CODE_OK, resp.payload);
+                });
+            }
+            acc::SET_API_PASSWORD_FORWARD => {
+                // C# `AccessServerMessenger.SetApiPasswordForward`(3008)：`ApiPasswordUpdateInfo{MachineId,Password}`
+                // → 找到目标 → `SendOnly 3007`（载荷 = `serialize(Password)`，就一条字符串）→ 回 `[1]`；找不到 → `[0]`
+                let info = match ApiPasswordUpdateInfo::deserialize(&wrap.payload) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => {
+                        log::warn!("SetApiPasswordForward 载荷为 null");
+                        continue;
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "SetApiPasswordForward 载荷解析失败（{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        continue;
+                    }
+                };
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("SetApiPasswordForward 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                match state.lookup(&from, &info.machine_id) {
+                    Some((_, _, to)) => {
+                        let payload = string_payload(&info.password);
+                        tokio::spawn(async move {
+                            to.conn.send_only(acc::SET_API_PASSWORD, payload).await;
+                        });
+                        send_resp(reply, request_id, RESPONSE_CODE_OK, HELPER_TRUE.to_vec());
+                    }
+                    None => {
+                        log::warn!(
+                            "SetApiPasswordForward 找不到目标：{from} → {}（不在线或不同组），回 [0]",
+                            info.machine_id
+                        );
+                        send_resp(reply, request_id, RESPONSE_CODE_OK, HELPER_FALSE.to_vec());
+                    }
+                }
+            }
+            mesh_signal::MESH_NODES_FORWARD => {
+                // C# `MeshServerMessenger.NodesForward`(3108)：载荷 = `string(目标机 ID)`
+                // → `SendReply 3107 Nodes`（**空载荷**）→ 对端回 `List<string>` → 原样回给请求方
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("Mesh NodesForward 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let target = match parse_string_payload(&wrap.payload) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        log::warn!(
+                            "Mesh NodesForward 载荷解析失败（来自 {from}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        continue;
+                    }
+                };
+                let Some((_, _, to)) = state.lookup(&from, &target) else {
+                    log::warn!("Mesh NodesForward 找不到目标：{from} → {target}（不在线或不同组），忽略");
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let resp = to
+                        .conn
+                        .send_reply(mesh_signal::MESH_NODES, Vec::new(), SIGNAL_TIMEOUT)
+                        .await;
+                    if resp.code == RESPONSE_CODE_OK && !resp.payload.is_empty() {
+                        send_resp(reply, request_id, RESPONSE_CODE_OK, resp.payload);
+                    } else {
+                        log::debug!(
+                            "Mesh NodesForward：目标 {target} 没有回数据（code={}，{} 字节），不回复",
+                            resp.code,
+                            resp.payload.len()
+                        );
+                    }
+                });
+            }
+            sync_signal::CONFIG_SYNC_FORWARD | sync_signal::CONFIG_SYNC_184_FORWARD => {
+                // C# `SyncServerMessenger.SyncForward`(2508) / `Sync184Forward`(2510)：把配置数据转给
+                // **同组其它在线端**（`SendOnly 2507` / `SendOnly 2509`，C# `Timeout = 1000`，不回包）
+                let is_184 = wrap.messenger_id == sync_signal::CONFIG_SYNC_184_FORWARD;
+                let label = if is_184 { "Sync184Forward" } else { "SyncForward" };
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("{label} 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let info = match SyncInfo::deserialize(&wrap.payload) {
+                    Ok(Some(i)) => i,
+                    Ok(None) => {
+                        log::warn!("{label} 载荷为 null（来自 {from}），忽略");
+                        continue;
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "{label} 载荷解析失败（来自 {from}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        continue;
+                    }
+                };
+                // 2510：Ids 非空时只发给命中的端，且**先把 Ids 清空再重新序列化**（C# 同）
+                let (payload, ids, target_mid) = if is_184 {
+                    let ids = info.ids.clone();
+                    let stripped = SyncInfo {
+                        name: info.name.clone(),
+                        data: info.data.clone(),
+                        ids: Vec::new(),
+                    };
+                    (stripped.serialize(), ids, sync_signal::CONFIG_SYNC_184)
+                } else {
+                    (wrap.payload.clone(), Vec::new(), sync_signal::CONFIG_SYNC)
+                };
+                let group = {
+                    let map = state.clients.lock().unwrap();
+                    map.get(&from).map(|c| c.group_id.clone()).unwrap_or_default()
+                };
+                let peers: Vec<(String, _)> = {
+                    let map = state.clients.lock().unwrap();
+                    map.iter()
+                        .filter(|(mid, c)| *mid != &from && c.group_id == group && !c.conn.is_closed())
+                        .map(|(mid, c)| (mid.clone(), c.conn.clone()))
+                        .collect()
+                };
+                let mut sent = 0usize;
+                for (mid, conn) in peers {
+                    if is_184 && !ids.is_empty() && !ids.iter().any(|i| i == &mid) {
+                        continue;
+                    }
+                    let payload = payload.clone();
+                    tokio::spawn(async move {
+                        conn.send_only(target_mid, payload).await;
+                    });
+                    sent += 1;
+                }
+                log::debug!(
+                    "{label}：{from} 的 {} 同步已转给 {sent} 台同组在线端",
+                    info.name
+                );
             }
             tunnel_messenger_ids::UPNP_ADD_FORWARD | tunnel_messenger_ids::UPNP_DEL_FORWARD => {
                 // C# `UpnpAddForward`(2024) / `UpnpDelForward`(2026)：payload 是 `KeyValuePair<string, …>`
