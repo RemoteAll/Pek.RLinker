@@ -58,7 +58,8 @@ $sig = Start-Bg 'rlinker-signal.exe' @('--host','127.0.0.1','--control-port','18
 if (-not (Wait-Port 18480 15000)) { Write-Output 'SIGNAL-PORT-NOT-LISTENING' }
 $a = Start-Bg 'rlinker-agent.exe' @('--machine-id','A','--server','127.0.0.1','--control-port','18480','--beacon-port','18481','--web-port','18490','--token','test','--kcp') 'skcp-a.out.txt' 'skcp-a.err.txt'
 $b = Start-Bg 'rlinker-agent.exe' @('--machine-id','B','--server','127.0.0.1','--control-port','18480','--beacon-port','18481','--web-port','18491','--token','test','--kcp','--echo-port','19400') 'skcp-b.out.txt' 'skcp-b.err.txt'
-Start-Sleep -Milliseconds 1500
+# 等每个 agent 的 Web 端口起来（固定 sleep 在慢机上会假失败 —— 实测 agent 从起到 web 监听可到数秒）
+foreach ($wp in @(18490, 18491)) { if (-not (Wait-Port $wp 30000)) { Write-Output ("AGENT-WEB-NOT-READY: $wp") } }
 
 $ok = 0
 try {

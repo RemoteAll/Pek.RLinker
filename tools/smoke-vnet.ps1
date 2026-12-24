@@ -26,34 +26,35 @@ function Wait-Port([int]$port, [int]$timeoutMs = 15000) {
     return $false
 }
 
-$sig = Start-Bg 'rlinker-signal.exe' @('--host','127.0.0.1','--control-port','18080','--beacon-port','18081') 'sv-sig.out.txt' 'sv-sig.err.txt'
+$sig = Start-Bg 'rlinker-signal.exe' @('--host','127.0.0.1','--control-port','28080','--beacon-port','28081') 'sv-sig.out.txt' 'sv-sig.err.txt'
 # 等 signal 控制端口监听（debug 构建 ~3.5s；原先固定 sleep 800ms 会假失败）
-if (-not (Wait-Port 18080 15000)) { Write-Output 'SIGNAL-PORT-NOT-LISTENING' }
-$a = Start-Bg 'rlinker-agent.exe' @('--machine-id','A','--server','127.0.0.1','--control-port','18080','--beacon-port','18081','--web-port','18090','--token','test') 'sv-a.out.txt' 'sv-a.err.txt'
-$b = Start-Bg 'rlinker-agent.exe' @('--machine-id','B','--server','127.0.0.1','--control-port','18080','--beacon-port','18081','--web-port','18091','--token','test') 'sv-b.out.txt' 'sv-b.err.txt'
-Start-Sleep -Milliseconds 1500
+if (-not (Wait-Port 28080 15000)) { Write-Output 'SIGNAL-PORT-NOT-LISTENING' }
+$a = Start-Bg 'rlinker-agent.exe' @('--machine-id','A','--server','127.0.0.1','--control-port','28080','--beacon-port','28081','--web-port','28090','--token','test') 'sv-a.out.txt' 'sv-a.err.txt'
+$b = Start-Bg 'rlinker-agent.exe' @('--machine-id','B','--server','127.0.0.1','--control-port','28080','--beacon-port','28081','--web-port','28091','--token','test') 'sv-b.out.txt' 'sv-b.err.txt'
+# 等每个 agent 的 Web 端口起来（固定 sleep 在慢机上会假失败 —— 实测 agent 从起到 web 监听可到数秒）
+foreach ($wp in @(28090, 28091)) { if (-not (Wait-Port $wp 30000)) { Write-Output ("AGENT-WEB-NOT-READY: $wp") } }
 
 $hdrA = @{'X-Token'='test'}
 try {
-    $c = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/connect' -Method POST -Headers $hdrA -ContentType 'application/json' -Body '{"to":"B"}' -TimeoutSec 20 -UseBasicParsing
+    $c = Invoke-WebRequest -Uri 'http://127.0.0.1:28090/api/connect' -Method POST -Headers $hdrA -ContentType 'application/json' -Body '{"to":"B"}' -TimeoutSec 20 -UseBasicParsing
     Write-Output ("CONNECT: " + $c.Content)
 } catch { Write-Output ("CONNECT-ERR: " + $_.Exception.Message) }
 
 try {
-    $va = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/vnet' -Method POST -Headers $hdrA -ContentType 'application/json' -Body '{"vip":"10.0.0.1","peers":{"10.0.0.2":"B"}}' -TimeoutSec 10 -UseBasicParsing
+    $va = Invoke-WebRequest -Uri 'http://127.0.0.1:28090/api/vnet' -Method POST -Headers $hdrA -ContentType 'application/json' -Body '{"vip":"10.0.0.1","peers":{"10.0.0.2":"B"}}' -TimeoutSec 10 -UseBasicParsing
     Write-Output ("VNET-A: " + $va.Content)
-    $vb = Invoke-WebRequest -Uri 'http://127.0.0.1:18091/api/vnet' -Method POST -Headers $hdrA -ContentType 'application/json' -Body '{"vip":"10.0.0.2","peers":{"10.0.0.1":"A"}}' -TimeoutSec 10 -UseBasicParsing
+    $vb = Invoke-WebRequest -Uri 'http://127.0.0.1:28091/api/vnet' -Method POST -Headers $hdrA -ContentType 'application/json' -Body '{"vip":"10.0.0.2","peers":{"10.0.0.1":"A"}}' -TimeoutSec 10 -UseBasicParsing
     Write-Output ("VNET-B: " + $vb.Content)
 } catch { Write-Output ("VNET-ERR: " + $_.Exception.Message) }
 
 try {
-    $inj = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/vnet/inject' -Method POST -Headers $hdrA -ContentType 'application/json' -Body '{"dst":"10.0.0.2","payload":"vnet-ping"}' -TimeoutSec 10 -UseBasicParsing
+    $inj = Invoke-WebRequest -Uri 'http://127.0.0.1:28090/api/vnet/inject' -Method POST -Headers $hdrA -ContentType 'application/json' -Body '{"dst":"10.0.0.2","payload":"vnet-ping"}' -TimeoutSec 10 -UseBasicParsing
     Write-Output ("INJECT: " + $inj.Content)
 } catch { Write-Output ("INJECT-ERR: " + $_.Exception.Message) }
 
 Start-Sleep -Milliseconds 400
 try {
-    $rx = Invoke-WebRequest -Uri 'http://127.0.0.1:18091/api/vnet/rx' -Headers $hdrA -TimeoutSec 5 -UseBasicParsing
+    $rx = Invoke-WebRequest -Uri 'http://127.0.0.1:28091/api/vnet/rx' -Headers $hdrA -TimeoutSec 5 -UseBasicParsing
     Write-Output ("RX-B: " + $rx.Content)
     if ($rx.Content -like '*766e65742d70696e67*') { Write-Output 'VNET-OK' } else { Write-Output 'VNET-FAIL' }
 } catch { Write-Output ("RX-ERR: " + $_.Exception.Message) }

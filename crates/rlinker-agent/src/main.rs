@@ -386,11 +386,21 @@ async fn main() -> anyhow::Result<()> {
         interval_seconds: upd_cli.interval,
         check_update: upd_cli.check,
     }));
+    // C# `Program.Main` 一开始就 `SetCurrentDirectory(AppContext.BaseDirectory)`：updater 的工作目录是
+    // **程序所在目录**，不是 shell 的 cwd。用 cwd 时 `UpdaterHelper::new` 的 `clear()`（递归删 `*.temp`）
+    // 会把整个 cwd 走一遍 —— 从仓库根启动 agent 时实测要 ~5s，Web 面板跟着晚起（冒烟全被拖挂）。
+    let app_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+        });
     let updater_helper = rlinker_rt::updater::UpdaterHelper::new(
         updater_state.clone(),
         updater_config.clone(),
-        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        app_dir,
     );
+    let updater_helper_for_clear = updater_helper.clone();
     let updater =
         updater::UpdaterClient::new(updater_state.clone(), updater_helper, config.machine_id.clone());
     updater.set_sync2_server(upd_cli.sync2_server);
@@ -479,6 +489,12 @@ async fn main() -> anyhow::Result<()> {
     state.updater.spawn_update_task(signal.clone());
     state.updater.touch();
 
+    // C# `UpdaterHelper` 构造里的 `updaterInstaller.Clear()`（递归删 `*.temp`）：dev 下程序目录是
+    // `target\debug`（2.7 万个文件，扫一遍 ~5s），放后台跑，别挡住 Web 面板起来（C# 程序目录很小，同步没关系）
+    {
+        let h = updater_helper_for_clear;
+        tokio::task::spawn_blocking(move || h.clear());
+    }
     // 启动 Web 配置
     {
         let st = state.clone();

@@ -37,7 +37,8 @@ $sig = Start-Bg 'rlinker-signal.exe' @('--host','127.0.0.1','--control-port','18
 # 等 signal 控制端口监听（debug 构建 ~3.5s；原先固定 sleep 800ms 会假失败）
 if (-not (Wait-Port 18280 15000)) { Write-Output 'SIGNAL-PORT-NOT-LISTENING' }
 $a = Start-Bg 'rlinker-agent.exe' @('--machine-id','T','--server','127.0.0.1','--control-port','18280','--beacon-port','18281','--web-port','18290','--token','test') 'svt-a.out.txt' 'svt-a.err.txt'
-Start-Sleep -Milliseconds 1500
+# 等每个 agent 的 Web 端口起来（固定 sleep 在慢机上会假失败 —— 实测 agent 从起到 web 监听可到数秒）
+foreach ($wp in @(18290)) { if (-not (Wait-Port $wp 30000)) { Write-Output ("AGENT-WEB-NOT-READY: $wp") } }
 
 try {
     Write-Output ("VNET: " + (PostApi 18290 '/api/vnet' '{"vip":"10.240.0.1/24","peers":{"10.240.0.2":"X"},"routes":[{"cidr":"10.241.0.0/24","peer":"X"}]}'))

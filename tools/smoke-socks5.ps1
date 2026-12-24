@@ -36,21 +36,22 @@ function Wait-Port([int]$port, [int]$timeoutMs = 15000) {
     return $false
 }
 
-$sig = Start-Bg 'rlinker-signal.exe' @('--host','127.0.0.1','--control-port','18080','--beacon-port','18081') 'ss-sig.out.txt' 'ss-sig.err.txt'
+$sig = Start-Bg 'rlinker-signal.exe' @('--host','127.0.0.1','--control-port','28080','--beacon-port','28081') 'ss-sig.out.txt' 'ss-sig.err.txt'
 # 等 signal 控制端口监听（debug 构建 ~3.5s；原先固定 sleep 800ms 会假失败）
-if (-not (Wait-Port 18080 15000)) { Write-Output 'SIGNAL-PORT-NOT-LISTENING' }
-$a = Start-Bg 'rlinker-agent.exe' @('--machine-id','A','--server','127.0.0.1','--control-port','18080','--beacon-port','18081','--web-port','18090','--token','test') 'ss-a.out.txt' 'ss-a.err.txt'
-$b = Start-Bg 'rlinker-agent.exe' @('--machine-id','B','--server','127.0.0.1','--control-port','18080','--beacon-port','18081','--web-port','18091','--token','test','--echo-port','19000') 'ss-b.out.txt' 'ss-b.err.txt'
-Start-Sleep -Milliseconds 1500
+if (-not (Wait-Port 28080 15000)) { Write-Output 'SIGNAL-PORT-NOT-LISTENING' }
+$a = Start-Bg 'rlinker-agent.exe' @('--machine-id','A','--server','127.0.0.1','--control-port','28080','--beacon-port','28081','--web-port','28090','--token','test') 'ss-a.out.txt' 'ss-a.err.txt'
+$b = Start-Bg 'rlinker-agent.exe' @('--machine-id','B','--server','127.0.0.1','--control-port','28080','--beacon-port','28081','--web-port','28091','--token','test','--echo-port','19000') 'ss-b.out.txt' 'ss-b.err.txt'
+# 等每个 agent 的 Web 端口起来（固定 sleep 在慢机上会假失败 —— 实测 agent 从起到 web 监听可到数秒）
+foreach ($wp in @(28090, 28091)) { if (-not (Wait-Port $wp 30000)) { Write-Output ("AGENT-WEB-NOT-READY: $wp") } }
 
 $hdr = @{'X-Token'='test'}
 try {
-    $c = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/connect' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"to":"B"}' -TimeoutSec 20 -UseBasicParsing
+    $c = Invoke-WebRequest -Uri 'http://127.0.0.1:28090/api/connect' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"to":"B"}' -TimeoutSec 20 -UseBasicParsing
     Write-Output ("CONNECT: " + $c.Content)
 } catch { Write-Output ("CONNECT-ERR: " + $_.Exception.Message) }
 
 try {
-    $s = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/socks5' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"peer":"B","local_port":11080}' -TimeoutSec 10 -UseBasicParsing
+    $s = Invoke-WebRequest -Uri 'http://127.0.0.1:28090/api/socks5' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"peer":"B","local_port":11080}' -TimeoutSec 10 -UseBasicParsing
     Write-Output ("SOCKS5: " + $s.Content)
 } catch { Write-Output ("SOCKS5-ERR: " + $_.Exception.Message) }
 

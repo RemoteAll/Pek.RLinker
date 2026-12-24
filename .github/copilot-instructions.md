@@ -73,6 +73,7 @@
 | relay 旧版上报 2128 | **第 100 步**：`core::relay_signal::RelayServerNodeReportInfoOld`（17 成员，读时 `count > 13/14/15/16` 门槛）+ `relay.reportold.{hex,roundtrip}` 向量（relay align **67** 行）；signal `RELAY_NODE_REPORT`(2128)：`EndPoint` Any/Loopback → 连接地址、`node_add_legacy`（= C# `nodeStore.Add`，已存在不覆盖）、回 `serialize(APP_VERSION)`（不是 `[1]`，坏载荷也回） | core **157** / signal **44** |
 | UDP 端口映射传输 | **第 101 步**：`rt::port_map::UdpPortMap`（1:1 `TransportUdpPortMap.cs`：`auth_str`/`end_str`/`get_key`、握手 `key={machineId}-{flowId}`、应答侧 `wait_connect` 5s、发起侧逐候选端点 500ms、`cleanup` 30s 摘 15s 未绑定）+ `rt::connection::UdpRecv`（socket / inbox 二选一，`start_udp_recv`）；rt 48 单测；**`Transfer` 接线未做（第 102 步）** |
 | 端口映射传输 | **第 102 步**：`rt::port_map::{UdpPortMap,TcpPortMap}` 接进 `Transfer` —— `SetMap` 末尾两端 `Listen`、`connect_channel` 按 C# `Order`（UdpPortMap 1 → TcpPortMap 2 → UdpP2PNAT → TcpP2PNAT）`Forward→Reverse` 试、`on_begin` 按 `transport_name` 分派；`TcpPortMap` 走 TLS 不再叠 GCM；agent `default_transports()` = C# `RebuildTransports`；★ 偏差：默认端口 `18180+ip[3]` 被占时独占绑定顺延（同机多实例避让，端口空闲与 C# 一致）；rt 51 / agent 12 单测 |
+| 冒烟脚本 | **第 103 步**：起 agent 后统一 `Wait-Port <web 端口> 30000`（不再固定 sleep）；用 18080/18081 的 11 个脚本换到 **28080/28081/28090/28091**（本机 18080/18081 被别的服务占）；`smoke-relay-node` 带宽断言 0.0（super→0）；`smoke-forwardtest` 断言按 `preserve_order` 插入序 |
 | Web 配置 | `rlinker-agent` 内嵌 HTTP 配置面 + `/api/*` 令牌鉴权；前端禁止原生 `alert/confirm/prompt` |
 | 依赖镜像 | `.cargo/config.toml` 已配 rsproxy-sparse |
 

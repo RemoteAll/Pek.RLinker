@@ -42,7 +42,8 @@ if (-not (Wait-Port 18680 15000)) { Write-Output 'SIGNAL-PORT-NOT-LISTENING' }
 $igd = Start-Bg 'python' @('tools\mock-igd.py','18123') 'spm-igd.out.txt' 'spm-igd.err.txt'
 Start-Sleep -Milliseconds 800
 $a = Start-Bg (Join-Path $bin 'rlinker-agent.exe') @('--machine-id','A','--server','127.0.0.1','--control-port','18680','--beacon-port','18681','--web-port','18690','--token','test') 'spm-a.out.txt' 'spm-a.err.txt'
-Start-Sleep -Milliseconds 1200
+# 等每个 agent 的 Web 端口起来（固定 sleep 在慢机上会假失败 —— 实测 agent 从起到 web 监听可到数秒）
+foreach ($wp in @(18690)) { if (-not (Wait-Port $wp 30000)) { Write-Output ("AGENT-WEB-NOT-READY: $wp") } }
 
 $ok = 0
 try {

@@ -43,7 +43,8 @@ $sig = Start-Bg 'rlinker-signal.exe' @('--host','127.0.0.1','--control-port','18
 if (-not (Wait-Port 18780 15000)) { Write-Output 'SIGNAL-PORT-NOT-LISTENING' }
 $a = Start-Bg 'rlinker-agent.exe' @('--machine-id','A','--server','127.0.0.1','--control-port','18780','--beacon-port','18781','--web-port','18790','--token','test') 'sv-rn-a.out.txt' 'sv-rn-a.err.txt'
 $b = Start-Bg 'rlinker-agent.exe' @('--machine-id','B','--server','127.0.0.1','--control-port','18780','--beacon-port','18781','--web-port','18791','--token','test') 'sv-rn-b.out.txt' 'sv-rn-b.err.txt'
-Start-Sleep -Milliseconds 1800
+# 等每个 agent 的 Web 端口起来（固定 sleep 在慢机上会假失败 —— 实测 agent 从起到 web 监听可到数秒）
+foreach ($wp in @(18790, 18791)) { if (-not (Wait-Port $wp 30000)) { Write-Output ("AGENT-WEB-NOT-READY: $wp") } }
 
 $ok = $true
 $node = ''
@@ -60,12 +61,13 @@ try {
 } catch { Write-Output ("ASK-ERR: " + $_.Exception.Message); $ok = $false }
 
 try {
-    # 2112 GetCache：Ask 之后主控应能按 `{from}->{to}->{flow}` 取到许可（Bandwidth = Super?0:-1 → -1）
+    # 2112 GetCache：Ask 之后主控应能按 `{from}->{to}->{flow}` 取到许可（C# `Bandwidth = Super ? 0 : -1`；
+    # 本 agent 登录 args 默认带 super 凭据（snltty/snltty）→ super=true → 0.0）
     $nodeId = [regex]::Match($ask, '"node_id":"([^"]+)"').Groups[1].Value
     $gc = PostApi 18790 '/api/relay/getcache' ('{"key":"A->B->7","node":"' + $nodeId + '"}')
     Write-Output ("GETCACHE: " + $gc)
     if ($gc -notlike '*"ok":true*' -or $gc -notlike '*"from_id":"A"*' -or $gc -notlike '*"to_id":"B"*') { Write-Output 'GETCACHE-HIT-FAIL'; $ok = $false }
-    if ($gc -notlike '*"bandwidth":-1.0*') { Write-Output 'GETCACHE-BANDWIDTH-FAIL'; $ok = $false }
+    if ($gc -notlike '*"bandwidth":0.0*') { Write-Output 'GETCACHE-BANDWIDTH-FAIL'; $ok = $false }
     $gcBad = PostApi 18790 '/api/relay/getcache' ('{"key":"A->B->7","node":"wrong-node"}')
     Write-Output ("GETCACHE-BADNODE: " + $gcBad)
     if ($gcBad -notlike '*"ok":false*') { Write-Output 'GETCACHE-BADNODE-FAIL'; $ok = $false }

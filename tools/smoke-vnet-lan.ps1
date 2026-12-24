@@ -30,20 +30,21 @@ function Wait-Port([int]$port, [int]$timeoutMs = 15000) {
     return $false
 }
 
-$sig = Start-Bg 'rlinker-signal.exe' @('--host','127.0.0.1','--control-port','18080','--beacon-port','18081') 'svr-sig.out.txt' 'svr-sig.err.txt'
+$sig = Start-Bg 'rlinker-signal.exe' @('--host','127.0.0.1','--control-port','28080','--beacon-port','28081') 'svr-sig.out.txt' 'svr-sig.err.txt'
 # 等 signal 控制端口监听（debug 构建 ~3.5s；原先固定 sleep 800ms 会假失败）
-if (-not (Wait-Port 18080 15000)) { Write-Output 'SIGNAL-PORT-NOT-LISTENING' }
-$a = Start-Bg 'rlinker-agent.exe' @('--machine-id','A','--server','127.0.0.1','--control-port','18080','--beacon-port','18081','--web-port','18090','--token','test') 'svr-a.out.txt' 'svr-a.err.txt'
-$b = Start-Bg 'rlinker-agent.exe' @('--machine-id','B','--server','127.0.0.1','--control-port','18080','--beacon-port','18081','--web-port','18091','--token','test') 'svr-b.out.txt' 'svr-b.err.txt'
-Start-Sleep -Milliseconds 1800
+if (-not (Wait-Port 28080 15000)) { Write-Output 'SIGNAL-PORT-NOT-LISTENING' }
+$a = Start-Bg 'rlinker-agent.exe' @('--machine-id','A','--server','127.0.0.1','--control-port','28080','--beacon-port','28081','--web-port','28090','--token','test') 'svr-a.out.txt' 'svr-a.err.txt'
+$b = Start-Bg 'rlinker-agent.exe' @('--machine-id','B','--server','127.0.0.1','--control-port','28080','--beacon-port','28081','--web-port','28091','--token','test') 'svr-b.out.txt' 'svr-b.err.txt'
+# 等每个 agent 的 Web 端口起来（固定 sleep 在慢机上会假失败 —— 实测 agent 从起到 web 监听可到数秒）
+foreach ($wp in @(28090, 28091)) { if (-not (Wait-Port $wp 30000)) { Write-Output ("AGENT-WEB-NOT-READY: $wp") } }
 
 $hdr = @{'X-Token'='test'}
 $ok = $true
 try {
-    $vb = Invoke-WebRequest -Uri 'http://127.0.0.1:18091/api/vnet' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"vip":"10.0.0.2","peers":{"10.0.0.1":"A"}}' -TimeoutSec 10 -UseBasicParsing
+    $vb = Invoke-WebRequest -Uri 'http://127.0.0.1:28091/api/vnet' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"vip":"10.0.0.2","peers":{"10.0.0.1":"A"}}' -TimeoutSec 10 -UseBasicParsing
     Write-Output ("VNET-B: " + $vb.Content)
     $bodyA = '{"vip":"10.0.0.1","peers":{"10.0.0.2":"B"},"lans":{"B":["192.168.50.0/24","192.168.50.0/24","10.0.0.0/24"]}}'
-    $va = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/vnet' -Method POST -Headers $hdr -ContentType 'application/json' -Body $bodyA -TimeoutSec 10 -UseBasicParsing
+    $va = Invoke-WebRequest -Uri 'http://127.0.0.1:28090/api/vnet' -Method POST -Headers $hdr -ContentType 'application/json' -Body $bodyA -TimeoutSec 10 -UseBasicParsing
     Write-Output ("VNET-A: " + $va.Content)
     if ($va.Content -notlike '*192.168.50.0/24*') { Write-Output 'LAN-ROUTE-MISS'; $ok = $false }
     if ($va.Content -like '*10.0.0.0/24*') { Write-Output 'VIP-NET-NOT-FILTERED'; $ok = $false }
@@ -57,13 +58,13 @@ try {
 } catch { Write-Output ("VNET-ERR: " + $_.Exception.Message); $ok = $false }
 
 try {
-    $inj = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/vnet/inject' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"dst":"192.168.50.7","payload":"vnet-lan"}' -TimeoutSec 25 -UseBasicParsing
+    $inj = Invoke-WebRequest -Uri 'http://127.0.0.1:28090/api/vnet/inject' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"dst":"192.168.50.7","payload":"vnet-lan"}' -TimeoutSec 25 -UseBasicParsing
     Write-Output ("INJECT: " + $inj.Content)
     if ($inj.Content -notlike '*"ok":true*') { Write-Output 'INJECT-NOT-OK'; $ok = $false }
 } catch { Write-Output ("INJECT-ERR: " + $_.Exception.Message); $ok = $false }
 
 try {
-    $bad = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/vnet/inject' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"dst":"10.0.0.7","payload":"conflict-net"}' -TimeoutSec 10 -UseBasicParsing
+    $bad = Invoke-WebRequest -Uri 'http://127.0.0.1:28090/api/vnet/inject' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"dst":"10.0.0.7","payload":"conflict-net"}' -TimeoutSec 10 -UseBasicParsing
     Write-Output ("INJECT-CONFLICT: " + $bad.Content)
     if ($bad.Content -like '*"ok":true*') { Write-Output 'CONFLICT-NET-ROUTABLE'; $ok = $false }
 } catch { Write-Output ("INJECT-CONFLICT-ERR: " + $_.Exception.Message) }
@@ -72,7 +73,7 @@ try {
 $rb = $null
 for ($i = 0; $i -lt 25; $i++) {
     try {
-        $rb = Invoke-WebRequest -Uri 'http://127.0.0.1:18091/api/vnet/rx' -Headers $hdr -TimeoutSec 5 -UseBasicParsing
+        $rb = Invoke-WebRequest -Uri 'http://127.0.0.1:28091/api/vnet/rx' -Headers $hdr -TimeoutSec 5 -UseBasicParsing
         if ($rb.Content -like '*766e65742d6c616e*') { break }
     } catch { Write-Output ("RX-B-ERR: " + $_.Exception.Message) }
     Start-Sleep -Milliseconds 400
@@ -85,14 +86,14 @@ try {
 # 再报一次：B 上报与本机 vip 网段重复的 LAN，派生路由必须被清掉
 try {
     $bodyA2 = '{"vip":"10.0.0.1","peers":{"10.0.0.2":"B"},"lans":{"B":["10.0.0.0/24"]}}'
-    $va2 = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/vnet' -Method POST -Headers $hdr -ContentType 'application/json' -Body $bodyA2 -TimeoutSec 10 -UseBasicParsing
+    $va2 = Invoke-WebRequest -Uri 'http://127.0.0.1:28090/api/vnet' -Method POST -Headers $hdr -ContentType 'application/json' -Body $bodyA2 -TimeoutSec 10 -UseBasicParsing
     Write-Output ("VNET-A2: " + $va2.Content)
     if ($va2.Content -notmatch '"lan_routes":\[\]') { Write-Output 'DUP-NET-NOT-FILTERED'; $ok = $false }
     # 旧网段从 CIDR 表也清掉了（清空重建），但两台机器的 vip /32 仍在
     if ($va2.Content -match '192\.168\.50\.0/24') { Write-Output 'STALE-CIDR-LAN'; $ok = $false }
     if ($va2.Content -notmatch '"10\.0\.0\.2/32":"B"') { Write-Output 'CIDR-VIP-B-LOST'; $ok = $false }
     # 旧派生网段不得再可路由
-    $gone = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/vnet/inject' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"dst":"192.168.50.7","payload":"stale-net"}' -TimeoutSec 10 -UseBasicParsing
+    $gone = Invoke-WebRequest -Uri 'http://127.0.0.1:28090/api/vnet/inject' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"dst":"192.168.50.7","payload":"stale-net"}' -TimeoutSec 10 -UseBasicParsing
     Write-Output ("INJECT-STALE: " + $gone.Content)
     if ($gone.Content -like '*"ok":true*') { Write-Output 'STALE-NET-STILL-ROUTABLE'; $ok = $false }
 } catch { Write-Output ("VNET-A2-ERR: " + $_.Exception.Message); $ok = $false }

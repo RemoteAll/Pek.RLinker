@@ -64,7 +64,8 @@ if (-not (Wait-Port 18180 15000)) { Write-Output 'SIGNAL-PORT-NOT-LISTENING' }
 $a = Start-Bg 'rlinker-agent.exe' @('--machine-id','A','--server','127.0.0.1','--control-port','18180','--beacon-port','18181','--web-port','18190','--token','test') 'svd-a.out.txt' 'svd-a.err.txt'
 $b = Start-Bg 'rlinker-agent.exe' @('--machine-id','B','--server','127.0.0.1','--control-port','18180','--beacon-port','18181','--web-port','18191','--token','test') 'svd-b.out.txt' 'svd-b.err.txt'
 $c = Start-Bg 'rlinker-agent.exe' @('--machine-id','C','--server','127.0.0.1','--control-port','18180','--beacon-port','18181','--web-port','18192','--token','test') 'svd-c.out.txt' 'svd-c.err.txt'
-Start-Sleep -Milliseconds 1500
+# 等每个 agent 的 Web 端口起来（固定 sleep 在慢机上会假失败 —— 实测 agent 从起到 web 监听可到数秒）
+foreach ($wp in @(18190, 18191, 18192)) { if (-not (Wait-Port $wp 30000)) { Write-Output ("AGENT-WEB-NOT-READY: $wp") } }
 
 $ok = 0
 try {

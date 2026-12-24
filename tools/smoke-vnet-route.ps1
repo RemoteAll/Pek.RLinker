@@ -28,37 +28,38 @@ function Wait-Port([int]$port, [int]$timeoutMs = 15000) {
     return $false
 }
 
-$sig = Start-Bg 'rlinker-signal.exe' @('--host','127.0.0.1','--control-port','18080','--beacon-port','18081') 'svr-sig.out.txt' 'svr-sig.err.txt'
+$sig = Start-Bg 'rlinker-signal.exe' @('--host','127.0.0.1','--control-port','28080','--beacon-port','28081') 'svr-sig.out.txt' 'svr-sig.err.txt'
 # 等 signal 控制端口监听（debug 构建 ~3.5s；原先固定 sleep 800ms 会假失败）
-if (-not (Wait-Port 18080 15000)) { Write-Output 'SIGNAL-PORT-NOT-LISTENING' }
-$a = Start-Bg 'rlinker-agent.exe' @('--machine-id','A','--server','127.0.0.1','--control-port','18080','--beacon-port','18081','--web-port','18090','--token','test') 'svr-a.out.txt' 'svr-a.err.txt'
-$b = Start-Bg 'rlinker-agent.exe' @('--machine-id','B','--server','127.0.0.1','--control-port','18080','--beacon-port','18081','--web-port','18091','--token','test') 'svr-b.out.txt' 'svr-b.err.txt'
-$c = Start-Bg 'rlinker-agent.exe' @('--machine-id','C','--server','127.0.0.1','--control-port','18080','--beacon-port','18081','--web-port','18092','--token','test') 'svr-c.out.txt' 'svr-c.err.txt'
-Start-Sleep -Milliseconds 1800
+if (-not (Wait-Port 28080 15000)) { Write-Output 'SIGNAL-PORT-NOT-LISTENING' }
+$a = Start-Bg 'rlinker-agent.exe' @('--machine-id','A','--server','127.0.0.1','--control-port','28080','--beacon-port','28081','--web-port','28090','--token','test') 'svr-a.out.txt' 'svr-a.err.txt'
+$b = Start-Bg 'rlinker-agent.exe' @('--machine-id','B','--server','127.0.0.1','--control-port','28080','--beacon-port','28081','--web-port','28091','--token','test') 'svr-b.out.txt' 'svr-b.err.txt'
+$c = Start-Bg 'rlinker-agent.exe' @('--machine-id','C','--server','127.0.0.1','--control-port','28080','--beacon-port','28081','--web-port','18092','--token','test') 'svr-c.out.txt' 'svr-c.err.txt'
+# 等每个 agent 的 Web 端口起来（固定 sleep 在慢机上会假失败 —— 实测 agent 从起到 web 监听可到数秒）
+foreach ($wp in @(28090, 28091, 18092)) { if (-not (Wait-Port $wp 30000)) { Write-Output ("AGENT-WEB-NOT-READY: $wp") } }
 
 $hdr = @{'X-Token'='test'}
 try {
-    $va = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/vnet' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"vip":"10.0.0.1","peers":{"10.0.0.2":"B"},"routes":[{"cidr":"10.9.9.0/24","peer":"B"}]}' -TimeoutSec 10 -UseBasicParsing
+    $va = Invoke-WebRequest -Uri 'http://127.0.0.1:28090/api/vnet' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"vip":"10.0.0.1","peers":{"10.0.0.2":"B"},"routes":[{"cidr":"10.9.9.0/24","peer":"B"}]}' -TimeoutSec 10 -UseBasicParsing
     Write-Output ("VNET-A: " + $va.Content)
-    $vb = Invoke-WebRequest -Uri 'http://127.0.0.1:18091/api/vnet' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"vip":"10.0.0.2","peers":{"10.0.0.1":"A","10.0.0.3":"C"},"routes":[{"cidr":"10.9.9.0/24","peer":"C"}]}' -TimeoutSec 10 -UseBasicParsing
+    $vb = Invoke-WebRequest -Uri 'http://127.0.0.1:28091/api/vnet' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"vip":"10.0.0.2","peers":{"10.0.0.1":"A","10.0.0.3":"C"},"routes":[{"cidr":"10.9.9.0/24","peer":"C"}]}' -TimeoutSec 10 -UseBasicParsing
     Write-Output ("VNET-B: " + $vb.Content)
     $vc = Invoke-WebRequest -Uri 'http://127.0.0.1:18092/api/vnet' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"vip":"10.0.0.3","peers":{"10.0.0.2":"B"}}' -TimeoutSec 10 -UseBasicParsing
     Write-Output ("VNET-C: " + $vc.Content)
 } catch { Write-Output ("VNET-ERR: " + $_.Exception.Message) }
 
 try {
-    $inj = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/vnet/inject' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"dst":"10.9.9.9","payload":"vnet-route"}' -TimeoutSec 25 -UseBasicParsing
+    $inj = Invoke-WebRequest -Uri 'http://127.0.0.1:28090/api/vnet/inject' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"dst":"10.9.9.9","payload":"vnet-route"}' -TimeoutSec 25 -UseBasicParsing
     Write-Output ("INJECT: " + $inj.Content)
 } catch { Write-Output ("INJECT-ERR: " + $_.Exception.Message) }
 
 try {
-    $bad = Invoke-WebRequest -Uri 'http://127.0.0.1:18090/api/vnet/inject' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"dst":"10.8.8.8","payload":"no-route"}' -TimeoutSec 10 -UseBasicParsing
+    $bad = Invoke-WebRequest -Uri 'http://127.0.0.1:28090/api/vnet/inject' -Method POST -Headers $hdr -ContentType 'application/json' -Body '{"dst":"10.8.8.8","payload":"no-route"}' -TimeoutSec 10 -UseBasicParsing
     Write-Output ("INJECT-NOROUTE: " + $bad.Content)
 } catch { Write-Output ("INJECT-NOROUTE-ERR: " + $_.Exception.Message) }
 
 $ok = $true
 try {
-    $rb = Invoke-WebRequest -Uri 'http://127.0.0.1:18091/api/vnet/rx' -Headers $hdr -TimeoutSec 5 -UseBasicParsing
+    $rb = Invoke-WebRequest -Uri 'http://127.0.0.1:28091/api/vnet/rx' -Headers $hdr -TimeoutSec 5 -UseBasicParsing
     Write-Output ("RX-B: " + $rb.Content)
     if ($rb.Content -notlike '*766e65742d726f757465*') { Write-Output 'RX-B-MISS'; $ok = $false }
 } catch { Write-Output ("RX-B-ERR: " + $_.Exception.Message); $ok = $false }

@@ -136,20 +136,22 @@ pub struct UpdaterHelper {
 }
 
 impl UpdaterHelper {
-    /// C# `UpdaterHelper` 构造函数（`updaterInstaller.Clear()` 一起做）+ 配置。
+    /// C# `UpdaterHelper` 构造函数 + 配置。
+    ///
+    /// 偏差：C# 构造里就 `updaterInstaller.Clear()`（递归删 `*.temp`，程序目录，很小）。这里不在 `new`
+    /// 里同步做 —— dev 下程序目录是 `target\debug`（2.7 万个文件，实测扫一遍 ~5s），会挡住 Web 面板起来。
+    /// agent 在起完 Web 之后再 `spawn_blocking` 调 [`UpdaterHelper::clear`]（语义不变，只是晚一点）。
     pub fn new(
         state: Arc<Mutex<UpdaterState>>,
         cfg: Arc<Mutex<UpdaterConfig>>,
         dir: PathBuf,
     ) -> Self {
-        let me = Self {
+        Self {
             state,
             cfg,
             confirming: Arc::new(Mutex::new(false)),
             dir,
-        };
-        me.clear();
-        me
+        }
     }
 
     pub fn set_config(&self, cfg: UpdaterConfig) {
