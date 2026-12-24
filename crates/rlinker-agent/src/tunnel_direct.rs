@@ -41,6 +41,10 @@ pub struct TunnelDirectState {
     pub in_ip: IpAddr,
     /// C# `TunnelClientStore.Relay`（= 配置里的 `Mesh`）
     pub mesh: TunnelMeshInfo,
+    /// C# `TunnelClientStore.Network.RouteLevel`（`NetworkHelper.GetRouteLevel` 的路由层级）
+    pub route_level: u16,
+    /// C# `TunnelClientStore.Network.RouteIPs`（同一探测的沿途私网地址；`TunnelLocalNetworkInfo.Routes` 就是它）
+    pub route_ips: Vec<[u8; 4]>,
     /// C# `RunningConfig.Data.Tunnel.Transports`：对端机 ID → 传输项（`snltty` = 本机默认表）
     pub transports: HashMap<String, Vec<TunnelTransportItemInfo>>,
     /// C# `PortMappingUtility.localMappings`：`(PublicPort, ProtocolType)` → (info, deleted)
@@ -55,6 +59,8 @@ impl Default for TunnelDirectState {
             port_map_lan: 0,
             in_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             mesh: TunnelMeshInfo::default(),
+            route_level: 0,
+            route_ips: Vec::new(),
             transports: HashMap::new(),
             local_mappings: HashMap::new(),
         }
@@ -161,8 +167,12 @@ impl TunnelDirectState {
                     machine_id: machine_id.to_string(),
                     host_name: host_name(),
                     lans,
-                    // C# 取 `tunnelClientStore.Network.RouteIPs`（路由层级探测的结果）；本项目未做该探测 → 空
-                    routes: Vec::new(),
+                    // C# 取 `tunnelClientStore.Network.RouteIPs`（`RefreshRouteLevel` 探测的结果）
+                    routes: self
+                        .route_ips
+                        .iter()
+                        .map(|ip| std::net::IpAddr::V4(std::net::Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3])))
+                        .collect(),
                 };
                 Some(info.serialize())
             }

@@ -22,6 +22,164 @@ pub async fn ping(ip: Ipv4Addr, timeout_ms: u64) -> Option<u32> {
     }
 }
 
+/// 带 TTL 的 ICMP Echo 回包（C# `PingReply` 的 `Status`/`Address`/`RoundtripTime` 三件套）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PingTtlReply {
+    /// C# `IPStatus` 数值：`0` = `Success`（TTL 到期时 Windows 回 `11013` 等，不等于 0）
+    pub status: u32,
+    /// 回包来源地址（C# `PingReply.Address`）
+    pub addr: Ipv4Addr,
+    pub rtt_ms: u32,
+}
+
+/// 带 TTL 的 ICMP Echo：C# `Ping.Send(target, timeout, data, new PingOptions { Ttl = ttl, DontFragment = true })`。
+///
+/// 供 `route_level`（C# `NetworkHelper.GetRouteLevel`）用。
+pub async fn ping_ttl(ip: Ipv4Addr, timeout_ms: u64, ttl: u8) -> Option<PingTtlReply> {
+    match tokio::task::spawn_blocking(move || ping_ttl_blocking(ip, timeout_ms, ttl)).await {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("ICMP ping_ttl 任务异常（{ip}）: {e}");
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn ping_ttl_blocking(ip: Ipv4Addr, timeout_ms: u64, ttl: u8) -> Option<PingTtlReply> {
+    use std::ffi::c_void;
+    type Handle = *mut c_void;
+
+    #[repr(C)]
+    struct IpOptionInformation {
+        ttl: u8,
+        tos: u8,
+        flags: u8,
+        options_size: u8,
+        options_data: *mut u8,
+    }
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn IcmpCreateFile() -> Handle;
+        fn IcmpSendEcho(
+            icmp_handle: Handle,
+            destination_address: u32,
+            request_data: *mut c_void,
+            request_size: u16,
+            request_options: *mut IpOptionInformation,
+            reply_buffer: *mut c_void,
+            reply_size: u32,
+            timeout: u32,
+        ) -> u32;
+        fn IcmpCloseHandle(icmp_handle: Handle) -> i32;
+    }
+
+    let handle = unsafe { IcmpCreateFile() };
+    if handle.is_null() || handle as isize == -1 {
+        return None;
+    }
+    let mut data = *b"rlinker-ping";
+    #[repr(C, align(8))]
+    struct Aligned([u8; 256]);
+    let mut reply = Aligned([0u8; 256]);
+    // `flags = 2` = `IP_FLAG_DF`（C# `DontFragment = true`）
+    let mut opt = IpOptionInformation {
+        ttl,
+        tos: 0,
+        flags: 2,
+        options_size: 0,
+        options_data: std::ptr::null_mut(),
+    };
+    let dest = u32::from_ne_bytes(ip.octets());
+    let n = unsafe {
+        IcmpSendEcho(
+            handle,
+            dest,
+            data.as_mut_ptr() as *mut c_void,
+            data.len() as u16,
+            &mut opt as *mut IpOptionInformation,
+            reply.0.as_mut_ptr() as *mut c_void,
+            reply.0.len() as u32,
+            timeout_ms.min(u32::MAX as u64) as u32,
+        )
+    };
+    unsafe {
+        IcmpCloseHandle(handle);
+    }
+    if n == 0 {
+        return None;
+    }
+    // ICMP_ECHO_REPLY：Address@0、Status@4、RoundTripTime@8
+    let addr = Ipv4Addr::from([
+        reply.0[0], reply.0[1], reply.0[2], reply.0[3],
+    ]);
+    let status = u32::from_ne_bytes([reply.0[4], reply.0[5], reply.0[6], reply.0[7]]);
+    let rtt = u32::from_ne_bytes([reply.0[8], reply.0[9], reply.0[10], reply.0[11]]);
+    Some(PingTtlReply {
+        status,
+        addr,
+        rtt_ms: rtt,
+    })
+}
+
+#[cfg(unix)]
+fn ping_ttl_blocking(ip: Ipv4Addr, timeout_ms: u64, ttl: u8) -> Option<PingTtlReply> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    use std::net::SocketAddrV4;
+    use std::time::{Duration, Instant};
+
+    let sock = match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4)) {
+        Ok(s) => s,
+        Err(_) => Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4)).ok()?,
+    };
+    // C# `PingOptions.Ttl`
+    if let Err(e) = sock.set_ttl(ttl as u32) {
+        log::debug!("ICMP ping_ttl {ip}：设 TTL 失败（{e}）");
+        return None;
+    }
+    let id = (std::process::id() & 0xffff) as u16;
+    let mut pkt = vec![8u8, 0, 0, 0];
+    pkt.extend_from_slice(&id.to_be_bytes());
+    pkt.extend_from_slice(&1u16.to_be_bytes());
+    pkt.extend_from_slice(b"rlinker-ping");
+    let sum = checksum(&pkt);
+    pkt[2..4].copy_from_slice(&sum.to_be_bytes());
+    let dest = socket2::SockAddr::from(SocketAddrV4::new(ip, 0));
+    let t0 = Instant::now();
+    sock.send_to(&pkt, &dest).ok()?;
+    sock.set_read_timeout(Some(Duration::from_millis(timeout_ms))).ok()?;
+    let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 256];
+    let (n, from) = sock.recv_from(&mut buf).ok()?;
+    let data = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, n) };
+    let icmp = if data.first().map(|b| b >> 4) == Some(4) && n >= 20 {
+        let ihl = (data[0] & 0x0f) as usize * 4;
+        if ihl >= 20 && ihl <= n {
+            &data[ihl..]
+        } else {
+            return None;
+        }
+    } else {
+        data
+    };
+    let addr = match from.as_socket() {
+        Some(std::net::SocketAddr::V4(v4)) => *v4.ip(),
+        _ => ip,
+    };
+    // 只有 Echo Reply（type 0）算 Success；Unix DGRAM ICMP 也收不到 TTL 到期的报文
+    let status = if icmp.len() >= 8 && icmp[0] == 0 { 0 } else { 1 };
+    Some(PingTtlReply {
+        status,
+        addr,
+        rtt_ms: t0.elapsed().as_millis() as u32,
+    })
+}
+
+#[cfg(not(any(windows, unix)))]
+fn ping_ttl_blocking(_ip: Ipv4Addr, _timeout_ms: u64, _ttl: u8) -> Option<PingTtlReply> {
+    None
+}
+
 #[cfg(windows)]
 fn ping_blocking(ip: Ipv4Addr, timeout_ms: u64) -> Option<u32> {
     use std::ffi::c_void;

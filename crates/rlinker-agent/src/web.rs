@@ -3935,6 +3935,32 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         let resp = serde_json::json!({"ok": ok});
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
+    if method == "POST" && path == "/api/tunnel/refresh" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        // C# `TunnelNetworkTransfer.RefreshRouteLevel()`：`NetworkHelper.GetRouteLevel(serverHost)` →
+        // 写 `Network.RouteLevel` / `Network.RouteIPs`（后者即 `TunnelLocalNetworkInfo.Routes`）。
+        // ★ C# `Refresh()` 里还有 `RefreshNet()`（`GetIsp`/`GetPosition`/`GetNat` 外网查询 + `UploadNet`）
+        //   与 `tunnelTransfer.Refresh()` —— 属 `SignInArgsNet` 那一项，未做（见 `docs/C#一致性审计.md` §三）。
+        let host = state.config.lock().unwrap().server_host.clone();
+        let (level, ips) = rlinker_rt::route_level::get_route_level(&host).await;
+        {
+            let mut td = state.tunnel_direct.lock().unwrap();
+            td.route_level = level;
+            td.route_ips = ips.clone();
+        }
+        let list: Vec<String> = ips
+            .iter()
+            .map(|ip| format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]))
+            .collect();
+        let resp = serde_json::json!({
+            "ok": true,
+            "route_level": level,
+            "route_ips": list,
+        });
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
     if method == "POST" && path == "/api/tunnel/setroutelevel" {
         // C# `TunnelApiController.SetRouteLevel`（`2012 RouteLevelForward`，SendOnly；目标是自己时本地应用）
         if !authorized(&headers, query, &state.token) {
