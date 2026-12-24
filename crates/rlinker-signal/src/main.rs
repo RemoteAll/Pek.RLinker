@@ -43,8 +43,8 @@ struct Args {
 
 fn parse_args() -> Args {
     let mut host = "0.0.0.0".to_string();
-    let mut control_port = 18080u16;
-    let mut beacon_port = 18081u16;
+    let mut control_port = 61802u16;
+    let mut beacon_port = 61803u16;
     // 中继节点端口（C# 中继节点默认 1802）；0 = 不启用
     let mut relay_port = 0u16;
     // Reverse HTTP Host 路由端口（C# `ReverseServerNodeInfo.WebPort`）；0 = 不启用

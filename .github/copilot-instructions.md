@@ -83,6 +83,7 @@
 | 面板 HTTPS（自签） | **第 109 步**：复用生态唯一实现 `dhrust::net::panel_cert`（cert 落 `{exe}/Config/keys/panel.{pem,key}`，自签叶子 CA:FALSE、SAN=localhost+本机网卡 IPv4、10 年、不自动续签）+ `rt::tls::{server_config_from_pem,acceptor_from_pem}` + `web::serve()` **peek 首字节 0x16** 同端口分流（`--web-tls` / `--web-tls-san a,b`）；新接口 `GET /api/tls`、`POST /api/tls/renew`、`GET /api/tls/cert`、`GET /api/tls/install?os=win\|unix`；面板配置页有 HTTPS 勾选 + 证书卡；`smoke-panel-tls.ps1` → PANEL-TLS-OK |
 | 面板账号登录 | **第 110 步**：`dhrust::net::panel::PanelSession`（单账号：账号+口令→会话令牌 24h 滑动续期 / `LoginGuard` 按 IP 限流 / 会话落盘 `{exe}/Config/panel-sessions.json` / `AuthLevel::Full`）；`--web-user`（默认 admin）/ `--web-password`（空→随机打印）；端点 `POST /api/panel/login`（`{code:0,data:{token,..}}`）、`POST /api/panel/logout`、`GET /api/panel/me`；会话有效→自动补等效 `x-token` 头（400+ 处 `authorized()` 未改）；`--token` 保留为程序令牌；多用户 `PanelAuth`（`pek_radmin`）未做 |
 | Linux 实机 | **第 111 步**：zig cc 交叉 `cargo build --target x86_64-unknown-linux-gnu --bins`；`tools\smoke-linux.sh`（WSL bash）→ **LINUX-SMOKE-OK**（面板 HTTP/HTTPS 同端口、`/api/tls`、账号登录、打洞 UdpPortMap）；`tools\smoke-linux-vnet.sh`（`wsl -u root`）→ **LINUX-VNET-OK**（tun 设备 + VIP + `ping 10.9.0.2` 通） |
+| 默认端口 / 部署文档 | **第 112 步**：默认端口改为 **控制 61802 / 信标 61803 / 面板 61804**（`rlinker-signal` 与 `rlinker-agent` 同号；`--relay-port`/`--reverse-web-port` 默认 0 关；打洞传输仍是 `18180+ip[3]` UDP+TCP）。服务端要开：TCP 61802、UDP+TCP 61803（UDP 61802 可选）；客户端：TCP 61804（面板，同端口 http+https）、UDP+TCP `18180+ip[3]`。**端口/防火墙/启动命令/排错见 `docs/部署文档.md`** |
 | 依赖镜像 | `.cargo/config.toml` 已配 rsproxy-sparse |
 
 ## 常用命令

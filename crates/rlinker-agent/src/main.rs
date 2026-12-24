@@ -31,9 +31,9 @@ fn parse_args() -> AgentConfig {
         machine_name: String::new(),
         group_id: "default".to_string(),
         server_host: "127.0.0.1".to_string(),
-        control_port: 18080,
-        beacon_port: 18081,
-        web_port: 18090,
+        control_port: 61802,
+        beacon_port: 61803,
+        web_port: 61804,
         // 面板 HTTPS（自签证书）：默认关；`--web-tls` 或面板「配置」页开
         web_tls: false,
         web_tls_sans: Vec::new(),
