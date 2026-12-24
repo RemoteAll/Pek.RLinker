@@ -12,6 +12,7 @@ path = "src/main.rs"
 rlinker-core = { path = "../rlinker-core" }
 rlinker-rt = { path = "../rlinker-rt" }
 tokio = { workspace = true }
+bytes = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }

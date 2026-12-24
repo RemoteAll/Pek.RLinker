@@ -10,8 +10,9 @@ node_modules/
 src-tauri/target/
 src-tauri/gen/
 rlinker-agent.config.json
-# 面板 HTTPS 自签证书（程序自生成、可重签，不入仓库/发布包；落 {exe}/Config/keys/）
+# 面板 HTTPS 自签证书 + 面板会话（程序自生成、可重签，不入仓库/发布包；落 {exe}/Config/）
 Config/keys/
+Config/panel-sessions.json
 # 运行期 SQLite（程序自生成、可自愈，不入仓库/发布包）
 signal.db
 signal.db-*

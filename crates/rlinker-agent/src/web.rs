@@ -35,6 +35,12 @@ pub struct AgentConfig {
     /// 写进证书 SAN 的额外名字（域名 / 云主机公网 IP；默认只含 localhost + 本机网卡 IPv4）
     #[serde(default)]
     pub web_tls_sans: Vec<String>,
+    /// 面板登录用户名（`dhrust::net::panel::PanelSession`：账号 + 口令换会话令牌；空 → `admin`）
+    #[serde(default)]
+    pub web_user: String,
+    /// 面板登录口令（空 → 启动时随机生成并打印到日志）
+    #[serde(default)]
+    pub web_password: String,
     /// UDP 隧道是否启用 KCP 可靠层（默认关，新打洞隧道的双方一致）
     #[serde(default)]
     pub kcp: bool,
@@ -1305,6 +1311,9 @@ const RESIGN_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_sec
 
 pub struct AppState {
     pub config: Mutex<AgentConfig>,
+    /// 面板账号会话（C# 只有共享口令 `ApiPassword`；账号体系是生态增强，
+    /// 复用 `dhrust::net::panel::PanelSession`：登录→会话令牌、登录限流、会话落盘）
+    pub panel: Arc<dhrust::net::panel::PanelSession>,
     pub connected: AtomicBool,
     /// 本次进程是否**真的**在用 TLS 监听面板（证书加载失败时降级为纯 HTTP → false）
     pub web_tls_active: AtomicBool,
@@ -2201,12 +2210,13 @@ pub async fn serve(state: Arc<AppState>) {
     }
     loop {
         match listener.accept().await {
-            Ok((stream, _peer)) => {
+            Ok((stream, peer)) => {
                 let st = state.clone();
                 let acc = acceptor.clone();
+                let peer = Some(peer.to_string());
                 tokio::spawn(async move {
                     let Some(acceptor) = acc else {
-                        let _ = handle_conn(stream, st).await;
+                        let _ = handle_conn(stream, st, peer).await;
                         return;
                     };
                     // 同端口分流：peek 首字节不动缓冲（TLS ClientHello 恒为 0x16）
@@ -2214,12 +2224,12 @@ pub async fn serve(state: Arc<AppState>) {
                     match stream.peek(&mut first).await {
                         Ok(1) if first[0] == 0x16 => match acceptor.accept(stream).await {
                             Ok(tls) => {
-                                let _ = handle_conn(tls, st).await;
+                                let _ = handle_conn(tls, st, peer).await;
                             }
                             Err(e) => log::debug!("面板 TLS 握手失败：{e}"),
                         },
                         _ => {
-                            let _ = handle_conn(stream, st).await;
+                            let _ = handle_conn(stream, st, peer).await;
                         }
                     }
                 });
@@ -2229,7 +2239,55 @@ pub async fn serve(state: Arc<AppState>) {
     }
 }
 
-async fn handle_conn<S>(mut stream: S, state: Arc<AppState>) -> std::io::Result<()>
+/// 为本项目自写的 HTTP 解析结果构造 dhrust 的请求上下文（给 `PanelSession` 用：
+/// 它读 `Authorization: Bearer` 与 `remote_addr`（登录限流按 IP））。
+fn panel_ctx(
+    method: &str,
+    path: &str,
+    query: &str,
+    head: &str,
+    body: &str,
+    peer: Option<String>,
+) -> dhrust::net::router::Ctx {
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    dhrust::net::router::Ctx::build(dhrust::net::http::HttpRequest {
+        method: method.to_string(),
+        path: path.to_string(),
+        query: query.to_string(),
+        headers,
+        body: bytes::Bytes::from(body.as_bytes().to_vec()),
+        remote_addr: peer,
+    })
+}
+
+/// `dhrust` 控制器风格的 `ActionResult` → HTTP 响应（`json_result` / `json_error` 都是
+/// HTTP 200 + 信封 `{code, message?, data?}`，`code != 0` 即失败）。
+async fn respond_action<S>(
+    stream: &mut S,
+    r: dhrust::net::controller::ActionResult,
+) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    match r {
+        dhrust::net::controller::ActionResult::Response(resp) => {
+            let body = String::from_utf8_lossy(&resp.body).to_string();
+            respond_json(stream, resp.status, &body).await
+        }
+        _ => respond_json(stream, 200, r#"{"code":500,"message":"unsupported action result"}"#).await,
+    }
+}
+
+async fn handle_conn<S>(
+    mut stream: S,
+    state: Arc<AppState>,
+    peer: Option<String>,
+) -> std::io::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -2283,7 +2341,26 @@ where
     let method = parts.next().unwrap_or("GET");
     let full_path = parts.next().unwrap_or("/");
     let (path, query) = full_path.split_once('?').unwrap_or((full_path, ""));
-    let headers = head.to_lowercase();
+    // 面板账号会话：`PanelSession` 校验 Bearer 会话令牌（登录签发，24h 滑动续期 + 按 IP 限流）。
+    // 有效时把等效的 `x-token` 头补进 headers → 下面 400+ 处
+    // `authorized(&headers, query, &state.token)` 一行都不用改；`--token` 程序令牌继续有效（脚本/冒烟用）。
+    let ctx = panel_ctx(method, path, query, &head, &body, peer);
+    let session_ok = state.panel.principal(&ctx).is_some();
+    let mut headers = head.to_lowercase();
+    if session_ok && !headers.contains("\r\nx-token:") {
+        headers.push_str(&format!("\r\nx-token: {}", state.token.to_lowercase()));
+    }
+
+    // ---------------- 面板账号登录（`PanelSession`：login / logout / me） ----------------
+    if method == "POST" && path == "/api/panel/login" {
+        return respond_action(&mut stream, state.panel.login(&ctx)).await;
+    }
+    if method == "POST" && path == "/api/panel/logout" {
+        return respond_action(&mut stream, state.panel.logout(&ctx)).await;
+    }
+    if method == "GET" && path == "/api/panel/me" {
+        return respond_action(&mut stream, state.panel.me(&ctx)).await;
+    }
 
     // 路由
     if method == "GET" && (path == "/" || path == "/index.html") {
@@ -2331,6 +2408,18 @@ where
                             .filter(|s| !s.is_empty())
                             .collect();
                     }
+                    if let Some(s) = v.get("web_user").and_then(|x| x.as_str()) {
+                        let s = s.trim();
+                        if !s.is_empty() {
+                            cfg.web_user = s.to_string();
+                        }
+                    }
+                    if let Some(s) = v.get("web_password").and_then(|x| x.as_str()) {
+                        let s = s.trim();
+                        if !s.is_empty() {
+                            cfg.web_password = s.to_string();
+                        }
+                    }
                     if let Some(b) = v.get("kcp").and_then(|x| x.as_bool()) {
                         cfg.kcp = b;
                         if let Some(t) = state.transfer.lock().unwrap().as_mut() {
@@ -2370,6 +2459,23 @@ where
                     return respond_json(&mut stream, 200, &msg.to_string()).await;
                 }
                 log::info!("配置已保存：{}", cfg_path.display());
+                // 面板账号热更新（已签发会话令牌保持有效；空口令不覆盖启动时随机生成的）
+                {
+                    let c = state.config.lock().unwrap().clone();
+                    if !c.web_password.trim().is_empty() {
+                        let user = if c.web_user.trim().is_empty() {
+                            "admin".to_string()
+                        } else {
+                            c.web_user.trim().to_string()
+                        };
+                        state.panel.set_account(
+                            user.clone(),
+                            c.web_password.trim().to_string(),
+                            dhrust::net::panel_auth::AuthLevel::Full,
+                        );
+                        log::info!("面板账号已热更新：user={user}");
+                    }
+                }
                 let note = format!(
                     "已保存到 {}（地址/端口需重启生效，kcp/fec/relay 已热更新）",
                     cfg_path.display()

@@ -10,10 +10,12 @@
 
 <div id="login" class="login-box glass-card">
 <h1><span class="emoji">🔗</span> Pek.RLinker 管理面板</h1>
-<p class="sub">请输入访问令牌（启动参数 --token）以继续</p>
-<label>访问令牌</label>
-<input id="ltoken" type="password" placeholder="访问令牌" autocomplete="off" autofocus>
-<label class="remember"><input type="checkbox" id="lremember" checked><span>记住令牌（此设备免输入）</span></label>
+<p class="sub">请用面板账号登录（账号口令由启动参数 --web-user / --web-password 或配置文件给出）</p>
+<label>用户名</label>
+<input id="luser" type="text" placeholder="用户名" autocomplete="username" value="admin" autofocus>
+<label>密码</label>
+<input id="lpwd" type="password" placeholder="密码" autocomplete="current-password">
+<label class="remember"><input type="checkbox" id="lremember" checked><span>记住登录状态（此设备免重复登录）</span></label>
 <button class="btn btn-primary btn-lg" style="width:100%;margin-top:8px" onclick="doLogin()">登 录</button>
 <div id="lerr" class="err"></div>
 </div>

@@ -102,6 +102,9 @@
 11. **面板 HTTPS 是生态增强**：C# `libs\web\WebServer` 只起 `http://+:{port}/`（无 TLS，口令在 WS 首帧握手）；
     本实现复用 `dhrust::net::panel_cert` 自签证书，**同一端口**同时接受 `http://` 与 `https://`（peek 首字节 0x16 分流），
     不强制 301 到 HTTPS（第 109 步）。
+12. **面板账号登录是生态增强**：C# 面板只有共享口令 `ApiPassword`（无用户表）；本实现第 110 步用
+    `dhrust::net::panel::PanelSession` 做「账号+口令→会话令牌」（单账号）；`--token` 保留为程序令牌；
+    多用户 / 权限 / 审计（`pek_radmin::panel::PanelAuth`）**未做**。
 
 ## 三、待做（批 D 余项，按优先级）
 

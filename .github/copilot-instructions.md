@@ -81,6 +81,8 @@
 | Web 配置 | `rlinker-agent` 内嵌 HTTP 配置面 + `/api/*` 令牌鉴权；前端禁止原生 `alert/confirm/prompt` |
 | Web 面板 | **第 108 步**：`crates/rlinker-agent/web/{index.html,app.css,app.js}`（`include_str!` 内嵌，`app.css` 复用 `Pek.RDbProxy` 生态样式）→ `web.rs` 三条静态路由（`/`、`/assets/app.css`、`/assets/app.js`）；9 个页签（概览 3s 轮询带 `document.hidden` / 打洞 / 转发 / SOCKS5 / 虚拟网卡 / 端口映射 / 中继 / 流量 / 配置）；**唯一对话框范式** `dialogOpen/dlgOk/dlgConfirm/dlgAlert/dlgPrompt`（`#dlg-overlay.modal-mask` z-index **10000**、Esc 关 / Enter 确认、危险操作 `danger=true`）；`/api/config` 写 exe 目录 `rlinker-agent.config.json`（`web::agent_config_path()`）且 `parse_args()` 启动先读、CLI 覆盖；`SignalClient::is_connected()`（= `!messenger.is_closed()`）+ 10s `SignInTask`（未连接 → `resign_in`，`AppState.resign_retrying` 防叠重试）+ `/api/status`/`/api/signin/info` 的 `connected` 取实时通道 |
 | 面板 HTTPS（自签） | **第 109 步**：复用生态唯一实现 `dhrust::net::panel_cert`（cert 落 `{exe}/Config/keys/panel.{pem,key}`，自签叶子 CA:FALSE、SAN=localhost+本机网卡 IPv4、10 年、不自动续签）+ `rt::tls::{server_config_from_pem,acceptor_from_pem}` + `web::serve()` **peek 首字节 0x16** 同端口分流（`--web-tls` / `--web-tls-san a,b`）；新接口 `GET /api/tls`、`POST /api/tls/renew`、`GET /api/tls/cert`、`GET /api/tls/install?os=win\|unix`；面板配置页有 HTTPS 勾选 + 证书卡；`smoke-panel-tls.ps1` → PANEL-TLS-OK |
+| 面板账号登录 | **第 110 步**：`dhrust::net::panel::PanelSession`（单账号：账号+口令→会话令牌 24h 滑动续期 / `LoginGuard` 按 IP 限流 / 会话落盘 `{exe}/Config/panel-sessions.json` / `AuthLevel::Full`）；`--web-user`（默认 admin）/ `--web-password`（空→随机打印）；端点 `POST /api/panel/login`（`{code:0,data:{token,..}}`）、`POST /api/panel/logout`、`GET /api/panel/me`；会话有效→自动补等效 `x-token` 头（400+ 处 `authorized()` 未改）；`--token` 保留为程序令牌；多用户 `PanelAuth`（`pek_radmin`）未做 |
+| Linux 实机 | **第 111 步**：zig cc 交叉 `cargo build --target x86_64-unknown-linux-gnu --bins`；`tools\smoke-linux.sh`（WSL bash）→ **LINUX-SMOKE-OK**（面板 HTTP/HTTPS 同端口、`/api/tls`、账号登录、打洞 UdpPortMap）；`tools\smoke-linux-vnet.sh`（`wsl -u root`）→ **LINUX-VNET-OK**（tun 设备 + VIP + `ping 10.9.0.2` 通） |
 | 依赖镜像 | `.cargo/config.toml` 已配 rsproxy-sparse |
 
 ## 常用命令
@@ -112,6 +114,10 @@ cargo build --workspace --bins       # 出信令服务端 / agent 二进制
 .\tools\smoke-forwardtest.ps1           # 转发连通测试 2214/2215 冒烟（FWTEST-OK）
 .\tools\smoke-ping.ps1                # 对端延迟 ICMP + SubscribePing 节流冒烟（PING-OK）
 .\tools\smoke-panel.ps1               # 内嵌 Web 面板三路由 + 对话框守卫 + 配置闭环 + 断连重登冒烟（PANEL-OK）
+.\tools\smoke-panel-tls.ps1           # 面板 HTTPS 自签 + 同端口 HTTP/HTTPS + 证书下载/重签（PANEL-TLS-OK）
+.\tools\smoke-panel-login.ps1         # 面板账号登录（login/me/logout/限流/热改口令/旧令牌失效）（PANEL-LOGIN-OK）
+wsl -e bash tools/smoke-linux.sh       # Linux（WSL）实机冒烟（LINUX-SMOKE-OK）
+wsl -u root -e bash tools/smoke-linux-vnet.sh   # Linux（WSL）虚拟网卡冒烟（LINUX-VNET-OK）
 .\tools\interop-multimaster.ps1       # C#↔Rust 多主控双向互通（Rust 主控 → C# 节点；C# 主控 → Rust 节点，INTEROP-MULTIMASTER-OK）
 .\tools\interop-agent-cs-master.ps1   # Rust agent 登录 C# 主控（SignIn_V_1_3_1 → 2138 Import → C# 拨 Rust 节点 → 2105 节点表，INTEROP-AGENT-CS-MASTER-OK）
 ```

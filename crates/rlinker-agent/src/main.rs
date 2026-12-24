@@ -37,6 +37,9 @@ fn parse_args() -> AgentConfig {
         // 面板 HTTPS（自签证书）：默认关；`--web-tls` 或面板「配置」页开
         web_tls: false,
         web_tls_sans: Vec::new(),
+        // 面板登录账号（空口令 → 启动时随机生成并打印）
+        web_user: "admin".to_string(),
+        web_password: String::new(),
         kcp: false,
         fec: false,
         relay: false,
@@ -91,6 +94,8 @@ fn parse_args() -> AgentConfig {
             }
             // 面板 HTTPS（自签证书；同一端口同时接受 http/https）
             "--web-tls" => cfg.web_tls = true,
+            "--web-user" => cfg.web_user = args.next().unwrap_or(cfg.web_user),
+            "--web-password" => cfg.web_password = args.next().unwrap_or(cfg.web_password),
             // 写进证书 SAN 的额外名字（域名/公网 IP，可重复或逗号分隔）
             "--web-tls-san" => {
                 if let Some(v) = args.next() {
@@ -252,6 +257,36 @@ async fn main() -> anyhow::Result<()> {
         } else {
             t
         }
+    };
+
+    // 面板账号登录（生态 `dhrust::net::panel::PanelSession`）：账号 + 口令 → 会话令牌（24h 滑动续期）。
+    // 口令空 → 随机生成并打印（不写死弱口令）；会话落 `{exe}/Config/panel-sessions.json`（重启不掉线）。
+    let panel = {
+        let user = if config.web_user.trim().is_empty() {
+            "admin".to_string()
+        } else {
+            config.web_user.trim().to_string()
+        };
+        let password = if config.web_password.trim().is_empty() {
+            let gen = format!("{:016x}", rand::random::<u64>());
+            log::warn!("未指定 --web-password，已随机生成面板密码（账号 {user}）: {gen}");
+            gen
+        } else {
+            config.web_password.trim().to_string()
+        };
+        let session = dhrust::net::panel::PanelSession::new(
+            user,
+            password,
+            dhrust::net::panel_auth::AuthLevel::Full,
+            0,
+        )
+        .with_session_file(web::agent_base_dir().join("Config").join("panel-sessions.json"));
+        session.restore_sessions();
+        if session.uses_default_password() {
+            log::warn!("面板仍是默认口令 admin/admin，请用 --web-password 修改");
+        }
+        log::info!("面板登录已启用（账号 {}，/api/panel/login）；--token 仍作为程序令牌可用", session.account().user);
+        Arc::new(session)
     };
 
     let server_ip = resolve_ip(&config.server_host)
@@ -466,6 +501,7 @@ async fn main() -> anyhow::Result<()> {
         updater,
         connected: AtomicBool::new(true),
         web_tls_active: AtomicBool::new(false),
+        panel,
         resign_retrying: AtomicBool::new(false),
         super_: AtomicBool::new(is_super),
         transfer: Mutex::new(None),

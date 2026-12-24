@@ -1,7 +1,7 @@
 'use strict';
 /* Pek.RLinker agent 管理面板（对齐同生态面板范式：RPanlServer / RDbProxy / RAgent）
  * - 禁止原生 alert/confirm/prompt：一律 dialogOpen / dlgConfirm / dlgPrompt / dlgAlert
- * - 鉴权：访问令牌（启动参数 --token），走 X-Token 头
+ * - 鉴权：面板账号会话令牌（`/api/panel/login` 签发，走 `Authorization: Bearer`；`--token` 程序令牌亦可用）
  * - 轮询：仅在概览页可见时 3s 刷新（document.hidden 守卫） */
 const $ = id => document.getElementById(id);
 const TOKEN_KEY = 'rlinker_agent_token';
@@ -44,7 +44,7 @@ function fallbackCopy(t) {
 async function api(url, opt) {
   opt = opt || {};
   const h = Object.assign({}, opt.headers || {});
-  if (token) h['X-Token'] = token;
+  if (token) h['Authorization'] = 'Bearer ' + token;
   if (opt.body && typeof opt.body === 'string') h['Content-Type'] = 'application/json';
   let r;
   try {
@@ -156,30 +156,44 @@ function clearToken() {
   try { localStorage.removeItem(TOKEN_KEY); sessionStorage.removeItem(TOKEN_KEY); } catch (e) { }
 }
 async function doLogin() {
-  const t = ($('ltoken').value || '').trim();
+  const user = ($('luser').value || '').trim();
+  const pwd = ($('lpwd').value || '');
   const err = $('lerr');
   err.classList.remove('show'); err.textContent = '';
-  if (!t) { err.textContent = '请输入访问令牌'; err.classList.add('show'); return; }
-  token = t;
+  if (!user || !pwd) { err.textContent = '请输入用户名与密码'; err.classList.add('show'); return; }
+  let j = null;
   try {
-    const j = await api('/api/status');
-    if (!j || j.connected === undefined) throw new Error((j && j.error) || '访问令牌错误');
-    storeToken(t, $('lremember').checked);
-    $('ltoken').value = '';
-    enterApp();
+    const r = await fetch('/api/panel/login', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user: user, password: pwd })
+    });
+    j = await r.json();
   } catch (e) {
-    token = '';
-    err.textContent = (e && e.message) ? e.message : '访问令牌错误';
+    err.textContent = '网络请求失败：' + (e && e.message ? e.message : e);
     err.classList.add('show');
+    return;
   }
+  if (!j || j.code !== 0 || !j.data || !j.data.token) {
+    err.textContent = (j && j.message) ? j.message : '用户名或密码错误';
+    err.classList.add('show');
+    return;
+  }
+  token = j.data.token;
+  storeToken(token, $('lremember').checked);
+  $('lpwd').value = '';
+  if (j.data.defaultPassword) toast('当前仍是默认口令 admin/admin，请尽快修改', 'error');
+  enterApp();
 }
-function logout() {
+async function logout() {
+  try {
+    if (token) await fetch('/api/panel/logout', { method: 'POST', headers: { 'Authorization': 'Bearer ' + token } });
+  } catch (e) { /* 忽略网络错误：本地照样清状态 */ }
   clearToken();
   token = '';
   if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
   $('app').style.display = 'none';
   $('login').style.display = '';
-  $('ltoken').value = '';
+  $('lpwd').value = '';
 }
 function enterApp() {
   $('login').style.display = 'none';
@@ -782,9 +796,9 @@ async function renewTls() {
   const t = readToken();
   if (t) {
     token = t;
-    api('/api/status').then(j => {
-      if (j && j.connected !== undefined) enterApp();
+    fetch('/api/panel/me', { headers: { 'Authorization': 'Bearer ' + t } }).then(r => r.json()).then(j => {
+      if (j && j.code === 0) enterApp();
       else logout();
-    }).catch(() => { token = ''; logout(); });
+    }).catch(() => logout());
   }
 })();
