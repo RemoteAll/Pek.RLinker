@@ -31,20 +31,12 @@ pub const GLOBAL_STRING: &str = "snltty";
 
 /// 直连消息的状态（C# `TunnelClientStore` + `PortMappingUtility` 的对应物）。
 pub struct TunnelDirectState {
-    /// C# `TunnelClientStore.RouteLevelPlus`
-    pub route_level_plus: i32,
-    /// C# `TunnelClientStore.PortMapPublic`
-    pub port_map_wan: i32,
-    /// C# `TunnelClientStore.PortMapPrivate`
-    pub port_map_lan: i32,
-    /// C# `TunnelClientStore.InIp`
-    pub in_ip: IpAddr,
+    /// C# `TunnelClientStore.{RouteLevelPlus,PortMapPrivate,PortMapPublic,InIp}` +
+    /// `Network.{RouteLevel,RouteIPs,LocalIPs}` + `TunnelUpnpTransfer.{MapInfo,WanIp}`：
+    /// 与 `Transfer` 共用同一份（C# 是 DI 里的同一个可变对象；见 `rlinker_rt::transfer::TunnelShare`）
+    pub share: std::sync::Arc<std::sync::Mutex<rlinker_rt::transfer::TunnelShare>>,
     /// C# `TunnelClientStore.Relay`（= 配置里的 `Mesh`）
     pub mesh: TunnelMeshInfo,
-    /// C# `TunnelClientStore.Network.RouteLevel`（`NetworkHelper.GetRouteLevel` 的路由层级）
-    pub route_level: u16,
-    /// C# `TunnelClientStore.Network.RouteIPs`（同一探测的沿途私网地址；`TunnelLocalNetworkInfo.Routes` 就是它）
-    pub route_ips: Vec<[u8; 4]>,
     /// C# `TunnelClientStore.Network.Net`（`TunnelNetInfo`：City / CountryCode / Lat / Lon / Isp / Nat）。
     /// 由 `rt::net_info::spawn_refresh_net` 的后台循环写入；用 `Arc` 是为了让 `main.rs` 在 AppState
     /// 建好之前就启动刷新任务（C# 是 `TunnelNetworkTransfer` 构造即 `Refresh()`）。
@@ -58,13 +50,10 @@ pub struct TunnelDirectState {
 impl Default for TunnelDirectState {
     fn default() -> Self {
         Self {
-            route_level_plus: 0,
-            port_map_wan: 0,
-            port_map_lan: 0,
-            in_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            share: std::sync::Arc::new(std::sync::Mutex::new(
+                rlinker_rt::transfer::TunnelShare::default(),
+            )),
             mesh: TunnelMeshInfo::default(),
-            route_level: 0,
-            route_ips: Vec::new(),
             net: std::sync::Arc::new(std::sync::Mutex::new(
                 rlinker_core::net_info::TunnelNetInfo::default(),
             )),
@@ -85,20 +74,33 @@ impl TunnelDirectState {
             tm::ROUTE_LEVEL => match TunnelSetRouteLevelInfo::deserialize(payload) {
                 Ok(Some(info)) => {
                     // C# `TunnelClientMessenger.RouteLevel`：`SetRouteLevelPlus` / `SetPortMap(Lan,Wan)` /
-                    // `SetInIp` / `SetMesh` 依次应用（`Refresh()` 未做，见模块注释）
-                    self.route_level_plus = info.route_level_plus;
-                    self.port_map_wan = info.port_map_wan;
-                    self.port_map_lan = info.port_map_lan;
-                    self.in_ip = info.in_ip;
+                    // `SetInIp` / `SetMesh` 依次应用（末尾还会 `tunnelNetworkTransfer.Refresh()`，见 `main.rs` 事件臂）
+                    {
+                        let mut sh = self.share.lock().unwrap();
+                        sh.route_level_plus = info.route_level_plus;
+                        sh.port_map_wan = info.port_map_wan;
+                        sh.port_map_lan = info.port_map_lan;
+                        sh.in_ip = if info.in_ip.is_unspecified() {
+                            None
+                        } else {
+                            Some(info.in_ip)
+                        };
+                    }
                     if let Some(m) = info.mesh {
                         self.mesh = *m;
                     }
+                    let (plus, wan, lan, in_ip) = {
+                        let sh = self.share.lock().unwrap();
+                        (sh.route_level_plus, sh.port_map_wan, sh.port_map_lan, sh.in_ip)
+                    };
                     format!(
                         "RouteLevel 已应用：routeLevelPlus={} portMapWan={} portMapLan={} inIp={} mesh(enabled={},bandwidth={},name={})",
-                        self.route_level_plus,
-                        self.port_map_wan,
-                        self.port_map_lan,
-                        self.in_ip,
+                        plus,
+                        wan,
+                        lan,
+                        in_ip
+                            .map(|i| i.to_string())
+                            .unwrap_or_else(|| "0.0.0.0".to_string()),
                         self.mesh.enabled,
                         self.mesh.bandwidth,
                         self.mesh.machine_name
@@ -176,6 +178,9 @@ impl TunnelDirectState {
                     lans,
                     // C# 取 `tunnelClientStore.Network.RouteIPs`（`RefreshRouteLevel` 探测的结果）
                     routes: self
+                        .share
+                        .lock()
+                        .unwrap()
                         .route_ips
                         .iter()
                         .map(|ip| std::net::IpAddr::V4(std::net::Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3])))
@@ -638,10 +643,13 @@ mod tests {
         };
         let msg = st.notify(tm::ROUTE_LEVEL, &info.serialize());
         assert!(msg.starts_with("RouteLevel 已应用"), "{msg}");
-        assert_eq!(st.route_level_plus, 2);
-        assert_eq!(st.port_map_wan, 1);
-        assert_eq!(st.port_map_lan, 3);
-        assert_eq!(st.in_ip.to_string(), "192.168.1.10");
+        {
+            let sh = st.share.lock().unwrap();
+            assert_eq!(sh.route_level_plus, 2);
+            assert_eq!(sh.port_map_wan, 1);
+            assert_eq!(sh.port_map_lan, 3);
+            assert_eq!(sh.in_ip.unwrap().to_string(), "192.168.1.10");
+        }
         assert!(st.mesh.enabled && st.mesh.bandwidth == 10 && st.mesh.machine_name == "A-pc");
         // null / 坏载荷不炸
         assert_eq!(st.notify(tm::ROUTE_LEVEL, &[0xff]), "RouteLevel 载荷为 null");

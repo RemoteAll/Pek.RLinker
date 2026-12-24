@@ -62,6 +62,79 @@ fn relay_node_addr(ri: &RelayInfo, fallback: Option<SocketAddr>) -> Option<Socke
     fallback
 }
 
+/// C# `linker.tunnel.MapInfo`（`TunnelUpnpTransfer.MapInfo/MapInfo1`）：内网端口与外网端口。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct MapInfo {
+    pub private_port: i32,
+    pub public_port: i32,
+}
+
+/// C# `TunnelClientStore` + `TunnelTransfer.networkInfo` + `TunnelUpnpTransfer.{MapInfo,WanIp}` 的共享单元。
+///
+/// C# 里这些是 DI 容器里的**同一个可变对象**：`TunnelClientStore` 被 `TunnelMessenger.RouteLevel` /
+/// `TunnelApiController.SetRouteLevel` 写、被 `TunnelMessengerAdapter` 读；本项目 `Transfer` 是 `Clone` 的，
+/// 所以放进 `Arc<Mutex<..>>`，agent 的 `TunnelDirectState` 与 `Transfer` 共用同一份。
+#[derive(Clone, Debug, Default)]
+pub struct TunnelShare {
+    /// C# `TunnelClientStore.RouteLevelPlus`
+    pub route_level_plus: i32,
+    /// C# `TunnelClientStore.PortMapPrivate` / `PortMapPublic`
+    pub port_map_lan: i32,
+    pub port_map_wan: i32,
+    /// C# `TunnelClientStore.InIp`（`IPAddress.Any` → `None`）
+    pub in_ip: Option<IpAddr>,
+    /// C# `TunnelClientStore.Network.RouteLevel` / `RouteIPs`（`RefreshRouteLevel` 的探测结果）
+    pub route_level: u16,
+    pub route_ips: Vec<[u8; 4]>,
+    /// C# `TunnelClientStore.Network.LocalIPs`（`GetIPV6().Concat(GetIPV4())`）
+    pub local_ips: Vec<IpAddr>,
+    /// C# `TunnelUpnpTransfer.MapInfo`（`PortMap = MapInfo1 ?? MapInfo`）→ `TunnelTransportWanPortInfo.PortMapLan/Wan`
+    pub map_info: Option<MapInfo>,
+    /// C# `TunnelUpnpTransfer.WanIp`（PMP 设备的 WAN IP；没有则 `Any`）→ 拼进 `LocalIps`
+    pub wan_ip: Option<IpAddr>,
+}
+
+/// C# `TunnelTransfer.RefreshNetwork` 里的局部函数 `GetLocalIP(server)`：
+/// TCP 连上 server（1000ms 超时）后发 1 字节 `0xFF`，取 `LocalEndPoint` 的地址；失败 → `None`（C# `Any`）。
+async fn local_ip_toward(server: SocketAddr) -> Option<IpAddr> {
+    use tokio::io::AsyncWriteExt;
+    let fut = async {
+        let mut stream = tokio::net::TcpStream::connect(server).await.ok()?;
+        let ip = stream.local_addr().ok()?.ip();
+        let _ = stream.write_all(&[0xFF]).await;
+        Some(ip)
+    };
+    match tokio::time::timeout(std::time::Duration::from_millis(1000), fut).await {
+        Ok(v) => v,
+        Err(_) => None,
+    }
+}
+
+/// 从 `share` + 兜底 `local_ip` 算出 `WanPortInfo` 的 4 个字段
+/// （`LocalIps` / `RouteLevel` / `PortMapLan` / `PortMapWan`），见 [`Transfer::wan_port_fields`]。
+fn wan_port_fields_of(
+    s: &TunnelShare,
+    fallback_local_ip: Option<IpAddr>,
+) -> (Vec<IpAddr>, i32, i32, i32) {
+    let mut ips: Vec<IpAddr> = s.local_ips.clone();
+    if let Some(w) = s.wan_ip {
+        ips.push(w);
+    }
+    ips.retain(|ip| !ip.is_unspecified());
+    if ips.is_empty() {
+        if let Some(ip) = fallback_local_ip {
+            ips.push(ip);
+        }
+    }
+    let pm = s.map_info.unwrap_or_default();
+    (
+        ips,
+        s.route_level as i32 + s.route_level_plus,
+        pm.private_port,
+        pm.public_port,
+    )
+}
+
 /// 打洞编排器。
 #[derive(Clone)]
 pub struct Transfer {
@@ -82,6 +155,8 @@ pub struct Transfer {
     pub relay: bool,
     /// 跳过 P2P，直接走服务端中继（验证/受限网络）
     pub relay_only: bool,
+    /// C# `TunnelClientStore` + `networkInfo` + `TunnelUpnpTransfer.{MapInfo,WanIp}`（跨 `Clone` 共享，见 [`TunnelShare`]）
+    pub share: Arc<std::sync::Mutex<TunnelShare>>,
 }
 
 impl Transfer {
@@ -105,7 +180,162 @@ impl Transfer {
             fec: false,
             relay: false,
             relay_only: false,
+            share: Arc::new(std::sync::Mutex::new(TunnelShare::default())),
         }
+    }
+
+    /// C# `TunnelTransfer.Refresh()` → `RefreshNetwork()`：
+    /// - 端口映射：`PortMapPrivate > 0` → `SetMap(PortMapPrivate, PortMapPublic)`；
+    ///   否则 `GetLocalIP(ServerHost)`（TCP 连上后发 1 字节 0xFF，1s 超时）→ `SetMap(18180 + ip[3])`；
+    /// - `RouteLevel`（`NetworkHelper.GetRouteLevel(ServerHost)`）+ `LocalIPs`
+    ///   （`GetIPV6().Concat(GetIPV4())`）+ `MachineId` → `networkInfo`（即 `share`）。
+    pub async fn refresh(&self) {
+        let (lan, wan) = {
+            let s = self.share.lock().unwrap();
+            (s.port_map_lan, s.port_map_wan)
+        };
+        if lan > 0 {
+            self.set_map(lan, wan);
+        } else if let Some(IpAddr::V4(v4)) = local_ip_toward(self.beacon_addr()).await {
+            // C# `tunnelUpnpTransfer.SetMap(18180 + ip.GetAddressBytes()[3])`（内外网端口相同）
+            let port = 18180 + v4.octets()[3] as i32;
+            self.set_map(port, port);
+        }
+
+        // C# `NetworkHelper.GetRouteLevel(tunnelMessengerAdapter.ServerHost.ToString())`
+        let host = format!("{}:{}", self.server_ip, self.beacon_port);
+        let (level, ips) = crate::route_level::get_route_level(&host).await;
+        let mut local_ips: Vec<IpAddr> = crate::net::local_ipv6s()
+            .into_iter()
+            .map(IpAddr::V6)
+            .collect();
+        local_ips.extend(crate::net::local_ipv4s().into_iter().map(IpAddr::V4));
+        log::info!(
+            "tunnel route level:{level} route ips:{} local ips:{}",
+            ips.iter()
+                .map(|ip| format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]))
+                .collect::<Vec<_>>()
+                .join(","),
+            local_ips
+                .iter()
+                .map(|ip| ip.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let mut s = self.share.lock().unwrap();
+        s.route_level = level;
+        s.route_ips = ips;
+        s.local_ips = local_ips;
+    }
+
+    /// C# `TunnelUpnpTransfer.SetMap(privatePort, publicPort)`（+ `DeleteMap`）。
+    ///
+    /// 先删旧映射、记 `MapInfo`（→ `TunnelTransportWanPortInfo.PortMapLan/PortMapWan`），
+    /// 再给网关加 TCP/UDP 两条映射（`Description = "linker tunnel tcp"` / `"linker tunnel udp"`、
+    /// 租期 `7*24*3600` 秒）。
+    ///
+    /// 偏差（记录）：
+    /// - C# `PortMappingUtility.Add` 只是登记到 `localMappings`，由后台发现循环落到设备；
+    ///   本项目没有那个后台循环（`/api/portmap` 是手动触发），这里当场 `discover_all()` 后对每台设备下发，
+    ///   失败只 warn；
+    /// - C# 末尾还有 `transportTcpPortMap.Listen(privatePort)` / `transportUdpPortMap.Listen(privatePort)`
+    ///   —— `TcpPortMap` / `UdpPortMap` 两种传输未移植，这里不做。
+    fn set_map(&self, private_port: i32, public_port: i32) {
+        self.delete_map();
+        {
+            let mut s = self.share.lock().unwrap();
+            s.map_info = Some(MapInfo {
+                private_port,
+                public_port,
+            });
+        }
+        let (pp, pubp) = (private_port, public_port);
+        if pp <= 0 || pp > u16::MAX as i32 || pubp < 0 || pubp > u16::MAX as i32 {
+            log::warn!(
+                "tunnel SetMap 端口非法（private={private_port} public={public_port}），跳过 UPnP 下发"
+            );
+            return;
+        }
+        tokio::spawn(async move {
+            let (devs, pmps) = crate::portmap::discover_all().await;
+            // C# `TunnelUpnpTransfer.WanIp` = 第一个 PMP 设备的 WAN IP（没有 → Any）
+            if let Some(w) = pmps.iter().find_map(|d| d.wan_ip) {
+                log::info!("tunnel SetMap：PMP 设备 WAN IP = {w}");
+            }
+            for (proto, desc) in [
+                (rlinker_core::portmap::PortProto::Tcp, "linker tunnel tcp"),
+                (rlinker_core::portmap::PortProto::Udp, "linker tunnel udp"),
+            ] {
+                let m = rlinker_core::portmap::PortMapping {
+                    client_ip: String::new(),
+                    public_port: pubp as u16,
+                    private_port: pp as u16,
+                    protocol: proto,
+                    enabled: true,
+                    description: desc.to_string(),
+                    lease_duration: 7 * 24 * 60 * 60,
+                };
+                for d in &devs {
+                    let ok = crate::portmap::add_upnp(d, &m).await;
+                    log::info!(
+                        "tunnel SetMap：UPnP {desc} {}/{} → 网关 {} = {ok}",
+                        pp,
+                        pubp,
+                        d.gateway
+                    );
+                }
+                for g in &pmps {
+                    let r = crate::portmap::pmp_add_mapping(
+                        g,
+                        proto,
+                        pp as u16,
+                        pubp as u16,
+                        7 * 24 * 60 * 60,
+                    )
+                    .await;
+                    log::info!(
+                        "tunnel SetMap：PMP {desc} {}/{} → 网关 {} = {r:?}",
+                        pp,
+                        pubp,
+                        g.gateway
+                    );
+                }
+                if devs.is_empty() && pmps.is_empty() {
+                    log::warn!(
+                        "tunnel SetMap：没有发现 UPnP/NAT-PMP 网关设备（{desc} {}→{} 未下发）",
+                        pp,
+                        pubp
+                    );
+                }
+            }
+        });
+    }
+
+    /// C# `TunnelUpnpTransfer.DeleteMap()`：把上一次 `SetMap` 记下的映射删掉（这里只清本地记录）。
+    fn delete_map(&self) {
+        let old = {
+            let mut s = self.share.lock().unwrap();
+            let old = s.map_info;
+            s.map_info = None;
+            old
+        };
+        if let Some(m) = old {
+            log::info!(
+                "tunnel DeleteMap：清掉旧映射记录（{}→{}）",
+                m.private_port,
+                m.public_port
+            );
+        }
+    }
+
+    /// 从 `share` 算出 `WanPortInfo` 的 4 个字段（C# `TunnelTransfer.GetWanPortAsync`）：
+    /// - `LocalIps` = `networkInfo.LocalIps + tunnelUpnpTransfer.WanIp`（去 `Any`；`Refresh` 还没跑到时
+    ///   回落 `self.local_ip`，避免空表）；
+    /// - `RouteLevel` = `networkInfo.RouteLevel + tunnelMessengerAdapter.RouteLevelPlus`；
+    /// - `PortMapLan/PortMapWan` = `tunnelUpnpTransfer.PortMap`（没有 → 0/0）。
+    fn wan_port_fields(&self) -> (Vec<IpAddr>, i32, i32, i32) {
+        let s = self.share.lock().unwrap();
+        wan_port_fields_of(&s, self.local_ip)
     }
 
     fn beacon_addr(&self) -> SocketAddr {
@@ -141,19 +371,18 @@ impl Transfer {
             let r = self.radar.lock().await;
             r.predict(ep.remote.port(), 64)
         };
-        let mut local_ips: Vec<IpAddr> = Vec::new();
-        if let Some(ip) = self.local_ip {
-            local_ips.push(ip);
-        }
+        // C# `TunnelTransfer.GetWanPortAsync`：LocalIps/RouteLevel/PortMapLan/PortMapWan 都取自
+        // `networkInfo` + `tunnelUpnpTransfer`（本项目是 `share`，第 97 步接线）
+        let (local_ips, route_level, port_map_lan, port_map_wan) = self.wan_port_fields();
         Some(WanPortInfo {
             local: ep.local,
             remote: ep.remote,
             local_ips,
-            route_level: 0,
+            route_level,
             machine_id: self.machine_id.clone(),
             machine_name: self.machine_name.clone(),
-            port_map_lan: 0,
-            port_map_wan: 0,
+            port_map_lan,
+            port_map_wan,
             predict_ports,
         })
     }
@@ -501,5 +730,51 @@ impl Transfer {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 第 97 步：`TunnelShare` → `TunnelTransportWanPortInfo` 的 4 个字段（C# `GetWanPortAsync`）。
+    #[test]
+    fn wan_port_fields_take_share_values_like_csharp() {
+        let s = TunnelShare {
+            route_level: 2,
+            route_level_plus: 1,
+            local_ips: vec![
+                "192.168.1.10".parse().unwrap(),
+                "2408:8000::1".parse().unwrap(),
+            ],
+            wan_ip: Some("203.0.113.9".parse().unwrap()),
+            map_info: Some(MapInfo {
+                private_port: 18180,
+                public_port: 18181,
+            }),
+            ..Default::default()
+        };
+        let (ips, level, lan, wan) = wan_port_fields_of(&s, Some("10.0.0.1".parse().unwrap()));
+        assert_eq!(ips.len(), 3, "LocalIps + WanIp：{ips:?}");
+        assert_eq!(ips[2].to_string(), "203.0.113.9");
+        assert_eq!(level, 3, "RouteLevel + RouteLevelPlus");
+        assert_eq!((lan, wan), (18180, 18181));
+
+        // 空 share：0 / 0、LocalIps 回落 local_ip（C# 的 networkInfo 至少由构造时的 Refresh 填上）
+        let empty = TunnelShare::default();
+        let (ips, level, lan, wan) = wan_port_fields_of(&empty, Some("10.0.0.1".parse().unwrap()));
+        assert_eq!(ips, vec!["10.0.0.1".parse::<IpAddr>().unwrap()]);
+        assert_eq!((level, lan, wan), (0, 0, 0));
+        // 连兜底都没有 → 空表（C# 此时是 `Any` 被 `Where` 掉）
+        let (ips, _, _, _) = wan_port_fields_of(&empty, None);
+        assert!(ips.is_empty());
+        // `Any` 会被剔掉
+        let with_any = TunnelShare {
+            local_ips: vec![IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)],
+            wan_ip: Some(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)),
+            ..Default::default()
+        };
+        let (ips, _, _, _) = wan_port_fields_of(&with_any, Some("10.0.0.1".parse().unwrap()));
+        assert_eq!(ips, vec!["10.0.0.1".parse::<IpAddr>().unwrap()]);
     }
 }

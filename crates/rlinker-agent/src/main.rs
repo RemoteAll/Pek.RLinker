@@ -330,6 +330,9 @@ async fn main() -> anyhow::Result<()> {
         Some(StunServer::new(server_ip.to_string(), config.beacon_port)),
     );
     transfer.machine_name = machine_name.clone();
+    // C# `TunnelClientStore` + `networkInfo` + `TunnelUpnpTransfer` 的共享单元（`Transfer` 是 `Clone` 的，
+    // 跨 clone 共享靠这个 `Arc`；agent 的 `TunnelDirectState.share` 也是它）
+    let tunnel_share = transfer.share.clone();
     transfer.local_ip = net::egress_local_ip(control_addr).await;
     if let Some(ip) = transfer.local_ip {
         log::info!("egress local ip: {ip}");
@@ -428,6 +431,7 @@ async fn main() -> anyhow::Result<()> {
         portmap: Mutex::new(web::PortMapState::default()),
         tunnel_direct: Mutex::new(tunnel_direct::TunnelDirectState {
             net: net_state.clone(),
+            share: tunnel_share.clone(),
             ..tunnel_direct::TunnelDirectState::new()
         }),
         mesh_history: Mutex::new(Vec::new()),
@@ -460,23 +464,12 @@ async fn main() -> anyhow::Result<()> {
     state.set_transfer(transfer.clone());
     // C# `SignInClientState.Connection.Address`（`SignInRouteExclusionPolicy` 用）
     *state.signal_ip.lock().unwrap() = Some(server_ip);
-    // C# `SignInClientState.OnSignInSuccessBefore`：`RefreshRouteLevel()`（`tunnelTransfer.Refresh()` 未做）
+    // C# `SignInClientState.OnSignInSuccessBefore`：`RefreshRouteLevel()` + `tunnelTransfer.Refresh()`
+    // （C# `Refresh()` = `RefreshNet` + `RefreshRouteLevel` + `RefreshNetwork`；`RefreshNet` 那半在
+    //  `rt::net_info::spawn_refresh_net` 的后台循环里，这里调 `Transfer::refresh` 做后两半）
     {
-        let st = state.clone();
-        let host = state.config.lock().unwrap().server_host.clone();
-        tokio::spawn(async move {
-            let (level, ips) = rlinker_rt::route_level::get_route_level(&host).await;
-            log::info!(
-                "tunnel route level:{level} route ips:{}",
-                ips.iter()
-                    .map(|ip| format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
-            let mut td = st.tunnel_direct.lock().unwrap();
-            td.route_level = level;
-            td.route_ips = ips;
-        });
+        let t = transfer.clone();
+        tokio::spawn(async move { t.refresh().await; });
     }
     // C# `UpdaterClientTransfer.Init`（首次登录成功）：`UpdateTask()`（先跑一次 2620 再按 3s/15s 定时）
     // + `updateInfo.Update()`
@@ -1600,6 +1593,12 @@ async fn main() -> anyhow::Result<()> {
                     .unwrap()
                     .notify(id, &payload);
                 log::info!("Tunnel 直连通知 {id}：{msg}");
+                // C# `TunnelClientMessenger.RouteLevel`（2011）末尾：`tunnelNetworkTransfer.Refresh()`
+                if id == rlinker_core::messenger::tunnel_messenger_ids::ROUTE_LEVEL {
+                    if let Some(t) = state.get_transfer() {
+                        tokio::spawn(async move { t.refresh().await; });
+                    }
+                }
             }
             SignalEvent::TunnelDirectRequest {
                 id,

@@ -40,7 +40,7 @@ try {
     if ([string]::IsNullOrWhiteSpace($j.net.nat) -or $j.net.nat -notmatch '/') { Write-Output 'NAT-EMPTY'; $ok = $false }
 } catch { Write-Output ("REFRESH-ERR: " + $_.Exception.Message); $ok = $false }
 
-Start-Sleep -Milliseconds 300
+Start-Sleep -Seconds 8
 $log = ''
 try { $log = Get-Content (Join-Path $art 'sv-ni-a.err.txt') -Encoding UTF8 -Raw } catch { }
 # 三路查询多半在登录之前就完成了 → 走的是「登录参数带上快照」那条（C# 同样：构造即 Refresh，
@@ -50,6 +50,9 @@ if ($log -notmatch '15 PushArg ok=true' -and $log -notmatch '尚未登录，登�
 }
 if ($log -notmatch 'tunnelNet=\{"Lat"') { Write-Output 'TUNNELNET-LOG-MISSING'; $ok = $false }
 if ($log -notmatch '公网信息刷新完成') { Write-Output 'REFRESH-DONE-MISSING'; $ok = $false }
+# 第 97 步：`Transfer::refresh`（C# `RefreshNetwork`）的日志 —— 路由层级 + LocalIPs + UPnP SetMap
+if ($log -notmatch 'tunnel route level:\d+ route ips:.* local ips:') { Write-Output 'ROUTELEVEL-LOG-MISSING'; $ok = $false }
+if ($log -notmatch 'tunnel SetMap') { Write-Output 'SETMAP-LOG-MISSING'; $ok = $false }
 
 foreach ($p in @($a, $sig)) { try { if ($p -and -not $p.HasExited) { $p.Kill() } } catch { } }
 

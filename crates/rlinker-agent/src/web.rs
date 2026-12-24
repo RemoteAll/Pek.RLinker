@@ -3940,18 +3940,26 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
             return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
         }
         // C# `TunnelNetworkTransfer.Refresh()` = `RefreshNet()` + `RefreshRouteLevel()` + `tunnelTransfer.Refresh()`：
-        // - `RefreshRouteLevel()`（`NetworkHelper.GetRouteLevel(serverHost)` → `Network.RouteLevel/RouteIPs`）这里同步跑；
+        // - `RefreshRouteLevel()` / `tunnelTransfer.Refresh()`（第 97 步）：已登录就走 `Transfer::refresh()`
+        //   （算 `RouteLevel`/`RouteIPs`/`LocalIPs` + UPnP `SetMap`）；还没有 `Transfer` 时退化成只探测路由层级；
         // - `RefreshNet()`（`GetIsp`/`GetPosition`/`GetNat` + `UploadNet`）由 `rt::net_info::spawn_refresh_net`
-        //   的后台循环负责（10s 重试直到三路都成功）→ 这里只回它当前的快照；
-        // - `tunnelTransfer.Refresh()`（`RefreshNetwork`：UPnP `SetMap` + `LocalIPs`）仍未做。
-        let host = state.config.lock().unwrap().server_host.clone();
-        let (level, ips) = rlinker_rt::route_level::get_route_level(&host).await;
-        let net_arc = {
-            let mut td = state.tunnel_direct.lock().unwrap();
-            td.route_level = level;
-            td.route_ips = ips.clone();
-            td.net.clone()
+        //   的后台循环负责（10s 重试直到三路都成功）→ 这里只回它当前的快照。
+        let share = state.tunnel_direct.lock().unwrap().share.clone();
+        match state.get_transfer() {
+            Some(t) => t.refresh().await,
+            None => {
+                let host = state.config.lock().unwrap().server_host.clone();
+                let (level, ips) = rlinker_rt::route_level::get_route_level(&host).await;
+                let mut sh = share.lock().unwrap();
+                sh.route_level = level;
+                sh.route_ips = ips;
+            }
+        }
+        let (level, ips) = {
+            let sh = share.lock().unwrap();
+            (sh.route_level, sh.route_ips.clone())
         };
+        let net_arc = state.tunnel_direct.lock().unwrap().net.clone();
         let net = net_arc.lock().unwrap().clone();
         let list: Vec<String> = ips
             .iter()
@@ -3996,6 +4004,10 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
                 &info.serialize(),
             );
             log::info!("Tunnel RouteLevel（本机）：{msg}");
+            // C# `TunnelApiController.SetRouteLevel` 自己分支末尾：`tunnelNetworkTransfer.Refresh()`
+            if let Some(t) = state.get_transfer() {
+                tokio::spawn(async move { t.refresh().await; });
+            }
         } else {
             match state.get_transfer() {
                 Some(t) => {

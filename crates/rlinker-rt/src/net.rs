@@ -184,6 +184,36 @@ pub fn local_interfaces() -> Vec<(String, Vec<IpAddr>)> {
         .collect()
 }
 
+/// 本机 IPv6。对应 C# `NetworkHelper.GetIPV6()`：丢 `fe80::/64` 前缀、`::1`、`0xFD*`（ULA）与
+/// `0xFE80*`/`0xFEC0*`，去重保序。
+pub fn local_ipv6s() -> Vec<Ipv6Addr> {
+    let mut out: Vec<Ipv6Addr> = Vec::new();
+    let Ok(list) = if_addrs::get_if_addrs() else {
+        return out;
+    };
+    for a in list {
+        let if_addrs::IfAddr::V6(v6) = &a.addr else {
+            continue;
+        };
+        let ip = v6.ip;
+        if ip.is_loopback() {
+            continue;
+        }
+        let b = ip.octets();
+        // C# `ipv6LocalBytes`（fe80:: 8 字节前缀）
+        if b[..8] == [0xfe, 0x80, 0, 0, 0, 0, 0, 0] {
+            continue;
+        }
+        if b[0] == 0xfd || (b[0] == 0xfe && (b[1] == 0x80 || b[1] == 0xc0)) {
+            continue;
+        }
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
+}
+
 /// 本机所有非回环 IPv4。对应 C# `NetworkHelper.GetIPV4()`：
 /// `InterNetwork` + 去 `IsIPv4MappedToIPv6` + 去 `IPAddress.Loopback` + 去重（保持发现顺序）。
 pub fn local_ipv4s() -> Vec<Ipv4Addr> {
