@@ -7,6 +7,7 @@
 mod control;
 mod reverse;
 mod reverse_proxy;
+mod white_list;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 

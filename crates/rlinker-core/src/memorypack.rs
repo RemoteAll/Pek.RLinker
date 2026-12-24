@@ -98,6 +98,11 @@ impl MpWriter {
             self.string(Some(s));
         }
     }
+
+    /// MemoryPack `DateTime`：.NET `DateTime.ToBinary()` 的 i64（LE，8 字节）。
+    pub fn datetime(&mut self, binary: i64) {
+        self.i64(binary);
+    }
 }
 
 /// MemoryPack 读出器（最小子集）。
@@ -248,6 +253,17 @@ impl<'a> MpReader<'a> {
             out.push(self.string()?.unwrap_or_default());
         }
         Ok(Some(out))
+    }
+
+    /// MemoryPack `DateTime`：读回 .NET `DateTime.ToBinary()` 的 i64。
+    pub fn datetime(&mut self) -> Result<i64, String> {
+        self.i64()
+    }
+
+    /// 跳过 `n` 字节（列表项没有长度前缀时用：解完一项后按已消耗字节前进）。
+    pub fn skip(&mut self, n: usize) -> Result<(), String> {
+        self.take(n)?;
+        Ok(())
     }
 }
 

@@ -509,4 +509,76 @@ fn main() {
         };
         emit("relay.rev.proxy.hex", &hex(&px.serialize()));
     }
+
+    // ---- WhiteList（白名单，真 WhiteListSerializer.cs + 真 IWhiteListServerStore.cs / Config.cs） ----
+    {
+        use rlinker_core::white_list::{
+            DotNetDateTime, WhiteListAddInfo, WhiteListDelInfo, WhiteListInfo,
+            WhiteListOrderStatusInfo, WhiteListPageRequestInfo, WhiteListPageResultInfo,
+        };
+        let v = WhiteListInfo {
+            id: 7,
+            r#type: "Reverse".to_string(),
+            user_id: "u1".to_string(),
+            machine_id: "m1".to_string(),
+            name: "nm".to_string(),
+            remark: "rm".to_string(),
+            add_time: DotNetDateTime::utc(639_336_709_230_000_000),
+            use_time: DotNetDateTime::utc(639_028_224_000_000_000),
+            end_time: DotNetDateTime::utc(639_343_584_000_000_000),
+            trade_no: "t1".to_string(),
+            nodes: vec!["NODE-A".to_string(), "*".to_string()],
+            bandwidth: 12.5,
+        };
+        let bytes = v.serialize();
+        emit("relay.wl.info.hex", &hex(&bytes));
+        let back = WhiteListInfo::deserialize(&bytes).unwrap().unwrap();
+        emit(
+            "relay.wl.info.roundtrip",
+            &format!(
+                "{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}",
+                back.id,
+                back.r#type,
+                back.user_id,
+                back.machine_id,
+                back.name,
+                back.remark,
+                back.add_time.ticks,
+                back.use_time.ticks,
+                back.end_time.ticks,
+                back.trade_no,
+                back.nodes.join(","),
+                back.bandwidth
+            ),
+        );
+        emit("relay.wl.info.null_hex", &hex(&[0xff]));
+        emit("relay.wl.info.empty_hex", &hex(&WhiteListInfo::default().serialize()));
+
+        let add = WhiteListAddInfo { data: v.clone() };
+        emit("relay.wl.add.hex", &hex(&add.serialize()));
+        let del = WhiteListDelInfo { id: 9 };
+        emit("relay.wl.del.hex", &hex(&del.serialize()));
+        let preq = WhiteListPageRequestInfo {
+            page: 2,
+            size: 20,
+            r#type: "Reverse".to_string(),
+            machine_id: "m1".to_string(),
+            name: "nm".to_string(),
+            remark: "rm".to_string(),
+        };
+        emit("relay.wl.page_req.hex", &hex(&preq.serialize()));
+        let pres = WhiteListPageResultInfo {
+            page: 2,
+            size: 20,
+            count: 3,
+            list: vec![v.clone()],
+        };
+        emit("relay.wl.page_res.hex", &hex(&pres.serialize()));
+        let ost = WhiteListOrderStatusInfo {
+            enabled: true,
+            r#type: "ifdian".to_string(),
+            info: v,
+        };
+        emit("relay.wl.order_status.hex", &hex(&ost.serialize()));
+    }
 }

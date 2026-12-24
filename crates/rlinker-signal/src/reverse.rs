@@ -48,6 +48,8 @@ pub struct ReverseMaster {
     pub(crate) inner: Arc<Mutex<Inner>>,
     /// 数据面（C# `ReverseProxy`，TCP 监听 + `snltty.Reverse` 回连配对）
     pub(crate) proxy: Arc<ReverseProxy>,
+    /// C# `ReverseServerWhiteListStore`（`ReverseNodeWhiteListStore`，`TypeName = "Reverse"`）
+    pub(crate) wl: crate::white_list::WhiteListStore,
 }
 
 /// `ReverseMaster::web_connect` 的三种出口（对应 C# `WebConnect` 的返回值 / 抛异常）。
@@ -281,6 +283,11 @@ impl Default for ReverseMaster {
 
 impl ReverseMaster {
     pub fn new() -> Self {
+        Self::new_with_white_list(crate::white_list::WhiteListStore::new())
+    }
+
+    /// 带白名单表（C# `ReverseNodeWhiteListStore`，`TypeName = "Reverse"`）：`SignalState` 用它把表共享进来。
+    pub fn new_with_white_list(wl: crate::white_list::WhiteListStore) -> Self {
         // C# `Guid.NewGuid().ToString().ToUpper()`：本项目用大写十六进制形（不要求全局唯一）
         let a = rand_u32();
         let b = rand_u32();
@@ -305,6 +312,7 @@ impl ReverseMaster {
         );
         Self {
             proxy: Arc::new(ReverseProxy::new()),
+            wl,
             inner: Arc::new(Mutex::new(Inner {
                 node_id,
                 name: DEFAULT_NAME.to_string(),
@@ -411,10 +419,16 @@ impl ReverseMaster {
     }
 
     /// C# `ReverseServerNodeReportTransfer.GetNodes(super, userid, machineId)`（`2328 Nodes`）：
-    /// 过滤 `super || (now - LastTicks < 15000)` → `super || (Public && 白名单命中)`（白名单表未移植 → 恒空）；
+    /// 白名单 `Reverse = GetNodes(userid, machineId).Where(c => c.Bandwidth >= 0).SelectMany(c => c.Nodes)`；
+    /// 过滤 `super || (now - LastTicks < 15000)` → `super || (Public && (Reverse 含 nodeId || Reverse 含 "*"))`；
     /// 排序 `LastTicks` 降 → `BandwidthRatio` 升 → `BandwidthEach`/`Bandwidth`/`DataEachMonth`/`DataRemain` 各降
     /// （`0` 当最大值）；输出前清 `ShareKey`/`MasterKey`，`LastTicks = |now - LastTicks|`。
-    pub fn get_nodes(&self, is_super: bool) -> Vec<ReverseServerNodeStoreInfo> {
+    pub fn get_nodes(
+        &self,
+        is_super: bool,
+        userid: &str,
+        machine_id: &str,
+    ) -> Vec<ReverseServerNodeStoreInfo> {
         fn key_f(v: i32) -> f64 {
             if v == 0 {
                 f64::MAX
@@ -430,14 +444,23 @@ impl ReverseMaster {
             }
         }
         let now = tick_ms();
+        // C# `ReverseServerWhiteListStore.GetNodes(userid, machineId)` 的白名单节点表（`Bandwidth >= 0` 才生效）
+        let wl_nodes: Vec<String> = self
+            .wl
+            .node_get_nodes(crate::white_list::TYPE_REVERSE, userid, machine_id)
+            .into_iter()
+            .filter(|c| c.bandwidth >= 0.0)
+            .flat_map(|c| c.nodes)
+            .collect();
         let g = self.inner.lock().unwrap();
-        // C# `ReverseServerWhiteListStore.GetNodes(userid, machineId)`：本项目未移植 → 空表
-        let whitelist: Vec<String> = Vec::new();
         let mut list: Vec<ReverseServerNodeStoreInfo> = g
             .nodes
             .values()
             .filter(|c| is_super || now - c.last_ticks < 15000)
-            .filter(|c| is_super || (c.public && whitelist.contains(&c.node_id)))
+            .filter(|c| {
+                is_super
+                    || (c.public && wl_nodes.iter().any(|n| n == &c.node_id || n == "*"))
+            })
             .cloned()
             .collect();
         list.sort_by(|a, b| {
@@ -1095,12 +1118,23 @@ impl ReverseMaster {
 
     /// C# `ReverseServerMasterTransfer.Start`（`2349 StartForward`，主控侧）：
     /// `NodeId` 空 → `GetNodes()[0]`；节点不在表 → `"node not found"`；
-    /// 白名单（本项目空表）→ `Bandwidth = Super ? 0 : node.Bandwidth`；
+    /// 白名单 `bandwidth = Reverse.Where(含 "sfp->{target}"||"sfp->*" 且 含 NodeId||"*")`：
+    /// 任一 `Bandwidth < 0` → `"white list deny"`（`BufferSize = 1`），否则
+    /// `Bandwidth = bandwidth 非空 ? (含 0 → 0 : Max) : Super ? 0 : node.Bandwidth`；
     /// 有 Node 边 → `info.NodeId = Config.NodeId` 后 SendReply `2348 Start` → 原样回 `ReverseAddResultInfo`；
     /// 否则 `"node connection not found"`。
-    pub async fn master_start(&self, mut info: ReverseAddInfo, from_super: bool) -> ReverseAddResultInfo {
+    pub async fn master_start(
+        &self,
+        mut info: ReverseAddInfo,
+        from_super: bool,
+        from_userid: &str,
+        from_machine_id: &str,
+    ) -> ReverseAddResultInfo {
         if info.node_id.trim().is_empty() {
-            if let Some(n) = self.get_nodes(from_super).first() {
+            if let Some(n) = self
+                .get_nodes(from_super, from_userid, from_machine_id)
+                .first()
+            {
                 info.node_id = n.node_id.clone();
             }
         }
@@ -1111,9 +1145,48 @@ impl ReverseMaster {
                 buffer_size: 1,
             };
         };
-        // C# `bandwidth.Count > 0 ? (含 0 → 0 : Max) : info.Super ? 0 : node.Bandwidth`；白名单表空 → 走后一支
+        // C# `string target = string.IsNullOrWhiteSpace(info.Domain) ? info.RemotePort.ToString() : info.Domain;`
         info.super_ = from_super;
-        info.bandwidth = if from_super { 0.0 } else { node.bandwidth as f64 };
+        let target = if info.domain.trim().is_empty() {
+            info.remote_port.to_string()
+        } else {
+            info.domain.clone()
+        };
+        let sfp_target = format!("sfp->{target}");
+        let bw_list: Vec<f64> = self
+            .wl
+            .node_get_nodes(crate::white_list::TYPE_REVERSE, from_userid, from_machine_id)
+            .into_iter()
+            .filter(|c| {
+                c.nodes
+                    .iter()
+                    .any(|n| n == &sfp_target || n == "sfp->*")
+                    && c.nodes.iter().any(|n| n == &info.node_id || n == "*")
+            })
+            .map(|c| c.bandwidth)
+            .collect();
+        if bw_list.iter().any(|b| *b < 0.0) {
+            log::info!(
+                "Reverse Start：白名单拒绝（userid={from_userid} machine={from_machine_id} node={} target={target}）",
+                info.node_id
+            );
+            return ReverseAddResultInfo {
+                success: false,
+                message: "white list deny".to_string(),
+                buffer_size: 1,
+            };
+        }
+        info.bandwidth = if !bw_list.is_empty() {
+            if bw_list.iter().any(|b| *b == 0.0) {
+                0.0
+            } else {
+                bw_list.iter().cloned().fold(f64::MIN, f64::max)
+            }
+        } else if from_super {
+            0.0
+        } else {
+            node.bandwidth as f64
+        };
         if let Some(conn) = self.edge_conn_any(&info.node_id) {
             info.node_id = self.node_id();
             let resp = conn
@@ -1561,7 +1634,7 @@ mod tests {
 
     /// `2328 Nodes` 的服务端取数（C# `ReverseServerNodeReportTransfer.GetNodes`）：
     /// `LastTicks` 降 → `BandwidthRatio` 升 → `BandwidthEach`/`Bandwidth`/`DataEachMonth`/`DataRemain` 各降
-    /// （`0` 当最大值）；清 `ShareKey`/`MasterKey`；`LastTicks = |now - LastTicks|`；非 super 恒空（白名单表恒空）。
+    /// （`0` 当最大值）；清 `ShareKey`/`MasterKey`；`LastTicks = |now - LastTicks|`；非 super 只留白名单内的节点。
     #[test]
     fn reverse_nodes_sort_filter_and_scrub_like_csharp() {
         let st = ReverseMaster::new();
@@ -1574,8 +1647,8 @@ mod tests {
                 mk("C", now - 500, 0.9, 10, 10, true),
             ],
         );
-        assert!(st.get_nodes(false).is_empty(), "非 super 恒空（白名单表恒空）");
-        let all = st.get_nodes(true);
+        assert!(st.get_nodes(false, "", "").is_empty(), "非 super 且白名单空 → 空表");
+        let all = st.get_nodes(true, "", "");
         let ids: Vec<&str> = all.iter().map(|n| n.node_id.as_str()).collect();
         assert_eq!(ids, vec!["C", "A", "B"], "按 LastTicks 降序");
         assert!(all.iter().all(|n| n.share_key.is_empty() && n.master_key.is_empty()));
@@ -1589,7 +1662,7 @@ mod tests {
                 mk("Y", now - 1000, 0.2, 10, 10, true),
             ],
         );
-        let ids: Vec<String> = st.get_nodes(true).into_iter().map(|n| n.node_id).collect();
+        let ids: Vec<String> = st.get_nodes(true, "", "").into_iter().map(|n| n.node_id).collect();
         assert_eq!(ids, vec!["Y", "X"], "LastTicks 同 → BandwidthRatio 升序");
         // BandwidthRatio 同 → BandwidthEach=0 当最大值 → 降序排前
         with_nodes(
@@ -1599,8 +1672,108 @@ mod tests {
                 mk("Q", now - 1000, 0.5, 0, 10, true),
             ],
         );
-        let ids: Vec<String> = st.get_nodes(true).into_iter().map(|n| n.node_id).collect();
+        let ids: Vec<String> = st.get_nodes(true, "", "").into_iter().map(|n| n.node_id).collect();
         assert_eq!(ids, vec!["Q", "P"], "BandwidthEach=0 当最大值 → 降序排前");
+    }
+
+    /// 白名单（C# `ReverseNodeWhiteListStore`，`TypeName = "Reverse"`）：
+    /// 1) `2328 Nodes` 非 super 只留 `Public && (白名单 Nodes 含 nodeId || 含 "*")`；
+    /// 2) `2349 StartForward`：`Nodes` 含 `sfp->{target}`/`sfp->*` 且含 `NodeId`/`*` → 任一 `Bandwidth < 0`
+    ///    → `white list deny`（`BufferSize = 1`）。
+    #[tokio::test]
+    async fn reverse_whitelist_filters_nodes_and_denies_start_like_csharp() {
+        use rlinker_core::white_list::{now_utc_ticks, DotNetDateTime, WhiteListInfo};
+        let mk_wl = |nodes: Vec<&str>, bw: f64| WhiteListInfo {
+            id: 0,
+            r#type: "Reverse".to_string(),
+            user_id: "u1".to_string(),
+            machine_id: "m1".to_string(),
+            name: String::new(),
+            remark: String::new(),
+            add_time: DotNetDateTime::default(),
+            use_time: DotNetDateTime::utc(now_utc_ticks() - 10_000_000),
+            end_time: DotNetDateTime::utc(now_utc_ticks() + 10_000_000_000),
+            trade_no: String::new(),
+            nodes: nodes.into_iter().map(|s| s.to_string()).collect(),
+            bandwidth: bw,
+        };
+        let wl = crate::white_list::WhiteListStore::new();
+        let st = ReverseMaster::new_with_white_list(wl.clone());
+        let now = tick_ms();
+        with_nodes(
+            &st,
+            vec![
+                mk("A", now, 0.1, 10, 10, true),
+                mk("B", now, 0.1, 10, 10, true),
+            ],
+        );
+        // 白名单空 → 非 super 空表（与老行为一致）
+        assert!(st.get_nodes(false, "u1", "m1").is_empty());
+        // 只放 A
+        wl.add(&mk_wl(vec!["A"], 5.0));
+        let ids: Vec<String> = st
+            .get_nodes(false, "u1", "m1")
+            .into_iter()
+            .map(|n| n.node_id)
+            .collect();
+        assert_eq!(ids, vec!["A"], "非 super 只留白名单里的节点");
+        assert!(
+            st.get_nodes(false, "u-other", "m-other").is_empty(),
+            "别人的 userid / machine 查不到"
+        );
+        assert_eq!(
+            st.get_nodes(true, "u-other", "m-other").len(),
+            2,
+            "super 不看白名单"
+        );
+        // `"*"` 通配
+        wl.add(&mk_wl(vec!["*"], 5.0));
+        assert_eq!(st.get_nodes(false, "u1", "m1").len(), 2, "`*` 命中全部 Public 节点");
+        // `Bandwidth < 0` 的白名单条目 = 不放行（C# `.Where(c => c.Bandwidth >= 0)`）
+        let wl2 = crate::white_list::WhiteListStore::new();
+        let st2 = ReverseMaster::new_with_white_list(wl2.clone());
+        with_nodes(&st2, vec![mk("C", now, 0.1, 10, 10, true)]);
+        wl2.add(&mk_wl(vec!["C"], -1.0));
+        assert!(
+            st2.get_nodes(false, "u1", "m1").is_empty(),
+            "Bandwidth<0 的条目不算白名单"
+        );
+
+        // ---- master_start 的 `white list deny` ----
+        // `sfp->8080`（Domain 空 → target = RemotePort.ToString()）+ 节点 A → Bandwidth = -1 → 拒绝
+        let mk_add = || ReverseAddInfo {
+            machine_id: "m1".to_string(),
+            node_id: "A".to_string(),
+            remote_port: 8080,
+            ..Default::default()
+        };
+        let wl3 = crate::white_list::WhiteListStore::new();
+        let st3 = ReverseMaster::new_with_white_list(wl3.clone());
+        with_nodes(&st3, vec![mk("A", now, 0.1, 10, 10, true)]);
+        wl3.add(&mk_wl(vec!["sfp->8080", "A"], -1.0));
+        let r = st3.master_start(mk_add(), false, "u1", "m1").await;
+        assert!(!r.success);
+        assert_eq!(r.message, "white list deny", "C# `Message = \"white list deny\"`");
+        assert_eq!(r.buffer_size, 1, "C# `BufferSize = 1`");
+
+        // 白名单放行（Bandwidth = 5）→ 不再 deny，走到「没有 Node 边」分支
+        let wl4 = crate::white_list::WhiteListStore::new();
+        let st4 = ReverseMaster::new_with_white_list(wl4.clone());
+        with_nodes(&st4, vec![mk("A", now, 0.1, 10, 10, true)]);
+        wl4.add(&mk_wl(vec!["sfp->*", "A"], 5.0));
+        let r = st4.master_start(mk_add(), false, "u1", "m1").await;
+        assert!(!r.success);
+        assert_eq!(
+            r.message, "node connection not found",
+            "白名单放行后走到 Node 边分支（此处无 Node 边）"
+        );
+        // 白名单里没有 `sfp->8080` 也没有 `sfp->*` → 不算命中 → 同样放行（不是 deny）
+        let wl5 = crate::white_list::WhiteListStore::new();
+        let st5 = ReverseMaster::new_with_white_list(wl5.clone());
+        with_nodes(&st5, vec![mk("A", now, 0.1, 10, 10, true)]);
+        wl5.add(&mk_wl(vec!["A"], 5.0));
+        let r = st5.master_start(mk_add(), false, "u1", "m1").await;
+        assert_eq!(r.message, "node connection not found", "未命中 sfp 规则不去 deny");
     }
 
     /// C# `BuildShareKey` + `SignIn`（2336）+ `Import`（2340）/`Remove`（2341）+ `2321 NodeReport`（Add 语义）：

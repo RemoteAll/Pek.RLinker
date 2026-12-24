@@ -37,3 +37,4 @@ pub mod tuntap_lease;
 pub mod tuntap_signal;
 pub mod tuntap_vlsm;
 pub mod vnet;
+pub mod white_list;

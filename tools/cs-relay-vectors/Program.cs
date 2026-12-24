@@ -7,6 +7,7 @@ using linker.messenger.relay.messenger;
 using linker.messenger.node;
 using linker.messenger.relay.server;
 using linker.messenger.serializer.memorypack;
+using linker.messenger.wlist;
 using linker.tunnel.connection;
 using linker.tunnel.transport;
 using MemoryPack;
@@ -40,6 +41,12 @@ MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.
 MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.ReverseRemoveForwardInfoFormatter());
 MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.ReverseProxyInfoFormatter());
 MemoryPackFormatterProvider.Register(new linker.messenger.serializer.memorypack.ReverseInfoFormatter());
+MemoryPackFormatterProvider.Register(new WhiteListInfoFormatter());
+MemoryPackFormatterProvider.Register(new WhiteListAddInfoFormatter());
+MemoryPackFormatterProvider.Register(new WhiteListDelInfoFormatter());
+MemoryPackFormatterProvider.Register(new WhiteListPageRequestInfoFormatter());
+MemoryPackFormatterProvider.Register(new WhiteListPageResultInfoFormatter());
+MemoryPackFormatterProvider.Register(new WhiteListOrderStatusInfoFormatter());
 
 // ---- RelayMessageInfo{Type, FlowId, FromId, ToId, MasterId} ----
 {
@@ -398,4 +405,63 @@ static linker.libs.ISymmetricCrypto Core_Crypto() => CryptoFactory.CreateSymmetr
         Addr = System.Net.IPAddress.Parse("1.2.3.4"),
     };
     Emit("relay.rev.proxy.hex", Hex(MemoryPackSerializer.Serialize(px)));
+}
+
+// ---- WhiteList（白名单，真 WhiteListSerializer.cs + 真 IWhiteListServerStore.cs / Config.cs） ----
+{
+    var v = new WhiteListInfo
+    {
+        Id = 7,
+        Type = "Reverse",
+        UserId = "u1",
+        MachineId = "m1",
+        Name = "nm",
+        Remark = "rm",
+        AddTime = new DateTime(2026, 12, 24, 1, 2, 3, DateTimeKind.Utc),
+        UseTime = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc),
+        EndTime = new DateTime(2027, 1, 1, 0, 0, 0, DateTimeKind.Utc),
+        TradeNo = "t1",
+        Nodes = new[] { "NODE-A", "*" },
+        Bandwidth = 12.5,
+    };
+    var bytes = MemoryPackSerializer.Serialize(v);
+    Emit("relay.wl.info.hex", Hex(bytes));
+    var back = MemoryPackSerializer.Deserialize<WhiteListInfo>(bytes);
+    Emit("relay.wl.info.roundtrip",
+        $"{back.Id}/{back.Type}/{back.UserId}/{back.MachineId}/{back.Name}/{back.Remark}/{back.AddTime.Ticks}/{back.UseTime.Ticks}/{back.EndTime.Ticks}/{back.TradeNo}/{string.Join(',', back.Nodes)}/{back.Bandwidth}");
+    Emit("relay.wl.info.null_hex", Hex(MemoryPackSerializer.Serialize<WhiteListInfo>(null)));
+
+    // 固定零值（不能直接用 `new WhiteListInfo()`：它的 AddTime/UseTime/EndTime 默认 DateTime.Now，会随运行时间变）
+    var empty = new WhiteListInfo
+    {
+        AddTime = default(DateTime),
+        UseTime = default(DateTime),
+        EndTime = default(DateTime),
+    };
+    Emit("relay.wl.info.empty_hex", Hex(MemoryPackSerializer.Serialize(empty)));
+
+    var add = new WhiteListAddInfo { Data = v };
+    Emit("relay.wl.add.hex", Hex(MemoryPackSerializer.Serialize(add)));
+    var del = new WhiteListDelInfo { Id = 9 };
+    Emit("relay.wl.del.hex", Hex(MemoryPackSerializer.Serialize(del)));
+    var preq = new WhiteListPageRequestInfo
+    {
+        Page = 2,
+        Size = 20,
+        Type = "Reverse",
+        MachineId = "m1",
+        Name = "nm",
+        Remark = "rm",
+    };
+    Emit("relay.wl.page_req.hex", Hex(MemoryPackSerializer.Serialize(preq)));
+    var pres = new WhiteListPageResultInfo
+    {
+        Page = 2,
+        Size = 20,
+        Count = 3,
+        List = new List<WhiteListInfo> { v },
+    };
+    Emit("relay.wl.page_res.hex", Hex(MemoryPackSerializer.Serialize(pres)));
+    var ost = new WhiteListOrderStatusInfo { Enabled = true, Type = "ifdian", Info = v };
+    Emit("relay.wl.order_status.hex", Hex(MemoryPackSerializer.Serialize(ost)));
 }

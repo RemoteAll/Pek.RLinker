@@ -53,11 +53,16 @@ use rlinker_core::reverse_signal::{
     ReverseAddResultInfo, ReverseProxyInfo, ReverseRemoveForwardInfo, ReverseServerNodeReportInfo,
     ReverseServerNodeReportInfoOld, ReverseServerNodeStoreInfo,
 };
+use rlinker_core::white_list::{
+    white_list_messenger_ids as wl, WhiteListAddInfo, WhiteListDelInfo,
+    WhiteListPageRequestInfo, WhiteListPageResultInfo,
+};
 use rlinker_core::tunnel_signal::{
     IpEndPoint, TunnelTransportWanPortInfo, TunnelWanPortProtocolInfo,
     TunnelTransportInfo as WireTunnelTransportInfo, HELPER_TRUE,
 };
 use crate::reverse::ReverseMaster;
+use crate::white_list::{WhiteListStore, TYPE_RELAY};
 use rlinker_rt::updater::{UpdaterConfig, UpdaterHelper, UpdaterState};
 use rlinker_rt::messenger_conn::{InboundRequest, MessengerConn};
 use tokio::io::AsyncReadExt;
@@ -201,6 +206,8 @@ const RELAY_CACHE_TTL: Duration = Duration::from_millis(15_000);
 #[derive(Clone)]
 pub struct RelayMaster {
     inner: Arc<Mutex<RelayMasterInner>>,
+    /// C# `relayServerWhiteListStore`（`RelayNodeWhiteListStore`，`TypeName = "Relay"`）
+    wl: WhiteListStore,
 }
 
 struct RelayMasterInner {
@@ -232,7 +239,17 @@ struct RelayMasterInner {
 }
 
 impl RelayMaster {
+    /// 测试用（不共享白名单表）；`SignalState` 用 `new_with_white_list`。
+    #[cfg(test)]
     fn new(node: Arc<rlinker_rt::relay_node::RelayNode>) -> Self {
+        Self::new_with_white_list(node, WhiteListStore::new())
+    }
+
+    /// 带白名单表（C# `RelayNodeWhiteListStore`，`TypeName = "Relay"`）：`SignalState` 用它把表共享进来。
+    fn new_with_white_list(
+        node: Arc<rlinker_rt::relay_node::RelayNode>,
+        wl: WhiteListStore,
+    ) -> Self {
         // C# 节点 ID 是 GUID 字符串；这里用 8+4+4+4+12 的十六进制形（不要求全局唯一，仅作标识）
         let a = rand_u32();
         let b = rand_u32();
@@ -270,6 +287,7 @@ impl RelayMaster {
                 denys: Vec::new(),
                 deny_next_id: 0,
             })),
+            wl,
         }
     }
 
@@ -282,15 +300,23 @@ impl RelayMaster {
     }
 
     /// C# `RelayServerNodeReportTransfer.GetNodes(super, userid, machineId)`（`2105 Nodes` / `2103 Ask`）：
-    /// - 白名单（C# `relayServerWhiteListStore.GetNodes(userid, machineId)`）：本项目无白名单存储 → 空；
+    /// - 白名单（C# `relayServerWhiteListStore.GetNodes(userid, machineId)`）：`.Where(c => c.Bandwidth >= 0)`
+    ///   `.SelectMany(c => c.Nodes)` 得允许的节点 ID 表（含 `"*"` 通配）；
     /// - 过滤：`super || (now - LastTicks < 15000)`，再
     ///   `super || (Public && 白名单命中) || (Public && ConnectionsRatio < Connections && (DataEachMonth == 0 || (DataEachMonth > 0 && DataRemain > 0)))`；
     /// - 排序：`Connections` 降序（0 当 `int.MaxValue`）→ `ConnectionsRatio` 升 → `BandwidthRatio` 升 →
     ///   `BandwidthEach` 降（0 当 max）→ `Bandwidth` 降（0 当 max）→ `DataEachMonth` 降（0 当 max）→
     ///   `DataRemain` 降（0 当 max）；前置 `OrderByDescending(LastTicks)` 作稳定排序的 tie-break；
     /// - 输出前：`ShareKey`/`MasterKey` 清空，`LastTicks = |now - LastTicks|`（C# `Math.Abs`）。
-    fn get_nodes(&self, super_: bool) -> Vec<RelayServerNodeStoreInfo> {
+    fn get_nodes(&self, super_: bool, userid: &str, machine_id: &str) -> Vec<RelayServerNodeStoreInfo> {
         let now = tick_ms();
+        let wl_nodes: Vec<String> = self
+            .wl
+            .node_get_nodes(TYPE_RELAY, userid, machine_id)
+            .into_iter()
+            .filter(|c| c.bandwidth >= 0.0)
+            .flat_map(|c| c.nodes)
+            .collect();
         let g = self.inner.lock().unwrap();
         let mut list: Vec<RelayServerNodeStoreInfo> = g
             .nodes
@@ -298,6 +324,8 @@ impl RelayMaster {
             .filter(|c| super_ || now - c.last_ticks < 15000)
             .filter(|c| {
                 super_
+                    || (c.public
+                        && wl_nodes.iter().any(|n| n == &c.node_id || n == "*"))
                     || (c.public
                         && c.connections_ratio < c.connections
                         && (c.data_each_month == 0
@@ -397,6 +425,8 @@ impl RelayMaster {
         to_name: &str,
         group_id: &str,
         flow: u32,
+        from_super: bool,
+        from_userid: &str,
     ) -> bool {
         let now = Instant::now();
         let mut g = self.inner.lock().unwrap();
@@ -412,10 +442,10 @@ impl RelayMaster {
             to_id: to_id.to_string(),
             to_name: to_name.to_string(),
             group_id: group_id.to_string(),
-            // C# `SignCacheInfo.Super/UserId`：本项目登录信息里没有这两项，固定 false / 空串
-            super_: false,
+            // C# `RelayCacheInfo.Super/UserId` = `from.Super` / `from.UserId`
+            super_: from_super,
             bandwidth: 0.0,
-            user_id: String::new(),
+            user_id: from_userid.to_string(),
         };
         g.caches.insert(
             key,
@@ -915,7 +945,32 @@ impl RelayMaster {
             g.caches.remove(key);
         }
         let mut cache = g.caches.get(key)?.cache.clone();
-        cache.bandwidth = if cache.super_ { 0.0 } else { -1.0 };
+        // C# `RelayServerMasterTransfer.TryGetRelayCache`：白名单带宽
+        // `bandwidth = GetBandwidth(cache.UserId, cache.FromId, cache.ToId, nodeid)`；
+        // 任一 `< 0` → 无许可（null）；否则 `bandwidth 非空 ? (含 0 → 0 : Min) : cache.Super ? 0 : -1`
+        let bw = self
+            .wl
+            .node_get_bandwidth(TYPE_RELAY, &cache.user_id, &cache.from_id, &cache.to_id, node_id);
+        if bw.iter().any(|b| *b < 0.0) {
+            log::info!(
+                "Relay GetCache：白名单拒绝（userid={} {} → {} node={node_id}）",
+                cache.user_id,
+                cache.from_id,
+                cache.to_id
+            );
+            return None;
+        }
+        cache.bandwidth = if !bw.is_empty() {
+            if bw.iter().any(|b| *b == 0.0) {
+                0.0
+            } else {
+                bw.iter().cloned().fold(f64::MAX, f64::min)
+            }
+        } else if cache.super_ {
+            0.0
+        } else {
+            -1.0
+        };
         Some(cache)
     }
 }
@@ -970,6 +1025,9 @@ pub struct SignalState {
     /// Reverse 模块服务端状态（C# `ReverseServerNodeReportTransfer` + `ReverseServerNodeStore`，
     /// 节点表/边/deny/分享钥匙；`2328 Nodes`、`2336 SignIn`、`2337 Report`、`2340 Import` 等都用它）。
     reverse_master: ReverseMaster,
+    /// 白名单表（C# `WhiteListServerStore` 进程内版；`3701 Add`/`3702 Page`/`3703 Del` 管它，
+    /// `Relay`/`Reverse` 的节点过滤各用 `TypeName = "Relay"`/`"Reverse"` 查）
+    white_list: WhiteListStore,
 }
 
 impl Default for SignalState {
@@ -984,7 +1042,12 @@ impl SignalState {
         for b in id_random.iter_mut() {
             *b = (rand_u32() & 0xff) as u8;
         }
-        let relay_master = RelayMaster::new(Arc::new(rlinker_rt::relay_node::RelayNode::new()));
+        // 白名单表：Relay / Reverse 两个主控共用同一份（C# 各自查同一个 `IWhiteListServerStore`）
+        let white_list = WhiteListStore::new();
+        let relay_master = RelayMaster::new_with_white_list(
+            Arc::new(rlinker_rt::relay_node::RelayNode::new()),
+            white_list.clone(),
+        );
         let updater_helper: UpdaterHelper;
         Self {
             clients: Arc::new(Mutex::new(HashMap::new())),
@@ -1008,8 +1071,24 @@ impl SignalState {
                 u
             },
             updater_helper,
-            reverse_master: ReverseMaster::new(),
+            reverse_master: ReverseMaster::new_with_white_list(white_list.clone()),
+            white_list,
         }
+    }
+
+    /// 某机 ID 的 `UserId`（C# `SignCacheInfo.UserId`：`SignInArgsUserIdServer.Validate` 取登录 args
+    /// `"userid"` 非空值，其余情况是 `string.Empty`）。
+    pub fn user_id_of(&self, id: &str) -> String {
+        let map = self.clients.lock().unwrap();
+        map.get(id)
+            .and_then(|e| {
+                e.args
+                    .iter()
+                    .find(|(k, _)| k == "userid")
+                    .map(|(_, v)| v.trim().to_string())
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_default()
     }
 
     /// C# `signCaching.Get(cache)`：同组的所有已登录客户端（除 `except` 自己），返回 (机 ID, 连接)。
@@ -2620,7 +2699,11 @@ async fn handle_messenger(
             RELAY_NODES => {
                 // C# `RelayServerMessenger.Nodes`（2105）：未登录回空列表，否则 `GetNodes(from.Super, from.UserId, from.MachineId)`
                 let payload = match machine_id.as_ref() {
-                    Some(m) => nodes_payload(&state.relay_master.get_nodes(state.is_super(m))),
+                    Some(m) => nodes_payload(&state.relay_master.get_nodes(
+                        state.is_super(m),
+                        &state.user_id_of(m),
+                        m,
+                    )),
                     None => {
                         log::warn!("Relay Nodes 未登录（conn_id={conn_id}），回空列表");
                         nodes_payload(&[])
@@ -2648,6 +2731,8 @@ async fn handle_messenger(
                                     &to_entry.machine_name,
                                     &group_id,
                                     flow,
+                                    state.is_super(&from),
+                                    &state.user_id_of(&from),
                                 ) {
                                     // 同进程：主控缓存 + 节点许可表一起写（C# 节点是经 2112 GetCache 拉）
                                     state.relay_master.node().add_cache(&from, &to, flow as u64);
@@ -2657,7 +2742,11 @@ async fn handle_messenger(
                                     RelayAskResultInfo {
                                         master_id: state.relay_master.node_id(),
                                         // C# `RelayMessenger.Ask`：`GetNodes(from)`（`from.Super` 决定过滤）
-                                        nodes: state.relay_master.get_nodes(state.is_super(&from)),
+                                        nodes: state.relay_master.get_nodes(
+                                            state.is_super(&from),
+                                            &state.user_id_of(&from),
+                                            &from,
+                                        ),
                                     }
                                     .serialize()
                                 } else {
@@ -3300,7 +3389,12 @@ async fn handle_messenger(
                             info.machine_id = m.clone();
                             result = state
                                 .reverse_master
-                                .master_start(info, state.is_super(m))
+                                .master_start(
+                                    info,
+                                    state.is_super(m),
+                                    &state.user_id_of(m),
+                                    m,
+                                )
                                 .await;
                         }
                     }
@@ -3512,11 +3606,123 @@ async fn handle_messenger(
                     resp.code
                 );
             }
+            wl::ADD => {
+                // C# `WhiteListServerMessenger.Add`（3701）：`WhiteListAddInfo{Data}` → 非 super 回 `[0]`；
+                // 否则 `whiteListServerStore.Add(Data)`（恒 true）→ 回 `[1]`
+                let is_super = machine_id
+                    .as_ref()
+                    .map(|m| state.is_super(m))
+                    .unwrap_or(false);
+                if !is_super {
+                    send_resp(reply, request_id, RESPONSE_CODE_OK, HELPER_FALSE.to_vec());
+                    continue;
+                }
+                let info = match WhiteListAddInfo::deserialize(&wrap.payload) {
+                    Ok(Some(v)) => v,
+                    _ => {
+                        log::warn!(
+                            "white list Add 载荷解析失败（conn_id={conn_id}，{} 字节）",
+                            wrap.payload.len()
+                        );
+                        send_resp(reply, request_id, RESPONSE_CODE_OK, HELPER_FALSE.to_vec());
+                        continue;
+                    }
+                };
+                let ok = state.white_list.add(&info.data);
+                log::info!(
+                    "white list Add：id={} type={} user={} machine={} nodes={:?} bandwidth={}",
+                    info.data.id,
+                    info.data.r#type,
+                    info.data.user_id,
+                    info.data.machine_id,
+                    info.data.nodes,
+                    info.data.bandwidth
+                );
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    if ok { HELPER_TRUE.to_vec() } else { HELPER_FALSE.to_vec() },
+                );
+            }
+            wl::PAGE => {
+                // C# `WhiteListServerMessenger.Page`（3702）：未登录回空 `WhiteListPageResultInfo`；
+                // 非 super 且 `MachineId` 空 → 填自己的机 ID；回 `whiteListServerStore.Page(info)`
+                let Some(m) = machine_id.clone() else {
+                    log::warn!("white list Page 未登录（conn_id={conn_id}），回空页");
+                    send_resp(
+                        reply,
+                        request_id,
+                        RESPONSE_CODE_OK,
+                        WhiteListPageResultInfo::default().serialize(),
+                    );
+                    continue;
+                };
+                let mut info = match WhiteListPageRequestInfo::deserialize(&wrap.payload) {
+                    Ok(Some(v)) => v,
+                    _ => {
+                        log::warn!(
+                            "white list Page 载荷解析失败（conn_id={conn_id}，{} 字节）",
+                            wrap.payload.len()
+                        );
+                        send_resp(
+                            reply,
+                            request_id,
+                            RESPONSE_CODE_OK,
+                            WhiteListPageResultInfo::default().serialize(),
+                        );
+                        continue;
+                    }
+                };
+                if !state.is_super(&m) && info.machine_id.trim().is_empty() {
+                    info.machine_id = m.clone();
+                }
+                let page = state.white_list.page(&info);
+                log::debug!(
+                    "white list Page：type={} machine={} name={} → count={} 本页 {} 条",
+                    info.r#type,
+                    info.machine_id,
+                    info.name,
+                    page.count,
+                    page.list.len()
+                );
+                send_resp(reply, request_id, RESPONSE_CODE_OK, page.serialize());
+            }
+            wl::DEL => {
+                // C# `WhiteListServerMessenger.Del`（3703）：`WhiteListDelInfo{Id}` → 非 super 回 `[0]`；
+                // 否则 `whiteListServerStore.Del(Id)` → **恒**回 `[1]`（C# 不看删除结果）
+                let is_super = machine_id
+                    .as_ref()
+                    .map(|m| state.is_super(m))
+                    .unwrap_or(false);
+                if !is_super {
+                    send_resp(reply, request_id, RESPONSE_CODE_OK, HELPER_FALSE.to_vec());
+                    continue;
+                }
+                let info = match WhiteListDelInfo::deserialize(&wrap.payload) {
+                    Ok(Some(v)) => v,
+                    _ => {
+                        log::warn!(
+                            "white list Del 载荷解析失败（conn_id={conn_id}，{} 字节）",
+                            wrap.payload.len()
+                        );
+                        send_resp(reply, request_id, RESPONSE_CODE_OK, HELPER_FALSE.to_vec());
+                        continue;
+                    }
+                };
+                let deleted = state.white_list.del(info.id);
+                log::info!("white list Del：id={} → {deleted}", info.id);
+                send_resp(reply, request_id, RESPONSE_CODE_OK, HELPER_TRUE.to_vec());
+            }
             rev::NODES => {
                 // C# `ReverseMessenger.Nodes`（2328）：未登录回空列表，否则
-                // `GetNodes(cache.Super, cache.UserId, cache.MachineId)` —— 非 super 恒空（白名单表恒空）
+                // `GetNodes(cache.Super, cache.UserId, cache.MachineId)`：非 super 只留 `Public && 白名单命中`
                 let payload = match machine_id.as_ref() {
-                    Some(m) => reverse_nodes_payload(&state.reverse_master.get_nodes(state.is_super(m))),
+                    Some(m) => reverse_nodes_payload(&state.reverse_master.get_nodes(
+                        state.is_super(m),
+                        &state.user_id_of(m),
+                        m,
+                    )),
                     None => {
                         log::warn!("Reverse Nodes 未登录（conn_id={conn_id}），回空列表");
                         reverse_nodes_payload(&[])
@@ -3792,6 +3998,167 @@ async fn handle_messenger(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 白名单管理消息 `3701 Add` / `3702 Page` / `3703 Del`（C# `WhiteListServerMessenger`）：
+    /// - `Add`/`Del` 只有 super 能用（否则回 `[0]`）；`Del` 删不到也回 `[1]`（C# 不看返回值）；
+    /// - `Page` 未登录回空对象；非 super 且 `MachineId` 空 → 填自己的机 ID。
+    #[tokio::test]
+    async fn white_list_messenger_add_page_del_roundtrip() {
+        use rlinker_core::white_list::{
+            now_utc_ticks, DotNetDateTime, WhiteListAddInfo, WhiteListDelInfo, WhiteListInfo,
+            WhiteListPageRequestInfo, WhiteListPageResultInfo,
+        };
+        use tokio::io::AsyncWriteExt;
+
+        let acceptor = rlinker_rt::tls::acceptor().unwrap();
+        let state = SignalState::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let st = state.clone();
+        tokio::spawn(async move {
+            serve(listener, acceptor, st).await;
+        });
+
+        async fn connect_as(port: u16, machine_id: &str, is_super: bool) -> MessengerConn {
+            let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            tcp.write_all(&[RESOLVER_TYPE_MESSENGER]).await.unwrap();
+            let connector = rlinker_rt::tls::connector().unwrap();
+            let tls = connector
+                .connect(rlinker_rt::tls::server_name(), tcp)
+                .await
+                .unwrap();
+            let (conn, _inbound) = MessengerConn::start(tls);
+            let (k, p) = if is_super {
+                ("snltty", "snltty")
+            } else {
+                ("no-key", "no-pwd")
+            };
+            let info = SignInfo {
+                machine_id: machine_id.to_string(),
+                machine_name: machine_id.to_string(),
+                group_id: "default".to_string(),
+                version: APP_VERSION.to_string(),
+                args: vec![
+                    ("signin-key".to_string(), k.to_string()),
+                    ("signin-password".to_string(), p.to_string()),
+                ],
+            };
+            let r = conn
+                .send_reply(SIGNIN_V_1_3_1, info.serialize(), Duration::from_secs(5))
+                .await;
+            assert_eq!(r.code, RESPONSE_CODE_OK, "登录应 OK（{machine_id}）");
+            conn
+        }
+
+        let sup = connect_as(port, "SUP", true).await;
+        let usr = connect_as(port, "USR", false).await;
+
+        let now = now_utc_ticks();
+        let wl_info = WhiteListInfo {
+            id: 0,
+            r#type: "Reverse".to_string(),
+            user_id: "u1".to_string(),
+            machine_id: "USR".to_string(),
+            name: "n1".to_string(),
+            remark: "r1".to_string(),
+            add_time: DotNetDateTime::default(),
+            use_time: DotNetDateTime::utc(now - 10_000_000),
+            end_time: DotNetDateTime::utc(now + 10_000_000_000),
+            trade_no: String::new(),
+            nodes: vec!["NODE-A".to_string()],
+            bandwidth: 5.0,
+        };
+        // 非 super → 3701 Add 回 `[0]`，白名单没写进去
+        let r = usr
+            .send_reply(
+                wl::ADD,
+                WhiteListAddInfo { data: wl_info.clone() }.serialize(),
+                Duration::from_secs(5),
+            )
+            .await;
+        assert_eq!(r.payload.as_slice(), &HELPER_FALSE[..], "非 super Add → [0]");
+        assert!(state.white_list.get("Reverse", &["u1".to_string()], &[]).is_empty());
+        // super → `[1]`，入表（Id=1）
+        let r = sup
+            .send_reply(
+                wl::ADD,
+                WhiteListAddInfo { data: wl_info.clone() }.serialize(),
+                Duration::from_secs(5),
+            )
+            .await;
+        assert_eq!(r.payload.as_slice(), &HELPER_TRUE[..], "super Add → [1]");
+        let got = state.white_list.get("Reverse", &[], &["USR".to_string()]);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, 1);
+        assert_eq!(got[0].nodes, vec!["NODE-A".to_string()]);
+
+        // 3702 Page：非 super 且 MachineId 空 → 填自己（USR）→ 命中 1 条
+        let req = WhiteListPageRequestInfo {
+            page: 1,
+            size: 10,
+            r#type: "Reverse".to_string(),
+            ..Default::default()
+        };
+        let r = usr
+            .send_reply(wl::PAGE, req.serialize(), Duration::from_secs(5))
+            .await;
+        let page = WhiteListPageResultInfo::deserialize(&r.payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.count, 1, "非 super Page 只看自己机器名的条目");
+        assert_eq!(page.list[0].id, 1);
+        assert_eq!(page.list[0].machine_id, "USR");
+        // 非 super 指定别的 MachineId → 查不到
+        let req_other = WhiteListPageRequestInfo {
+            machine_id: "OTHER".to_string(),
+            ..req.clone()
+        };
+        let r = usr
+            .send_reply(wl::PAGE, req_other.serialize(), Duration::from_secs(5))
+            .await;
+        let page = WhiteListPageResultInfo::deserialize(&r.payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.count, 0);
+        // super Page（MachineId 空）→ 全部 1 条
+        let r = sup
+            .send_reply(wl::PAGE, req.serialize(), Duration::from_secs(5))
+            .await;
+        let page = WhiteListPageResultInfo::deserialize(&r.payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.count, 1);
+
+        // 3703 Del：非 super → `[0]`（且没删掉）
+        let r = usr
+            .send_reply(
+                wl::DEL,
+                WhiteListDelInfo { id: 1 }.serialize(),
+                Duration::from_secs(5),
+            )
+            .await;
+        assert_eq!(r.payload.as_slice(), &HELPER_FALSE[..], "非 super Del → [0]");
+        assert_eq!(state.white_list.get("Reverse", &[], &["USR".to_string()]).len(), 1);
+        // super → `[1]`，删掉
+        let r = sup
+            .send_reply(
+                wl::DEL,
+                WhiteListDelInfo { id: 1 }.serialize(),
+                Duration::from_secs(5),
+            )
+            .await;
+        assert_eq!(r.payload.as_slice(), &HELPER_TRUE[..]);
+        assert!(state.white_list.get("Reverse", &[], &["USR".to_string()]).is_empty());
+        // 删不到也回 `[1]`（C# 不看 `Del` 的返回值）
+        let r = sup
+            .send_reply(
+                wl::DEL,
+                WhiteListDelInfo { id: 999 }.serialize(),
+                Duration::from_secs(5),
+            )
+            .await;
+        assert_eq!(r.payload.as_slice(), &HELPER_TRUE[..], "Del 删不到也回 [1]");
+    }
 
     /// 2147 Masters：只有「可管理的 Master 边」连接能查；分页按 C# `Skip((Page - 1) * Size).Take(Size)`；
     /// `Count` = Master 边总数；不是 Master 边 → 空 `MastersResponseInfo`。
@@ -4234,6 +4601,111 @@ mod tests {
         assert!(ok, "2141 Update 应把节点侧本机配置 connections=77 / name=renamed");
     }
 
+    /// 白名单（C# `RelayNodeWhiteListStore`，`TypeName = "Relay"`）：
+    /// 1) `2105 Nodes` / `2103 Ask` 的 `GetNodes(super, userid, machineId)`：非 super 只留
+    ///    `Public && (GetNodes(userid, machineId) 的 Nodes 含 nodeId || 含 "*")`；
+    /// 2) `2112 GetCache` 的 `TryGetRelayCache`：`GetBandwidth(userid, from, to, nodeid)` 含 `< 0` → 无许可（None）；
+    ///    否则 `bandwidth 非空 ? (含 0 → 0 : Min) : Super ? 0 : -1`。
+    #[test]
+    fn relay_white_list_filters_nodes_and_cache_bandwidth_like_csharp() {
+        use rlinker_core::white_list::{now_utc_ticks, DotNetDateTime, WhiteListInfo};
+        let mk_wl = |nodes: Vec<&str>, bw: f64| WhiteListInfo {
+            id: 0,
+            r#type: "Relay".to_string(),
+            user_id: "u1".to_string(),
+            machine_id: "m1".to_string(),
+            name: String::new(),
+            remark: String::new(),
+            add_time: DotNetDateTime::default(),
+            use_time: DotNetDateTime::utc(now_utc_ticks() - 10_000_000),
+            end_time: DotNetDateTime::utc(now_utc_ticks() + 10_000_000_000),
+            trade_no: String::new(),
+            nodes: nodes.into_iter().map(|s| s.to_string()).collect(),
+            bandwidth: bw,
+        };
+        let wl = WhiteListStore::new();
+        let m = RelayMaster::new_with_white_list(
+            Arc::new(rlinker_rt::relay_node::RelayNode::new()),
+            wl.clone(),
+        );
+        let node_id = m.node_id();
+        {
+            let mut g = m.inner.lock().unwrap();
+            for id in ["N1", "N2"] {
+                g.nodes.insert(
+                    id.to_string(),
+                    RelayServerNodeStoreInfo {
+                        node_id: id.to_string(),
+                        public: true,
+                        last_ticks: tick_ms(),
+                        // connections=0 → `connections_ratio < connections` 恒 false → 只有白名单分支能过
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        // 白名单空 → 非 super 空表
+        assert!(m.get_nodes(false, "u1", "m1").is_empty());
+        // 只放 N1
+        wl.add(&mk_wl(vec!["N1"], 5.0));
+        let ids: Vec<String> = m
+            .get_nodes(false, "u1", "m1")
+            .into_iter()
+            .map(|n| n.node_id)
+            .collect();
+        assert_eq!(ids, vec!["N1"]);
+        assert!(
+            m.get_nodes(false, "u-other", "m-other").is_empty(),
+            "别人的 userid 查不到"
+        );
+        assert_eq!(m.get_nodes(true, "u-other", "m-other").len(), 2, "super 不看白名单");
+        // `"*"` 通配
+        wl.add(&mk_wl(vec!["*"], 5.0));
+        assert_eq!(m.get_nodes(false, "u1", "m1").len(), 2);
+
+        // ---- 2112 GetCache：白名单带宽 ----
+        assert!(m.add_relay("A", "a", "B", "b", "g", 7, false, "u1"), "首次 AddRelay");
+        let key = "A->B->7";
+        // 白名单里有 `"*"` → 命中本机 node_id → Min(5.0)
+        let c = m.try_get_relay_cache(key, &node_id).expect("应命中许可");
+        assert_eq!(c.bandwidth, 5.0, "`*` 命中 → Min(5.0)");
+        // 再加一条更小的 → Min 取 2.0
+        wl.add(&mk_wl(vec!["*"], 2.0));
+        let c = m.try_get_relay_cache(key, &node_id).unwrap();
+        assert_eq!(c.bandwidth, 2.0, "`bandwidth.Min()`");
+        // 含 0 → 0（不是 Min）
+        wl.add(&mk_wl(vec!["*"], 0.0));
+        let c = m.try_get_relay_cache(key, &node_id).unwrap();
+        assert_eq!(c.bandwidth, 0.0, "含 0 → 0");
+        // 任一 < 0 → 无许可
+        wl.add(&mk_wl(vec!["*"], -1.0));
+        assert!(
+            m.try_get_relay_cache(key, &node_id).is_none(),
+            "`bandwidth.Any(c => c < 0)` → null"
+        );
+
+        // ---- 无白名单命中时：super → 0，非 super → -1 ----
+        let wl2 = WhiteListStore::new();
+        let m2 = RelayMaster::new_with_white_list(
+            Arc::new(rlinker_rt::relay_node::RelayNode::new()),
+            wl2.clone(),
+        );
+        let node_id2 = m2.node_id();
+        assert!(m2.add_relay("A", "a", "B", "b", "g", 9, true, "u1"), "super 的 Ask");
+        let c = m2.try_get_relay_cache("A->B->9", &node_id2).unwrap();
+        assert_eq!(c.bandwidth, 0.0, "super 且无白名单 → 0");
+        assert!(m2.add_relay("C", "c", "D", "d", "g", 8, false, "u2"));
+        let c = m2.try_get_relay_cache("C->D->8", &node_id2).unwrap();
+        assert_eq!(c.bandwidth, -1.0, "非 super 且无白名单 → -1");
+        // 白名单只对 `userid`/`from`/`to` 匹配的许可生效（上面的 `mk_wl` 是 userid=u1 / machine=m1）
+        wl2.add(&mk_wl(vec!["*"], 3.0));
+        let c = m2.try_get_relay_cache("C->D->8", &node_id2).unwrap();
+        assert_eq!(c.bandwidth, -1.0, "许可的 userid=u2 != 白名单 userid=u1 → 不命中");
+        assert!(m2.add_relay("E", "e", "F", "f", "g", 6, false, "u1"));
+        let c = m2.try_get_relay_cache("E->F->6", &node_id2).unwrap();
+        assert_eq!(c.bandwidth, 3.0, "userid 命中 → 白名单带宽 3.0");
+    }
+
     /// GetNodes（C# `RelayServerNodeReportTransfer.GetNodes`）：super → 全量；非 super → 只认
     /// `Public + 在线 15s + 配额`；输出前清 key、`last_ticks = |now - last_ticks|`；排序 `Connections` 0 当 max。
     #[test]
@@ -4241,8 +4713,8 @@ mod tests {
         let m = RelayMaster::new(Arc::new(rlinker_rt::relay_node::RelayNode::new()));
         m.set_host("127.0.0.1:1802");
         // super 能看到本机节点；非 super 看不到（本机节点 Public=false / connections=0）
-        assert_eq!(m.get_nodes(true).len(), 1);
-        assert!(m.get_nodes(false).is_empty());
+        assert_eq!(m.get_nodes(true, "", "").len(), 1);
+        assert!(m.get_nodes(false, "", "").is_empty());
 
         {
             let mut g = m.inner.lock().unwrap();
@@ -4295,7 +4767,7 @@ mod tests {
         }
 
         // 非 super：只有 n-live 过（在线 + Public + 配额 OK）
-        let v = m.get_nodes(false);
+        let v = m.get_nodes(false, "", "");
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].node_id, "n-live");
         // 输出前清空 key；last_ticks 改成 |now - last_ticks|（约 1000ms）
@@ -4308,7 +4780,7 @@ mod tests {
         );
 
         // super：4 个全回；`Connections == 0` 当 int.MaxValue → 降序排第一（本机节点）
-        let all = m.get_nodes(true);
+        let all = m.get_nodes(true, "", "");
         assert_eq!(all.len(), 4);
         assert_eq!(all[0].node_id, m.node_id(), "Connections=0 当最大值 → 降序排第一");
         assert!(all.iter().all(|n| n.share_key.is_empty() && n.master_key.is_empty()));
@@ -4433,7 +4905,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(master.reverse_master.validate_start(&add), "", "config.TunnelPorts 默认 1024-65535");
-        let r = master.reverse_master.master_start(add.clone(), true).await;
+        let r = master.reverse_master.master_start(add.clone(), true, "", "").await;
         assert!(r.success, "master_start 应把 2348 Start 转发到节点（实测 msg={}）", r.message);
         assert_eq!(r.message, "port 【39777】 add success");
         assert_eq!(r.buffer_size, 3, "Start 回执 BufferSize 固定 3");
@@ -4446,7 +4918,7 @@ mod tests {
         // 换个 machine 再 Start → `already exists`（C# `TryAdd` 返回 false，但会改写归属）
         let mut other = add.clone();
         other.machine_id = "M2".to_string();
-        let r2 = master.reverse_master.master_start(other.clone(), true).await;
+        let r2 = master.reverse_master.master_start(other.clone(), true, "", "").await;
         assert!(!r2.success);
         assert_eq!(r2.message, "port 【39777】 already exists");
         // 2351 StopForward 内核：master_stop → 2350 Stop → 节点摘掉登记（归属已是 M2 → 要用 M2 的 machineId）
@@ -4461,7 +4933,7 @@ mod tests {
         // 节点不在表里 → "node not found"（C# `ReverseServerMasterTransfer.Start`）
         let mut bad = add.clone();
         bad.node_id = "NO-SUCH-NODE".to_string();
-        let r = master.reverse_master.master_start(bad, true).await;
+        let r = master.reverse_master.master_start(bad, true, "", "").await;
         assert!(!r.success);
         assert_eq!(r.message, "node not found");
         assert_eq!(r.buffer_size, 1);

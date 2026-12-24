@@ -22,6 +22,9 @@
     <Compile Include="G:\GitHub\linker\src\linker.messenger.updater\Config.cs" />
     <Compile Include="G:\GitHub\linker\src\linker.messenger.serializer.memorypack\UpdaterSerializer.cs" />
     <Compile Include="G:\GitHub\linker\src\linker.messenger.serializer.memorypack\ReverseSerializer.cs" />
+    <Compile Include="G:\GitHub\linker\src\linker.messenger.serializer.memorypack\WhiteListSerializer.cs" />
+    <Compile Include="G:\GitHub\linker\src\linker.messenger.wlist\IWhiteListServerStore.cs" />
+    <Compile Include="G:\GitHub\linker\src\linker.messenger.wlist\Config.cs" />
     <Compile Include="G:\GitHub\linker\src\linker.libs\Crypto.cs" />
     <Compile Include="G:\GitHub\linker\src\linker.libs\extends\NumberExtends.cs" />
   </ItemGroup>
