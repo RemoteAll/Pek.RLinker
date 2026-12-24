@@ -29,6 +29,7 @@ pub mod mesh_signal;
 pub mod model;
 pub mod mux;
 pub mod packet;
+pub mod net_info;
 pub mod portmap;
 pub mod plan_signal;
 pub mod radar;

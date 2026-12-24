@@ -45,6 +45,10 @@ pub struct TunnelDirectState {
     pub route_level: u16,
     /// C# `TunnelClientStore.Network.RouteIPs`（同一探测的沿途私网地址；`TunnelLocalNetworkInfo.Routes` 就是它）
     pub route_ips: Vec<[u8; 4]>,
+    /// C# `TunnelClientStore.Network.Net`（`TunnelNetInfo`：City / CountryCode / Lat / Lon / Isp / Nat）。
+    /// 由 `rt::net_info::spawn_refresh_net` 的后台循环写入；用 `Arc` 是为了让 `main.rs` 在 AppState
+    /// 建好之前就启动刷新任务（C# 是 `TunnelNetworkTransfer` 构造即 `Refresh()`）。
+    pub net: std::sync::Arc<std::sync::Mutex<rlinker_core::net_info::TunnelNetInfo>>,
     /// C# `RunningConfig.Data.Tunnel.Transports`：对端机 ID → 传输项（`snltty` = 本机默认表）
     pub transports: HashMap<String, Vec<TunnelTransportItemInfo>>,
     /// C# `PortMappingUtility.localMappings`：`(PublicPort, ProtocolType)` → (info, deleted)
@@ -61,6 +65,9 @@ impl Default for TunnelDirectState {
             mesh: TunnelMeshInfo::default(),
             route_level: 0,
             route_ips: Vec::new(),
+            net: std::sync::Arc::new(std::sync::Mutex::new(
+                rlinker_core::net_info::TunnelNetInfo::default(),
+            )),
             transports: HashMap::new(),
             local_mappings: HashMap::new(),
         }

@@ -18,12 +18,12 @@ use rlinker_core::messenger::{tunnel_messenger_ids, RESPONSE_CODE_ERROR, RESPONS
 use rlinker_core::model::{TunnelTransportInfo, WanPortInfo};
 use rlinker_core::signin_signal::{
     SignInConfigSetNameInfo, SignInIdsRequestInfo, SignInIdsResponseInfo, SignInListRequestInfo,
-    SignInListResponseInfo, SignInNamesResponseItemInfo, SignInResponseInfo,
+    SignInListResponseInfo, SignInNamesResponseItemInfo, SignInPushArgInfo, SignInResponseInfo,
     SignInUserIdsResponseItemInfo, SignInfo, parse_signin_names_payload,
     parse_signin_user_ids_payload, SIGNIN_CHECK_SUPER, SIGNIN_DELETE, SIGNIN_EXP,
     SIGNIN_EXISTS, SIGNIN_IDS, SIGNIN_LIST, SIGNIN_NAMES, SIGNIN_NEW_ID, SIGNIN_OFFLINES,
-    SIGNIN_ONLINE, SIGNIN_SET_NAME_FORWARD, SIGNIN_SET_ORDER, SIGNIN_USERIDS, SIGNIN_V_1_3_1,
-    SIGNIN_VERSION,
+    SIGNIN_ONLINE, SIGNIN_PUSH_ARG, SIGNIN_SET_NAME_FORWARD, SIGNIN_SET_ORDER, SIGNIN_USERIDS,
+    SIGNIN_V_1_3_1, SIGNIN_VERSION,
 };
 use rlinker_core::reverse_signal::{
     reverse_infos_payload, reverse_messenger_ids as rev, ReverseProxyInfo,
@@ -1645,6 +1645,18 @@ impl SignalClient {
         self.messenger
             .send_only(SIGNIN_SET_NAME_FORWARD, info.serialize())
             .await
+    }
+
+    /// `15 PushArg`（`SendOnly`，C# `SignInServerMessenger.PushArg`）：把 `Key/Value` 塞进服务端
+    /// `SignCacheInfo.Args`（服务端是 `TryAdd`，键已存在则不覆盖；不回包）。
+    /// C# `TunnelNetworkTransfer.UploadNet` 用它上报 `tunnelNet`。
+    pub async fn signin_push_arg(&self, key: &str, value: &str) -> bool {
+        let payload = SignInPushArgInfo {
+            key: key.to_string(),
+            value: value.to_string(),
+        }
+        .serialize();
+        self.messenger.send_only(SIGNIN_PUSH_ARG, payload).await
     }
 
     /// 中继主控 `Remove`（2139，`SendReply`，C# `RelayApiController.Remove`）：

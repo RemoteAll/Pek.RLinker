@@ -783,7 +783,8 @@ pub const SIGNIN_ARG_MACHINE_KEY_FAIL: &str = "get machine key fail";
 /// 3. Default `SignInArgsMachineKeyClient` → `machineKey` + `machineStr`（`machineKey` 空白 → `Err("get machine key fail")`）；
 /// 4. Default `SignInArgsVersionClient` → `version`；
 /// 5. Default `SignInArgsUserIdClient` → `userid` + `avatar`。
-/// 未移植：`SignInArgsAction`（Bottom，JSON 规则）、`SignInArgsNet`（`tunnelNet`，经纬度 JSON）。
+/// 第 96 步补上 `SignInArgsNet`（`tunnelNet`，见 `crate::net_info::args_net_json`）；
+/// 未移植：`SignInArgsAction`（Bottom，JSON 规则）。
 pub fn signin_client_args(
     group_password: &str,
     super_key: &str,
@@ -792,6 +793,7 @@ pub fn signin_client_args(
     machine_str: &str,
     userid: &str,
     avatar: &str,
+    tunnel_net_json: &str,
 ) -> Result<Vec<(String, String)>, String> {
     if machine_key.trim().is_empty() {
         return Err(SIGNIN_ARG_MACHINE_KEY_FAIL.to_string());
@@ -806,6 +808,9 @@ pub fn signin_client_args(
         ("version", APP_VERSION),
         ("userid", userid),
         ("avatar", avatar),
+        // C# `SignInArgsNet`（`Level = Default`，注册在 signin 那批之后 → 排在同级最后）：
+        // `args.TryAdd("tunnelNet", new SignInArgsNetInfo{Lat,Lon,City}.ToJson())`
+        ("tunnelNet", tunnel_net_json),
     ] {
         if !out.iter().any(|(k2, _)| k2 == k) {
             out.push((k.to_string(), v.to_string()));
@@ -836,13 +841,17 @@ mod tests {
     /// 客户端登录参数：键序 = C# `SignInArgsTransfer.Invoke` 的 Level 降序（Top 先），空 machineKey → 固定文案。
     #[test]
     fn signin_client_args_match_csharp_order() {
-        let a = signin_client_args("p1", "k", "p", "mk", "windows-11-any", "u1", "av").unwrap();
+        let a = signin_client_args(
+            "p1", "k", "p", "mk", "windows-11-any", "u1", "av",
+            r#"{"Lat":0,"Lon":0,"City":""}"#,
+        )
+        .unwrap();
         let keys: Vec<&str> = a.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(
             keys,
             vec![
                 "signin-gpwd", "signin-key", "signin-password", "machineKey", "machineStr",
-                "version", "userid", "avatar"
+                "version", "userid", "avatar", "tunnelNet"
             ]
         );
         assert_eq!(a.iter().find(|(k, _)| k == "version").unwrap().1, APP_VERSION);
@@ -850,15 +859,15 @@ mod tests {
         assert_eq!(a.iter().find(|(k, _)| k == "machineStr").unwrap().1, "windows-11-any");
         // 空白 machineKey → C# `SignInArgsMachineKeyClient` 的失败文案（`IsNullOrWhiteSpace`）
         assert_eq!(
-            signin_client_args("", "k", "p", "", "", "u1", "av"),
+            signin_client_args("", "k", "p", "", "", "u1", "av", "{}"),
             Err("get machine key fail".to_string())
         );
         assert_eq!(
-            signin_client_args("", "k", "p", "  ", "", "u1", "av"),
+            signin_client_args("", "k", "p", "  ", "", "u1", "av", "{}"),
             Err("get machine key fail".to_string())
         );
         // 空 gpwd 照发（服务端空白不改写分组）
-        let b = signin_client_args("", "k", "p", "mk", "s", "", "").unwrap();
+        let b = signin_client_args("", "k", "p", "mk", "s", "", "", "{}").unwrap();
         assert_eq!(b.iter().find(|(k, _)| k == "signin-gpwd").unwrap().1, "");
     }
 

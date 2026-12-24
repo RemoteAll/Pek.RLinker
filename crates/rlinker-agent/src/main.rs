@@ -228,15 +228,12 @@ async fn main() -> anyhow::Result<()> {
     rlinker_core::flow_signal::set_local_tz_offset(rlinker_rt::tz::local_tz_offset_seconds());
     let machine_key = rlinker_rt::sys_id::system_id();
     let machine_str = rlinker_rt::sys_id::system_str();
-    let sign_args = rlinker_core::signin_signal::signin_client_args(
-        &config.group_password,
-        &config.super_key,
-        &config.super_password,
-        &machine_key,
-        &machine_str,
-        &config.userid,
-        &config.avatar,
-    );
+    // C# `TunnelNetworkTransfer` 构造即 `Refresh()` → `RefreshNet()`：ISP / 位置 / NAT 三路外网查询，
+    // 任一路本轮成功就 `UploadNet()`（`15 PushArg`，Key = "tunnelNet"）；三路全成功退出，否则 10s 重试。
+    // 登录参数里的 `tunnelNet` 就是登录那一刻的快照（C# `SignInArgsNet`）。
+    let net_state = Arc::new(Mutex::new(rlinker_core::net_info::TunnelNetInfo::default()));
+    let net_signal: Arc<Mutex<Option<signaling::SignalClient>>> = Arc::new(Mutex::new(None));
+    rlinker_rt::net_info::spawn_refresh_net(net_state.clone(), net_signal.clone());
     log::info!("登录参数：machineStr={machine_str} machineKey={machine_key}");
     // 连接信令服务（C# 对齐：先 TLS 握手 + `SignIn_V_1_3_1` 登录，再建旧中继通道）
     // C# `SignInClientTransfer.SignInTask`（`SetIntervalLong(..., 10000)`）未连接分支：连不上就每 10s 重试，
@@ -247,8 +244,19 @@ async fn main() -> anyhow::Result<()> {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-            let args = match &sign_args {
-                Ok(v) => v.clone(),
+            // 每次尝试都重新取一次 `tunnelNet` 快照（C# 每次登录都跑 `SignInArgsTransfer.Invoke`）
+            let net_json = net_state.lock().unwrap().args_net_json();
+            let args = match rlinker_core::signin_signal::signin_client_args(
+                &config.group_password,
+                &config.super_key,
+                &config.super_password,
+                &machine_key,
+                &machine_str,
+                &config.userid,
+                &config.avatar,
+                &net_json,
+            ) {
+                Ok(v) => v,
                 Err(e) => {
                     log::error!(
                         "登录参数组装失败（第 {attempt} 次）：{e}；{}s 后重试",
@@ -277,6 +285,8 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     };
+    // 公网信息刷新任务拿到登录后的信令客户端（`UploadNet` 的 `15 PushArg` 用它；未登录前是 None）
+    *net_signal.lock().unwrap() = Some(signal.clone());
     // C# `SignInClientTransfer`：`clientSignInState.WanAddress = signResp.IP`
     let local_wan = signal.local_wan_ip();
     log::info!("本端公网 IP（`SignInClientState.WanAddress`）：{local_wan:?}");
@@ -416,7 +426,10 @@ async fn main() -> anyhow::Result<()> {
         forward_subing: std::sync::atomic::AtomicBool::new(false),
         vnet: Mutex::new(web::VnetState::default()),
         portmap: Mutex::new(web::PortMapState::default()),
-        tunnel_direct: Mutex::new(tunnel_direct::TunnelDirectState::new()),
+        tunnel_direct: Mutex::new(tunnel_direct::TunnelDirectState {
+            net: net_state.clone(),
+            ..tunnel_direct::TunnelDirectState::new()
+        }),
         mesh_history: Mutex::new(Vec::new()),
         access_bits: Mutex::new(None),
         api_password: Mutex::new(None),
@@ -447,6 +460,24 @@ async fn main() -> anyhow::Result<()> {
     state.set_transfer(transfer.clone());
     // C# `SignInClientState.Connection.Address`（`SignInRouteExclusionPolicy` 用）
     *state.signal_ip.lock().unwrap() = Some(server_ip);
+    // C# `SignInClientState.OnSignInSuccessBefore`：`RefreshRouteLevel()`（`tunnelTransfer.Refresh()` 未做）
+    {
+        let st = state.clone();
+        let host = state.config.lock().unwrap().server_host.clone();
+        tokio::spawn(async move {
+            let (level, ips) = rlinker_rt::route_level::get_route_level(&host).await;
+            log::info!(
+                "tunnel route level:{level} route ips:{}",
+                ips.iter()
+                    .map(|ip| format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            let mut td = st.tunnel_direct.lock().unwrap();
+            td.route_level = level;
+            td.route_ips = ips;
+        });
+    }
     // C# `UpdaterClientTransfer.Init`（首次登录成功）：`UpdateTask()`（先跑一次 2620 再按 3s/15s 定时）
     // + `updateInfo.Update()`
     state.updater.spawn_update_task(signal.clone());

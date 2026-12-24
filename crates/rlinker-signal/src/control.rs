@@ -8001,6 +8001,39 @@ mod tests {
         assert_eq!(state.signs.get("B").unwrap().order, 0, "B → 0");
         assert_eq!(state.signs.get("A").unwrap().order, 1, "A → 1");
 
+        // 15 PushArg（SendOnly，C# `TunnelNetworkTransfer.UploadNet` 用它上报 `tunnelNet`）：
+        // 服务端 `SignInServerMessenger.PushArg` → `cache.Args.TryAdd(Key, Value)`（在线表，不回包）
+        let net_json = r#"{"Lat":22.55516,"Lon":114.053879,"City":"Shenzhen"}"#;
+        assert!(a.signin_push_arg("tunnelNet", net_json).await);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        {
+            let map = state.clients.lock().unwrap();
+            let e = map.get("A").expect("A 应在线");
+            assert_eq!(
+                e.args
+                    .iter()
+                    .find(|(k, _)| k == "tunnelNet")
+                    .map(|(_, v)| v.as_str()),
+                Some(net_json),
+                "PushArg 应写进服务端在线条目的 Args"
+            );
+        }
+        // `TryAdd` 语义：同名键已存在 → 不覆盖
+        assert!(a.signin_push_arg("tunnelNet", r#"{"Lat":0,"Lon":0,"City":""}"#).await);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        {
+            let map = state.clients.lock().unwrap();
+            let e = map.get("A").unwrap();
+            assert_eq!(
+                e.args
+                    .iter()
+                    .find(|(k, _)| k == "tunnelNet")
+                    .map(|(_, v)| v.as_str()),
+                Some(net_json),
+                "PushArg 是 TryAdd：键已存在不覆盖"
+            );
+        }
+
         // 2 Delete（SendOnly）：删掉 B（记录表 + 在线表都摘）
         assert!(a.signin_delete("B").await);
         tokio::time::sleep(Duration::from_millis(150)).await;
