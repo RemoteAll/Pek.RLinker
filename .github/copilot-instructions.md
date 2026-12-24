@@ -64,6 +64,7 @@
 | 登录开关 | **第 91 步**：`SignInArgsSuperServer` 的 `Enabled` / `Anonymous`（照 `SignInArgsSuper.cs` + `Config.cs:62-63` 默认 true）—— `SignalState.{sign_in_enabled,sign_in_anonymous}`（`Arc<AtomicBool>`）+ `set_sign_in_flags`；校验链把 super 检查提到 version/machineKey 之前，文案逐字 `"sign in disabled"` / `"need sign key and password"`；开关用环境变量 `RLINKER_SIGNIN_ENABLED` / `RLINKER_SIGNIN_ANONYMOUS`（C# 是配置文件）；`signin_args_validation_matches_csharp` 加 3 条断言 |
 | 审计台账重写 | **第 92 步**：`docs/C#一致性审计.md` 按第 1~91 步现状重写（旧版 2026-12-22 只到第 28 步，备份 `artifacts/audit_old_20261222.md`）—— §一 已对齐（数据面算法 / 信令模块 18 组 id / agent 配置面 / 向量与冒烟清单）、§二 仍偏差 9 条、§三 待做 7 项（含 Zig 后置）、§四 处理原则 |
 | flow 隧道属性 | **第 93 步**：`TunnelConn` 加 `direction`/`mode`/`type_`（C# `ITunnelConnection.Direction/Mode/Type`），`Transfer` 四个建连出口回填（发起方 P2P 0/0/0、发起方中继 0/0/1、应答方 P2P 1/1/0、应答方中继 1/1/1），`FlowTunnel.add_tunnel` 改用真值（原来恒 0 / 靠 transport_name 猜）|
+| 批 D 余项评估 | **第 94 步**（未改代码）：`ReSignIn` = 架构级重构（`SignalClient` 被各处 clone 持有，C# 是可变共享对象）；`SignInArgsNet` 依赖外网（ip-api / myip.la）；`Refresh()`/`Network.Routes` 依赖 `NetworkHelper.GetRouteLevel`（本机 traceroute：Win TTL-ping / Linux `traceroute`，`rt::icmp` 需加 TTL/状态/地址扩展）；relay 余项待逐条读 C#。结论进 `docs/C#一致性审计.md` §三 |
 | Web 配置 | `rlinker-agent` 内嵌 HTTP 配置面 + `/api/*` 令牌鉴权；前端禁止原生 `alert/confirm/prompt` |
 | 依赖镜像 | `.cargo/config.toml` 已配 rsproxy-sparse |
 
