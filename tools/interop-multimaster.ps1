@@ -110,6 +110,16 @@ $sig = Start-Process -FilePath (Join-Path $bin 'rlinker-signal.exe') `
     -RedirectStandardOutput (Join-Path $art 'io4-sig.out.txt') -RedirectStandardError $sigLog -PassThru -WindowStyle Hidden
 Start-Sleep -Milliseconds 900
 
+# --- 2b) 等 Rust 信令端口真正可连（否则 agent 会抢在 listen 之前启动，直接 connection refused 退出） ---
+for ($i = 0; $i -lt 60; $i++) {
+    try {
+        $tc = New-Object System.Net.Sockets.TcpClient
+        $tc.Connect('127.0.0.1', 18080)
+        if ($tc.Connected) { $tc.Close(); break }
+    } catch { }
+    Start-Sleep -Milliseconds 250
+}
+
 # --- 3) 起 C#（client + server 双角色）与 Rust agent A ---
 $csOut = Join-Path $art 'io4-cs.out.txt'
 $cs = Start-Process -FilePath (Join-Path $csdir 'linker.exe') -ArgumentList @('-d') -WorkingDirectory $csdir `

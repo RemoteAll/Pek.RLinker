@@ -20,9 +20,9 @@
 
 use std::sync::Mutex;
 
-use pek_rcode::dal::Dal;
-use pek_rcode::session::SqlSession;
 use pek_rcode::DbValue;
+
+use crate::db::{open as db_open, Db};
 use rlinker_core::white_list::{
     now_utc_ticks, DotNetDateTime, NodeWhiteListInfo, WhiteListInfo, WhiteListPageRequestInfo,
     WhiteListPageResultInfo,
@@ -32,13 +32,6 @@ use rlinker_core::white_list::{
 pub const TYPE_RELAY: &str = "Relay";
 /// C# `ReverseNodeWhiteListStore.TypeName`。
 pub const TYPE_REVERSE: &str = "Reverse";
-
-/// SQLite 连接（`open_db` 之后才存在；`pek-rcode` 的 `SqlSession: Send`）。
-struct Db {
-    /// `Dal` 要一直握着（session 可能借用它的池）
-    _dal: Dal,
-    session: Box<dyn SqlSession>,
-}
 
 struct Inner {
     items: Vec<WhiteListInfo>,
@@ -78,26 +71,18 @@ impl WhiteListStore {
     /// 打开（或创建）SQLite 白名单库：建表（`CREATE TABLE IF NOT EXISTS whiteList`）+ 把已有行读进内存；
     /// 之后再 `add`/`del` 会同步落盘。失败 → 记 warn 并保持纯内存（返回 `false`）。
     pub fn open_db(&self, path: &str) -> bool {
-        let conn = format!("Data Source={path};Provider=SQLite");
-        let dal = match Dal::open(&conn) {
+        let mut db = match db_open(path) {
             Ok(d) => d,
             Err(e) => {
                 log::warn!("white list open_db 失败（{path}）：{e}");
                 return false;
             }
         };
-        let mut session = match dal.open_session() {
-            Ok(s) => s,
-            Err(e) => {
-                log::warn!("white list open_db 开会话失败（{path}）：{e}");
-                return false;
-            }
-        };
-        if let Err(e) = session.execute(WL_CREATE_SQL, &[]) {
+        if let Err(e) = db.session.execute(WL_CREATE_SQL, &[]) {
             log::warn!("white list 建表失败（{path}）：{e}");
             return false;
         }
-        let rows = match session.query(WL_SELECT_SQL, &[]) {
+        let rows = match db.session.query(WL_SELECT_SQL, &[]) {
             Ok(r) => r,
             Err(e) => {
                 log::warn!("white list 读表失败（{path}）：{e}");
@@ -116,7 +101,7 @@ impl WhiteListStore {
         let mut g = self.inner.lock().unwrap();
         g.items = items;
         g.next_id = next_id;
-        g.db = Some(Db { _dal: dal, session });
+        g.db = Some(db);
         log::info!("white list SQLite 已打开：{path}（{n} 条，next_id={next_id}）");
         true
     }

@@ -5,8 +5,10 @@
 //! - UDP/TCP 信标端口：回传客户端的公网 IP:端口（信标协议）；UDP 同端口兼作 STUN Binding 服务端
 
 mod control;
+mod db;
 mod reverse;
 mod reverse_proxy;
+mod sign_store;
 mod white_list;
 mod wlist_order;
 
@@ -32,8 +34,11 @@ struct Args {
     super_password: String,
     wlist_type: String,
     wlist_value: String,
-    /// 白名单 SQLite 文件（空串 = 用默认路径 `wlist.db`）
-    wlist_db: String,
+    /// SQLite 文件（C# 用一个 LiteDB `configs/db.db` 存 `signs` / `whiteList` 等表；
+    /// 空串 = 用默认路径 `signal.db`）
+    db: String,
+    /// C# `SignInConfigServerInfo.CleanDays`（默认 7 天）
+    sign_clean_days: i32,
 }
 
 fn parse_args() -> Args {
@@ -54,7 +59,9 @@ fn parse_args() -> Args {
     // C# `server.json` 的 `WhiteList{Type,Value}`（`3704 Status` 的 Type / Enabled、`3705 AddOrder` 用）
     let mut wlist_type = "ifdian".to_string();
     let mut wlist_value = String::new();
-    let mut wlist_db = "wlist.db".to_string();
+    let mut db = "signal.db".to_string();
+    // C# `SignInConfigServerInfo.CleanDays` = 7
+    let mut sign_clean_days: i32 = crate::sign_store::DEFAULT_CLEAN_DAYS;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -91,7 +98,15 @@ fn parse_args() -> Args {
             "--super-password" => super_password = args.next().unwrap_or(super_password),
             "--wlist-type" => wlist_type = args.next().unwrap_or(wlist_type),
             "--wlist-value" => wlist_value = args.next().unwrap_or(wlist_value),
-            "--wlist-db" => wlist_db = args.next().unwrap_or(wlist_db),
+            "--db" => db = args.next().unwrap_or(db),
+            // 兼容第 66 步的旧参数名（与 `--db` 同一个值）
+            "--wlist-db" => db = args.next().unwrap_or(db),
+            "--sign-clean-days" => {
+                sign_clean_days = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(sign_clean_days)
+            }
             _ => {}
         }
     }
@@ -108,7 +123,8 @@ fn parse_args() -> Args {
         super_password,
         wlist_type,
         wlist_value,
-        wlist_db,
+        db,
+        sign_clean_days,
     }
 }
 
@@ -174,7 +190,8 @@ async fn main() -> anyhow::Result<()> {
         super_password,
         wlist_type,
         wlist_value,
-        wlist_db,
+        db,
+        sign_clean_days,
     } = parse_args();
     let ip: IpAddr = host.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
 
@@ -183,20 +200,24 @@ async fn main() -> anyhow::Result<()> {
     let state = SignalState::new();
     state.set_super(&super_key, &super_password);
     state.set_white_list_config(&wlist_type, &wlist_value);
-    // 白名单 SQLite 持久化（C# 走 LiteDB；这里走 Pek.RCode/SQLite，失败回落内存表）。
-    // 没传 `--wlist-db` 或传空串 → 用默认路径 `wlist.db`（不提供「关闭持久化」开关）
-    let wlist_db = if wlist_db.trim().is_empty() {
-        "wlist.db".to_string()
+    // SQLite 持久化（C# 用一个 LiteDB `configs/db.db`；这里一个 SQLite 文件，走 Pek.RCode）。
+    // 没传 `--db` 或传空串 → 用默认路径 `signal.db`（不提供「关闭持久化」开关）
+    let db = if db.trim().is_empty() {
+        "signal.db".to_string()
     } else {
-        wlist_db
+        db
     };
-    state.open_white_list_db(&wlist_db);
+    state.open_white_list_db(&db);
+    state.open_sign_db(&db);
+    state.set_sign_clean_days(sign_clean_days);
     let control_listener = TcpListener::bind((host.as_str(), control_port)).await?;
     log::info!("control TCP listening on {host}:{control_port}（ResolverType 分流：1=messenger(TLS)）");
     tokio::spawn(serve(control_listener, acceptor, state.clone()));
 
     // 主控→节点拨号（C# `NodeReportTransfer.SignInTask`，10s 一轮）+ 节点上报（C# `ReportTask`，5s 一轮）
     control::spawn_node_dialer(state.clone());
+    // 登录记录清理（C# `SignInServerCaching.ClearTask`，5 分钟一轮）
+    control::spawn_sign_clean_task(state.clone());
     control::spawn_report_task(state.clone());
     // Reverse 模块同一套任务（C# 是第二个 `NodeReportTransfer` 实例：2336 SignIn / 2337 Report）
     // Updater（C# `UpdaterServerTransfer.CheckTask`：`CheckUpdate` 时每 `UpdateIntervalSeconds` 秒查一次版本）

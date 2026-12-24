@@ -63,6 +63,7 @@ use rlinker_core::tunnel_signal::{
     TunnelTransportInfo as WireTunnelTransportInfo, HELPER_TRUE,
 };
 use crate::reverse::ReverseMaster;
+use crate::sign_store::SignStore;
 use crate::white_list::{WhiteListStore, TYPE_RELAY};
 use rlinker_rt::updater::{UpdaterConfig, UpdaterHelper, UpdaterState};
 use rlinker_rt::messenger_conn::{InboundRequest, MessengerConn};
@@ -1016,9 +1017,9 @@ pub struct SignalState {
     id_random: [u8; 5],
     /// C# `SignInConfigServerInfo.SuperKey/SuperPassword`（`super` 判定用；C# DEBUG 默认 `Helper.GlobalString`）。
     super_cred: Arc<Mutex<(String, String)>>,
-    /// 上过线但已断开的客户端（机 ID → 分组）：C# 由 LiteDB `signs` 表持久化（`Connected = false`），
-    /// 本项目先只做**进程内**（重启丢失），供 `16 Offlines` 用。
-    offline: Arc<Mutex<HashMap<String, String>>>,
+    /// 登录记录表（C# `SignInServerStore` + `SignInServerCaching`：LiteDB `signs` 集合 →
+    /// 这里 SQLite `signs` 表；`16 Offlines` / `17 Exp` / 清理任务都用它）。
+    signs: SignStore,
     /// C# `UpdaterServerTransfer.updateInfo`：未配更新源时 `Status = Checked`、`Version = null`。
     updater: Arc<Mutex<UpdaterState>>,
     /// C# `UpdaterHelper`（`updateInfo` 与上面那份共享；检查 / 下载 / 解压）
@@ -1058,7 +1059,7 @@ impl SignalState {
             id_random,
             // C# DEBUG：`SignInConfigServerInfo.SuperKey/SuperPassword = Helper.GlobalString`（"snltty"）
             super_cred: Arc::new(Mutex::new(("snltty".to_string(), "snltty".to_string()))),
-            offline: Arc::new(Mutex::new(HashMap::new())),
+            signs: SignStore::new(),
             // C# `UpdaterServerTransfer`：`new UpdaterInfo { Status = UpdaterStatus.Checked }`
             updater: {
                 let mut st = UpdaterState::default();
@@ -1122,9 +1123,19 @@ impl SignalState {
         self.white_list.set_config(type_, value);
     }
 
-    /// 打开白名单 SQLite 库（`--wlist-db`；失败只告警，回落内存表）。
+    /// 打开白名单 SQLite 库（`--db`；失败只告警，回落内存表）。
     pub fn open_white_list_db(&self, path: &str) -> bool {
         self.white_list.open_db(path)
+    }
+
+    /// 打开登录记录表（同一个 SQLite 文件里的 `signs` 表；C# 是 LiteDB 的 `signs` 集合）。
+    pub fn open_sign_db(&self, path: &str) -> bool {
+        self.signs.open_db(path)
+    }
+
+    /// C# `SignInConfigServerInfo.CleanDays`（`--sign-clean-days`，默认 7）。
+    pub fn set_sign_clean_days(&self, days: i32) {
+        self.signs.set_clean_days(days);
     }
 
     /// C# `signCaching.Get(cache)`：同组的所有已登录客户端（除 `except` 自己），返回 (机 ID, 连接)。
@@ -1292,6 +1303,20 @@ const SIGNIN_DIAL_TIMEOUT: Duration = Duration::from_millis(2000);
 const REPORT_TASK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// 主控→节点拨号任务（C# `NodeReportTransfer.SignInTask`）：每 10s 扫一次节点表。
+/// C# `SignInServerCaching.ClearTask` 的间隔（`5 * 60 * 1000`）。
+const SIGN_CLEAN_INTERVAL: Duration = Duration::from_secs(300);
+
+/// 登录记录清理任务（C# `SignInServerCaching.ClearTask`）：每 5 分钟
+/// ① 把 60 秒内活跃的机 `Exp(ids)` 刷 `LastSignIn`；② 整组离线超 `CleanDays` 的组整组删除。
+pub fn spawn_sign_clean_task(state: SignalState) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(SIGN_CLEAN_INTERVAL).await;
+            state.signs.clean();
+        }
+    });
+}
+
 pub fn spawn_node_dialer(state: SignalState) {
     tokio::spawn(async move {
         loop {
@@ -1694,8 +1719,26 @@ async fn handle_messenger(
                     let (sk, sp) = state.super_cred.lock().unwrap().clone();
                     super_from_args(&info.args, &sk, &sp)
                 };
+                // C# `SignInServerCaching.Sign`：无记录 → `Insert`，有 → `Update`（`signs` 表）
+                let user_id = info
+                    .args
+                    .iter()
+                    .find(|(k, _)| k == "userid")
+                    .map(|(_, v)| v.trim().to_string())
+                    .unwrap_or_default();
+                let is_new_machine = state.signs.sign_in(
+                    &machine_id_new,
+                    &machine_name,
+                    &info.version,
+                    &group_id,
+                    &info.args,
+                    is_super,
+                    &user_id,
+                );
+                if is_new_machine {
+                    log::info!("新机器写入登录记录：{machine_id_new}（group={group_id}）");
+                }
                 // 挤下线（C# `cache.Connection?.Dispose(9)`）
-                state.offline.lock().unwrap().remove(&machine_id_new);
                 let old = {
                     let mut map = state.clients.lock().unwrap();
                     let entry = ClientEntry {
@@ -1763,6 +1806,7 @@ async fn handle_messenger(
                 if let Some(e) = state.clients.lock().unwrap().get_mut(&from) {
                     e.super_ = ok;
                 }
+                state.signs.set_super(&from, ok);
                 log::info!("CheckSuper：{from} super={ok}");
                 send_resp(
                     reply,
@@ -1813,12 +1857,8 @@ async fn handle_messenger(
                             .get(from)
                             .map(|e| e.group_id.clone());
                         match group {
-                            Some(g) => {
-                                let off = state.offline.lock().unwrap();
-                                ids.into_iter()
-                                    .filter(|id| off.get(id).map(|gg| *gg == g).unwrap_or(false))
-                                    .collect()
-                            }
+                            // C# `signCaching.Get(cache).Where(c => c.Connected == false).Select(c => c.MachineId).Intersect(machineIds)`
+                            Some(g) => state.signs.offlines(&g, &ids),
                             None => Vec::new(),
                         }
                     }
@@ -1829,9 +1869,12 @@ async fn handle_messenger(
                 send_resp(reply, request_id, RESPONSE_CODE_OK, w.into_vec());
             }
             SIGNIN_EXP => {
-                // C# `SignInServerMessenger.Exp`（17）：`signCaching.Exp(conn.Id)` 刷新 LastSignIn/LastTicks
-                // （本项目不记），回 `signInStore.Hosts`（`string[]`，`server.json` 默认 `[]`）。
+                // C# `SignInServerMessenger.Exp`（17）：`signCaching.Exp(conn.Id)` 刷新 LastSignIn/LastTicks，
+                // 回 `signInStore.Hosts`（`string[]`，`server.json` 默认 `[]`）。
                 // 本项目暂无「代理/备用信令地址」配置 → 回空数组（`00000000`）。
+                if let Some(from) = &machine_id {
+                    state.signs.exp(from);
+                }
                 let mut w = rlinker_core::memorypack::MpWriter::new();
                 w.strings(&[]);
                 send_resp(reply, request_id, RESPONSE_CODE_OK, w.into_vec());
@@ -4143,15 +4186,14 @@ async fn handle_messenger(
         let removed = {
             let mut map = state.clients.lock().unwrap();
             if map.get(&id).map(|e| e.conn_id) == Some(conn_id) {
-                if let Some(e) = map.remove(&id) {
-                    state.offline.lock().unwrap().insert(id.clone(), e.group_id);
-                }
-                true
+                map.remove(&id).is_some()
             } else {
                 false
             }
         };
         if removed {
+            // C# `SignCacheInfo.Connected`：连接没了就 false（`Offlines` 靠它判断）
+            state.signs.set_connected(&id, false);
             log::info!("客户端下线：{id}（conn_id={conn_id}）");
         } else if kicked {
             log::info!("旧连接 conn_id={conn_id}（machine_id={id}）已被挤下线，关闭");
