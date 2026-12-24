@@ -6,6 +6,7 @@
 mod tunnel_direct;
 mod updater;
 mod web;
+mod wakeup;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -384,16 +385,23 @@ async fn main() -> anyhow::Result<()> {
         socks5_tunnels: Mutex::new(HashMap::new()),
         forwards: Mutex::new(Vec::new()),
         forward_items: Mutex::new(Vec::new()),
+        forward_subing: std::sync::atomic::AtomicBool::new(false),
         vnet: Mutex::new(web::VnetState::default()),
         portmap: Mutex::new(web::PortMapState::default()),
         tunnel_direct: Mutex::new(tunnel_direct::TunnelDirectState::new()),
         mesh_history: Mutex::new(Vec::new()),
         access_bits: Mutex::new(None),
         api_password: Mutex::new(None),
+        access_nodes: Mutex::new(std::collections::HashMap::new()),
+        access_version: std::sync::atomic::AtomicU64::new(0),
+        access_full: std::sync::atomic::AtomicBool::new(true),
         plans: Mutex::new(Vec::new()),
         wakeups: Mutex::new(Vec::new()),
+        wakeup_running: Mutex::new(std::collections::HashSet::new()),
         socks5_port: Mutex::new(1804),
         socks5_running: AtomicBool::new(false),
+        socks5_infos: Mutex::new(std::collections::HashMap::new()),
+        socks5_cidr: Mutex::new(Vec::new()),
         token,
     });
     // 虚拟网卡收包任务（TuntapProxy 的 ip_sink → 写设备 / 网对网转发）
@@ -410,6 +418,16 @@ async fn main() -> anyhow::Result<()> {
     {
         let st = state.clone();
         tokio::spawn(async move { web::serve(st).await });
+
+    // SOCKS5 的「目标 IP → 机 ID」解析器（C# `Socks5CidrDecenterManager.FindValue`）
+    {
+        let st = state.clone();
+        state
+            .socks5_proxy
+            .set_socks5_resolver(std::sync::Arc::new(move |ip: u32| {
+                web::socks5_find_machine(&st, ip)
+            }));
+    }
     }
 
     // 可选：按命令行启动虚拟网卡（--vnet-ip 10.0.0.1/24 [--vnet-route 10.0.1.0/24=B]）
@@ -878,6 +896,15 @@ async fn main() -> anyhow::Result<()> {
                 log::info!("Socks5 Stop：同组节点要求停止监听");
             }
             SignalEvent::Socks5Update { info } => {
+                // C# `Socks5Decenter.AddData`：记入 `Infos` 并重建 CIDR→机 ID 表
+                {
+                    state
+                        .socks5_infos
+                        .lock()
+                        .unwrap()
+                        .insert(info.machine_id.clone(), info.clone());
+                    web::socks5_cidr_rebuild(&state);
+                }
                 // C# `Socks5ClientMessenger.Update` → `Socks5Transfer.UpdateConfig(info)`：
                 // 记 port/lans，端口变了且正在跑（或该跑却没跑）→ 重启
                 let old_port = *state.socks5_port.lock().unwrap();
@@ -954,19 +981,33 @@ async fn main() -> anyhow::Result<()> {
                 if id == rlinker_core::forward_signal::FORWARD_ADD {
                     match rlinker_core::forward_signal::ForwardItemInfo::deserialize(&payload) {
                         Ok(Some(info)) => {
-                            log::info!(
-                                "Forward Add：id={} name={:?} port={}（仅记录，未起监听）",
-                                info.id,
-                                info.name,
-                                info.port
-                            );
-                            state.forward_items.lock().unwrap().push(info);
+                            let (fid, port, mid) = (info.id, info.port, info.machine_id.clone());
+                            // C# `ForwardClientMessenger.Add` → `ForwardTransfer.Add`：写库 + `Start()`
+                            if state.forward_item_add(info) {
+                                log::info!(
+                                    "Forward Add：id={fid} port={port} machine={mid}（写表后同步监听）"
+                                );
+                                state.forward_items_start_all().await;
+                            } else {
+                                log::warn!(
+                                    "Forward Add：同机同端口冲突（id={fid} port={port} machine={mid}），忽略"
+                                );
+                            }
                         }
                         _ => log::warn!("Forward Add 载荷解析失败（{} 字节）", payload.len()),
                     }
                 } else if id == rlinker_core::forward_signal::FORWARD_REMOVE {
                     if payload.len() >= 4 {
-                        let rid = i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                        let rid =
+                            i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                        // C# `ForwardTransfer.Remove(id)`：先 `Update(id, false)` → `Start()`（停监听）→ 摘记录
+                        {
+                            let mut g = state.forward_items.lock().unwrap();
+                            if let Some(x) = g.iter_mut().find(|f| f.id == rid as i64) {
+                                x.started = false;
+                            }
+                        }
+                        state.forward_items_start_all().await;
                         let mut g = state.forward_items.lock().unwrap();
                         let before = g.len();
                         g.retain(|f| f.id != rid as i64);
@@ -975,7 +1016,10 @@ async fn main() -> anyhow::Result<()> {
                         log::warn!("Forward Remove 载荷长度不足：{} 字节", payload.len());
                     }
                 } else if id == rlinker_core::forward_signal::FORWARD_SUB_TEST {
-                    log::info!("Forward SubTest：同组节点要求订阅测试结果（SubscribeTest 未移植，见决策记录）");
+                    // C# `ForwardClientMessenger.SubTest` → `ForwardTransfer.SubscribeTest()`
+                    log::info!("Forward SubTest：同组节点要求订阅测试结果 → 发 2410 TestForward");
+                    let ran = state.forward_subscribe_test().await;
+                    log::info!("Forward SubTest：SubscribeTest ran={ran}");
                 }
             }
             SignalEvent::WakeupRequest {
@@ -991,6 +1035,7 @@ async fn main() -> anyhow::Result<()> {
                             .flatten()
                             .unwrap_or_default();
                         let all = state.wakeups.lock().unwrap().clone();
+                        let running = state.wakeup_running.lock().unwrap().clone();
                         let items: Vec<rlinker_core::wakeup_signal::WakeupInfo> = all
                             .into_iter()
                             .filter(|w| search.kind == 0 || w.kind == search.kind)
@@ -1000,6 +1045,10 @@ async fn main() -> anyhow::Result<()> {
                                     || w.value.contains(&search.str_)
                                     || w.remark.contains(&search.str_)
                             })
+                            .map(|mut w| {
+                                w.running = running.contains(&w.id);
+                                w
+                            })
                             .collect();
                         log::info!(
                             "Wakeup Get：type={} str={:?} 回 {} 条",
@@ -1008,10 +1057,16 @@ async fn main() -> anyhow::Result<()> {
                             items.len()
                         );
                         Some(rlinker_core::wakeup_signal::wakeup_list_payload(&items))
+                    } else if id == rlinker_core::wakeup_signal::WAKEUP_COMS {
+                        // C# `WakeupTransfer.ComNames()`
+                        let list = crate::wakeup::com_names();
+                        log::info!("Wakeup Coms：本机串口 {} 个", list.len());
+                        Some(rlinker_core::mesh_signal::mesh_nodes_payload(&list))
                     } else {
-                        // `3409 Coms` / `3411 Hids`：本机串口 / HID 设备枚举未移植 → 回空列表
-                        log::info!("Wakeup {}：本机枚举未移植，回空列表", id);
-                        Some(rlinker_core::mesh_signal::mesh_nodes_payload(&[]))
+                        // C# `WakeupTransfer.HidIds()`
+                        let list = crate::wakeup::hid_ids();
+                        log::info!("Wakeup Hids：本机 HID {} 个", list.len());
+                        Some(rlinker_core::mesh_signal::mesh_nodes_payload(&list))
                     };
                 let _ = respond.send(out);
             }
@@ -1035,12 +1090,11 @@ async fn main() -> anyhow::Result<()> {
                     }
                 } else if id == rlinker_core::wakeup_signal::WAKEUP_SEND {
                     match rlinker_core::wakeup_signal::WakeupSendInfo::deserialize(&payload) {
-                        Ok(Some(s)) => log::info!(
-                            "Wakeup Send：id={} type={} value={}（WOL/COM/HID 实际发送未移植）",
-                            s.id,
-                            s.kind,
-                            s.value
-                        ),
+                        Ok(Some(send)) => {
+                            // C# `WakeupClientMessenger.Send` → `WakeupTransfer.Send`
+                            let ok = crate::wakeup::wakeup_send_exec(&state, &send).await;
+                            log::info!("Wakeup Send：id={} ok={ok}", send.id);
+                        }
                         _ => log::warn!("Wakeup Send 载荷解析失败（{} 字节）", payload.len()),
                     }
                 }
@@ -1087,7 +1141,14 @@ async fn main() -> anyhow::Result<()> {
                 *state.api_password.lock().unwrap() = Some(password);
             }
             SignalEvent::AccessBitsUpdate { info } => {
-                // C# `AccessClientMessenger.AccessStrUpdate` → `accessStore.SetAccess(info)`
+                // C# `AccessClientMessenger.AccessStrUpdate` → `accessStore.SetAccess(info)`：
+                // 真写 `FullAccess` 与 `AccessBits`（`/api/access/*` 与 `has_access` 用）
+                state
+                    .access_full
+                    .store(info.full_access, std::sync::atomic::Ordering::Relaxed);
+                if info.access.is_some() {
+                    *state.access_bits.lock().unwrap() = info.access.clone();
+                }
                 let words = info
                     .access
                     .as_ref()

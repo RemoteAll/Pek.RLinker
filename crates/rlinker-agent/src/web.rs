@@ -1244,16 +1244,30 @@ pub struct AppState {
     pub access_bits: Mutex<Option<rlinker_core::access_signal::BitArrayWire>>,
     /// API 口令（C# `IApiStore.ApiPassword`，由 `3007 SetApiPassword` 下发）
     pub api_password: Mutex<Option<String>>,
+    /// C# `AccessDecenter.Accesss`（machineId → 权限位图，来自同组节点 `GetData/AddData`）
+    pub access_nodes: Mutex<std::collections::HashMap<String, rlinker_core::access_signal::BitArrayWire>>,
+    /// C# `AccessDecenter.DataVersion`（`getaccesss` 的 HashCode）
+    pub access_version: std::sync::atomic::AtomicU64,
+    /// C# `Client.FullAccess`（默认 true）
+    pub access_full: std::sync::atomic::AtomicBool,
     /// 计划任务表（C# `IPlanStore`：`Add/Get(category)/Remove(id)`）
     pub plans: Mutex<Vec<rlinker_core::plan_signal::PlanInfo>>,
     /// 端口转发记录（C# `IForwardClientStore` 的对应物；`2404 Get` 回的就是它）
     pub forward_items: Mutex<Vec<rlinker_core::forward_signal::ForwardItemInfo>>,
+    /// `SubscribeTest` 互斥（C# `OperatingManager subing`：正在跑就不再重入）
+    pub forward_subing: std::sync::atomic::AtomicBool,
     /// 网络唤醒记录（C# `IWakeupClientStore` 的对应物）
     pub wakeups: Mutex<Vec<rlinker_core::wakeup_signal::WakeupInfo>>,
+    /// 正在执行的唤醒 `Id` 集合（C# `OperatingMultipleManager.StringKeyValue` → `Running` 字段）
+    pub wakeup_running: Mutex<std::collections::HashSet<String>>,
     /// SOCKS5 监听端口（C# `ISocks5Store.Port`，由 `2904 Update` 下发）
     pub socks5_port: Mutex<i32>,
     /// SOCKS5 是否在跑（C# `ISocks5Store.Running`，由 `2900 Run` / `2902 Stop` 改）
     pub socks5_running: AtomicBool,
+    /// C# `Socks5Decenter.Infos`（machineId → 同组对端上报的 socks5 配置快照）
+    pub socks5_infos: Mutex<std::collections::HashMap<String, rlinker_core::socks5_signal::Socks5Info>>,
+    /// C# `Socks5CidrDecenterManager.cidrManager` 的等价表：(网络号, 前缀, 机 ID)
+    pub socks5_cidr: Mutex<Vec<(u32, u8, String)>>,
     pub token: String,
 }
 
@@ -1273,6 +1287,164 @@ impl AppState {
     pub fn set_transfer(&self, t: Transfer) {
         *self.transfer.lock().unwrap() = Some(t);
     }
+    /// C# `ForwardClientStore.Add`（同组同机同端口冲突且 Id 不同 → 拒；Id≠0 只改 9 字段；否则自分配 Id 插入）。
+    pub fn forward_item_add(&self, mut info: rlinker_core::forward_signal::ForwardItemInfo) -> bool {
+        info.group_id = self.config.lock().unwrap().group_id.clone();
+        let mut g = self.forward_items.lock().unwrap();
+        if info.port != 0 {
+            if let Some(old) = g.iter().find(|c| {
+                c.port == info.port && c.group_id == info.group_id && c.machine_id == info.machine_id
+            }) {
+                if old.id != info.id {
+                    return false;
+                }
+            }
+        }
+        if info.id != 0 {
+            if let Some(x) = g.iter_mut().find(|c| c.id == info.id) {
+                x.bind_ip_address = info.bind_ip_address;
+                x.port = info.port;
+                x.name = info.name.clone();
+                x.target_ep = info.target_ep;
+                x.machine_id = info.machine_id.clone();
+                x.machine_name = info.machine_name.clone();
+                x.started = info.started;
+                x.buffer_size = info.buffer_size;
+                x.group_id = info.group_id.clone();
+            }
+            // C# `UpdateMany` 匹配 0 行时什么都不做（仍返回 true）
+            return true;
+        }
+        info.id = g.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+        g.push(info);
+        true
+    }
+
+    /// C# `ForwardClientStore.Update(string machineId, IPEndPoint target, string targetMsg)`。
+    pub fn forward_update_target_msg(
+        &self,
+        machine_id: &str,
+        target: Option<([u8; 4], u16)>,
+        msg: &str,
+    ) -> bool {
+        let mut g = self.forward_items.lock().unwrap();
+        let mut hit = 0usize;
+        for x in g.iter_mut() {
+            if x.machine_id == machine_id && x.target_ep == target {
+                x.target_msg = msg.to_string();
+                hit += 1;
+            }
+        }
+        hit > 0
+    }
+
+    /// C# `ForwardTransfer.Start(ForwardInfo)` 的核心：确保 `forward` 通道 + 起监听，返回实际端口。
+    pub async fn forward_item_start(
+        self: &Arc<Self>,
+        item: &rlinker_core::forward_signal::ForwardItemInfo,
+    ) -> Result<u16, String> {
+        let (ip, port) = item.target_ep.ok_or_else(|| "TargetEP 为空".to_string())?;
+        if item.machine_id.trim().is_empty() {
+            return Err("MachineId 为空".to_string());
+        }
+        self.ensure_forward_channel(&item.machine_id).await?;
+        let target = std::net::SocketAddr::from((ip, port));
+        self.forward_proxy
+            .start_forward(
+                item.port as u16,
+                target,
+                item.machine_id.clone(),
+                item.buffer_size,
+            )
+            .map_err(|e| format!("{e}"))
+    }
+
+    /// C# `ForwardTransfer.Start()`：遍历本机组内记录 —— `Started` 的起监听（实际端口写回 Port），其余停监听。
+    pub async fn forward_items_start_all(self: &Arc<Self>) {
+        let group = self.config.lock().unwrap().group_id.clone();
+        let items: Vec<rlinker_core::forward_signal::ForwardItemInfo> = {
+            let g = self.forward_items.lock().unwrap();
+            g.iter().filter(|c| c.group_id == group).cloned().collect()
+        };
+        for it in items {
+            if it.started {
+                match self.forward_item_start(&it).await {
+                    Ok(actual) => {
+                        {
+                            let mut g = self.forward_items.lock().unwrap();
+                            if let Some(x) = g.iter_mut().find(|c| c.id == it.id) {
+                                x.port = actual as i32;
+                                x.msg = String::new();
+                            }
+                        }
+                        log::debug!(
+                            "start forward {actual}->{}->{:?}",
+                            it.machine_id,
+                            it.target_ep
+                        );
+                    }
+                    Err(e) => {
+                        let msg = format!(
+                            "start forward {}->{}->{:?} fail: {e}",
+                            it.port, it.machine_id, it.target_ep
+                        );
+                        log::error!("{msg}");
+                        let mut g = self.forward_items.lock().unwrap();
+                        if let Some(x) = g.iter_mut().find(|c| c.id == it.id) {
+                            x.started = false;
+                            x.msg = msg;
+                        }
+                    }
+                }
+            } else {
+                self.forward_proxy.stop_forward(it.port as u16);
+            }
+        }
+    }
+
+    /// C# `ForwardTransfer.SubscribeTest()`：按 `MachineId` 分组发 `2410 TestForward`（5000ms），
+    /// 回填每条记录的 `TargetMsg`（`Update(machineId, target, msg)`）。
+    pub async fn forward_subscribe_test(self: &Arc<Self>) -> bool {
+        use std::sync::atomic::Ordering;
+        if self
+            .forward_subing
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        let items = self.forward_items.lock().unwrap().clone();
+        let mut entries: Vec<(String, Vec<rlinker_core::forward_signal::ForwardTestInfo>)> =
+            Vec::new();
+        for it in &items {
+            if it.machine_id.trim().is_empty() {
+                continue;
+            }
+            let ft = rlinker_core::forward_signal::ForwardTestInfo {
+                target: it.target_ep,
+                msg: String::new(),
+            };
+            match entries.iter_mut().find(|(k, _)| *k == it.machine_id) {
+                Some((_, v)) => v.push(ft),
+                None => entries.push((it.machine_id.clone(), vec![ft])),
+            }
+        }
+        let ok = match self.get_transfer() {
+            Some(t) => {
+                let res = t.signal.forward_test_forward(&entries).await;
+                for (mid, list) in res {
+                    for ft in list {
+                        self.forward_update_target_msg(&mid, ft.target, &ft.msg);
+                    }
+                }
+                true
+            }
+            None => false,
+        };
+        self.forward_subing.store(false, Ordering::SeqCst);
+        ok
+    }
+
     /// 注册一条新建立的隧道：按 `transaction_id`（通道名）分流；接通虚拟网卡 IP 包接收。
     pub fn register_tunnel(
         self: &Arc<Self>,
@@ -4002,6 +4174,150 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
 
+    // ---- /api/access/*（C# `AccessApiController`）----
+    if method == "POST" && path == "/api/access/refresh" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        // C# `AccessApiController.Refresh` → `accessDecenter.Refresh()`（`PushVersion.Increment()`）
+        let v = state
+            .access_version
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let resp = serde_json::json!({"ok": true, "hash_code": v});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "GET" && path == "/api/access/getaccesss" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        // C# `GetAccesss`：`DataVersion.Eq(hashCode)` 不等才回 List
+        let ver = state.access_version.load(std::sync::atomic::Ordering::SeqCst);
+        let want: u64 = query_param(query, "hash_code")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if want == ver && want != 0 {
+            let resp = serde_json::json!({"ok": true, "HashCode": ver});
+            return respond_json(&mut stream, 200, &resp.to_string()).await;
+        }
+        let list = {
+            let g = state.access_nodes.lock().unwrap();
+            let mut m = serde_json::Map::new();
+            for (k, v) in g.iter() {
+                m.insert(k.clone(), serde_json::json!(bitarray_to_bits(v)));
+            }
+            m
+        };
+        let resp = serde_json::json!({"ok": true, "HashCode": ver, "List": serde_json::Value::Object(list)});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/access/setaccess" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let to_machine = v
+            .get("ToMachineId")
+            .or_else(|| v.get("to_machine_id"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        // C# `SetAccess`：不能设置自己的权限
+        if to_machine == my_id {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"不能设置自己的权限"}"#)
+                .await;
+        }
+        if !has_access(&state, 27) {
+            // `AccessValue.Access = 27`
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"no access"}"#).await;
+        }
+        let access = v
+            .get("Access")
+            .or_else(|| v.get("access"))
+            .and_then(bits_to_bitarray);
+        let full = v
+            .get("FullAccess")
+            .or_else(|| v.get("full_access"))
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        let info = rlinker_core::access_signal::AccessBitsUpdateInfo {
+            from_machine_id: my_id,
+            to_machine_id: to_machine,
+            access,
+            full_access: full,
+        };
+        let ok = match state.get_transfer() {
+            Some(t) => {
+                let payload = t.signal.access_str_update_forward(&info).await;
+                payload.as_slice() == rlinker_core::tunnel_signal::HELPER_TRUE
+            }
+            None => false,
+        };
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/access/setapipassword" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let machine = v
+            .get("MachineId")
+            .or_else(|| v.get("machine_id"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let password = v
+            .get("Password")
+            .or_else(|| v.get("password"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let ok = if machine == my_id || machine.is_empty() {
+            // C# `SetApiPassword` 自己分支：`HasAccess(SetApiPassword=41)` 才能改
+            if !has_access(&state, 41) {
+                false
+            } else {
+                *state.api_password.lock().unwrap() = Some(password);
+                true
+            }
+        } else {
+            // 非自己：`HasAccess(SetApiPasswordOther=42)` → `SetApiPasswordForward`
+            if !has_access(&state, 42) {
+                false
+            } else {
+                match state.get_transfer() {
+                    Some(t) => t.signal.set_api_password_forward(&machine, &password).await,
+                    None => false,
+                }
+            }
+        };
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+
     // ---- /api/forward/*（C# `ForwardMessengerIds` 2403~2412 的发起侧 + 本机转发记录表）----
     if method == "GET" && path == "/api/forward/list" {
         if !authorized(&headers, query, &state.token) {
@@ -4142,6 +4458,35 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
 
+    if method == "POST" && path == "/api/forward/subtest" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let target = v.get("machine_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let ok = if target.is_empty() || target == my_id {
+            state.forward_subscribe_test().await
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.forward_sub_test_forward(&target).await,
+                None => false,
+            }
+        };
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+
     // ---- /api/wakeup/*（C# `WakeupMessengerIds` 3401~3412 的发起侧 + 本机唤醒记录表）----
     if method == "GET" && path == "/api/wakeup/list" {
         if !authorized(&headers, query, &state.token) {
@@ -4153,6 +4498,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         let my_id = state.config.lock().unwrap().machine_id.clone();
         let items = if target.is_empty() || target == my_id {
             let all = state.wakeups.lock().unwrap().clone();
+            let running = state.wakeup_running.lock().unwrap().clone();
             all.into_iter()
                 .filter(|w| kind == 0 || w.kind == kind)
                 .filter(|w| {
@@ -4160,6 +4506,10 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
                         || w.name.contains(&str_)
                         || w.value.contains(&str_)
                         || w.remark.contains(&str_)
+                })
+                .map(|mut w| {
+                    w.running = running.contains(&w.id);
+                    w
                 })
                 .collect()
         } else {
@@ -4268,13 +4618,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         };
         let my_id = state.config.lock().unwrap().machine_id.clone();
         let ok = if target.is_empty() || target == my_id {
-            log::info!(
-                "Wakeup Send（本机）：id={} type={} value={}（WOL/COM/HID 实际发送未移植）",
-                info.id,
-                info.kind,
-                info.value
-            );
-            true
+            crate::wakeup::wakeup_send_exec(&state, &info).await
         } else {
             match state.get_transfer() {
                 Some(t) => t.signal.wakeup_send_forward(&target, &info).await,
@@ -4286,6 +4630,135 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
     }
 
     respond_json(&mut stream, 404, r#"{"ok":false,"error":"not found"}"#).await
+}
+
+/// `BitArrayWire` → bool 数组（C# `BitArray` 的 JSON 形态近似）。
+fn bitarray_to_bits(b: &rlinker_core::access_signal::BitArrayWire) -> Vec<bool> {
+    let mut out = Vec::with_capacity(b.len.max(0) as usize);
+    for i in 0..b.len.max(0) as usize {
+        let w = *b.words.get(i / 32).unwrap_or(&0);
+        out.push((w >> (i % 32)) & 1 == 1);
+    }
+    out
+}
+
+/// bool 数组 → `BitArrayWire`（`/api/access/setaccess` 的入参；元素可为 true/false 或 0/1）。
+fn bits_to_bitarray(v: &serde_json::Value) -> Option<rlinker_core::access_signal::BitArrayWire> {
+    let arr = v.as_array()?;
+    let mut on = Vec::new();
+    for (i, x) in arr.iter().enumerate() {
+        let set = x.as_bool().unwrap_or_else(|| x.as_u64() == Some(1));
+        if set {
+            on.push(i);
+        }
+    }
+    Some(rlinker_core::access_signal::BitArrayWire::from_bits(
+        arr.len() as i32,
+        &on,
+    ))
+}
+
+/// C# `Socks5CidrDecenterManager.ParseIPs` + `AddRoute`：按同组对端上报的 `Socks5Info` 重建 CIDR→机 ID 表。
+///
+/// 偏差：C# 的 `wan.Equals(c.Wan) && MapIP == Any` 一条依赖本机外网 IP（本项目未上报）→ 关闭；
+/// `routeExclusionPolicyTransfer`（排除策略）未移植 → 只用本机 lans 做排除。
+pub fn socks5_cidr_rebuild(state: &AppState) {
+    use rlinker_core::forward::ipv4_to_value;
+    use rlinker_core::tuntap::to_prefix_value;
+    use std::net::{IpAddr, Ipv4Addr};
+    let my_id = state.config.lock().unwrap().machine_id.clone();
+    let infos: Vec<rlinker_core::socks5_signal::Socks5Info> = {
+        let g = state.socks5_infos.lock().unwrap();
+        g.values().cloned().collect()
+    };
+    // excludeIps = 组里所有上报的 lans（本机 lans 也在其中；C# 同）
+    let mut exclude: Vec<u32> = Vec::new();
+    for info in &infos {
+        for l in &info.lans {
+            if let IpAddr::V4(v4) = l.ip {
+                if !l.disabled && v4 != Ipv4Addr::UNSPECIFIED {
+                    exclude.push(ipv4_to_value(v4));
+                }
+            }
+        }
+    }
+    // C# `OrderByDescending(Status).OrderByDescending(MachineId)`（LINQ 后者为主序）
+    let mut list: Vec<rlinker_core::socks5_signal::Socks5Info> = infos
+        .iter()
+        .filter(|c| c.machine_id != my_id)
+        .cloned()
+        .collect();
+    list.sort_by(|a, b| {
+        a.machine_id
+            .cmp(&b.machine_id)
+            .then(a.status.cmp(&b.status))
+    });
+    let mut hash_set: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut routes: Vec<(u32, u8, String)> = Vec::new();
+    for c in &list {
+        for d in &c.lans {
+            let IpAddr::V4(ip4) = d.ip else { continue };
+            if d.disabled || ip4 == Ipv4Addr::UNSPECIFIED {
+                continue;
+            }
+            let ip_int = ipv4_to_value(ip4);
+            let mask = to_prefix_value(d.prefix_length);
+            let network = ip_int & mask;
+            let exists = if d.ip == d.map_ip {
+                hash_set.contains(&network)
+            } else {
+                // C# 还有一条外网同网段判定（本机无外网 IP → 关闭）
+                exclude.iter().any(|e| (e & mask) == network) || hash_set.contains(&network)
+            };
+            hash_set.insert(network);
+            if exists {
+                continue;
+            }
+            if exclude.iter().any(|e| (e & mask) == network) {
+                continue;
+            }
+            routes.push((network, d.prefix_length, c.machine_id.clone()));
+        }
+    }
+    log::debug!(
+        "Socks5 CIDR 表重建：{} 个对端，{} 条路由",
+        list.len(),
+        routes.len()
+    );
+    *state.socks5_cidr.lock().unwrap() = routes;
+}
+
+/// 目标 IP → 机 ID（最长前缀匹配；C# `IpCidrManager.FindValue`）。
+pub fn socks5_find_machine(state: &AppState, ip: u32) -> Option<String> {
+    use rlinker_core::tuntap::to_prefix_value;
+    let g = state.socks5_cidr.lock().unwrap();
+    let mut best: Option<(u8, String)> = None;
+    for (net, plen, mid) in g.iter() {
+        if *plen > 32 {
+            continue;
+        }
+        let mask = to_prefix_value(*plen);
+        if (ip & mask) == *net && best.as_ref().map(|(p, _)| *plen > *p).unwrap_or(true) {
+            best = Some((*plen, mid.clone()));
+        }
+    }
+    best.map(|(_, m)| m)
+}
+
+/// C# `AccessStore.HasAccess(AccessValue)`：`FullAccess || (bits.Count > idx && bits[idx])`。
+fn has_access(state: &AppState, idx: usize) -> bool {
+    use std::sync::atomic::Ordering;
+    if state.access_full.load(Ordering::Relaxed) {
+        return true;
+    }
+    let g = state.access_bits.lock().unwrap();
+    match g.as_ref() {
+        Some(b) => {
+            b.len as usize > idx
+                && (*b.words.get(idx / 32).unwrap_or(&0) >> (idx % 32)) & 1 == 1
+        }
+        None => false,
+    }
 }
 
 /// 解析 `"ip:port"` 为 IPv4 + 端口（`/api/forward/test` 的入参）。
