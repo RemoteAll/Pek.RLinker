@@ -1377,6 +1377,122 @@ pub fn spawn_flow_task(state: SignalState) {
     });
 }
 
+/// C# `FlowResolver.OnlineTask` 的**上报半**：每 5s 把「在线/总数 + 各城市/系统分布」发给上游汇总服务器
+/// （C# 默认 `linker.snltty.com:1802`，DEBUG 编译是 `127.0.0.1:1802`）。
+///
+/// 线格式（照 `FlowResolver.Report`）：`[6][online i32 LE][total i32 LE][MemoryPack List<FlowReportNetInfo>]`；
+/// 内容与上一次完全相同时**只发前 9 字节**（C# 的变化压缩）。
+pub fn spawn_flow_report_task(state: SignalState, target: String) {
+    tokio::spawn(async move {
+        let sock = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!("flow report：UDP 绑定失败，不上报（{e}）");
+                return;
+            }
+        };
+        let mut connected = false;
+        let mut old: Vec<u8> = Vec::new();
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            if !connected {
+                // C#：`udpClient.Connect(domain, 1802)` 成功才发（失败只记日志，下个 tick 再试）
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    tokio::net::lookup_host(target.as_str()),
+                )
+                .await
+                {
+                    Ok(Ok(mut it)) => match it.next() {
+                        Some(addr) => match sock.connect(addr).await {
+                            Ok(()) => {
+                                connected = true;
+                                log::info!("flow report：上游 {addr}（{target}）");
+                            }
+                            Err(e) => log::debug!("flow report：connect {addr} 失败: {e}"),
+                        },
+                        None => log::debug!("flow report：{target} 解析不出地址"),
+                    },
+                    Ok(Err(e)) => log::debug!("flow report：解析 {target} 失败: {e}"),
+                    Err(_) => log::debug!("flow report：解析 {target} 超时（3s）"),
+                }
+                continue;
+            }
+            // ---- Report：nets（`args["tunnelNet"]` 的 City/Lat/Lon 分组）+ systems（`args["machineStr"]`）----
+            let all = state.signs.all();
+            let total = all.len() as i32;
+            let online = all.iter().filter(|r| r.connected).count() as i32;
+            // (city, lat_sum, lon_sum, 条数)
+            let mut nets: Vec<(String, f64, f64, i32)> = Vec::new();
+            let mut systems: Vec<(String, i32)> = Vec::new();
+            for r in &all {
+                if let Some((_, v)) = r.args.iter().find(|(k, _)| k == "tunnelNet") {
+                    if let Ok(j) = serde_json::from_str::<serde_json::Value>(v) {
+                        let g = |k: &str| j.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                        let city = j
+                            .get("City")
+                            .or_else(|| j.get("city"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        match nets.iter_mut().find(|(c, _, _, _)| *c == city) {
+                            Some(e) => {
+                                e.1 += g("Lat");
+                                e.2 += g("Lon");
+                                e.3 += 1;
+                            }
+                            None => nets.push((city, g("Lat"), g("Lon"), 1)),
+                        }
+                    } else {
+                        log::debug!("flow report：`tunnelNet` 不是合法 JSON（{} 字节），跳过", v.len());
+                    }
+                }
+                if let Some((_, v)) = r.args.iter().find(|(k, _)| k == "machineStr") {
+                    match systems.iter_mut().find(|(s, _)| s == v) {
+                        Some(e) => e.1 += 1,
+                        None => systems.push((v.clone(), 1)),
+                    }
+                }
+            }
+            let mut items: Vec<fl::FlowReportNetInfo> = Vec::new();
+            for (city, lat, lon, n) in nets {
+                items.push(fl::FlowReportNetInfo {
+                    city,
+                    lat: if n == 1 { lat } else { lat / n as f64 },
+                    lon: if n == 1 { lon } else { lon / n as f64 },
+                    count: n,
+                });
+            }
+            for (name, n) in systems {
+                items.push(fl::FlowReportNetInfo {
+                    city: name,
+                    lat: 0.0,
+                    lon: 0.0,
+                    count: n,
+                });
+            }
+            let net_bytes = fl::flow_citys_payload(&items);
+            let mut buf = Vec::with_capacity(9 + net_bytes.len());
+            buf.push(6);
+            buf.extend_from_slice(&online.to_le_bytes());
+            buf.extend_from_slice(&total.to_le_bytes());
+            buf.extend_from_slice(&net_bytes);
+            let payload = if buf == old {
+                buf[..9].to_vec()
+            } else {
+                old = buf.clone();
+                buf
+            };
+            if let Err(e) = sock.send(&payload).await {
+                log::debug!("flow report：发送失败（{} 字节）: {e}", payload.len());
+                connected = false;
+            }
+        }
+    });
+}
+
 /// 控制端口的 UDP 侧：`ResolverType.FlowReport(6)` 上报（C# `TcpServer` 同端口 TCP+UDP，
 /// 首字节 6 → `FlowResolver.Resolve`）。
 pub fn spawn_flow_report_listener(state: SignalState, host: String, port: u16) {

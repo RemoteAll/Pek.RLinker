@@ -224,6 +224,12 @@ async fn main() -> anyhow::Result<()> {
     // flow 统计（C# `FlowRelay`/`FlowReverse` 的 Diff 定时器 + `FlowResolver` 5s 汇总）+ 控制端口 UDP 的 FlowReport 接收
     control::spawn_flow_task(state.clone());
     control::spawn_flow_report_listener(state.clone(), host.clone(), control_port);
+    // C# `FlowResolver.OnlineTask` 的上报半（默认 `linker.snltty.com:1802`；`RLINKER_FLOW_REPORT=off` 关）
+    let flow_report_target =
+        std::env::var("RLINKER_FLOW_REPORT").unwrap_or_else(|_| "linker.snltty.com:1802".to_string());
+    if !flow_report_target.is_empty() && flow_report_target != "off" {
+        control::spawn_flow_report_task(state.clone(), flow_report_target.clone());
+    }
     // Reverse 模块同一套任务（C# 是第二个 `NodeReportTransfer` 实例：2336 SignIn / 2337 Report）
     // Updater（C# `UpdaterServerTransfer.CheckTask`：`CheckUpdate` 时每 `UpdateIntervalSeconds` 秒查一次版本）
     state.set_updater_config(rlinker_rt::updater::UpdaterConfig {
