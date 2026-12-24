@@ -84,6 +84,8 @@
 | 面板账号登录 | **第 110 步**：`dhrust::net::panel::PanelSession`（单账号：账号+口令→会话令牌 24h 滑动续期 / `LoginGuard` 按 IP 限流 / 会话落盘 `{exe}/Config/panel-sessions.json` / `AuthLevel::Full`）；`--web-user`（默认 admin）/ `--web-password`（空→随机打印）；端点 `POST /api/panel/login`（`{code:0,data:{token,..}}`）、`POST /api/panel/logout`、`GET /api/panel/me`；会话有效→自动补等效 `x-token` 头（400+ 处 `authorized()` 未改）；`--token` 保留为程序令牌；多用户 `PanelAuth`（`pek_radmin`）未做 |
 | Linux 实机 | **第 111 步**：zig cc 交叉 `cargo build --target x86_64-unknown-linux-gnu --bins`；`tools\smoke-linux.sh`（WSL bash）→ **LINUX-SMOKE-OK**（面板 HTTP/HTTPS 同端口、`/api/tls`、账号登录、打洞 UdpPortMap）；`tools\smoke-linux-vnet.sh`（`wsl -u root`）→ **LINUX-VNET-OK**（tun 设备 + VIP + `ping 10.9.0.2` 通） |
 | 默认端口 / 部署文档 | **第 112 步**：默认端口改为 **控制 61802 / 信标 61803 / 面板 61804**（`rlinker-signal` 与 `rlinker-agent` 同号；`--relay-port`/`--reverse-web-port` 默认 0 关；打洞传输仍是 `18180+ip[3]` UDP+TCP）。服务端要开：TCP 61802、UDP+TCP 61803（UDP 61802 可选）；客户端：TCP 61804（面板，同端口 http+https）、UDP+TCP `18180+ip[3]`。**端口/防火墙/启动命令/排错见 `docs/部署文档.md`** |
+| 打包 | **第 113 步**：`tools\pack.ps1`（`-Profile fast|release`、`-SkipLinux`）→ `dist\win-x64` + `dist\linux-x64`（含 `部署文档.md`）→ zip `dist\rlinker-<ver>-{win,linux}-x64.zip`；结尾**反向自检**（不得出现 `*.config.json`/`*.db`/`panel.pem|key`/`panel-sessions.json`/`Config\keys`）；`dist/` 已 gitignore |
+| 星尘托管 | **第 114 步**：`-RegisterAgent` / `-UnregisterAgent <StarAgent.config>`（+ `-AgentName`）在 agent/signal 两个 bin 都接 → 复用 `dhrust::staragent`（`Mode=11` 影子 + `ReloadOnChange`）；条目名 `RLinkerAgent` / `RLinkerSignal`；脚本 `tools\register-agent.ps1`（`-Which agent|signal`）与 `tools\register-agent.sh`（`-w`）**从 HaiLinXCom 复制改**，勿自写 |
 | 依赖镜像 | `.cargo/config.toml` 已配 rsproxy-sparse |
 
 ## 常用命令
@@ -116,7 +118,9 @@ cargo build --workspace --bins       # 出信令服务端 / agent 二进制
 .\tools\smoke-ping.ps1                # 对端延迟 ICMP + SubscribePing 节流冒烟（PING-OK）
 .\tools\smoke-panel.ps1               # 内嵌 Web 面板三路由 + 对话框守卫 + 配置闭环 + 断连重登冒烟（PANEL-OK）
 .\tools\smoke-panel-tls.ps1           # 面板 HTTPS 自签 + 同端口 HTTP/HTTPS + 证书下载/重签（PANEL-TLS-OK）
-.\tools\smoke-panel-login.ps1         # 面板账号登录（login/me/logout/限流/热改口令/旧令牌失效）（PANEL-LOGIN-OK）
+.\tools\smoke-panel-login.ps1         # 面板账号登录（login/me/logout/限流/热改口令/旧令牌失效）+ 星尘注册往返（PANEL-LOGIN-OK）
+.\tools\pack.ps1                     # 打包（Windows fast + Linux 交叉）→ dist\*.zip（PACK-OK）
+.\tools\register-agent.ps1           # 注册到星尘（Pek.RAgent）托管（-Which signal|agent / -Unregister / -WhatIf）
 wsl -e bash tools/smoke-linux.sh       # Linux（WSL）实机冒烟（LINUX-SMOKE-OK）
 wsl -u root -e bash tools/smoke-linux-vnet.sh   # Linux（WSL）虚拟网卡冒烟（LINUX-VNET-OK）
 .\tools\interop-multimaster.ps1       # C#↔Rust 多主控双向互通（Rust 主控 → C# 节点；C# 主控 → Rust 节点，INTEROP-MULTIMASTER-OK）

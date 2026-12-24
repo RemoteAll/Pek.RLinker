@@ -174,12 +174,55 @@ async fn run_beacon_tcp(addr: SocketAddr) -> std::io::Result<()> {
     }
 }
 
+/// 星尘（Pek.RAgent）子服务注册 CLI：`-RegisterAgent <StarAgent.config>` /
+/// `-UnregisterAgent <StarAgent.config>`（可带 `-AgentName <名>`）。
+///
+/// 复用公共库 `dhrust::staragent`（固定 `Mode=11` 影子模式 + `ReloadOnChange`：
+/// 升级 = 直接覆盖实际目录的 exe，星尘自动重建影子副本并重启，无需停服）。
+fn staragent_cli() -> Option<i32> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut register: Option<String> = None;
+    let mut unregister: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-RegisterAgent" | "--RegisterAgent" | "--register-agent" => {
+                register = args.get(i + 1).cloned();
+                i += 1;
+            }
+            "-UnregisterAgent" | "--UnregisterAgent" | "--unregister-agent" => {
+                unregister = args.get(i + 1).cloned();
+                i += 1;
+            }
+            "-AgentName" | "--AgentName" | "--agent-name" => {
+                name = args.get(i + 1).cloned();
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    dhrust::staragent::handle_cli(
+        register.as_deref(),
+        unregister.as_deref(),
+        name.as_deref(),
+        "RLinkerSignal",
+        None,
+    )
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // 日志：走项目自己的 `dhrust::logs`（控制台 + `Log/` 按天文件，`log` 门面桥接；级别 `RUST_LOG`，默认 Info）
     // —— 与其它 Rust 项目同一套（2026-12-04 规范）；不再用 env_logger，也不照 C# `LoggerHelper` 的级别处理。
     let log_base = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     dhrust::logs::bridge::init(log_base.join("Log"), true, dhrust::logs::level_from_env());
+    // 星尘（Pek.RAgent）子服务注册：`-RegisterAgent <StarAgent.config>` / `-UnregisterAgent ...`
+    // （可带 `-AgentName <名>`）→ 注册/注销后直接退出，不进正常业务
+    if let Some(code) = staragent_cli() {
+        std::process::exit(code);
+    }
     let Args {
         host,
         control_port,

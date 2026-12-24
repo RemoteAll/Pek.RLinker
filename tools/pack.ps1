@@ -1,0 +1,89 @@
+﻿param(
+    [string]$Profile = 'fast',
+    [switch]$SkipLinux
+)
+# Pek.RLinker 打包：构建 + 组装 dist\win-x64 / dist\linux-x64 + 打 zip + 反向自检
+# 用法：.\tools\pack.ps1            （Windows fast + Linux 交叉）
+#       .\tools\pack.ps1 -SkipLinux （只打 Windows）
+# 约束（配置文件不进发布包）：包里不得出现 rlinker-agent.config.json / Config\keys / *.db
+$ErrorActionPreference = 'Continue'
+$root = Split-Path -Parent $PSScriptRoot
+Set-Location $root
+$art = Join-Path $root 'artifacts'
+New-Item -ItemType Directory -Force -Path $art | Out-Null
+
+$verLine = Select-String -Path 'Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+$ver = if ($verLine) { $verLine.Matches[0].Groups[1].Value } else { '0.0.0' }
+Write-Output ("PACK version=$ver profile=$Profile")
+
+# 1) Windows 构建
+cargo build --workspace --profile $Profile --bins 2>&1 | Select-Object -Last 2 | Out-String
+if ($LASTEXITCODE -ne 0) { Write-Output 'BUILD-WIN-FAIL'; exit 1 }
+
+$winSrc = Join-Path $root ("target\" + $Profile)
+$winStage = Join-Path $root 'dist\win-x64'
+Remove-Item $winStage -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path $winStage | Out-Null
+foreach ($f in @('rlinker-signal.exe', 'rlinker-agent.exe')) {
+    $p = Join-Path $winSrc $f
+    if (-not (Test-Path $p)) { Write-Output ("MISSING " + $p); exit 1 }
+    Copy-Item $p $winStage -Force
+}
+Copy-Item (Join-Path $root 'docs\部署文档.md') (Join-Path $winStage '部署文档.md') -Force
+Write-Output 'WIN-STAGE-OK'
+
+# 2) Linux 交叉构建（zig cc；见 docs\部署文档.md §6）
+if (-not $SkipLinux) {
+    $env:CC_x86_64_unknown_linux_gnu = Join-Path $root 'artifacts\zigcc-x64.cmd'
+    $env:AR_x86_64_unknown_linux_gnu = Join-Path $root 'artifacts\zigar-x64.cmd'
+    $env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = Join-Path $root 'artifacts\zigcc-x64.cmd'
+    cargo build --target x86_64-unknown-linux-gnu --profile $Profile --bins 2>&1 | Select-Object -Last 2 | Out-String
+    if ($LASTEXITCODE -ne 0) { Write-Output 'BUILD-LINUX-FAIL'; exit 1 }
+
+    $linSrc = Join-Path $root ("target\x86_64-unknown-linux-gnu\" + $Profile)
+    $linStage = Join-Path $root 'dist\linux-x64'
+    Remove-Item $linStage -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path $linStage | Out-Null
+    foreach ($f in @('rlinker-signal', 'rlinker-agent')) {
+        $p = Join-Path $linSrc $f
+        if (-not (Test-Path $p)) { Write-Output ("MISSING " + $p); exit 1 }
+        Copy-Item $p $linStage -Force
+    }
+    Copy-Item (Join-Path $root 'docs\部署文档.md') (Join-Path $linStage '部署文档.md') -Force
+    Write-Output 'LINUX-STAGE-OK'
+}
+
+# 3) 反向自检：运行期自生成的文件不得进包（配置文件不进发布包 铁律）
+$bad = @()
+Get-ChildItem (Join-Path $root 'dist') -Recurse -File | ForEach-Object {
+    $n = $_.Name
+    if ($n -like '*.config.json' -or $n -like '*.db' -or $n -like '*.db-*' -or $n -eq 'panel.pem' -or $n -eq 'panel.key' -or $n -eq 'panel-sessions.json') {
+        $bad += $_.FullName
+    }
+    if ($_.FullName -match '\\Config\\keys\\|\\Config\\panel-sessions') { $bad += $_.FullName }
+}
+if ($bad.Count -gt 0) {
+    Write-Output ("PACK-CONTAMINATED: " + ($bad -join '; '))
+    exit 1
+}
+Write-Output 'PACK-CLEAN-OK'
+
+# 4) 打 zip
+$outFiles = @()
+$zipWin = Join-Path $root ("dist\rlinker-" + $ver + "-win-x64.zip")
+Remove-Item $zipWin -Force -ErrorAction SilentlyContinue
+Compress-Archive -Path (Join-Path $winStage '*') -DestinationPath $zipWin -Force
+$outFiles += $zipWin
+
+if (-not $SkipLinux) {
+    $zipLin = Join-Path $root ("dist\rlinker-" + $ver + "-linux-x64.zip")
+    Remove-Item $zipLin -Force -ErrorAction SilentlyContinue
+    Compress-Archive -Path (Join-Path $root 'dist\linux-x64\*') -DestinationPath $zipLin -Force
+    $outFiles += $zipLin
+}
+
+foreach ($z in $outFiles) {
+    $zi = Get-Item $z
+    Write-Output ("ZIP " + $zi.Name + " " + [int]($zi.Length / 1024) + "KB")
+}
+Write-Output 'PACK-OK'

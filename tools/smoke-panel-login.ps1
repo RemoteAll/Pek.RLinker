@@ -113,6 +113,28 @@ try {
 } catch { $afterOut = 'HTTP401' }
 if ($afterOut -match 'unauthorized' -or $afterOut -eq 'HTTP401') { Write-Output 'TOKEN-REVOKED-OK' } else { Write-Output ("TOKEN-REVOKED-FAIL: " + $afterOut); $ok = $false }
 
+# 8) 星尘（Pek.RAgent）注册往返：-RegisterAgent 写影子模式条目（Mode=11 + ReloadOnChange），-UnregisterAgent 移除
+$saCfg = Join-Path $art 'sa-smoke.config'
+Set-Content -Path $saCfg -Encoding UTF8 -Value @(
+    '<?xml version="1.0" encoding="utf-8"?>',
+    '<StarAgent>',
+    '  <Services>',
+    '  </Services>',
+    '</StarAgent>'
+)
+$agentExe = Join-Path $bin 'rlinker-agent.exe'
+& $agentExe -RegisterAgent $saCfg -AgentName RLinkerAgentSmoke | Out-Null
+$saText = ''
+try { $saText = Get-Content $saCfg -Encoding UTF8 -Raw } catch { }
+if (($saText -match 'Name="RLinkerAgentSmoke"') -and ($saText -match 'Mode="11"') -and ($saText -match 'ReloadOnChange="true"')) {
+    Write-Output 'STARAGENT-REGISTER-OK'
+} else { Write-Output 'STARAGENT-REGISTER-FAIL'; $ok = $false }
+& $agentExe -UnregisterAgent $saCfg -AgentName RLinkerAgentSmoke | Out-Null
+$saText2 = ''
+try { $saText2 = Get-Content $saCfg -Encoding UTF8 -Raw } catch { }
+if ($saText2 -notmatch 'RLinkerAgentSmoke') { Write-Output 'STARAGENT-UNREGISTER-OK' } else { Write-Output 'STARAGENT-UNREGISTER-FAIL'; $ok = $false }
+Remove-Item $saCfg -Force -ErrorAction SilentlyContinue
+
 foreach ($p in @($a, $sig)) {
     try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
 }
