@@ -7,7 +7,7 @@ $fail = 0
 $minCore = 136
 $minRt = 35
 $minAgent = 5
-$minSignal = 40
+$minSignal = 41
 
 function Run-Tests($pkg, $minPassed, $label) {
     $out = & cargo test -p $pkg 2>&1

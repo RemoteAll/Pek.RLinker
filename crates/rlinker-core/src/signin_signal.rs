@@ -224,6 +224,38 @@ impl SignInListResponseInfo {
         }
         w.into_vec()
     }
+
+    /// `1 List` 的回复体（嵌套对象内联：先反序列化出 Request 再用其序列化长度跳过）。
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        let Some(_count) = r.object_header()? else {
+            return Ok(None);
+        };
+        let request = SignInListRequestInfo::deserialize(r.remaining_bytes())?.unwrap_or_default();
+        r.skip(request.serialize().len())?;
+        let count = r.i32()?;
+        let mut list = Vec::new();
+        if let Some(n) = r.collection_header()? {
+            list.reserve(n);
+            for _ in 0..n {
+                let item = match SignCacheInfoWire::deserialize(r.remaining_bytes())? {
+                    Some(it) => it,
+                    None => {
+                        // null 元素：只吃掉 0xff 一个字节
+                        r.skip(1)?;
+                        continue;
+                    }
+                };
+                r.skip(item.serialize().len())?;
+                list.push(item);
+            }
+        }
+        Ok(Some(Self {
+            request,
+            count,
+            list,
+        }))
+    }
 }
 
 /// C# `SignInIdsRequestInfo`（formatter 成员 3：Page, Size, Name）。
@@ -279,6 +311,19 @@ impl SignInIdsResponseItemInfo {
         self.write(&mut w);
         w.into_vec()
     }
+
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        let Some(_count) = r.object_header()? else {
+            return Ok(None);
+        };
+        let machine_id = r.string()?.unwrap_or_default();
+        let machine_name = r.string()?.unwrap_or_default();
+        Ok(Some(Self {
+            machine_id,
+            machine_name,
+        }))
+    }
 }
 
 /// C# `SignInIdsResponseInfo`（formatter 成员 3：Request, Count, List）。
@@ -300,6 +345,37 @@ impl SignInIdsResponseInfo {
             item.write(&mut w);
         }
         w.into_vec()
+    }
+
+    /// `8 Ids` 的回复体。
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        let Some(_count) = r.object_header()? else {
+            return Ok(None);
+        };
+        let request = SignInIdsRequestInfo::deserialize(r.remaining_bytes())?.unwrap_or_default();
+        r.skip(request.serialize().len())?;
+        let count = r.i32()?;
+        let mut list = Vec::new();
+        if let Some(n) = r.collection_header()? {
+            list.reserve(n);
+            for _ in 0..n {
+                let item = match SignInIdsResponseItemInfo::deserialize(r.remaining_bytes())? {
+                    Some(it) => it,
+                    None => {
+                        r.skip(1)?;
+                        continue;
+                    }
+                };
+                r.skip(item.serialize().len())?;
+                list.push(item);
+            }
+        }
+        Ok(Some(Self {
+            request,
+            count,
+            list,
+        }))
     }
 }
 
@@ -361,6 +437,31 @@ impl SignInUserIdsResponseItemInfo {
     }
 }
 
+/// 解析 `List<SignInNamesResponseItemInfo>`（`14 Names` 的回复体）。
+pub fn parse_signin_names_payload(
+    data: &[u8],
+) -> Result<Vec<SignInNamesResponseItemInfo>, String> {
+    let mut r = MpReader::new(data);
+    let Some(n) = r.collection_header()? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let Some(_count) = r.object_header()? else {
+            continue;
+        };
+        let machine_id = r.string()?.unwrap_or_default();
+        let machine_name = r.string()?.unwrap_or_default();
+        let online = r.boolean()?;
+        out.push(SignInNamesResponseItemInfo {
+            machine_id,
+            machine_name,
+            online,
+        });
+    }
+    Ok(out)
+}
+
 /// `List<SignInUserIdsResponseItemInfo>`（`20 UserIds` 的回复体）。
 pub fn signin_user_ids_payload(items: &[SignInUserIdsResponseItemInfo]) -> Vec<u8> {
     let mut w = MpWriter::new();
@@ -369,6 +470,33 @@ pub fn signin_user_ids_payload(items: &[SignInUserIdsResponseItemInfo]) -> Vec<u
         it.write(&mut w);
     }
     w.into_vec()
+}
+
+/// 解析 `List<SignInUserIdsResponseItemInfo>`（`20 UserIds` 的回复体）。
+pub fn parse_signin_user_ids_payload(
+    data: &[u8],
+) -> Result<Vec<SignInUserIdsResponseItemInfo>, String> {
+    let mut r = MpReader::new(data);
+    let Some(n) = r.collection_header()? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let Some(_count) = r.object_header()? else {
+            continue;
+        };
+        let machine_id = r.string()?.unwrap_or_default();
+        let machine_name = r.string()?.unwrap_or_default();
+        let user_id = r.string()?.unwrap_or_default();
+        let online = r.boolean()?;
+        out.push(SignInUserIdsResponseItemInfo {
+            machine_id,
+            machine_name,
+            user_id,
+            online,
+        });
+    }
+    Ok(out)
 }
 
 /// C# `SignInConfigSetNameInfo`（formatter 成员 3：Id, Name, Avatar）。

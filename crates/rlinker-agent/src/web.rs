@@ -486,6 +486,27 @@ fn reverse_info_from_json(
     Ok(info)
 }
 
+/// `SignCacheInfoWire`（`1 List` 的回复项）→ JSON。
+fn signin_cache_json(c: &rlinker_core::signin_signal::SignCacheInfoWire) -> serde_json::Value {
+    let mut args = serde_json::Map::new();
+    for (k, v) in &c.args {
+        args.insert(k.clone(), serde_json::Value::String(v.clone()));
+    }
+    serde_json::json!({
+        "machine_id": c.machine_id,
+        "machine_name": c.machine_name,
+        "version": c.version,
+        "group_id": c.group_id,
+        "last_sign_in": c.last_sign_in,
+        "args": serde_json::Value::Object(args),
+        "ip": c
+            .ip
+            .as_ref()
+            .map(rlinker_core::signin_signal::ip_endpoint_to_string),
+        "connected": c.connected,
+    })
+}
+
 /// `UpdaterInfo` → JSON（`/api/updater/msg` 用；C# `UpdaterInfo` 7 个成员）。
 fn updater_info_json(i: &rlinker_core::updater_signal::UpdaterInfo) -> serde_json::Value {
     serde_json::json!({
@@ -2457,6 +2478,333 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
             "ok": true,
             "list": list.iter().map(reverse_info_json).collect::<Vec<_>>(),
         });
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    // ---------------- 第 69 步：C# `SignInApiController` / `SignInClientTransfer` 的客户端侧 signin 消息 ----------------
+    if method == "GET" && path == "/api/signin/info" {
+        // C# `SignInApiController.Info`（`SignInClientState`）+ 本机配置
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let resp = {
+            let cfg = state.config.lock().unwrap();
+            serde_json::json!({
+                "ok": true,
+                "machine_id": cfg.machine_id,
+                "machine_name": cfg.machine_name,
+                "group_id": cfg.group_id,
+                "version": rlinker_core::signin_signal::APP_VERSION,
+                "connected": state.connected.load(std::sync::atomic::Ordering::Relaxed),
+            })
+        };
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "GET" && path == "/api/signin/list" {
+        // C# `SignInApiController.List` → `signInClientTransfer.List(request)`（`1 List`）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let ids: Vec<String> = query_param(query, "ids")
+            .map(|v| {
+                v.split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let req = rlinker_core::signin_signal::SignInListRequestInfo {
+            page: query_param(query, "page")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1),
+            size: query_param(query, "size")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(10),
+            name: query_param(query, "name").unwrap_or_default(),
+            ids,
+            asc: query_param(query, "asc")
+                .map(|v| matches!(v.as_str(), "1" | "true" | "True"))
+                .unwrap_or(false),
+            prop: query_param(query, "prop").unwrap_or_default(),
+        };
+        match t.signal.signin_list(&req).await {
+            Some(r) => {
+                let resp = serde_json::json!({
+                    "ok": true,
+                    "count": r.count,
+                    "list": r.list.iter().map(signin_cache_json).collect::<Vec<_>>(),
+                });
+                return respond_json(&mut stream, 200, &resp.to_string()).await;
+            }
+            None => {
+                return respond_json(&mut stream, 200, r#"{"ok":false,"error":"List 无响应"}"#)
+                    .await
+            }
+        }
+    }
+    if method == "GET" && path == "/api/signin/ids" {
+        // C# `SignInApiController.Ids`（`8 Ids`）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let req = rlinker_core::signin_signal::SignInIdsRequestInfo {
+            page: query_param(query, "page")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1),
+            size: query_param(query, "size")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(10),
+            name: query_param(query, "name").unwrap_or_default(),
+        };
+        match t.signal.signin_ids(&req).await {
+            Some(r) => {
+                let resp = serde_json::json!({
+                    "ok": true,
+                    "count": r.count,
+                    "list": r.list.iter().map(|i| serde_json::json!({
+                        "machine_id": i.machine_id,
+                        "machine_name": i.machine_name,
+                    })).collect::<Vec<_>>(),
+                });
+                return respond_json(&mut stream, 200, &resp.to_string()).await;
+            }
+            None => {
+                return respond_json(&mut stream, 200, r#"{"ok":false,"error":"Ids 无响应"}"#)
+                    .await
+            }
+        }
+    }
+    if method == "GET" && path == "/api/signin/names" {
+        // C# `SignInApiController.Names`（`14 Names`）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let list = t.signal.signin_names().await;
+        let resp = serde_json::json!({
+            "ok": true,
+            "list": list.iter().map(|i| serde_json::json!({
+                "machine_id": i.machine_id,
+                "machine_name": i.machine_name,
+                "online": i.online,
+            })).collect::<Vec<_>>(),
+        });
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "GET" && path == "/api/signin/userids" {
+        // C# `SignInApiController.UserIds`（`20 UserIds`；非 super 服务端回空表）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let name = query_param(query, "name").unwrap_or_default();
+        let list = t.signal.signin_user_ids(&name).await;
+        let resp = serde_json::json!({
+            "ok": true,
+            "list": list.iter().map(|i| serde_json::json!({
+                "machine_id": i.machine_id,
+                "machine_name": i.machine_name,
+                "user_id": i.user_id,
+                "online": i.online,
+            })).collect::<Vec<_>>(),
+        });
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "GET" && path == "/api/signin/online" {
+        // C# `SignInClientTransfer.GetOnline`（`11 Online`）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let machine_id = query_param(query, "machine_id").unwrap_or_default();
+        let online = t.signal.signin_online(&machine_id).await;
+        let resp = serde_json::json!({"ok": true, "online": online});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "GET" && path == "/api/signin/offlines" {
+        // C# `SignInClientTransfer.GetOfflines`（`16 Offlines`）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let ids: Vec<String> = query_param(query, "ids")
+            .map(|v| {
+                v.split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let offlines = t.signal.signin_offlines(&ids).await;
+        let resp = serde_json::json!({"ok": true, "offlines": offlines});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "GET" && path == "/api/signin/exists" {
+        // 同组全部 MachineId（`9 Exists`）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let ids = t.signal.signin_exists().await;
+        let resp = serde_json::json!({"ok": true, "list": ids});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "GET" && path == "/api/signin/newid" {
+        // C# `SignInClientTransfer.GetNewId`（`12 NewId`）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let id = t.signal.signin_new_id().await;
+        let resp = serde_json::json!({"ok": true, "machine_id": id});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/signin/exp" {
+        // C# `SignInClientTransfer.Exp`（`17 Exp`）：续期，回 `Hosts`（本项目恒空）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let hosts = t.signal.signin_exp().await;
+        let resp = serde_json::json!({"ok": true, "hosts": hosts});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/signin/delete" {
+        // C# `SignInApiController.Del`（`2 Delete`，SendOnly）：body `{"machine_id":"B"}` 或 `"B"`
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let machine_id = match serde_json::from_str::<serde_json::Value>(body.as_str()) {
+            Ok(serde_json::Value::String(s)) => s,
+            Ok(v) => v
+                .get("machine_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        if machine_id.trim().is_empty() {
+            return respond_json(&mut stream, 400, r#"{"ok":false,"error":"缺少 machine_id"}"#)
+                .await;
+        }
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        t.signal.signin_delete(&machine_id).await;
+        return respond_json(&mut stream, 200, r#"{"ok":true}"#).await;
+    }
+    if method == "POST" && path == "/api/signin/setorder" {
+        // C# `SignInApiController.SetOrder`（`10 SetOrder`，SendOnly）：body `["B","A"]` 或 `{"ids":[...]}`
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let arr = match &v {
+            serde_json::Value::Array(a) => a.clone(),
+            _ => v
+                .get("ids")
+                .and_then(|x| x.as_array())
+                .cloned()
+                .unwrap_or_default(),
+        };
+        let ids: Vec<String> = arr
+            .iter()
+            .map(|x| x.as_str().unwrap_or("").to_string())
+            .filter(|x| !x.is_empty())
+            .collect();
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        t.signal.signin_set_order(&ids).await;
+        return respond_json(&mut stream, 200, r#"{"ok":true}"#).await;
+    }
+    if method == "POST" && path == "/api/signin/setname" {
+        // C# `SignInApiController.SetName`：自己 → 改本机名并 `ReSignIn`（本项目未移植 ReSignIn）；
+        // 非自己 → SendOnly `4 SetNameForward`（服务端转发 `3 SetName` 给目标）。
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let info = rlinker_core::signin_signal::SignInConfigSetNameInfo {
+            id: v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            name: v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            avatar: v.get("avatar").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        };
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        if info.id == my_id {
+            return respond_json(
+                &mut stream,
+                200,
+                r#"{"ok":false,"error":"改本机名需要重新登录（C# ReSignIn 未移植）"}"#,
+            )
+            .await;
+        }
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        t.signal.signin_set_name_forward(&info).await;
+        return respond_json(&mut stream, 200, r#"{"ok":true}"#).await;
+    }
+    if method == "POST" && path == "/api/signin/checksuper" {
+        // C# `SignInApiController.CheckSuper` → `signInClientTransfer.CheckSuper()`（`19 CheckSuper`）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let (key, pwd) = {
+            let cfg = state.config.lock().unwrap();
+            (cfg.super_key.clone(), cfg.super_password.clone())
+        };
+        let is_super = t.signal.signin_check_super(&key, &pwd).await;
+        let resp = serde_json::json!({"ok": true, "super": is_super});
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
     if method == "GET" && path == "/api/updater/secretkey" {

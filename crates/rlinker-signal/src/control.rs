@@ -5954,4 +5954,146 @@ mod tests {
         let _ = SignInListResponseInfo::default();
         let _ = SignInUserIdsResponseItemInfo::default();
     }
+
+    /// 第 69 步：rt 客户端侧 signin 方法（`SignalClient::signin_*`）对着本服务的端到端往返
+    /// （`CheckSuper` / `Names` / `Ids` / `List` / `Online` / `NewId` / `Exp` / `Offlines` /
+    /// `Exists` / `UserIds` / `SetOrder` / `Delete`）。
+    #[tokio::test]
+    async fn signin_client_methods_roundtrip() {
+        use rlinker_core::signin_signal::{
+            SignInIdsRequestInfo, SignInListRequestInfo, SignInfo,
+        };
+        use rlinker_rt::signaling::connect as signaling_connect;
+
+        let acceptor = rlinker_rt::tls::acceptor().unwrap();
+        let state = SignalState::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let st = state.clone();
+        tokio::spawn(async move {
+            serve(listener, acceptor, st).await;
+        });
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+        // A（非 super，带 userid）；B（super）
+        let (a, _a_ev) = signaling_connect(
+            addr,
+            &SignInfo {
+                machine_id: "A".to_string(),
+                machine_name: "A-pc".to_string(),
+                group_id: "default".to_string(),
+                version: APP_VERSION.to_string(),
+                args: vec![
+                    ("signin-key".to_string(), "no-key".to_string()),
+                    ("signin-password".to_string(), "no-pwd".to_string()),
+                    ("userid".to_string(), "u1".to_string()),
+                ],
+            },
+        )
+        .await
+        .expect("A 登录应成功");
+        let (b, _b_ev) = signaling_connect(
+            addr,
+            &SignInfo {
+                machine_id: "B".to_string(),
+                machine_name: "B-pc".to_string(),
+                group_id: "default".to_string(),
+                version: APP_VERSION.to_string(),
+                args: vec![
+                    ("signin-key".to_string(), "snltty".to_string()),
+                    ("signin-password".to_string(), "snltty".to_string()),
+                    ("userid".to_string(), "u2".to_string()),
+                ],
+            },
+        )
+        .await
+        .expect("B 登录应成功");
+
+        // 19 CheckSuper：错的值 false、对的值 true
+        assert!(!a.signin_check_super("wrong", "wrong").await, "错口令应 false");
+        assert!(b.signin_check_super("snltty", "snltty").await, "对口令应 true");
+
+        // 14 Names：同组两台都在线
+        let names = a.signin_names().await;
+        assert_eq!(names.len(), 2, "同名组两台：{names:?}");
+        assert!(names.iter().all(|n| n.online), "都应在在线");
+        assert_eq!(names[0].machine_id, "A");
+        assert_eq!(names[0].machine_name, "A-pc");
+
+        // 11 Online：空 ID → false（C# 直接返回，不发请求）；B → true；不存在 → false
+        assert!(!a.signin_online("").await, "空 ID 应 false");
+        assert!(!a.signin_online("   ").await, "空白 ID 应 false");
+        assert!(a.signin_online("B").await, "B 在线");
+        assert!(!a.signin_online("ZZ").await, "ZZ 不在线");
+
+        // 12 NewId：24 位 hex
+        let id = a.signin_new_id().await;
+        assert_eq!(id.len(), 24, "NewId 应 24 位：{id}");
+
+        // 17 Exp：回 Hosts（本项目恒空）
+        assert!(a.signin_exp().await.is_empty(), "Exp 的 Hosts 应为空");
+
+        // 16 Offlines：B 在线 → 空；空入参 → 直接空（不发请求）
+        assert!(a.signin_offlines(&[]).await.is_empty());
+        assert!(
+            a.signin_offlines(&["B".to_string()]).await.is_empty(),
+            "B 在线不算离线"
+        );
+
+        // 9 Exists：同组两台
+        let exists = a.signin_exists().await;
+        assert_eq!(exists, vec!["A".to_string(), "B".to_string()]);
+
+        // 8 Ids：同组两台（含自己）
+        let ids = a
+            .signin_ids(&SignInIdsRequestInfo {
+                page: 1,
+                size: 10,
+                name: String::new(),
+            })
+            .await
+            .expect("Ids 应有响应");
+        assert_eq!(ids.count, 2);
+        assert_eq!(ids.list.len(), 2);
+
+        // 1 List：首项是自己，count=1（除自己外 1 台）
+        let list = a
+            .signin_list(&SignInListRequestInfo {
+                page: 1,
+                size: 10,
+                name: String::new(),
+                ids: Vec::new(),
+                asc: false,
+                prop: String::new(),
+            })
+            .await
+            .expect("List 应有响应");
+        assert_eq!(list.count, 1, "除自己外 1 台");
+        assert_eq!(list.list.len(), 2, "首项自己 + 1");
+        assert_eq!(list.list[0].machine_id, "A", "首项应是自己");
+        assert_eq!(
+            list.list[0].args,
+            vec![("userid".to_string(), "u1".to_string())],
+            "Args 只留 userid/avatar"
+        );
+
+        // 20 UserIds：非 super 空；super 能查到 2 台
+        assert!(a.signin_user_ids("pc").await.is_empty(), "非 super 应空");
+        let users = b.signin_user_ids("pc").await;
+        assert_eq!(users.len(), 2, "super 应查到 2 台：{users:?}");
+        assert_eq!(users[0].user_id, "u1");
+        assert_eq!(users[1].user_id, "u2");
+
+        // 10 SetOrder（SendOnly）：SUP 顺序写进 signs（B → 0、A → 1）
+        assert!(a.signin_set_order(&["B".to_string(), "A".to_string()]).await);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(state.signs.get("B").unwrap().order, 0, "B → 0");
+        assert_eq!(state.signs.get("A").unwrap().order, 1, "A → 1");
+
+        // 2 Delete（SendOnly）：删掉 B（记录表 + 在线表都摘）
+        assert!(a.signin_delete("B").await);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(state.signs.get("B").is_none(), "B 的记录应被删");
+        assert!(!state.clients.lock().unwrap().contains_key("B"), "B 的在线条目也应被摘");
+    }
 }

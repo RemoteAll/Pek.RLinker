@@ -16,7 +16,14 @@ use rlinker_core::decenter_signal::{
 };
 use rlinker_core::messenger::{tunnel_messenger_ids, RESPONSE_CODE_ERROR, RESPONSE_CODE_NOT_FOUND, RESPONSE_CODE_OK};
 use rlinker_core::model::{TunnelTransportInfo, WanPortInfo};
-use rlinker_core::signin_signal::{SignInResponseInfo, SignInfo, SIGNIN_V_1_3_1};
+use rlinker_core::signin_signal::{
+    SignInConfigSetNameInfo, SignInIdsRequestInfo, SignInIdsResponseInfo, SignInListRequestInfo,
+    SignInListResponseInfo, SignInNamesResponseItemInfo, SignInResponseInfo,
+    SignInUserIdsResponseItemInfo, SignInfo, parse_signin_names_payload,
+    parse_signin_user_ids_payload, SIGNIN_CHECK_SUPER, SIGNIN_DELETE, SIGNIN_EXP,
+    SIGNIN_EXISTS, SIGNIN_IDS, SIGNIN_LIST, SIGNIN_NAMES, SIGNIN_NEW_ID, SIGNIN_OFFLINES,
+    SIGNIN_ONLINE, SIGNIN_SET_NAME_FORWARD, SIGNIN_SET_ORDER, SIGNIN_USERIDS, SIGNIN_V_1_3_1,
+};
 use rlinker_core::reverse_signal::{
     reverse_infos_payload, reverse_messenger_ids as rev, ReverseProxyInfo,
 };
@@ -438,6 +445,207 @@ impl SignalClient {
                 None
             }
         }
+    }
+
+
+    // ---- 第 69 步：C# `SignInClientTransfer` / `SignInApiController` 的客户端侧 signin 消息 ----
+
+    /// `19 CheckSuper`（`SendReply`，C# `SignInClientTransfer.CheckSuper`）：
+    /// payload = `KeyValuePair<string,string>` 两串无对象头；服务端回 `[1]`/`[0]` → 是否 super。
+    pub async fn signin_check_super(&self, key: &str, password: &str) -> bool {
+        let mut w = rlinker_core::memorypack::MpWriter::new();
+        w.string(Some(key));
+        w.string(Some(password));
+        let resp = self
+            .messenger
+            .send_reply(SIGNIN_CHECK_SUPER, w.into_vec(), SIGNAL_TIMEOUT)
+            .await;
+        resp.code == RESPONSE_CODE_OK && resp.payload.as_slice() == &HELPER_TRUE[..]
+    }
+
+    /// `11 Online`（`SendReply`，3000ms）：同组且目标在线 → true。
+    /// C# `GetOnline`：`machineId` 空 / 空白直接 false（不发请求）。
+    pub async fn signin_online(&self, machine_id: &str) -> bool {
+        if machine_id.trim().is_empty() {
+            return false;
+        }
+        let resp = self
+            .messenger
+            .send_reply(
+                SIGNIN_ONLINE,
+                string_payload(machine_id),
+                Duration::from_millis(3000),
+            )
+            .await;
+        resp.code == RESPONSE_CODE_OK && resp.payload.as_slice() == &HELPER_TRUE[..]
+    }
+
+    /// `16 Offlines`（`SendReply`，3000ms）：`List<string>` 进、`List<string>` 出（同组离线 ∩ 请求）。
+    /// C# `GetOfflines`：入参空 → 直接空表（不发请求）。
+    pub async fn signin_offlines(&self, machine_ids: &[String]) -> Vec<String> {
+        if machine_ids.is_empty() {
+            return Vec::new();
+        }
+        let mut w = rlinker_core::memorypack::MpWriter::new();
+        w.strings(machine_ids);
+        let resp = self
+            .messenger
+            .send_reply(SIGNIN_OFFLINES, w.into_vec(), Duration::from_millis(3000))
+            .await;
+        if resp.code != RESPONSE_CODE_OK {
+            log::debug!("Offlines 失败：code={}", resp.code);
+            return Vec::new();
+        }
+        let mut r = rlinker_core::memorypack::MpReader::new(&resp.payload);
+        r.strings().unwrap_or(None).unwrap_or_default()
+    }
+
+    /// `12 NewId`（`SendReply`，3000ms）：回服务端分配的新机 ID（24 位 ObjectId hex）；失败回空串。
+    pub async fn signin_new_id(&self) -> String {
+        let resp = self
+            .messenger
+            .send_reply(SIGNIN_NEW_ID, Vec::new(), Duration::from_millis(3000))
+            .await;
+        if resp.code != RESPONSE_CODE_OK {
+            log::debug!("NewId 失败：code={}", resp.code);
+            return String::new();
+        }
+        match parse_string_payload(&resp.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("NewId 响应解析失败（{} 字节）: {e}", resp.payload.len());
+                String::new()
+            }
+        }
+    }
+
+    /// `17 Exp`（`SendReply`，3000ms）：续期；服务端回 `Hosts`（`string[]`，本项目恒空）。
+    pub async fn signin_exp(&self) -> Vec<String> {
+        let resp = self
+            .messenger
+            .send_reply(SIGNIN_EXP, Vec::new(), Duration::from_millis(3000))
+            .await;
+        if resp.code != RESPONSE_CODE_OK {
+            log::debug!("Exp 失败：code={}", resp.code);
+            return Vec::new();
+        }
+        let mut r = rlinker_core::memorypack::MpReader::new(&resp.payload);
+        r.strings().unwrap_or(None).unwrap_or_default()
+    }
+
+    /// `1 List`（`SendReply`，默认 15s 超时）：同组机器分页列表（首项固定是自己）。
+    /// 失败 → `None`（C# 返回空 `SignInListResponseInfo`）。
+    pub async fn signin_list(&self, request: &SignInListRequestInfo) -> Option<SignInListResponseInfo> {
+        let resp = self
+            .messenger
+            .send_reply(SIGNIN_LIST, request.serialize(), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK {
+            log::debug!("List 失败：code={}", resp.code);
+            return None;
+        }
+        match SignInListResponseInfo::deserialize(&resp.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("List 响应解析失败（{} 字节）: {e}", resp.payload.len());
+                None
+            }
+        }
+    }
+
+    /// `8 Ids`（`SendReply`）：同组列表（`MachineId`/`MachineName`）。
+    pub async fn signin_ids(&self, request: &SignInIdsRequestInfo) -> Option<SignInIdsResponseInfo> {
+        let resp = self
+            .messenger
+            .send_reply(SIGNIN_IDS, request.serialize(), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK {
+            log::debug!("Ids 失败：code={}", resp.code);
+            return None;
+        }
+        match SignInIdsResponseInfo::deserialize(&resp.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("Ids 响应解析失败（{} 字节）: {e}", resp.payload.len());
+                None
+            }
+        }
+    }
+
+    /// `14 Names`（`SendReply`）：同组 `List<SignInNamesResponseItemInfo>`。
+    pub async fn signin_names(&self) -> Vec<SignInNamesResponseItemInfo> {
+        let resp = self
+            .messenger
+            .send_reply(SIGNIN_NAMES, Vec::new(), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK {
+            log::debug!("Names 失败：code={}", resp.code);
+            return Vec::new();
+        }
+        match parse_signin_names_payload(&resp.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("Names 响应解析失败（{} 字节）: {e}", resp.payload.len());
+                Vec::new()
+            }
+        }
+    }
+
+    /// `20 UserIds`（`SendReply`）：只有 super 能查到内容（非 super 服务端回空表）。
+    pub async fn signin_user_ids(&self, name: &str) -> Vec<SignInUserIdsResponseItemInfo> {
+        let resp = self
+            .messenger
+            .send_reply(SIGNIN_USERIDS, string_payload(name), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK {
+            log::debug!("UserIds 失败：code={}", resp.code);
+            return Vec::new();
+        }
+        match parse_signin_user_ids_payload(&resp.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("UserIds 响应解析失败（{} 字节）: {e}", resp.payload.len());
+                Vec::new()
+            }
+        }
+    }
+
+    /// `9 Exists`（`SendReply`）：同组全部 `MachineId`。
+    pub async fn signin_exists(&self) -> Vec<String> {
+        let resp = self
+            .messenger
+            .send_reply(SIGNIN_EXISTS, Vec::new(), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK {
+            log::debug!("Exists 失败：code={}", resp.code);
+            return Vec::new();
+        }
+        let mut r = rlinker_core::memorypack::MpReader::new(&resp.payload);
+        r.strings().unwrap_or(None).unwrap_or_default()
+    }
+
+    /// `2 Delete`（`SendOnly`，C# `SignInApiController.Del`）：删掉某台机的登录记录。
+    pub async fn signin_delete(&self, machine_id: &str) -> bool {
+        self.messenger
+            .send_only(SIGNIN_DELETE, string_payload(machine_id))
+            .await
+    }
+
+    /// `10 SetOrder`（`SendOnly`，C# `SignInApiController.SetOrder`）：按 `ids` 顺序重排同组机器。
+    pub async fn signin_set_order(&self, ids: &[String]) -> bool {
+        let mut w = rlinker_core::memorypack::MpWriter::new();
+        w.strings(ids);
+        self.messenger
+            .send_only(SIGNIN_SET_ORDER, w.into_vec())
+            .await
+    }
+
+    /// `4 SetNameForward`（`SendOnly`，C# `SignInApiController.SetName` 的非自己分支）：
+    /// 让服务端把 `3 SetName` 转发给目标机。
+    pub async fn signin_set_name_forward(&self, info: &SignInConfigSetNameInfo) -> bool {
+        self.messenger
+            .send_only(SIGNIN_SET_NAME_FORWARD, info.serialize())
+            .await
     }
 
     /// 中继主控 `Remove`（2139，`SendReply`，C# `RelayApiController.Remove`）：

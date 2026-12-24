@@ -134,6 +134,26 @@ if ($loginOk) {
         $hasCs = ($csNodeId -and ($nodes -like ('*' + $csNodeId + '*')))
         Write-Output ("NODES-HAS-RUST=" + $hasRust + " NODES-HAS-CS=" + $hasCs)
         if ($csSigned -and $rustSigned -and $hasRust -and $hasCs) { $ok = $true }
+        # 8) 第 69 步：agent 的 signin 客户端消息打到 **C# 主控**（验 Rust 客户端 ↔ C# 服务端线格式一致）
+        function Get-Signin($path) {
+            try { return (Invoke-WebRequest -Uri ("http://127.0.0.1:18390" + $path) -Headers $hdr -TimeoutSec 10 -UseBasicParsing).Content }
+            catch { return ('ERR ' + $_.Exception.Message) }
+        }
+        $sNames = Get-Signin '/api/signin/names'
+        Write-Output ("SIGNIN-NAMES: " + $sNames.Trim())
+        $sIds = Get-Signin '/api/signin/ids?page=1&size=10'
+        Write-Output ("SIGNIN-IDS: " + $sIds.Trim())
+        $sList = Get-Signin '/api/signin/list?page=1&size=10'
+        Write-Output ("SIGNIN-LIST: " + $sList.Trim())
+        $sNew = Get-Signin '/api/signin/newid'
+        Write-Output ("SIGNIN-NEWID: " + $sNew.Trim())
+        $sOn = Get-Signin '/api/signin/online?machine_id=A'
+        Write-Output ("SIGNIN-ONLINE-A: " + $sOn.Trim())
+        $sOk = ($sNames -like '*"ok":true*') -and ($sNames -like '*"machine_id":"A"*') -and
+               ($sIds -like '*"ok":true*') -and ($sList -like '*"ok":true*') -and
+               ($sNew -like '*"ok":true*') -and ($sOn -like '*"online":true*')
+        Write-Output ("SIGNIN-API-OK=" + $sOk)
+        if ($csSigned -and $rustSigned -and $hasRust -and $hasCs -and $sOk) { $ok = $true }
     } else {
         Write-Output 'AGENT-NOT-READY'
     }
