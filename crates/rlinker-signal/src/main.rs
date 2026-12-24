@@ -32,6 +32,8 @@ struct Args {
     super_password: String,
     wlist_type: String,
     wlist_value: String,
+    /// 白名单 SQLite 文件（空串 = 用默认路径 `wlist.db`）
+    wlist_db: String,
 }
 
 fn parse_args() -> Args {
@@ -52,6 +54,7 @@ fn parse_args() -> Args {
     // C# `server.json` 的 `WhiteList{Type,Value}`（`3704 Status` 的 Type / Enabled、`3705 AddOrder` 用）
     let mut wlist_type = "ifdian".to_string();
     let mut wlist_value = String::new();
+    let mut wlist_db = "wlist.db".to_string();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -88,6 +91,7 @@ fn parse_args() -> Args {
             "--super-password" => super_password = args.next().unwrap_or(super_password),
             "--wlist-type" => wlist_type = args.next().unwrap_or(wlist_type),
             "--wlist-value" => wlist_value = args.next().unwrap_or(wlist_value),
+            "--wlist-db" => wlist_db = args.next().unwrap_or(wlist_db),
             _ => {}
         }
     }
@@ -104,6 +108,7 @@ fn parse_args() -> Args {
         super_password,
         wlist_type,
         wlist_value,
+        wlist_db,
     }
 }
 
@@ -169,6 +174,7 @@ async fn main() -> anyhow::Result<()> {
         super_password,
         wlist_type,
         wlist_value,
+        wlist_db,
     } = parse_args();
     let ip: IpAddr = host.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
 
@@ -177,6 +183,14 @@ async fn main() -> anyhow::Result<()> {
     let state = SignalState::new();
     state.set_super(&super_key, &super_password);
     state.set_white_list_config(&wlist_type, &wlist_value);
+    // 白名单 SQLite 持久化（C# 走 LiteDB；这里走 Pek.RCode/SQLite，失败回落内存表）。
+    // 没传 `--wlist-db` 或传空串 → 用默认路径 `wlist.db`（不提供「关闭持久化」开关）
+    let wlist_db = if wlist_db.trim().is_empty() {
+        "wlist.db".to_string()
+    } else {
+        wlist_db
+    };
+    state.open_white_list_db(&wlist_db);
     let control_listener = TcpListener::bind((host.as_str(), control_port)).await?;
     log::info!("control TCP listening on {host}:{control_port}（ResolverType 分流：1=messenger(TLS)）");
     tokio::spawn(serve(control_listener, acceptor, state.clone()));

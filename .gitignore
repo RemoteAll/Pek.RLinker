@@ -10,6 +10,10 @@ node_modules/
 src-tauri/target/
 src-tauri/gen/
 rlinker-agent.config.json
+# 运行期 SQLite（程序自生成、可自愈，不入仓库/发布包）
+wlist.db
+wlist.db-*
+*.db-journal
 zig-out/
 .zig-cache/
 tools/cs-fec-vectors/bin/

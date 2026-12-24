@@ -24,3 +24,5 @@ anyhow = { workspace = true }
 # 白名单订单（C# `OrderIfdian`：POST JSON + MD5 签名）
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 md-5 = "0.10"
+# 白名单持久化：复用公共库 Pek.RCode 的 SQLite 驱动（C# 侧白名单存 LiteDB，Rust 侧落 SQLite）
+pek-rcode = { path = "../../../Pek.RCode", default-features = false, features = ["database"] }

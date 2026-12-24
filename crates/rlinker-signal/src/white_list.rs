@@ -2,7 +2,9 @@
 //! `linker.messenger.store.file\node\NodeWhiteListStore.cs` + `reverse\ReverseNodeWhiteListStore.cs` /
 //! `relay\RelayNodeWhiteListStore.cs`）。
 //!
-//! C# 存 LiteDB（`whiteList` 集合）；本项目是进程内表（**无持久化**，重启清空 —— 偏差，见决策记录）。
+//! C# 存 LiteDB（`whiteList` 集合）；本项目**可用 SQLite 落盘**（`open_db(path)`，走公共库 `pek-rcode`）：
+//! 表名/列名与 C# 字段同名（`whiteList` / `Id,Type,UserId,MachineId,Name,Remark,AddTime,UseTime,EndTime,TradeNo,Nodes,Bandwidth`），
+//! `AddTime/UseTime/EndTime` 存 `DateTime.ToBinary()` 的 i64、`Nodes` 存 JSON 数组文本；signal 启动时总会 `open_db`（默认 `wlist.db`）；未调 `open_db` 时是纯内存表（单测用）。
 //! 语义照抄：
 //! - `add`：`Id == 0` → `AddTime = DateTime.Now` + 分配自增 Id 后插入；`Id != 0` → 按 Id 只改
 //!   `Name/Remark/Nodes/Bandwidth/UseTime/EndTime/UserId/MachineId`（`Type`/`TradeNo`/`AddTime` 不变）；
@@ -18,6 +20,9 @@
 
 use std::sync::Mutex;
 
+use pek_rcode::dal::Dal;
+use pek_rcode::session::SqlSession;
+use pek_rcode::DbValue;
 use rlinker_core::white_list::{
     now_utc_ticks, DotNetDateTime, NodeWhiteListInfo, WhiteListInfo, WhiteListPageRequestInfo,
     WhiteListPageResultInfo,
@@ -28,12 +33,21 @@ pub const TYPE_RELAY: &str = "Relay";
 /// C# `ReverseNodeWhiteListStore.TypeName`。
 pub const TYPE_REVERSE: &str = "Reverse";
 
+/// SQLite 连接（`open_db` 之后才存在；`pek-rcode` 的 `SqlSession: Send`）。
+struct Db {
+    /// `Dal` 要一直握着（session 可能借用它的池）
+    _dal: Dal,
+    session: Box<dyn SqlSession>,
+}
+
 struct Inner {
     items: Vec<WhiteListInfo>,
     next_id: i32,
     /// C# `WhiteListConfigServerInfo{ Type = "ifdian", Value = string.Empty }`
     config_type: String,
     config_value: String,
+    /// SQLite 持久化（`None` = 纯内存）
+    db: Option<Db>,
 }
 
 /// 白名单表（进程内；`Clone` 共享同一份）。
@@ -56,8 +70,55 @@ impl WhiteListStore {
                 next_id: 1,
                 config_type: "ifdian".to_string(),
                 config_value: String::new(),
+                db: None,
             })),
         }
+    }
+
+    /// 打开（或创建）SQLite 白名单库：建表（`CREATE TABLE IF NOT EXISTS whiteList`）+ 把已有行读进内存；
+    /// 之后再 `add`/`del` 会同步落盘。失败 → 记 warn 并保持纯内存（返回 `false`）。
+    pub fn open_db(&self, path: &str) -> bool {
+        let conn = format!("Data Source={path};Provider=SQLite");
+        let dal = match Dal::open(&conn) {
+            Ok(d) => d,
+            Err(e) => {
+                log::warn!("white list open_db 失败（{path}）：{e}");
+                return false;
+            }
+        };
+        let mut session = match dal.open_session() {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!("white list open_db 开会话失败（{path}）：{e}");
+                return false;
+            }
+        };
+        if let Err(e) = session.execute(WL_CREATE_SQL, &[]) {
+            log::warn!("white list 建表失败（{path}）：{e}");
+            return false;
+        }
+        let rows = match session.query(WL_SELECT_SQL, &[]) {
+            Ok(r) => r,
+            Err(e) => {
+                log::warn!("white list 读表失败（{path}）：{e}");
+                return false;
+            }
+        };
+        let mut items: Vec<WhiteListInfo> = Vec::new();
+        for row in rows.rows.iter() {
+            match row_to_info(row) {
+                Some(info) => items.push(info),
+                None => log::warn!("white list 读表：有一行解析失败，已跳过"),
+            }
+        }
+        let next_id = items.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+        let n = items.len();
+        let mut g = self.inner.lock().unwrap();
+        g.items = items;
+        g.next_id = next_id;
+        g.db = Some(Db { _dal: dal, session });
+        log::info!("white list SQLite 已打开：{path}（{n} 条，next_id={next_id}）");
+        true
     }
 
     /// C# `WhiteListServerStore.Config`（`WhiteListConfigServerInfo`）。
@@ -82,12 +143,14 @@ impl WhiteListStore {
     /// C# `WhiteListServerStore.Add`：返回 `true`（C# 恒 `true`）。
     pub fn add(&self, info: &WhiteListInfo) -> bool {
         let mut g = self.inner.lock().unwrap();
+        let mut created: Option<WhiteListInfo> = None;
         if info.id == 0 {
             let mut v = info.clone();
             // C# `info.AddTime = DateTime.Now;`（Local kind）
             v.add_time = DotNetDateTime::local(now_utc_ticks());
             v.id = g.next_id;
             g.next_id += 1;
+            created = Some(v.clone());
             g.items.push(v);
         } else {
             let id = info.id;
@@ -105,6 +168,16 @@ impl WhiteListStore {
                 log::warn!("white list Add：Id={id} 不存在，未更新（C# `UpdateMany` 也是空操作）");
             }
         }
+        // 落盘（C# `WhiteListServerStore.Add` 写 LiteDB；这里写 SQLite）
+        if let Some(db) = g.db.as_mut() {
+            let r = match created.as_ref() {
+                Some(c) => db_insert(db, c),
+                None => db_update(db, info),
+            };
+            if let Err(e) = r {
+                log::warn!("white list 落盘失败（add id={}）：{e}", info.id);
+            }
+        }
         true
     }
 
@@ -116,6 +189,11 @@ impl WhiteListStore {
         let deleted = g.items.len() != before;
         if !deleted {
             log::warn!("white list Del：Id={id} 不存在（C# `Delete` 返回 false）");
+        }
+        if let Some(db) = g.db.as_mut() {
+            if let Err(e) = db_delete(db, id) {
+                log::warn!("white list 落盘失败（del id={id}）：{e}");
+            }
         }
         deleted
     }
@@ -204,6 +282,101 @@ impl WhiteListStore {
             .map(|c| c.bandwidth)
             .collect()
     }
+}
+
+/// 建表：表名/列名与 C# `WhiteListInfo` 字段同名（SQLite 用 `INTEGER PRIMARY KEY` 当自增主键）。
+const WL_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS whiteList (\
+    Id INTEGER PRIMARY KEY, \
+    Type TEXT NOT NULL DEFAULT '', \
+    UserId TEXT NOT NULL DEFAULT '', \
+    MachineId TEXT NOT NULL DEFAULT '', \
+    Name TEXT NOT NULL DEFAULT '', \
+    Remark TEXT NOT NULL DEFAULT '', \
+    AddTime INTEGER NOT NULL DEFAULT 0, \
+    UseTime INTEGER NOT NULL DEFAULT 0, \
+    EndTime INTEGER NOT NULL DEFAULT 0, \
+    TradeNo TEXT NOT NULL DEFAULT '', \
+    Nodes TEXT NOT NULL DEFAULT '[]', \
+    Bandwidth REAL NOT NULL DEFAULT 0)";
+
+const WL_SELECT_SQL: &str = "SELECT Id, Type, UserId, MachineId, Name, Remark, AddTime, UseTime, \
+    EndTime, TradeNo, Nodes, Bandwidth FROM whiteList ORDER BY Id";
+
+/// 一行 → `WhiteListInfo`（列序与 `WL_SELECT_SQL` / `db_insert` 一致）。
+fn row_to_info(row: &pek_rcode::DbRow) -> Option<WhiteListInfo> {
+    let text = |i: usize| -> String {
+        row.get(i)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let int = |i: usize| -> i64 { row.get(i).and_then(|v| v.as_i64()).unwrap_or(0) };
+    let id = row.get(0)?.as_i64()? as i32;
+    let nodes: Vec<String> = serde_json::from_str(&text(10)).unwrap_or_default();
+    Some(WhiteListInfo {
+        id,
+        r#type: text(1),
+        user_id: text(2),
+        machine_id: text(3),
+        name: text(4),
+        remark: text(5),
+        add_time: DotNetDateTime::from_binary(int(6)),
+        use_time: DotNetDateTime::from_binary(int(7)),
+        end_time: DotNetDateTime::from_binary(int(8)),
+        trade_no: text(9),
+        nodes,
+        bandwidth: row.get(11).and_then(|v| v.as_f64()).unwrap_or(0.0),
+    })
+}
+
+fn nodes_to_text(nodes: &[String]) -> String {
+    serde_json::to_string(nodes).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// `INSERT`（显式带 `Id`：内存表分好的 Id 与库一致，C# LiteDB 自增也是 1 起）。
+fn db_insert(db: &mut Db, info: &WhiteListInfo) -> pek_rcode::Result<u64> {
+    db.session.execute(
+        "INSERT INTO whiteList (Id, Type, UserId, MachineId, Name, Remark, AddTime, UseTime, EndTime, \
+         TradeNo, Nodes, Bandwidth) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        &[
+            DbValue::Int(info.id as i64),
+            DbValue::Text(info.r#type.clone()),
+            DbValue::Text(info.user_id.clone()),
+            DbValue::Text(info.machine_id.clone()),
+            DbValue::Text(info.name.clone()),
+            DbValue::Text(info.remark.clone()),
+            DbValue::Int(info.add_time.to_binary()),
+            DbValue::Int(info.use_time.to_binary()),
+            DbValue::Int(info.end_time.to_binary()),
+            DbValue::Text(info.trade_no.clone()),
+            DbValue::Text(nodes_to_text(&info.nodes)),
+            DbValue::Float(info.bandwidth),
+        ],
+    )
+}
+
+/// `UPDATE`：只改 C# `UpdateMany` 那 8 个字段。
+fn db_update(db: &mut Db, info: &WhiteListInfo) -> pek_rcode::Result<u64> {
+    db.session.execute(
+        "UPDATE whiteList SET Name=?, Remark=?, Nodes=?, Bandwidth=?, UseTime=?, EndTime=?, UserId=?, \
+         MachineId=? WHERE Id=?",
+        &[
+            DbValue::Text(info.name.clone()),
+            DbValue::Text(info.remark.clone()),
+            DbValue::Text(nodes_to_text(&info.nodes)),
+            DbValue::Float(info.bandwidth),
+            DbValue::Int(info.use_time.to_binary()),
+            DbValue::Int(info.end_time.to_binary()),
+            DbValue::Text(info.user_id.clone()),
+            DbValue::Text(info.machine_id.clone()),
+            DbValue::Int(info.id as i64),
+        ],
+    )
+}
+
+fn db_delete(db: &mut Db, id: i32) -> pek_rcode::Result<u64> {
+    db.session
+        .execute("DELETE FROM whiteList WHERE Id=?", &[DbValue::Int(id as i64)])
 }
 
 #[cfg(test)]
@@ -402,5 +575,103 @@ mod tests {
         // to = m9（c 的 machine）→ 也能命中 c（userid 不同但 machineIds 命中）
         let bw = s.node_get_bandwidth("Reverse", "u1", "m1", "m9", "NODE-A");
         assert_eq!(bw, vec![4.0, 16.0]);
+    }
+
+    /// SQLite 持久化：add / 更新 / del 都落盘，重新 open_db 后还在，`next_id` 续号。
+    #[test]
+    fn sqlite_persists_add_update_del_and_reopen() {
+        let dir = std::env::temp_dir().join(format!("rlinker-wl-db-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("white_list.db");
+        let _ = std::fs::remove_file(&path);
+        let ps = path.to_string_lossy().to_string();
+
+        let a = WhiteListStore::new();
+        assert!(a.open_db(&ps), "open_db 失败：{ps}");
+        // 新增（Id=0 → 分配 Id=1）
+        let mut info = WhiteListInfo {
+            r#type: TYPE_RELAY.to_string(),
+            user_id: "u1".to_string(),
+            machine_id: "m1".to_string(),
+            name: "名称1".to_string(),
+            remark: "备注1".to_string(),
+            nodes: vec!["nodeA".to_string(), "*".to_string()],
+            bandwidth: 12.5,
+            trade_no: "T1".to_string(),
+            ..Default::default()
+        };
+        assert!(a.add(&info));
+        // 更新（Id=1 → 只改 8 字段；Type/TradeNo/AddTime 不变）
+        info.id = 1;
+        info.name = "名称2".to_string();
+        info.remark = "备注2".to_string();
+        info.nodes = vec!["nodeB".to_string()];
+        info.bandwidth = 3.5;
+        info.user_id = "u2".to_string();
+        info.machine_id = "m2".to_string();
+        info.r#type = "Ignored".to_string();
+        info.trade_no = "T9".to_string();
+        assert!(a.add(&info));
+        drop(a);
+
+        // 重新打开（= 进程重启）：内存从库里载入
+        let b = WhiteListStore::new();
+        assert!(b.open_db(&ps));
+        let page = b.page(&WhiteListPageRequestInfo {
+            r#type: TYPE_RELAY.to_string(),
+            machine_id: String::new(),
+            name: String::new(),
+            remark: String::new(),
+            page: 1,
+            size: 10,
+        });
+        assert_eq!(page.count, 1, "重开后应只有 1 条");
+        let got = &page.list[0];
+        assert_eq!(got.id, 1);
+        assert_eq!(got.r#type, TYPE_RELAY, "Type 不应被 UpdateMany 改掉");
+        assert_eq!(got.trade_no, "T1", "TradeNo 不应被改掉");
+        assert_eq!(got.name, "名称2");
+        assert_eq!(got.remark, "备注2");
+        assert_eq!(got.nodes, vec!["nodeB".to_string()]);
+        assert!((got.bandwidth - 3.5).abs() < 1e-9);
+        assert_eq!(got.user_id, "u2");
+        assert_eq!(got.machine_id, "m2");
+        assert_ne!(got.add_time.ticks, 0, "AddTime 应已落盘（DateTime.ToBinary 往返）");
+        // next_id 续号：再 add 得 Id=2（不撞已有 Id）
+        let mut n2 = WhiteListInfo {
+            r#type: TYPE_REVERSE.to_string(),
+            user_id: "u3".to_string(),
+            name: "n3".to_string(),
+            ..Default::default()
+        };
+        assert!(b.add(&n2));
+        n2.id = 2;
+        assert!(b.del(1), "del 应删到");
+        drop(b);
+
+        let c = WhiteListStore::new();
+        assert!(c.open_db(&ps));
+        let page = c.page(&WhiteListPageRequestInfo {
+            r#type: TYPE_REVERSE.to_string(),
+            machine_id: String::new(),
+            name: String::new(),
+            remark: String::new(),
+            page: 1,
+            size: 10,
+        });
+        assert_eq!(page.count, 1);
+        assert_eq!(page.list[0].id, 2, "新 id 应续号成 2");
+        assert_eq!(page.list[0].name, "n3");
+        let relay = c.page(&WhiteListPageRequestInfo {
+            r#type: TYPE_RELAY.to_string(),
+            machine_id: String::new(),
+            name: String::new(),
+            remark: String::new(),
+            page: 1,
+            size: 10,
+        });
+        assert_eq!(relay.count, 0, "del 应已落盘");
+        drop(c);
+        let _ = std::fs::remove_file(&path);
     }
 }

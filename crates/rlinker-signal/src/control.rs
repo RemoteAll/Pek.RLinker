@@ -1122,6 +1122,11 @@ impl SignalState {
         self.white_list.set_config(type_, value);
     }
 
+    /// 打开白名单 SQLite 库（`--wlist-db`；失败只告警，回落内存表）。
+    pub fn open_white_list_db(&self, path: &str) -> bool {
+        self.white_list.open_db(path)
+    }
+
     /// C# `signCaching.Get(cache)`：同组的所有已登录客户端（除 `except` 自己），返回 (机 ID, 连接)。
     fn group_peers(&self, from: &str, except: &str) -> Vec<(String, MessengerConn)> {
         let map = self.clients.lock().unwrap();
