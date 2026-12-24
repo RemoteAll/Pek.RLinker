@@ -1244,6 +1244,12 @@ pub struct AppState {
     pub access_bits: Mutex<Option<rlinker_core::access_signal::BitArrayWire>>,
     /// API 口令（C# `IApiStore.ApiPassword`，由 `3007 SetApiPassword` 下发）
     pub api_password: Mutex<Option<String>>,
+    /// 计划任务表（C# `IPlanStore`：`Add/Get(category)/Remove(id)`）
+    pub plans: Mutex<Vec<rlinker_core::plan_signal::PlanInfo>>,
+    /// 端口转发记录（C# `IForwardClientStore` 的对应物；`2404 Get` 回的就是它）
+    pub forward_items: Mutex<Vec<rlinker_core::forward_signal::ForwardItemInfo>>,
+    /// 网络唤醒记录（C# `IWakeupClientStore` 的对应物）
+    pub wakeups: Mutex<Vec<rlinker_core::wakeup_signal::WakeupInfo>>,
     /// SOCKS5 监听端口（C# `ISocks5Store.Port`，由 `2904 Update` 下发）
     pub socks5_port: Mutex<i32>,
     /// SOCKS5 是否在跑（C# `ISocks5Store.Running`，由 `2900 Run` / `2902 Stop` 改）
@@ -3890,7 +3896,514 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
 
+    // ---- /api/plan/*（C# `PlanMessengerIds` 3201~3206 的发起侧 + 本机计划任务表）----
+    if method == "GET" && path == "/api/plan/list" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let target = query_param(query, "machine_id").unwrap_or_default();
+        let category = query_param(query, "category").unwrap_or_default();
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let items = if target.is_empty() || target == my_id {
+            let all = state.plans.lock().unwrap().clone();
+            if category.is_empty() {
+                all
+            } else {
+                all.into_iter().filter(|p| p.category == category).collect()
+            }
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.plan_get_forward(&target, &category).await,
+                None => {
+                    return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#)
+                        .await
+                }
+            }
+        };
+        let list: Vec<serde_json::Value> = items.iter().map(plan_json).collect();
+        let resp = serde_json::json!({"ok": true, "list": list});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/plan/add" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let target = v
+            .get("machine_id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let mut plan = plan_from_json(&v);
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let plan_id_for_resp;
+        let ok = if target.is_empty() || target == my_id {
+            let mut g = state.plans.lock().unwrap();
+            if plan.id <= 0 {
+                plan.id = g.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+            }
+            plan_id_for_resp = plan.id;
+            g.push(plan);
+            true
+        } else {
+            plan_id_for_resp = plan.id;
+            match state.get_transfer() {
+                Some(t) => t.signal.plan_add_forward(&target, &plan).await,
+                None => false,
+            }
+        };
+        let resp = serde_json::json!({"ok": ok, "id": plan_id_for_resp});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/plan/remove" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let target = v
+            .get("machine_id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let plan_id = v.get("plan_id").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let ok = if target.is_empty() || target == my_id {
+            let mut g = state.plans.lock().unwrap();
+            let before = g.len();
+            g.retain(|p| p.id != plan_id);
+            g.len() != before
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.plan_remove_forward(&target, plan_id).await,
+                None => false,
+            }
+        };
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+
+    // ---- /api/forward/*（C# `ForwardMessengerIds` 2403~2412 的发起侧 + 本机转发记录表）----
+    if method == "GET" && path == "/api/forward/list" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let target = query_param(query, "machine_id").unwrap_or_default();
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let items = if target.is_empty() || target == my_id {
+            state.forward_items.lock().unwrap().clone()
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.forward_get_forward(&target).await,
+                None => {
+                    return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#)
+                        .await
+                }
+            }
+        };
+        let list: Vec<serde_json::Value> = items.iter().map(forward_item_json).collect();
+        let resp = serde_json::json!({"ok": true, "list": list});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/forward/add" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let target = v.get("machine_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let info = forward_item_from_json(&v);
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let ok = if target.is_empty() || target == my_id {
+            state.forward_items.lock().unwrap().push(info.clone());
+            true
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.forward_add_forward(&target, &info).await,
+                None => false,
+            }
+        };
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/forward/remove" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let target = v.get("machine_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let id = v.get("Id").or_else(|| v.get("id")).and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let ok = if target.is_empty() || target == my_id {
+            let mut g = state.forward_items.lock().unwrap();
+            let before = g.len();
+            g.retain(|f| f.id != id as i64);
+            g.len() != before
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.forward_remove_forward(&target, id).await,
+                None => false,
+            }
+        };
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/forward/test" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let target = v.get("machine_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let mut entries: Vec<(String, Vec<rlinker_core::forward_signal::ForwardTestInfo>)> =
+            Vec::new();
+        if let Some(arr) = v.get("list").and_then(|x| x.as_array()) {
+            let mut list = Vec::new();
+            for it in arr {
+                let ep = it
+                    .get("Target")
+                    .or_else(|| it.get("target"))
+                    .and_then(|x| x.as_str())
+                    .and_then(parse_host_port);
+                list.push(rlinker_core::forward_signal::ForwardTestInfo {
+                    target: ep,
+                    msg: String::new(),
+                });
+            }
+            entries.push((target.clone(), list));
+        }
+        let res = match state.get_transfer() {
+            Some(t) => t.signal.forward_test_forward(&entries).await,
+            None => {
+                return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#)
+                    .await
+            }
+        };
+        let out: Vec<serde_json::Value> = res
+            .into_iter()
+            .map(|(k, v)| {
+                serde_json::json!({
+                    "MachineId": k,
+                    "List": v.iter().map(|t| serde_json::json!({
+                        "Target": t.target.map(|(ip, port)| format!("{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], port)),
+                        "Msg": t.msg,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let resp = serde_json::json!({"ok": true, "list": out});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+
+    // ---- /api/wakeup/*（C# `WakeupMessengerIds` 3401~3412 的发起侧 + 本机唤醒记录表）----
+    if method == "GET" && path == "/api/wakeup/list" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let target = query_param(query, "machine_id").unwrap_or_default();
+        let kind: u8 = query_param(query, "type").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let str_ = query_param(query, "str").unwrap_or_default();
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let items = if target.is_empty() || target == my_id {
+            let all = state.wakeups.lock().unwrap().clone();
+            all.into_iter()
+                .filter(|w| kind == 0 || w.kind == kind)
+                .filter(|w| {
+                    str_.is_empty()
+                        || w.name.contains(&str_)
+                        || w.value.contains(&str_)
+                        || w.remark.contains(&str_)
+                })
+                .collect()
+        } else {
+            match state.get_transfer() {
+                Some(t) => {
+                    let search = rlinker_core::wakeup_signal::WakeupSearchInfo {
+                        kind,
+                        str_: str_.clone(),
+                    };
+                    t.signal.wakeup_get_forward(&target, &search).await
+                }
+                None => {
+                    return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#)
+                        .await
+                }
+            }
+        };
+        let list: Vec<serde_json::Value> = items.iter().map(wakeup_json).collect();
+        let resp = serde_json::json!({"ok": true, "list": list});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/wakeup/add" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let target = v.get("machine_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let info = wakeup_from_json(&v);
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let ok = if target.is_empty() || target == my_id {
+            state.wakeups.lock().unwrap().push(info.clone());
+            true
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.wakeup_add_forward(&target, &info).await,
+                None => false,
+            }
+        };
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/wakeup/remove" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let target = v.get("machine_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let ok = if target.is_empty() || target == my_id {
+            let mut g = state.wakeups.lock().unwrap();
+            let before = g.len();
+            g.retain(|w| w.id != id);
+            g.len() != before
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.wakeup_remove_forward(&target, &id).await,
+                None => false,
+            }
+        };
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/wakeup/send" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let target = v.get("machine_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let info = rlinker_core::wakeup_signal::WakeupSendInfo {
+            id: v.get("Id").or_else(|| v.get("id")).and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            kind: v.get("Type").or_else(|| v.get("type")).and_then(|x| x.as_u64()).unwrap_or(0) as u8,
+            value: v.get("Value").or_else(|| v.get("value")).and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            content: v.get("Content").or_else(|| v.get("content")).and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            ms: v.get("Ms").or_else(|| v.get("ms")).and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+        };
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let ok = if target.is_empty() || target == my_id {
+            log::info!(
+                "Wakeup Send（本机）：id={} type={} value={}（WOL/COM/HID 实际发送未移植）",
+                info.id,
+                info.kind,
+                info.value
+            );
+            true
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.wakeup_send_forward(&target, &info).await,
+                None => false,
+            }
+        };
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+
     respond_json(&mut stream, 404, r#"{"ok":false,"error":"not found"}"#).await
+}
+
+/// 解析 `"ip:port"` 为 IPv4 + 端口（`/api/forward/test` 的入参）。
+fn parse_host_port(s: &str) -> Option<([u8; 4], u16)> {
+    let (ip, port) = s.rsplit_once(':')?;
+    let port: u16 = port.parse().ok()?;
+    let v: std::net::Ipv4Addr = ip.parse().ok()?;
+    Some((v.octets(), port))
+}
+
+/// `ForwardInfo`（`linker.messenger.forward`）→ JSON（字段名照 C# PascalCase）。
+fn forward_item_json(f: &rlinker_core::forward_signal::ForwardItemInfo) -> serde_json::Value {
+    serde_json::json!({
+        "Id": f.id,
+        "Name": f.name,
+        "MachineId": f.machine_id,
+        "GroupId": f.group_id,
+        "MachineName": f.machine_name,
+        "BindIPAddress": f.bind_ip_address.map(|b| format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]))
+            .unwrap_or_else(|| "0.0.0.0".to_string()),
+        "Port": f.port,
+        "TargetEP": f.target_ep.map(|(ip, port)| format!("{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], port))
+            .unwrap_or_default(),
+        "Started": f.started,
+        "BufferSize": f.buffer_size,
+        "Msg": f.msg,
+        "TargetMsg": f.target_msg,
+    })
+}
+
+/// JSON → `ForwardInfo`（字段名照 C# PascalCase；缺字段用默认值）。
+fn forward_item_from_json(
+    v: &serde_json::Value,
+) -> rlinker_core::forward_signal::ForwardItemInfo {
+    let gs = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let mut it = rlinker_core::forward_signal::ForwardItemInfo::default();
+    it.id = v.get("Id").and_then(|x| x.as_i64()).unwrap_or(0);
+    it.name = gs("Name");
+    it.machine_id = gs("MachineId");
+    it.group_id = gs("GroupId");
+    it.machine_name = gs("MachineName");
+    if let Some(b) = v.get("BindIPAddress").and_then(|x| x.as_str()) {
+        if let Ok(ip) = b.parse::<std::net::Ipv4Addr>() {
+            it.bind_ip_address = Some(ip.octets());
+        }
+    }
+    it.port = v.get("Port").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+    if let Some(t) = v.get("TargetEP").and_then(|x| x.as_str()) {
+        it.target_ep = parse_host_port(t);
+    }
+    it.started = v.get("Started").and_then(|x| x.as_bool()).unwrap_or(false);
+    it.buffer_size = v.get("BufferSize").and_then(|x| x.as_u64()).unwrap_or(3) as u8;
+    it.msg = gs("Msg");
+    it.target_msg = gs("TargetMsg");
+    it
+}
+
+/// `WakeupInfo` → JSON（字段名照 C# PascalCase）。
+fn wakeup_json(w: &rlinker_core::wakeup_signal::WakeupInfo) -> serde_json::Value {
+    serde_json::json!({
+        "Id": w.id,
+        "Type": w.kind,
+        "Name": w.name,
+        "Value": w.value,
+        "Content": w.content,
+        "Remark": w.remark,
+        "Running": w.running,
+    })
+}
+
+/// JSON → `WakeupInfo`（缺字段用默认值）。
+fn wakeup_from_json(v: &serde_json::Value) -> rlinker_core::wakeup_signal::WakeupInfo {
+    let gs = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    rlinker_core::wakeup_signal::WakeupInfo {
+        id: gs("Id"),
+        kind: v.get("Type").and_then(|x| x.as_u64()).unwrap_or(0) as u8,
+        name: gs("Name"),
+        value: gs("Value"),
+        content: gs("Content"),
+        remark: gs("Remark"),
+        running: v.get("Running").and_then(|x| x.as_bool()).unwrap_or(false),
+    }
+}
+
+/// `PlanInfo` → JSON（字段名照 C# PascalCase）。
+fn plan_json(p: &rlinker_core::plan_signal::PlanInfo) -> serde_json::Value {
+    serde_json::json!({
+        "Id": p.id,
+        "Category": p.category,
+        "Key": p.key,
+        "Handle": p.handle,
+        "Value": p.value,
+        "Disabled": p.disabled,
+        "TriggerHandle": p.trigger_handle,
+        "Method": p.method,
+        "Rule": p.rule,
+    })
+}
+
+/// JSON → `PlanInfo`（缺字段用默认值）。
+fn plan_from_json(v: &serde_json::Value) -> rlinker_core::plan_signal::PlanInfo {
+    let gs = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    rlinker_core::plan_signal::PlanInfo {
+        id: v.get("Id").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+        category: gs("Category"),
+        key: gs("Key"),
+        handle: gs("Handle"),
+        value: gs("Value"),
+        disabled: v.get("Disabled").and_then(|x| x.as_bool()).unwrap_or(false),
+        trigger_handle: gs("TriggerHandle"),
+        method: v.get("Method").and_then(|x| x.as_u64()).unwrap_or(0) as u8,
+        rule: gs("Rule"),
+    }
 }
 
 /// 端口映射状态快照（供 GET /api/portmap 与 /api/status 使用）。

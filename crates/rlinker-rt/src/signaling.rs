@@ -47,6 +47,19 @@ use rlinker_core::tuntap_signal::{
     TT_SUBSCRIBE_FORWARD_TEST_FORWARD, TT_UPDATE, TT_UPDATE_FORWARD,
 };
 use rlinker_core::socks5_signal::{self as s5, Socks5Info};
+use rlinker_core::forward_signal::{
+    self as fd, forward_test_dict_payload, parse_forward_list, parse_forward_test_dict,
+    ForwardAddForwardInfo, ForwardItemInfo, ForwardRemoveForwardInfo, ForwardTestInfo,
+};
+use rlinker_core::wakeup_signal::{
+    self as wu, parse_wakeup_list, WakeupInfo, WakeupSearchInfo,
+    WakeupSearchForwardInfo, WakeupAddForwardInfo, WakeupRemoveForwardInfo, WakeupSendInfo,
+    WakeupSendForwardInfo,
+};
+use rlinker_core::plan_signal::{
+    self as pl, parse_plan_list, PlanAddInfo, PlanGetInfo, PlanInfo,
+    PlanRemoveInfo,
+};
 use rlinker_core::access_signal::{
     self as acc, AccessBitsUpdateInfo, AccessUpdateInfo, ApiPasswordUpdateInfo,
 };
@@ -141,6 +154,37 @@ pub enum SignalEvent {
     SetApiPassword { password: String },
     /// AccessMessenger `AccessStrUpdate`(3009)：同组某端下发权限位图（C# `accessStore.SetAccess`）
     AccessBitsUpdate { info: AccessBitsUpdateInfo },
+    /// ForwardMessenger 的「要回包」直连消息（`2404 Get` / `2409 Test`）
+    ForwardRequest {
+        id: u16,
+        payload: Vec<u8>,
+        respond: oneshot::Sender<Option<Vec<u8>>>,
+    },
+    /// ForwardMessenger 的「不回包」直连消息（`2405 Add` / `2407 Remove` / `2411 SubTest`）
+    ForwardNotify { id: u16, payload: Vec<u8> },
+    /// WakeupMessenger 的「要回包」直连消息（`3401 Get` / `3409 Coms` / `3411 Hids`）
+    WakeupRequest {
+        id: u16,
+        payload: Vec<u8>,
+        respond: oneshot::Sender<Option<Vec<u8>>>,
+    },
+    /// WakeupMessenger 的「不回包」直连消息（`3403 Add` / `3405 Remove` / `3407 Send`）
+    WakeupNotify { id: u16, payload: Vec<u8> },
+    /// PlanMessenger `Get`(3205)：同组某端要本机某个分类的计划任务（应答 = `List<PlanInfo>`）
+    PlanGet {
+        info: PlanGetInfo,
+        respond: oneshot::Sender<Option<Vec<u8>>>,
+    },
+    /// PlanMessenger `Add`(3201)：同组某端给本机加一条计划任务（应答 `[1]`）
+    PlanAdd {
+        info: PlanAddInfo,
+        respond: oneshot::Sender<Option<Vec<u8>>>,
+    },
+    /// PlanMessenger `Remove`(3203)：同组某端删本机一条计划任务（应答 `[1]`）
+    PlanRemove {
+        info: PlanRemoveInfo,
+        respond: oneshot::Sender<Option<Vec<u8>>>,
+    },
     /// Socks5Messenger `Run`(2900) / `Stop`(2902)：同组某端让本机启/停 SOCKS5 监听（C# `Socks5Transfer.Retstart/Stop`）
     Socks5Run,
     Socks5Stop,
@@ -257,6 +301,230 @@ impl SignalClient {
         self.messenger
             .send_only(s5::SOCKS5_UPDATE_FORWARD, info.serialize())
             .await
+    }
+
+    /// `ForwardMessengerIds.GetForward`（2403）：载荷 `string(目标)` → 对端回 `List<ForwardInfo>`。
+    pub async fn forward_get_forward(&self, to: &str) -> Vec<ForwardItemInfo> {
+        let resp = self
+            .messenger
+            .send_reply(fd::FORWARD_GET_FORWARD, string_payload(to), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK || resp.payload.is_empty() {
+            log::debug!("Forward GetForward 无数据：对端={to} 响应码={}", resp.code);
+            return Vec::new();
+        }
+        match parse_forward_list(&resp.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!(
+                    "Forward GetForward 响应解析失败（对端={to}，{} 字节）: {e}",
+                    resp.payload.len()
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    /// `ForwardMessengerIds.AddForward`（2406，`SendOnly`，不回包）。
+    pub async fn forward_add_forward(&self, to: &str, info: &ForwardItemInfo) -> bool {
+        let wire = ForwardAddForwardInfo {
+            machine_id: to.to_string(),
+            data: Some(Box::new(info.clone())),
+        };
+        self.messenger
+            .send_only(fd::FORWARD_ADD_FORWARD, wire.serialize())
+            .await
+    }
+
+    /// `ForwardMessengerIds.RemoveForward`（2408，`SendOnly`，不回包）。
+    pub async fn forward_remove_forward(&self, to: &str, id: i32) -> bool {
+        let wire = ForwardRemoveForwardInfo {
+            machine_id: to.to_string(),
+            id,
+        };
+        self.messenger
+            .send_only(fd::FORWARD_REMOVE_FORWARD, wire.serialize())
+            .await
+    }
+
+    /// `ForwardMessengerIds.SubTestForward`（2412，`SendOnly`，不回包）。
+    pub async fn forward_sub_test_forward(&self, to: &str) -> bool {
+        self.messenger
+            .send_only(fd::FORWARD_SUB_TEST_FORWARD, string_payload(to))
+            .await
+    }
+
+    /// `ForwardMessengerIds.TestForward`（2410）：收 `Dictionary<string, List<ForwardTestInfo>>`。
+    pub async fn forward_test_forward(
+        &self,
+        entries: &[(String, Vec<ForwardTestInfo>)],
+    ) -> Vec<(String, Vec<ForwardTestInfo>)> {
+        let resp = self
+            .messenger
+            .send_reply(
+                fd::FORWARD_TEST_FORWARD,
+                forward_test_dict_payload(entries),
+                SIGNAL_TIMEOUT,
+            )
+            .await;
+        if resp.code != RESPONSE_CODE_OK || resp.payload.is_empty() {
+            log::debug!("Forward TestForward 无数据：响应码={}", resp.code);
+            return Vec::new();
+        }
+        match parse_forward_test_dict(&resp.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!(
+                    "Forward TestForward 响应解析失败（{} 字节）: {e}",
+                    resp.payload.len()
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    /// `WakeupMessengerIds.GetForward`（3402）    /// `WakeupMessengerIds.GetForward`（3402）：载荷 = `WakeupSearchForwardInfo` → 对端回 `List<WakeupInfo>`。
+    pub async fn wakeup_get_forward(&self, to: &str, search: &WakeupSearchInfo) -> Vec<WakeupInfo> {
+        let info = WakeupSearchForwardInfo {
+            machine_id: to.to_string(),
+            data: Some(Box::new(search.clone())),
+        };
+        let resp = self
+            .messenger
+            .send_reply(wu::WAKEUP_GET_FORWARD, info.serialize(), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK || resp.payload.is_empty() {
+            log::debug!("Wakeup GetForward 无数据：对端={to} 响应码={}", resp.code);
+            return Vec::new();
+        }
+        match parse_wakeup_list(&resp.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!(
+                    "Wakeup GetForward 响应解析失败（对端={to}，{} 字节）: {e}",
+                    resp.payload.len()
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    /// `WakeupMessengerIds.AddForward`（3404，`SendOnly`，不回包）。
+    pub async fn wakeup_add_forward(&self, to: &str, info: &WakeupInfo) -> bool {
+        let wire = WakeupAddForwardInfo {
+            machine_id: to.to_string(),
+            data: Some(Box::new(info.clone())),
+        };
+        self.messenger
+            .send_only(wu::WAKEUP_ADD_FORWARD, wire.serialize())
+            .await
+    }
+
+    /// `WakeupMessengerIds.RemoveForward`（3406，`SendOnly`，不回包）。
+    pub async fn wakeup_remove_forward(&self, to: &str, id: &str) -> bool {
+        let wire = WakeupRemoveForwardInfo {
+            machine_id: to.to_string(),
+            id: id.to_string(),
+        };
+        self.messenger
+            .send_only(wu::WAKEUP_REMOVE_FORWARD, wire.serialize())
+            .await
+    }
+
+    /// `WakeupMessengerIds.SendForward`（3408，`SendOnly`，不回包）。
+    pub async fn wakeup_send_forward(&self, to: &str, info: &WakeupSendInfo) -> bool {
+        let wire = WakeupSendForwardInfo {
+            machine_id: to.to_string(),
+            data: Some(Box::new(info.clone())),
+        };
+        self.messenger
+            .send_only(wu::WAKEUP_SEND_FORWARD, wire.serialize())
+            .await
+    }
+
+    /// `WakeupMessengerIds.ComsForward`（3410）→ 对端串口名 `List<string>`。
+    pub async fn wakeup_coms_forward(&self, to: &str) -> Vec<String> {
+        self.wakeup_str_forward(wu::WAKEUP_COMS_FORWARD, "ComsForward", to)
+            .await
+    }
+
+    /// `WakeupMessengerIds.HidsForward`（3412）→ 对端 HID 设备 ID `List<string>`。
+    pub async fn wakeup_hids_forward(&self, to: &str) -> Vec<String> {
+        self.wakeup_str_forward(wu::WAKEUP_HIDS_FORWARD, "HidsForward", to)
+            .await
+    }
+
+    async fn wakeup_str_forward(&self, id: u16, name: &str, to: &str) -> Vec<String> {
+        let resp = self
+            .messenger
+            .send_reply(id, string_payload(to), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK || resp.payload.is_empty() {
+            log::debug!("{name} 无数据：对端={to} 响应码={}", resp.code);
+            return Vec::new();
+        }
+        match parse_mesh_nodes_payload(&resp.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!(
+                    "{name} 响应解析失败（对端={to}，{} 字节）: {e}",
+                    resp.payload.len()
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    /// `PlanMessengerIds.GetForward`（3206，`SendReply`）    /// `PlanMessengerIds.GetForward`（3206，`SendReply`）：载荷 = `PlanGetInfo` → 对端回 `List<PlanInfo>`。
+    pub async fn plan_get_forward(&self, to: &str, category: &str) -> Vec<PlanInfo> {
+        let info = PlanGetInfo {
+            machine_id: to.to_string(),
+            category: category.to_string(),
+        };
+        let resp = self
+            .messenger
+            .send_reply(pl::PLAN_GET_FORWARD, info.serialize(), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK || resp.payload.is_empty() {
+            log::debug!("Plan GetForward 无数据：对端={to} 响应码={}", resp.code);
+            return Vec::new();
+        }
+        match parse_plan_list(&resp.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!(
+                    "Plan GetForward 响应解析失败（对端={to}，{} 字节）: {e}",
+                    resp.payload.len()
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    /// `PlanMessengerIds.AddForward`（3202，`SendReply`）：载荷 = `PlanAddInfo` → 对端回 `[1]`。
+    pub async fn plan_add_forward(&self, to: &str, plan: &PlanInfo) -> bool {
+        let info = PlanAddInfo {
+            machine_id: to.to_string(),
+            plan: Some(Box::new(plan.clone())),
+        };
+        let resp = self
+            .messenger
+            .send_reply(pl::PLAN_ADD_FORWARD, info.serialize(), SIGNAL_TIMEOUT)
+            .await;
+        resp.code == RESPONSE_CODE_OK && resp.payload.as_slice() == HELPER_TRUE
+    }
+
+    /// `PlanMessengerIds.RemoveForward`（3204，`SendReply`）：载荷 = `PlanRemoveInfo` → 对端回 `[1]`。
+    pub async fn plan_remove_forward(&self, to: &str, plan_id: i32) -> bool {
+        let info = PlanRemoveInfo {
+            machine_id: to.to_string(),
+            plan_id,
+        };
+        let resp = self
+            .messenger
+            .send_reply(pl::PLAN_REMOVE_FORWARD, info.serialize(), SIGNAL_TIMEOUT)
+            .await;
+        resp.code == RESPONSE_CODE_OK && resp.payload.as_slice() == HELPER_TRUE
     }
 
     /// `AccessMessengerIds.AccessForward`（3004，`SendReply`）：载荷 = `AccessUpdateInfo`
@@ -1534,6 +1802,115 @@ async fn handle_inbound(
                 req.wrap.payload.len()
             ),
         },
+        pl::PLAN_GET | pl::PLAN_ADD | pl::PLAN_REMOVE => {
+            // C# `PlanClientMessenger.{Get,Add,Remove}`：读/写本机计划任务，`connection.Write(...)` 回包
+            let (otx, orx) = oneshot::channel();
+            let sent = if req.wrap.messenger_id == pl::PLAN_GET {
+                match PlanGetInfo::deserialize(&req.wrap.payload) {
+                    Ok(Some(info)) => ev_tx.send(SignalEvent::PlanGet { info, respond: otx }).await.is_ok(),
+                    other => {
+                        log::warn!("Plan Get 载荷解析失败：{other:?}");
+                        false
+                    }
+                }
+            } else if req.wrap.messenger_id == pl::PLAN_ADD {
+                match PlanAddInfo::deserialize(&req.wrap.payload) {
+                    Ok(Some(info)) => ev_tx.send(SignalEvent::PlanAdd { info, respond: otx }).await.is_ok(),
+                    other => {
+                        log::warn!("Plan Add 载荷解析失败：{other:?}");
+                        false
+                    }
+                }
+            } else {
+                match PlanRemoveInfo::deserialize(&req.wrap.payload) {
+                    Ok(Some(info)) => {
+                        ev_tx.send(SignalEvent::PlanRemove { info, respond: otx }).await.is_ok()
+                    }
+                    other => {
+                        log::warn!("Plan Remove 载荷解析失败：{other:?}");
+                        false
+                    }
+                }
+            };
+            if !sent {
+                req.respond(RESPONSE_CODE_ERROR, Vec::new());
+                return;
+            }
+            tokio::spawn(async move {
+                let (code, payload) = match orx.await {
+                    Ok(Some(p)) => (RESPONSE_CODE_OK, p),
+                    Ok(None) => (RESPONSE_CODE_ERROR, Vec::new()),
+                    Err(_) => return,
+                };
+                req.respond(code, payload);
+            });
+        }
+        fd::FORWARD_GET | fd::FORWARD_TEST => {
+            // C# `ForwardClientMessenger.Get`(2404) / `Test`(2409)：`connection.Write(...)` 回包
+            let (otx, orx) = oneshot::channel();
+            if ev_tx
+                .send(SignalEvent::ForwardRequest {
+                    id: req.wrap.messenger_id,
+                    payload: req.wrap.payload.clone(),
+                    respond: otx,
+                })
+                .await
+                .is_err()
+            {
+                req.respond(RESPONSE_CODE_ERROR, Vec::new());
+                return;
+            }
+            tokio::spawn(async move {
+                let (code, payload) = match orx.await {
+                    Ok(Some(p)) => (RESPONSE_CODE_OK, p),
+                    Ok(None) => (RESPONSE_CODE_ERROR, Vec::new()),
+                    Err(_) => return,
+                };
+                req.respond(code, payload);
+            });
+        }
+        fd::FORWARD_ADD | fd::FORWARD_REMOVE | fd::FORWARD_SUB_TEST => {
+            // C# `ForwardClientMessenger.{Add,Remove,SubTest}`：不回包
+            let _ = ev_tx
+                .send(SignalEvent::ForwardNotify {
+                    id: req.wrap.messenger_id,
+                    payload: req.wrap.payload.clone(),
+                })
+                .await;
+        }
+        wu::WAKEUP_GET | wu::WAKEUP_COMS | wu::WAKEUP_HIDS => {
+            // C# `WakeupClientMessenger.{Get,Coms,Hids}`：`connection.Write(...)` 回包
+            let (otx, orx) = oneshot::channel();
+            if ev_tx
+                .send(SignalEvent::WakeupRequest {
+                    id: req.wrap.messenger_id,
+                    payload: req.wrap.payload.clone(),
+                    respond: otx,
+                })
+                .await
+                .is_err()
+            {
+                req.respond(RESPONSE_CODE_ERROR, Vec::new());
+                return;
+            }
+            tokio::spawn(async move {
+                let (code, payload) = match orx.await {
+                    Ok(Some(p)) => (RESPONSE_CODE_OK, p),
+                    Ok(None) => (RESPONSE_CODE_ERROR, Vec::new()),
+                    Err(_) => return,
+                };
+                req.respond(code, payload);
+            });
+        }
+        wu::WAKEUP_ADD | wu::WAKEUP_REMOVE | wu::WAKEUP_SEND => {
+            // C# `WakeupClientMessenger.{Add,Remove,Send}`：不回包
+            let _ = ev_tx
+                .send(SignalEvent::WakeupNotify {
+                    id: req.wrap.messenger_id,
+                    payload: req.wrap.payload.clone(),
+                })
+                .await;
+        }
         acc::ACCESS | acc::ACCESS_UPDATE => {
             // C# `AccessClientMessenger.AccessUpdate` / `AccessClientMessenger.Access`：什么都不做，回 `[1]`
             req.respond(RESPONSE_CODE_OK, HELPER_TRUE.to_vec());

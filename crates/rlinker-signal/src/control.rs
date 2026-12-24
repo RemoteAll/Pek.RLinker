@@ -19,6 +19,15 @@ use rlinker_core::messenger::{
     RESPONSE_CODE_OK,
 };
 use rlinker_core::socks5_signal::{self as s5, Socks5Info};
+use rlinker_core::forward_signal::{
+    self as fd, parse_forward_test_dict, parse_forward_test_list, forward_test_dict_payload,
+    forward_test_list_payload, ForwardAddForwardInfo, ForwardRemoveForwardInfo, ForwardTestInfo,
+};
+use rlinker_core::wakeup_signal::{
+    self as wu, WakeupAddForwardInfo, WakeupRemoveForwardInfo, WakeupSearchForwardInfo,
+    WakeupSendForwardInfo,
+};
+use rlinker_core::plan_signal;
 use rlinker_core::access_signal::{
     self as acc, AccessBitsUpdateInfo, AccessUpdateInfo, ApiPasswordUpdateInfo,
 };
@@ -2699,6 +2708,374 @@ async fn handle_messenger(
                 let payload = wrap.payload.clone();
                 tokio::spawn(async move {
                     to.conn.send_only(s5::SOCKS5_UPDATE, payload).await;
+                });
+            }
+            fd::FORWARD_GET_FORWARD => {
+                // C# `ForwardServerMessenger.GetForward`(2403)：载荷 = `string(目标)` →
+                // `SendReply 2404`（同载荷）→ OK 时回数据；**找不到目标不回包**（C# 无 else 分支）
+                let target = match parse_string_payload(&wrap.payload) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        log::warn!("Forward GetForward 载荷解析失败（{} 字节）: {e}", wrap.payload.len());
+                        continue;
+                    }
+                };
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("Forward GetForward 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                match state.lookup(&from, &target) {
+                    Some((_, _, to)) => {
+                        let payload = wrap.payload.clone();
+                        tokio::spawn(async move {
+                            let resp = to
+                                .conn
+                                .send_reply(fd::FORWARD_GET, payload, SIGNAL_TIMEOUT)
+                                .await;
+                            if resp.code == RESPONSE_CODE_OK {
+                                send_resp(reply, request_id, RESPONSE_CODE_OK, resp.payload);
+                            } else {
+                                log::debug!(
+                                    "Forward GetForward：目标回 code={}，不回复",
+                                    resp.code
+                                );
+                            }
+                        });
+                    }
+                    None => {
+                        log::warn!(
+                            "Forward GetForward 找不到目标：{from} → {target}（不在线或不同组），不回包"
+                        );
+                    }
+                }
+            }
+            fd::FORWARD_ADD_FORWARD => {
+                // C# `AddForward`(2406)：取 `Data` → `SendOnly 2405`（载荷 = `serialize(Data)`）；不回包
+                let info = match ForwardAddForwardInfo::deserialize(&wrap.payload) {
+                    Ok(Some(v)) => v,
+                    other => {
+                        log::warn!("Forward AddForward 载荷解析失败：{other:?}");
+                        continue;
+                    }
+                };
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("Forward AddForward 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let Some((_, _, to)) = state.lookup(&from, &info.machine_id) else {
+                    log::warn!(
+                        "Forward AddForward 找不到目标：{from} → {}（不在线或不同组），忽略",
+                        info.machine_id
+                    );
+                    continue;
+                };
+                let payload = match &info.data {
+                    Some(d) => d.serialize(),
+                    // C# `serializer.Serialize(null)` = 对象头 `0xff`
+                    None => vec![0xff],
+                };
+                tokio::spawn(async move {
+                    to.conn.send_only(fd::FORWARD_ADD, payload).await;
+                });
+            }
+            fd::FORWARD_REMOVE_FORWARD => {
+                // C# `RemoveForward`(2408)：`SendOnly 2407`（载荷 = `serialize(int Id)`，即 4 字节 LE）
+                let info = match ForwardRemoveForwardInfo::deserialize(&wrap.payload) {
+                    Ok(Some(v)) => v,
+                    other => {
+                        log::warn!("Forward RemoveForward 载荷解析失败：{other:?}");
+                        continue;
+                    }
+                };
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("Forward RemoveForward 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let Some((_, _, to)) = state.lookup(&from, &info.machine_id) else {
+                    log::warn!(
+                        "Forward RemoveForward 找不到目标：{from} → {}（不在线或不同组），忽略",
+                        info.machine_id
+                    );
+                    continue;
+                };
+                let payload = info.id.to_le_bytes().to_vec();
+                tokio::spawn(async move {
+                    to.conn.send_only(fd::FORWARD_REMOVE, payload).await;
+                });
+            }
+            fd::FORWARD_SUB_TEST_FORWARD => {
+                // C# `SubTestForward`(2412)：载荷 = `string(目标)` → `SendOnly 2411`（空载荷）；不回包
+                let target = match parse_string_payload(&wrap.payload) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        log::warn!(
+                            "Forward SubTestForward 载荷解析失败（{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        continue;
+                    }
+                };
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("Forward SubTestForward 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let Some((_, _, to)) = state.lookup(&from, &target) else {
+                    log::warn!(
+                        "Forward SubTestForward 找不到目标：{from} → {target}（不在线或不同组），忽略"
+                    );
+                    continue;
+                };
+                tokio::spawn(async move {
+                    to.conn.send_only(fd::FORWARD_SUB_TEST, Vec::new()).await;
+                });
+            }
+            fd::FORWARD_TEST_FORWARD => {
+                // C# `TestForward`(2410)：载荷 = `Dictionary<string, List<ForwardTestInfo>>` →
+                // 对每个同组在线目标 `SendReply 2409`（3000ms）→ 汇总 OK 且 data 非空的结果回字典
+                let dict = match parse_forward_test_dict(&wrap.payload) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        log::warn!("Forward TestForward 载荷解析失败（{} 字节）: {e}", wrap.payload.len());
+                        continue;
+                    }
+                };
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("Forward TestForward 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let mut handles = Vec::new();
+                for (key, list) in dict {
+                    if let Some((_, _, to)) = state.lookup(&from, &key) {
+                        let payload = forward_test_list_payload(&list);
+                        let h = tokio::spawn(async move {
+                            let resp = to
+                                .conn
+                                .send_reply(
+                                    fd::FORWARD_TEST,
+                                    payload,
+                                    Duration::from_millis(3000),
+                                )
+                                .await;
+                            (resp.code, resp.payload)
+                        });
+                        handles.push((key, h));
+                    } else {
+                        log::debug!("Forward TestForward：{key} 不在线或不同组，跳过");
+                    }
+                }
+                tokio::spawn(async move {
+                    let mut out: Vec<(String, Vec<ForwardTestInfo>)> = Vec::new();
+                    for (key, h) in handles {
+                        match h.await {
+                            Ok((code, data)) if code == RESPONSE_CODE_OK && !data.is_empty() => {
+                                match parse_forward_test_list(&data) {
+                                    Ok(list) => out.push((key, list)),
+                                    Err(e) => log::warn!(
+                                        "Forward TestForward：{key} 应答解析失败（{} 字节）: {e}",
+                                        data.len()
+                                    ),
+                                }
+                            }
+                            Ok((code, _)) => {
+                                log::debug!("Forward TestForward：{key} 回 code={code}，丢弃")
+                            }
+                            Err(e) => log::warn!("Forward TestForward：{key} 任务失败: {e}"),
+                        }
+                    }
+                    send_resp(
+                        reply,
+                        request_id,
+                        RESPONSE_CODE_OK,
+                        forward_test_dict_payload(&out),
+                    );
+                });
+            }
+            wu::WAKEUP_GET_FORWARD => {
+                // C# `WakeupServerMessenger.GetForward`(3402)：载荷 = `WakeupSearchForwardInfo{MachineId, Data}`
+                // → `SendReply 3401` 对端（载荷 = `serialize(Data)`）→ OK 时回数据；
+                // **找不到目标 → 直接回空 `List<WakeupInfo>`**（C# else 分支 `connection.Write(...)`）
+                let info = match WakeupSearchForwardInfo::deserialize(&wrap.payload) {
+                    Ok(Some(v)) => v,
+                    other => {
+                        log::warn!("Wakeup GetForward 载荷解析失败：{other:?}");
+                        continue;
+                    }
+                };
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("Wakeup GetForward 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let search = info
+                    .data
+                    .as_ref()
+                    .map(|d| d.serialize())
+                    .unwrap_or_else(|| {
+                        rlinker_core::wakeup_signal::WakeupSearchInfo::default().serialize()
+                    });
+                match state.lookup(&from, &info.machine_id) {
+                    Some((_, _, to)) => {
+                        tokio::spawn(async move {
+                            let resp = to
+                                .conn
+                                .send_reply(wu::WAKEUP_GET, search, SIGNAL_TIMEOUT)
+                                .await;
+                            if resp.code == RESPONSE_CODE_OK {
+                                send_resp(reply, request_id, RESPONSE_CODE_OK, resp.payload);
+                            } else {
+                                log::debug!("Wakeup GetForward：目标回 code={}，不回复", resp.code);
+                            }
+                        });
+                    }
+                    None => {
+                        log::warn!(
+                            "Wakeup GetForward 找不到目标：{from} → {}（不在线或不同组），回空列表",
+                            info.machine_id
+                        );
+                        send_resp(
+                            reply,
+                            request_id,
+                            RESPONSE_CODE_OK,
+                            rlinker_core::wakeup_signal::wakeup_list_payload(&[]),
+                        );
+                    }
+                }
+            }
+            wu::WAKEUP_ADD_FORWARD | wu::WAKEUP_REMOVE_FORWARD | wu::WAKEUP_SEND_FORWARD => {
+                // C# `AddForward`(3404) / `RemoveForward`(3406) / `SendForward`(3408)：
+                // 取 `Data`（或 `Id`）→ `SendOnly` 对端 3403 / 3405 / 3407；**不回包**
+                let (label, direct, to_machine, payload) =
+                    if wrap.messenger_id == wu::WAKEUP_ADD_FORWARD {
+                        let info = match WakeupAddForwardInfo::deserialize(&wrap.payload) {
+                            Ok(Some(v)) => v,
+                            other => {
+                                log::warn!("Wakeup AddForward 载荷解析失败：{other:?}");
+                                continue;
+                            }
+                        };
+                        let data = info.data.as_ref().map(|d| d.serialize()).unwrap_or_default();
+                        ("Wakeup AddForward", wu::WAKEUP_ADD, info.machine_id, data)
+                    } else if wrap.messenger_id == wu::WAKEUP_REMOVE_FORWARD {
+                        let info = match WakeupRemoveForwardInfo::deserialize(&wrap.payload) {
+                            Ok(Some(v)) => v,
+                            other => {
+                                log::warn!("Wakeup RemoveForward 载荷解析失败：{other:?}");
+                                continue;
+                            }
+                        };
+                        let id_payload = string_payload(&info.id);
+                        (
+                            "Wakeup RemoveForward",
+                            wu::WAKEUP_REMOVE,
+                            info.machine_id,
+                            id_payload,
+                        )
+                    } else {
+                        let info = match WakeupSendForwardInfo::deserialize(&wrap.payload) {
+                            Ok(Some(v)) => v,
+                            other => {
+                                log::warn!("Wakeup SendForward 载荷解析失败：{other:?}");
+                                continue;
+                            }
+                        };
+                        let data = info.data.as_ref().map(|d| d.serialize()).unwrap_or_default();
+                        (
+                            "Wakeup SendForward",
+                            wu::WAKEUP_SEND,
+                            info.machine_id,
+                            data,
+                        )
+                    };
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("{label} 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let Some((_, _, to)) = state.lookup(&from, &to_machine) else {
+                    log::warn!("{label} 找不到目标：{from} → {to_machine}（不在线或不同组），忽略");
+                    continue;
+                };
+                tokio::spawn(async move {
+                    to.conn.send_only(direct, payload).await;
+                });
+            }
+            wu::WAKEUP_COMS_FORWARD | wu::WAKEUP_HIDS_FORWARD => {
+                // C# `ComsForward`(3410) / `HidsForward`(3412)：载荷 = `string(目标)`
+                // → `SendReply 3409/3411`（空载荷）→ OK 回数据；找不到 → 回空 `List<string>`
+                let (label, direct) = if wrap.messenger_id == wu::WAKEUP_COMS_FORWARD {
+                    ("Wakeup ComsForward", wu::WAKEUP_COMS)
+                } else {
+                    ("Wakeup HidsForward", wu::WAKEUP_HIDS)
+                };
+                let target = match parse_string_payload(&wrap.payload) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        log::warn!("{label} 载荷解析失败（{} 字节）: {e}", wrap.payload.len());
+                        continue;
+                    }
+                };
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("{label} 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                match state.lookup(&from, &target) {
+                    Some((_, _, to)) => {
+                        tokio::spawn(async move {
+                            let resp = to.conn.send_reply(direct, Vec::new(), SIGNAL_TIMEOUT).await;
+                            if resp.code == RESPONSE_CODE_OK {
+                                send_resp(reply, request_id, RESPONSE_CODE_OK, resp.payload);
+                            } else {
+                                log::debug!("{label}：目标回 code={}，不回复", resp.code);
+                            }
+                        });
+                    }
+                    None => {
+                        log::warn!(
+                            "{label} 找不到目标：{from} → {target}（不在线或不同组），回空列表"
+                        );
+                        send_resp(
+                            reply,
+                            request_id,
+                            RESPONSE_CODE_OK,
+                            rlinker_core::mesh_signal::mesh_nodes_payload(&[]),
+                        );
+                    }
+                }
+            }
+            plan_signal::PLAN_GET_FORWARD
+            | plan_signal::PLAN_ADD_FORWARD
+            | plan_signal::PLAN_REMOVE_FORWARD => {
+                // C# `PlanServerMessenger.{Get,Add,Remove}Forward`(3206/3202/3204)：载荷首成员就是 `MachineId`
+                // → `SendReply` 对端 3205/3201/3203（**原样载荷**）→ 对端 `Code == OK` 时把数据原样回给请求方
+                let (label, direct) = match wrap.messenger_id {
+                    plan_signal::PLAN_GET_FORWARD => ("Plan GetForward", plan_signal::PLAN_GET),
+                    plan_signal::PLAN_ADD_FORWARD => ("Plan AddForward", plan_signal::PLAN_ADD),
+                    _ => ("Plan RemoveForward", plan_signal::PLAN_REMOVE),
+                };
+                let target = match parse_object_first_string(&wrap.payload) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        log::warn!(
+                            "{label} 载荷解析失败（{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        continue;
+                    }
+                };
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("{label} 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let Some((_, _, to)) = state.lookup(&from, &target) else {
+                    log::warn!("{label} 找不到目标：{from} → {target}（不在线或不同组），忽略");
+                    continue;
+                };
+                let payload = wrap.payload.clone();
+                tokio::spawn(async move {
+                    let resp = to.conn.send_reply(direct, payload, SIGNAL_TIMEOUT).await;
+                    if resp.code == RESPONSE_CODE_OK {
+                        send_resp(reply, request_id, RESPONSE_CODE_OK, resp.payload);
+                    } else {
+                        log::debug!("{label}：目标 {target} 回 code={}，不回复", resp.code);
+                    }
                 });
             }
             acc::ACCESS_FORWARD | acc::ACCESS_UPDATE_FORWARD | acc::ACCESS_STR_UPDATE_FORWARD => {

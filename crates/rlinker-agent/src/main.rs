@@ -383,12 +383,15 @@ async fn main() -> anyhow::Result<()> {
         socks5_proxy,
         socks5_tunnels: Mutex::new(HashMap::new()),
         forwards: Mutex::new(Vec::new()),
+        forward_items: Mutex::new(Vec::new()),
         vnet: Mutex::new(web::VnetState::default()),
         portmap: Mutex::new(web::PortMapState::default()),
         tunnel_direct: Mutex::new(tunnel_direct::TunnelDirectState::new()),
         mesh_history: Mutex::new(Vec::new()),
         access_bits: Mutex::new(None),
         api_password: Mutex::new(None),
+        plans: Mutex::new(Vec::new()),
+        wakeups: Mutex::new(Vec::new()),
         socks5_port: Mutex::new(1804),
         socks5_running: AtomicBool::new(false),
         token,
@@ -886,6 +889,197 @@ async fn main() -> anyhow::Result<()> {
                     info.lans.len(),
                     info.status
                 );
+            }
+            SignalEvent::ForwardRequest {
+                id,
+                payload,
+                respond,
+            } => {
+                // C# `ForwardClientMessenger.{Get,Test}`
+                let out: Option<Vec<u8>> = if id == rlinker_core::forward_signal::FORWARD_GET {
+                    let list = state.forward_items.lock().unwrap().clone();
+                    log::info!("Forward Get：回 {} 条本机转发记录", list.len());
+                    Some(rlinker_core::forward_signal::forward_list_payload(&list))
+                } else {
+                    // `2409 Test`：C# `ForwardTransfer.Test` 对每个 `TargetEP` 建 TCP（100ms 超时），
+                    // 成功 `Msg = ""`、失败 `Msg = "【TCP】" + 异常消息`
+                    let list = match rlinker_core::forward_signal::parse_forward_test_list(&payload) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            log::warn!(
+                                "Forward Test 载荷解析失败（{} 字节）: {e}",
+                                payload.len()
+                            );
+                            Vec::new()
+                        }
+                    };
+                    let mut handles = Vec::with_capacity(list.len());
+                    for info in list {
+                        handles.push(tokio::spawn(async move {
+                            let msg = match info.target {
+                                Some((b, port)) => {
+                                    let addr = std::net::SocketAddr::from((b, port));
+                                    match tokio::time::timeout(
+                                        std::time::Duration::from_millis(100),
+                                        tokio::net::TcpStream::connect(addr),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(_)) => String::new(),
+                                        Ok(Err(e)) => format!("【TCP】{e}"),
+                                        Err(_) => "【TCP】操作已取消。".to_string(),
+                                    }
+                                }
+                                None => "【TCP】未指定目标".to_string(),
+                            };
+                            rlinker_core::forward_signal::ForwardTestInfo {
+                                target: info.target,
+                                msg,
+                            }
+                        }));
+                    }
+                    let mut res = Vec::new();
+                    for h in handles {
+                        if let Ok(v) = h.await {
+                            res.push(v);
+                        }
+                    }
+                    log::info!("Forward Test：测了 {} 个目标", res.len());
+                    Some(rlinker_core::forward_signal::forward_test_list_payload(&res))
+                };
+                let _ = respond.send(out);
+            }
+            SignalEvent::ForwardNotify { id, payload } => {
+                // C# `ForwardClientMessenger.{Add,Remove,SubTest}`（都不回包）
+                if id == rlinker_core::forward_signal::FORWARD_ADD {
+                    match rlinker_core::forward_signal::ForwardItemInfo::deserialize(&payload) {
+                        Ok(Some(info)) => {
+                            log::info!(
+                                "Forward Add：id={} name={:?} port={}（仅记录，未起监听）",
+                                info.id,
+                                info.name,
+                                info.port
+                            );
+                            state.forward_items.lock().unwrap().push(info);
+                        }
+                        _ => log::warn!("Forward Add 载荷解析失败（{} 字节）", payload.len()),
+                    }
+                } else if id == rlinker_core::forward_signal::FORWARD_REMOVE {
+                    if payload.len() >= 4 {
+                        let rid = i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                        let mut g = state.forward_items.lock().unwrap();
+                        let before = g.len();
+                        g.retain(|f| f.id != rid as i64);
+                        log::info!("Forward Remove：id={rid}（删掉 {} 条）", before - g.len());
+                    } else {
+                        log::warn!("Forward Remove 载荷长度不足：{} 字节", payload.len());
+                    }
+                } else if id == rlinker_core::forward_signal::FORWARD_SUB_TEST {
+                    log::info!("Forward SubTest：同组节点要求订阅测试结果（SubscribeTest 未移植，见决策记录）");
+                }
+            }
+            SignalEvent::WakeupRequest {
+                id,
+                payload,
+                respond,
+            } => {
+                // C# `WakeupClientMessenger.{Get,Coms,Hids}`
+                let out: Option<Vec<u8>> =
+                    if id == rlinker_core::wakeup_signal::WAKEUP_GET {
+                        let search = rlinker_core::wakeup_signal::WakeupSearchInfo::deserialize(&payload)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
+                        let all = state.wakeups.lock().unwrap().clone();
+                        let items: Vec<rlinker_core::wakeup_signal::WakeupInfo> = all
+                            .into_iter()
+                            .filter(|w| search.kind == 0 || w.kind == search.kind)
+                            .filter(|w| {
+                                search.str_.is_empty()
+                                    || w.name.contains(&search.str_)
+                                    || w.value.contains(&search.str_)
+                                    || w.remark.contains(&search.str_)
+                            })
+                            .collect();
+                        log::info!(
+                            "Wakeup Get：type={} str={:?} 回 {} 条",
+                            search.kind,
+                            search.str_,
+                            items.len()
+                        );
+                        Some(rlinker_core::wakeup_signal::wakeup_list_payload(&items))
+                    } else {
+                        // `3409 Coms` / `3411 Hids`：本机串口 / HID 设备枚举未移植 → 回空列表
+                        log::info!("Wakeup {}：本机枚举未移植，回空列表", id);
+                        Some(rlinker_core::mesh_signal::mesh_nodes_payload(&[]))
+                    };
+                let _ = respond.send(out);
+            }
+            SignalEvent::WakeupNotify { id, payload } => {
+                // C# `WakeupClientMessenger.{Add,Remove,Send}`（都不回包）
+                if id == rlinker_core::wakeup_signal::WAKEUP_ADD {
+                    if let Ok(Some(info)) =
+                        rlinker_core::wakeup_signal::WakeupInfo::deserialize(&payload)
+                    {
+                        log::info!("Wakeup Add：id={} type={} name={:?}", info.id, info.kind, info.name);
+                        state.wakeups.lock().unwrap().push(info);
+                    }
+                } else if id == rlinker_core::wakeup_signal::WAKEUP_REMOVE {
+                    if let Ok(id_str) =
+                        rlinker_core::tuntap_signal::parse_string_payload(&payload)
+                    {
+                        let mut g = state.wakeups.lock().unwrap();
+                        let before = g.len();
+                        g.retain(|w| w.id != id_str);
+                        log::info!("Wakeup Remove：id={id_str}（删掉 {} 条）", before - g.len());
+                    }
+                } else if id == rlinker_core::wakeup_signal::WAKEUP_SEND {
+                    match rlinker_core::wakeup_signal::WakeupSendInfo::deserialize(&payload) {
+                        Ok(Some(s)) => log::info!(
+                            "Wakeup Send：id={} type={} value={}（WOL/COM/HID 实际发送未移植）",
+                            s.id,
+                            s.kind,
+                            s.value
+                        ),
+                        _ => log::warn!("Wakeup Send 载荷解析失败（{} 字节）", payload.len()),
+                    }
+                }
+            }
+            SignalEvent::PlanGet { info, respond } => {
+                // C# `PlanClientMessenger.Get`：`planTransfer.Get(Category)` → `serialize(List<PlanInfo>)`
+                let all = state.plans.lock().unwrap().clone();
+                let items: Vec<rlinker_core::plan_signal::PlanInfo> = if info.category.is_empty() {
+                    all
+                } else {
+                    all.into_iter().filter(|p| p.category == info.category).collect()
+                };
+                log::info!("Plan Get：分类={:?} 回 {} 条", info.category, items.len());
+                let _ = respond.send(Some(rlinker_core::plan_signal::plan_list_payload(&items)));
+            }
+            SignalEvent::PlanAdd { info, respond } => {
+                // C# `PlanClientMessenger.AddClient` → `planTransfer.Add(info.Plan)` → `[1]`
+                if let Some(mut plan) = info.plan.map(|p| *p) {
+                    let mut g = state.plans.lock().unwrap();
+                    if plan.id <= 0 {
+                        plan.id = g.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+                    }
+                    log::info!(
+                        "Plan Add：id={} category={:?} handle={:?}",
+                        plan.id,
+                        plan.category,
+                        plan.handle
+                    );
+                    g.push(plan);
+                }
+                let _ = respond.send(Some(rlinker_core::tunnel_signal::HELPER_TRUE.to_vec()));
+            }
+            SignalEvent::PlanRemove { info, respond } => {
+                // C# `PlanClientMessenger.RemoveClient` → `planTransfer.Remove(info.PlanId)` → `[1]`
+                let mut g = state.plans.lock().unwrap();
+                let before = g.len();
+                g.retain(|p| p.id != info.plan_id);
+                log::info!("Plan Remove：id={}（删掉 {} 条）", info.plan_id, before - g.len());
+                let _ = respond.send(Some(rlinker_core::tunnel_signal::HELPER_TRUE.to_vec()));
             }
             SignalEvent::SetApiPassword { password } => {
                 // C# `AccessClientMessenger.SetApiPassword` → `apiStore.SetApiPassword` + `apiServer.SetPassword`
