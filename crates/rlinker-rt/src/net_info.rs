@@ -15,7 +15,7 @@ use rlinker_core::net_info::{parse_ip_api, parse_myip_la, IspInfo, PositionInfo,
 use rlinker_core::stun::nat::p2p_summary;
 
 use crate::signaling::SignalClient;
-use crate::stun_client::{discover_nat_behavior, StunServer};
+use crate::stun_client::{discover_nat_behavior_mode, AddressFamilyMode, StunServer};
 
 /// C# `GetIsp` 的 URL。
 pub const ISP_URL: &str = "http://ip-api.com/json";
@@ -27,8 +27,8 @@ pub const NAT_STUN_HOST: &str = "stunserver2025.stunprotocol.org";
 pub const NAT_STUN_PORT: u16 = 3478;
 /// C# `RefreshNet` 的 `CancellationTokenSource(30000)`：一轮的总上限。
 pub const ROUND_TIMEOUT: Duration = Duration::from_secs(30);
-/// C# `GetNat` 的 `MaxAttempts = 3`：单次 STUN 事务超时（3 次 × 每次 3s）。
-pub const NAT_TXN_TIMEOUT: Duration = Duration::from_millis(3000);
+/// C# `GetNat` 的 `StunClientOptions.MaxAttempts = 3`（默认 7；RTO 从 500ms 起每次翻倍）。
+pub const NAT_MAX_ATTEMPTS: u32 = 3;
 /// C# `RefreshNet` 每轮之间的 `Task.Delay(10000)`。
 pub const RETRY_DELAY: Duration = Duration::from_secs(10);
 
@@ -83,14 +83,22 @@ pub async fn get_position(client: &reqwest::Client) -> Result<PositionInfo, Stri
     })
 }
 
-/// C# `GetNat`：STUN 行为发现（`stunserver2025.stunprotocol.org:3478`），成功时回
-/// `StunNatBehaviorResult.P2PSummary`（形如 `EndpointIndependent/EndpointIndependent/IPV4-95%`）。
-///
-/// 偏差（记录）：C# 传 `StunAddressFamilyMode.Ipv6Preferred`；这里用 `discover_nat_behavior`
-/// 按解析结果第一个地址族走（`/etc/hosts` 或 DNS 顺序决定），未做「优先 IPv6」。
+/// C# `GetNat`：STUN 行为发现（`stunserver2025.stunprotocol.org:3478`，`AddressFamilyMode = Ipv6Preferred`），
+/// 成功时回 `StunNatBehaviorResult.P2PSummary`（形如 `EndpointIndependent/EndpointIndependent/IPV4-95%`）。
 pub async fn get_nat() -> Result<String, String> {
     let server = StunServer::new(NAT_STUN_HOST, NAT_STUN_PORT);
-    let d = match tokio::time::timeout(ROUND_TIMEOUT, discover_nat_behavior(&server, NAT_TXN_TIMEOUT)).await {
+    // C# `new StunClientOptions { AddressFamilyMode = Ipv6Preferred, MaxAttempts = 3 }` + 30s cts
+    let d = match tokio::time::timeout(
+        ROUND_TIMEOUT,
+        discover_nat_behavior_mode(
+            &server,
+            ROUND_TIMEOUT,
+            AddressFamilyMode::Ipv6Preferred,
+            NAT_MAX_ATTEMPTS,
+        ),
+    )
+    .await
+    {
         Ok(v) => v,
         Err(_) => {
             return Err(format!(

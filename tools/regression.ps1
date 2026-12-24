@@ -5,7 +5,7 @@ $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 $fail = 0
 $minCore = 156
-$minRt = 42
+$minRt = 44
 $minAgent = 11
 $minSignal = 43
 

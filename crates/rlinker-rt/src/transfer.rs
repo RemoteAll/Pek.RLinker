@@ -110,6 +110,14 @@ async fn local_ip_toward(server: SocketAddr) -> Option<IpAddr> {
     }
 }
 
+/// C# `TunnelTransfer.GetWanPortAsync`：`InIp` 非 `Any` 时把发出去的公网端点地址换成 `InIp`（端口不变）。
+fn apply_in_ip(remote: SocketAddr, in_ip: Option<IpAddr>) -> SocketAddr {
+    match in_ip {
+        Some(ip) if !ip.is_unspecified() => SocketAddr::new(ip, remote.port()),
+        _ => remote,
+    }
+}
+
 /// 从 `share` + 兜底 `local_ip` 算出 `WanPortInfo` 的 4 个字段
 /// （`LocalIps` / `RouteLevel` / `PortMapLan` / `PortMapWan`），见 [`Transfer::wan_port_fields`]。
 fn wan_port_fields_of(
@@ -256,12 +264,16 @@ impl Transfer {
             );
             return;
         }
+        let share = self.share.clone();
         tokio::spawn(async move {
             let (devs, pmps) = crate::portmap::discover_all().await;
-            // C# `TunnelUpnpTransfer.WanIp` = 第一个 PMP 设备的 WAN IP（没有 → Any）
-            if let Some(w) = pmps.iter().find_map(|d| d.wan_ip) {
+            // C# `TunnelUpnpTransfer.WanIp` = `GetDevices().FirstOrDefault(c => c.Type == DeviceType.Pmp)?.WanIp ?? Any`
+            // → 写进 `share.wan_ip`（`GetWanPortAsync` 的 `LocalIps` 会把它拼进去）
+            let wan_ip = pmps.iter().find_map(|d| d.wan_ip).map(IpAddr::V4);
+            if let Some(w) = wan_ip {
                 log::info!("tunnel SetMap：PMP 设备 WAN IP = {w}");
             }
+            share.lock().unwrap().wan_ip = wan_ip;
             for (proto, desc) in [
                 (rlinker_core::portmap::PortProto::Tcp, "linker tunnel tcp"),
                 (rlinker_core::portmap::PortProto::Udp, "linker tunnel udp"),
@@ -374,9 +386,11 @@ impl Transfer {
         // C# `TunnelTransfer.GetWanPortAsync`：LocalIps/RouteLevel/PortMapLan/PortMapWan 都取自
         // `networkInfo` + `tunnelUpnpTransfer`（本项目是 `share`，第 97 步接线）
         let (local_ips, route_level, port_map_lan, port_map_wan) = self.wan_port_fields();
+        // C# `TunnelTransfer.cs:350-353`：`if (InIp != null && !Any.Equals(InIp)) ip.Remote.Address = InIp`
+        let remote = apply_in_ip(ep.remote, self.share.lock().unwrap().in_ip);
         Some(WanPortInfo {
             local: ep.local,
-            remote: ep.remote,
+            remote,
             local_ips,
             route_level,
             machine_id: self.machine_id.clone(),
@@ -768,6 +782,16 @@ mod tests {
         // 连兜底都没有 → 空表（C# 此时是 `Any` 被 `Where` 掉）
         let (ips, _, _, _) = wan_port_fields_of(&empty, None);
         assert!(ips.is_empty());
+        // 第 99 步：`InIp` 非 Any → 只换地址不换端口；`None` / `Any` → 原样
+        let r = "203.0.113.5:18181".parse::<SocketAddr>().unwrap();
+        assert_eq!(
+            apply_in_ip(r, Some("10.0.0.9".parse().unwrap())).to_string(),
+            "10.0.0.9:18181"
+        );
+        assert_eq!(apply_in_ip(r, None), r);
+        assert_eq!(apply_in_ip(r, Some("0.0.0.0".parse().unwrap())), r);
+        assert_eq!(apply_in_ip(r, Some("::".parse().unwrap())), r);
+
         // `Any` 会被剔掉
         let with_any = TunnelShare {
             local_ips: vec![IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)],
