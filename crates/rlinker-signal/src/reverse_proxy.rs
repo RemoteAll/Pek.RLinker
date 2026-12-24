@@ -248,8 +248,9 @@ impl ReverseProxy {
         port: i32,
         super_: bool,
         bandwidth: f64,
+        group_id: &str,
     ) -> Result<(), String> {
-        let cache = master.add_traffic_cache(super_, bandwidth);
+        let cache = master.add_traffic_cache(super_, bandwidth, &port.to_string(), group_id);
         self.start_tcp_mode(master.clone(), port, false, Some(cache.clone()))
             .await?;
         if let Err(e) = self.start_udp(master.clone(), port, Some(cache)).await {

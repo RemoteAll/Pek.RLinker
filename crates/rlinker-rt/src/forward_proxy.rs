@@ -190,6 +190,8 @@ pub struct ForwardProxy {
     socks5_connector: Mutex<
         Option<std::sync::Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>>,
     >,
+    /// flow 统计（C# `FlowForwardProxy` / `FlowSocks5Proxy` 的 `Add(key, target, recvBytes, sendtBytes)`）
+    flow_stats: Mutex<Option<std::sync::Arc<rlinker_core::flow_stats::FlowStats>>>,
 }
 
 impl ForwardProxy {
@@ -205,6 +207,7 @@ impl ForwardProxy {
             read_chunk: std::sync::atomic::AtomicUsize::new(READ_CHUNK),
             socks5_resolver: Mutex::new(None),
             socks5_connector: Mutex::new(None),
+            flow_stats: Mutex::new(None),
         })
     }
 
@@ -229,6 +232,18 @@ impl ForwardProxy {
         f: std::sync::Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>,
     ) {
         *self.socks5_connector.lock().unwrap() = Some(f);
+    }
+
+    /// 挂 flow 统计器（`Forward`/`Socks5` 两条通道各自一个：`add_endpoint(peer, ip, port, recv, sent)`）。
+    pub fn set_flow_stats(&self, s: std::sync::Arc<rlinker_core::flow_stats::FlowStats>) {
+        *self.flow_stats.lock().unwrap() = Some(s);
+    }
+
+    /// 记一笔转发字节（`recv` = 本端→隧道，`sent` = 隧道→本端）。
+    fn flow_add_ip(&self, peer: &str, ip: [u8; 4], port: u16, recv: i64, sent: i64) {
+        if let Some(s) = self.flow_stats.lock().unwrap().as_ref() {
+            s.add_endpoint(peer, ip, port, recv, sent);
+        }
     }
 
     /// SOCKS5/HTTP 入口的目标机：先问 CIDR 解析器（C# `Socks5Proxy.ConnectTunnel(ip)`），
@@ -1251,6 +1266,12 @@ async fn endpoint_ipv4(ep: &s5::Socks5Endpoint) -> Option<(u32, u16)> {
 }
 
 /// 写本端 socket 任务（C# `Sender`）：对端 Psh 数据 → socket；写后扣 `received`、必要时发窗口恢复。
+/// 流的「目标端点」（`forward` 报头里的 `dst_addr`/`dst_port`；flow 统计用）。
+fn flow_ip_port(flow: &TcpFlow) -> ([u8; 4], u16) {
+    let g = flow.header.lock().unwrap();
+    (value_to_ipv4(g.dst_addr).octets(), g.dst_port)
+}
+
 async fn sender_task(
     proxy: Arc<ForwardProxy>,
     flow: Arc<TcpFlow>,
@@ -1270,6 +1291,7 @@ async fn sender_task(
             log::debug!("forward 写本端 socket 失败（{} 字节）: {e}", data.len());
             break;
         }
+        proxy.flow_add_ip(&flow.peer, flow_ip_port(&flow).0, flow_ip_port(&flow).1, 0, data.len() as i64);
         flow.state
             .received
             .fetch_sub(data.len() as i64, Ordering::Relaxed);
@@ -1290,6 +1312,7 @@ async fn recver_task(
     let mut cancel = flow.cancel.subscribe();
     let mut sending_rx = flow.state.sending_tx.subscribe();
     let mut buf = vec![0u8; proxy.read_chunk.load(Ordering::Relaxed)];
+    let (fip, fport) = flow_ip_port(&flow);
     loop {
         let n = tokio::select! {
             _ = cancel.changed() => break,
@@ -1313,6 +1336,7 @@ async fn recver_task(
                 }
             }
         }
+        proxy.flow_add_ip(&flow.peer, fip, fport, n as i64, 0);
         if !proxy.send_with_flow(&flow, flag, &buf[..n]).await {
             break;
         }

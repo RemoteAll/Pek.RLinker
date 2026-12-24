@@ -31,6 +31,10 @@ pub struct RelayNode {
     waiters: Arc<Mutex<HashMap<String, oneshot::Sender<TcpStream>>>>,
     /// 中继许可（键同上）；C# 里是 `RelayServerMasterTransfer.AddRelay` 下发、节点 `2112 GetCache` 取
     caches: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    /// flow 统计（C# `FlowRelay.Add(key, fromName, toName, groupId, bytesRead, bytesRead)`）
+    flow: Arc<Mutex<Option<Arc<rlinker_core::flow_stats::FlowStats>>>>,
+    /// 中继许可 → `(from_name, to_name, group_id)`（C# `cache1.FromName/ToName/GroupId`）
+    names: Arc<Mutex<HashMap<String, (String, String, String)>>>,
 }
 
 /// C# `RelayServerNodeTransfer.TryGetRelayCache` 的键：Ask 用 `{from}->{to}->{flow}`，Answer 反着写。
@@ -62,6 +66,33 @@ impl RelayNode {
             relay_cache_key(RELAY_TYPE_ASK, from_id, to_id, flow_id),
             now + ttl,
         );
+    }
+
+    /// 带名字登记中继许可（C# `AddRelay` 的 `FromName/ToName/GroupId`，供 `FlowRelay` 记账）。
+    pub fn add_cache_named(
+        &self,
+        from_id: &str,
+        to_id: &str,
+        flow_id: u64,
+        from_name: &str,
+        to_name: &str,
+        group_id: &str,
+    ) {
+        self.add_cache_ttl(
+            from_id,
+            to_id,
+            flow_id,
+            Duration::from_millis(RELAY_CACHE_TTL_MS),
+        );
+        self.names.lock().unwrap().insert(
+            relay_cache_key(RELAY_TYPE_ASK, from_id, to_id, flow_id),
+            (from_name.to_string(), to_name.to_string(), group_id.to_string()),
+        );
+    }
+
+    /// 挂 flow 统计器（C# `FlowRelay`）。
+    pub fn set_flow_stats(&self, s: Arc<rlinker_core::flow_stats::FlowStats>) {
+        *self.flow.lock().unwrap() = Some(s);
     }
 
     pub fn remove_cache(&self, from_id: &str, to_id: &str, flow_id: u64) {
@@ -180,7 +211,28 @@ impl RelayNode {
             if answer.write_all(&[1]).await.is_err() {
                 return;
             }
-            let _ = tokio::io::copy_bidirectional(&mut sock, &mut answer).await;
+            // C# `RelayServerResolver.CopyToAsync`：每块 `flowRelay.Add(key, FromName, ToName, GroupId,
+            // bytesRead, bytesRead)` —— 两个方向各记一次、recv/sent 同一份字节数（照抄）
+            let (from_name, to_name, group_id) = self
+                .names
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| (msg.from_id.clone(), msg.to_id.clone(), String::new()));
+            let ctx = Arc::new(RelayFlowCtx {
+                stats: self.flow.lock().unwrap().clone(),
+                from_id: msg.from_id.clone(),
+                to_id: msg.to_id.clone(),
+                from_name,
+                to_name,
+                group_id,
+            });
+            let (ar, aw) = sock.into_split();
+            let (br, bw) = answer.into_split();
+            let c1 = tokio::spawn(relay_pipe(ar, bw, ctx.clone()));
+            let c2 = tokio::spawn(relay_pipe(br, aw, ctx));
+            let _ = tokio::join!(c1, c2);
             log::info!("中继节点结束转发：{key}");
         } else {
             // Answer：交给等待中的 Ask 侧（拿不到就关）
@@ -195,6 +247,45 @@ impl RelayNode {
             }
         }
     }
+}
+
+/// 中继双向透传 + `FlowRelay` 记账上下文。
+struct RelayFlowCtx {
+    stats: Option<Arc<rlinker_core::flow_stats::FlowStats>>,
+    from_id: String,
+    to_id: String,
+    from_name: String,
+    to_name: String,
+    group_id: String,
+}
+
+async fn relay_pipe(
+    mut r: tokio::net::tcp::OwnedReadHalf,
+    mut w: tokio::net::tcp::OwnedWriteHalf,
+    ctx: Arc<RelayFlowCtx>,
+) {
+    let mut buf = vec![0u8; 8192];
+    loop {
+        let n = match r.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        if w.write_all(&buf[..n]).await.is_err() {
+            break;
+        }
+        if let Some(s) = &ctx.stats {
+            s.add_relay(
+                &ctx.from_id,
+                &ctx.to_id,
+                &ctx.from_name,
+                &ctx.to_name,
+                &ctx.group_id,
+                n as i64,
+                n as i64,
+            );
+        }
+    }
+    let _ = w.shutdown().await;
 }
 
 /// 从一条连接上读出握手剩余部分（首字节 `ResolverType.Relay(2)` 已读走）：`[len u32 LE][密文]` → `RelayMessageInfo`。

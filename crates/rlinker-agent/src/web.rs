@@ -1258,6 +1258,16 @@ pub struct AppState {
     pub forward_subing: std::sync::atomic::AtomicBool,
     /// 网络唤醒记录（C# `IWakeupClientStore` 的对应物）
     pub wakeups: Mutex<Vec<rlinker_core::wakeup_signal::WakeupInfo>>,
+    /// C# `linker.messenger.flow.FlowMessenger`（按 messenger id 的收发字节 + 秒表：2701/2702/2707）
+    pub flow_messenger: Arc<rlinker_core::flow_stats::MessengerFlowStats>,
+    /// C# `FlowForward`（端口转发字节统计：2709）
+    pub flow_forward: Arc<rlinker_core::flow_stats::FlowStats>,
+    /// C# `FlowSocks5`（SOCKS5 字节统计：2715）
+    pub flow_socks5: Arc<rlinker_core::flow_stats::FlowStats>,
+    /// C# `FlowTunnel`（隧道连接计数：2719）
+    pub flow_tunnel: Arc<rlinker_core::flow_stats::FlowStats>,
+    /// C# `FlowReverse`（内网穿透字节统计：2704；客户端侧只作 List 的一项）
+    pub flow_reverse: Arc<rlinker_core::flow_stats::FlowStats>,
     /// 正在执行的唤醒 `Id` 集合（C# `OperatingMultipleManager.StringKeyValue` → `Running` 字段）
     pub wakeup_running: Mutex<std::collections::HashSet<String>>,
     /// SOCKS5 监听端口（C# `ISocks5Store.Port`，由 `2904 Update` 下发）
@@ -1491,6 +1501,15 @@ impl AppState {
         // 通道分流（对齐 C# `Channel`）：`forward` / `socks5` / `tuntap` 各归自己的代理；
         // `default`（`/api/connect` 建的隧道）也挂在虚拟网卡代理上（兼容旧用法）
         let channel = conn.transaction_id.clone();
+        // C# `Channel.OnConnected` → `FlowTunnel.Add(connection)`（**连接计数**：ReceiveBytes += 1）；
+        // C# 的 `TuntapProxy.Connected` 又调了一次 → tuntap 通道每次建连 +2（照抄）
+        let ttype: u8 = if conn.transport_name == "TcpRelay" { 1 } else { 0 };
+        self.flow_tunnel
+            .add_tunnel(&peer, &conn.transaction_id, 0, ttype, 0);
+        if channel == rlinker_rt::transfer::CHANNEL_TUNTAP || channel.is_empty() {
+            self.flow_tunnel
+                .add_tunnel(&peer, &conn.transaction_id, 0, ttype, 0);
+        }
         if channel == rlinker_rt::transfer::CHANNEL_FORWARD {
             self.attach_forward_channel(peer, conn, rx, false);
             return info;
@@ -4407,8 +4426,8 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
                 let mut req = rlinker_core::flow_signal::ReverseFlowRequestInfo::default();
                 req.key = gs(&content_val, "Key");
                 req.machine_id = gs(&content_val, "MachineId");
-                req.page = gi(&content_val, "Page");
-                req.page_size = gi(&content_val, "PageSize");
+                req.page = gi(&content_val, "Page").max(1);
+                req.page_size = { let v = gi(&content_val, "PageSize"); if v <= 0 { 15 } else { v } };
                 let resp = if req.machine_id.is_empty() || req.machine_id == my_id {
                     rlinker_core::flow_signal::ReverseFlowResponseInfo {
                         page: req.page,
@@ -4430,8 +4449,8 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
                     return respond_json(&mut stream, 200, &flow_page_json(0, 0, 0, Vec::new()).to_string()).await;
                 }
                 let mid = gs(&content_val, "MachineId");
-                let page = gi(&content_val, "Page");
-                let page_size = gi(&content_val, "PageSize");
+                let page = gi(&content_val, "Page").max(1);
+                let page_size = { let v = gi(&content_val, "PageSize"); if v <= 0 { 15 } else { v } };
                 let (rp, rps) = if mid.is_empty() || mid == my_id {
                     (page, page_size)
                 } else {
@@ -4478,8 +4497,8 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
                 let mut req = rlinker_core::flow_signal::RelayFlowRequestInfo::default();
                 req.key = gs(&content_val, "Key");
                 req.secret_key = gs(&content_val, "SecretKey");
-                req.page = gi(&content_val, "Page");
-                req.page_size = gi(&content_val, "PageSize");
+                req.page = gi(&content_val, "Page").max(1);
+                req.page_size = { let v = gi(&content_val, "PageSize"); if v <= 0 { 15 } else { v } };
                 let resp = match state.get_transfer() {
                     Some(t) => t.signal.flow_relay(&req).await,
                     None => rlinker_core::flow_signal::RelayFlowResponseInfo::default(),

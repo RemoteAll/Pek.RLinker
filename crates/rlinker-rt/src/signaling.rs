@@ -442,6 +442,14 @@ impl SignalClient {
         resp.payload
     }
 
+    /// 挂 messenger flow 统计（C# `MessengerResolverFlow` / `MessengerSenderFlow` → `flow.FlowMessenger`）。
+    pub fn set_messenger_flow_stats(
+        &self,
+        s: std::sync::Arc<rlinker_core::flow_stats::MessengerFlowStats>,
+    ) {
+        self.messenger.set_flow_stats(s);
+    }
+
     /// `FlowMessengerIds.List`（2701）：`FlowInfo`（本机各 flow 汇总 + Start/Now）。
     pub async fn flow_list(&self) -> fl::FlowInfo {
         let data = self.flow_reply(fl::FLOW_LIST, Vec::new(), "List").await;

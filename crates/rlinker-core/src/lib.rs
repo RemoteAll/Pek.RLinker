@@ -19,6 +19,7 @@ pub mod decenter_signal;
 pub mod fec_linker;
 pub mod forward;
 pub mod flow_signal;
+pub mod flow_stats;
 pub mod forward_signal;
 pub mod firewall_signal;
 pub mod kcp;

@@ -197,6 +197,8 @@ async fn main() -> anyhow::Result<()> {
 
     // 控制端口：TLS 证书进程启动时自签生成（对齐 C# `MessengerResolver`，两边都不校链）
     let acceptor = rlinker_rt::tls::acceptor()?;
+    // C# `DateTime.Now` 口径：`FlowInfo.Start/Now` 用 Local kind（本地墙钟 ticks）
+    rlinker_core::flow_signal::set_local_tz_offset(rlinker_rt::tz::local_tz_offset_seconds());
     let state = SignalState::new();
     state.set_super(&super_key, &super_password);
     state.set_white_list_config(&wlist_type, &wlist_value);
@@ -219,6 +221,9 @@ async fn main() -> anyhow::Result<()> {
     // 登录记录清理（C# `SignInServerCaching.ClearTask`，5 分钟一轮）
     control::spawn_sign_clean_task(state.clone());
     control::spawn_report_task(state.clone());
+    // flow 统计（C# `FlowRelay`/`FlowReverse` 的 Diff 定时器 + `FlowResolver` 5s 汇总）+ 控制端口 UDP 的 FlowReport 接收
+    control::spawn_flow_task(state.clone());
+    control::spawn_flow_report_listener(state.clone(), host.clone(), control_port);
     // Reverse 模块同一套任务（C# 是第二个 `NodeReportTransfer` 实例：2336 SignIn / 2337 Report）
     // Updater（C# `UpdaterServerTransfer.CheckTask`：`CheckUpdate` 时每 `UpdateIntervalSeconds` 秒查一次版本）
     state.set_updater_config(rlinker_rt::updater::UpdaterConfig {

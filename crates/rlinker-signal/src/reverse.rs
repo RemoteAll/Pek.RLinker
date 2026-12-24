@@ -50,6 +50,8 @@ pub struct ReverseMaster {
     pub(crate) proxy: Arc<ReverseProxy>,
     /// C# `ReverseServerWhiteListStore`（`ReverseNodeWhiteListStore`，`TypeName = "Reverse"`）
     pub(crate) wl: crate::white_list::WhiteListStore,
+    /// flow 统计（C# `FlowReverse`；`SignalState::new` 里挂上）
+    pub(crate) flow: Arc<Mutex<Option<Arc<rlinker_core::flow_stats::FlowStats>>>>,
 }
 
 /// `ReverseMaster::web_connect` 的三种出口（对应 C# `WebConnect` 的返回值 / 抛异常）。
@@ -171,6 +173,10 @@ pub(crate) struct TrafficCacheInfo {
     /// C# `SendtCache`：C# 里未用，照抄字段
     #[allow(dead_code)]
     pub(crate) sendt_cache: i64,
+    /// C# `Cache.Key`（`FlowReverse` 用：TCP = 监听端口串、HTTP = Host 域名）
+    pub(crate) flow_key: String,
+    /// C# `Cache.GroupId`（`FlowReverse` 用；服务端 `GetFlows` 按它过滤）
+    pub(crate) group_id: String,
 }
 
 /// 数据面共享的流量缓存句柄（`Arc<Mutex<…>>`，克隆即共享）。
@@ -313,6 +319,7 @@ impl ReverseMaster {
         Self {
             proxy: Arc::new(ReverseProxy::new()),
             wl,
+            flow: Arc::new(Mutex::new(None)),
             inner: Arc::new(Mutex::new(Inner {
                 node_id,
                 name: DEFAULT_NAME.to_string(),
@@ -1259,7 +1266,7 @@ impl ReverseMaster {
                         self.stop_port(port);
                         match self
                             .proxy
-                            .start_port(self.clone(), port, info.super_, info.bandwidth)
+                            .start_port(self.clone(), port, info.super_, info.bandwidth, &info.group_id)
                             .await
                         {
                             Ok(()) => result.message = String::new(),
@@ -1292,7 +1299,7 @@ impl ReverseMaster {
                     if let Some(fid) = self.proxy.remove_http(&info.domain, &cfg_domain) {
                         self.remove_traffic_cache(fid);
                     }
-                    let cache = self.add_traffic_cache(info.super_, info.bandwidth);
+                    let cache = self.add_traffic_cache(info.super_, info.bandwidth, &info.domain, &info.group_id);
                     self.proxy.add_http(&info.domain, &cfg_domain, cache);
                     result.message = format!("domain 【{}】 add success", info.domain);
                 }
@@ -1314,7 +1321,7 @@ impl ReverseMaster {
                 self.stop_port(info.remote_port);
                 match self
                     .proxy
-                    .start_port(self.clone(), info.remote_port, info.super_, info.bandwidth)
+                    .start_port(self.clone(), info.remote_port, info.super_, info.bandwidth, &info.group_id)
                     .await
                 {
                     Ok(()) => {
@@ -1403,7 +1410,18 @@ impl ReverseMaster {
 
     /// C# `NodeTransfer.AddTrafficCache(super, bandwidth)`：发 flow_id（`NumberSpace(65537)` 首值 65538）→
     /// `Bandwidth < 0` 用 `Config.Bandwidth` → `SetLimit`（`>= 0` 用自己带宽，否则用 `Config.Bandwidth`）→ 入表。
-    pub(crate) fn add_traffic_cache(&self, super_: bool, bandwidth: f64) -> TrafficCache {
+    /// 挂 flow 统计器（C# `FlowReverse`）。
+    pub fn set_flow_stats(&self, s: Arc<rlinker_core::flow_stats::FlowStats>) {
+        *self.flow.lock().unwrap() = Some(s);
+    }
+
+    pub(crate) fn add_traffic_cache(
+        &self,
+        super_: bool,
+        bandwidth: f64,
+        flow_key: &str,
+        group_id: &str,
+    ) -> TrafficCache {
         let mut g = self.inner.lock().unwrap();
         g.traffic_ns += 1;
         let flow_id = g.traffic_ns;
@@ -1419,6 +1437,8 @@ impl ReverseMaster {
             limit,
             sendt: 0,
             sendt_cache: 0,
+            flow_key: flow_key.to_string(),
+            group_id: group_id.to_string(),
         }));
         g.traffic.insert(flow_id, cache.clone());
         log::debug!(
@@ -1445,6 +1465,16 @@ impl ReverseMaster {
     /// `Config.DataEachMonth == 0`（没配月配额）→ 恒 `true`；
     /// 否则累到 `cache.Sendt` 并返回 `Config.DataRemain > 0`（`false` = 数据面停止转发）。
     pub(crate) fn add_bytes(&self, cache: &TrafficCache, length: i64) -> bool {
+        // C# `ReverseProxyTcp.Add(key, groupid, bytesRead, bytesRead)`：每个转发块双向各记一次
+        if let Some(f) = self.flow.lock().unwrap().clone() {
+            let (k, g) = {
+                let c = cache.lock().unwrap();
+                (c.flow_key.clone(), c.group_id.clone())
+            };
+            if !k.is_empty() {
+                f.add_reverse(&k, &g, length, length);
+            }
+        }
         let (data_each_month, data_remain) = {
             let mut g = self.inner.lock().unwrap();
             g.bytes = g.bytes.wrapping_add(length as u64);
@@ -2410,7 +2440,7 @@ mod tests {
         let st = ReverseMaster::new();
         st.set_host("127.0.0.1:18080");
         // 默认 `Config.Bandwidth = 0` → 单条不限速；flow_id 从 65538 起
-        let c1 = st.add_traffic_cache(false, 0.0);
+        let c1 = st.add_traffic_cache(false, 0.0, "10001", "g");
         assert_eq!(
             c1.lock().unwrap().flow_id,
             65538,
@@ -2418,14 +2448,14 @@ mod tests {
         );
         assert!(!c1.lock().unwrap().limit.need_limit(), "Bandwidth 0 → 不限速");
         // `Bandwidth < 0` → 取 `Config.Bandwidth`
-        let c2 = st.add_traffic_cache(true, -1.0);
+        let c2 = st.add_traffic_cache(true, -1.0, "10002", "g");
         assert_eq!(
             c2.lock().unwrap().bandwidth,
             0.0,
             "负带宽回落 `Config.Bandwidth`（默认 0）"
         );
         // 8 Mbps → ceil(8 * 1024 * 1024 / 8) = 1048576 字节/秒
-        let c3 = st.add_traffic_cache(false, 8.0);
+        let c3 = st.add_traffic_cache(false, 8.0, "10003", "g");
         {
             let c = c3.lock().unwrap();
             assert!(c.limit.need_limit());

@@ -224,6 +224,8 @@ async fn main() -> anyhow::Result<()> {
     } else {
         config.machine_name.clone()
     };
+    // C# `DateTime.Now` 口径：`FlowInfo.Start/Now` 用 Local kind（本地墙钟 ticks）
+    rlinker_core::flow_signal::set_local_tz_offset(rlinker_rt::tz::local_tz_offset_seconds());
     let machine_key = rlinker_rt::sys_id::system_id();
     let machine_str = rlinker_rt::sys_id::system_str();
     let sign_args = rlinker_core::signin_signal::signin_client_args(
@@ -239,6 +241,8 @@ async fn main() -> anyhow::Result<()> {
     // 连接信令服务（C# 对齐：先 TLS 握手 + `SignIn_V_1_3_1` 登录，再建旧中继通道）
     // C# `SignInClientTransfer.SignInTask`（`SetIntervalLong(..., 10000)`）未连接分支：连不上就每 10s 重试，
     // 直到成功（此前本项目首次失败直接 `?` 退出，服务端晚起就再也连不上）
+    // messenger flow 统计（C# MessengerResolverFlow / MessengerSenderFlow）
+    let flow_messenger = Arc::new(rlinker_core::flow_stats::MessengerFlowStats::new());
     let (signal, mut events) = {
         let mut attempt = 0u32;
         loop {
@@ -288,6 +292,7 @@ async fn main() -> anyhow::Result<()> {
         Some(v) => log::info!("get server version:{v}"),
         None => log::warn!("取服务端版本失败（`7 Version` 无响应）"),
     }
+    signal.set_messenger_flow_stats(flow_messenger.clone());
     let is_super = signal
         .signin_check_super(&config.super_key, &config.super_password)
         .await;
@@ -373,6 +378,21 @@ async fn main() -> anyhow::Result<()> {
     let updater =
         updater::UpdaterClient::new(updater_state.clone(), updater_helper, config.machine_id.clone());
     updater.set_sync2_server(upd_cli.sync2_server);
+    // flow 统计（C# `AddFlowClient` 注册的 5 个 IFlow + `messenger.FlowMessenger`）
+    let flow_forward = Arc::new(rlinker_core::flow_stats::FlowStats::new(
+        rlinker_core::flow_stats::FlowKind::Forward,
+    ));
+    let flow_socks5 = Arc::new(rlinker_core::flow_stats::FlowStats::new(
+        rlinker_core::flow_stats::FlowKind::Socks5,
+    ));
+    let flow_tunnel = Arc::new(rlinker_core::flow_stats::FlowStats::new(
+        rlinker_core::flow_stats::FlowKind::Tunnel,
+    ));
+    let flow_reverse = Arc::new(rlinker_core::flow_stats::FlowStats::new(
+        rlinker_core::flow_stats::FlowKind::Reverse,
+    ));
+    forward_proxy.set_flow_stats(flow_forward.clone());
+    socks5_proxy.set_flow_stats(flow_socks5.clone());
     let state = Arc::new(AppState {
         config: Mutex::new(config.clone()),
         updater,
@@ -386,6 +406,11 @@ async fn main() -> anyhow::Result<()> {
         forward_tunnels: Mutex::new(HashMap::new()),
         socks5_proxy,
         socks5_tunnels: Mutex::new(HashMap::new()),
+        flow_messenger,
+        flow_forward,
+        flow_socks5,
+        flow_tunnel,
+        flow_reverse,
         forwards: Mutex::new(Vec::new()),
         forward_items: Mutex::new(Vec::new()),
         forward_subing: std::sync::atomic::AtomicBool::new(false),
@@ -1135,77 +1160,74 @@ async fn main() -> anyhow::Result<()> {
                 // C# `FlowClientMessenger` 7 个本地 handler（本实现未做逐 flow 字节统计 → 计数一律 0，
                 // 分页一律回空 `Data`，Page/PageSize 原样回显）
                 use rlinker_core::flow_signal as fl;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
                 let out: Option<Vec<u8>> = match id {
-                    fl::FLOW_LIST => Some(
-                        fl::FlowInfo {
-                            items: Vec::new(),
-                            start: fl::process_start_binary(),
-                            now: fl::now_datetime_binary(),
+                    fl::FLOW_LIST => {
+                        // C# `FlowClientMessenger.List`：`flowTransfer.GetFlows()`（客户端 5 个 IFlow，**无 `"_"`**）
+                        let mut items: Vec<(String, fl::FlowItemInfo)> = Vec::new();
+                        let pairs: Vec<(&str, (i64, i64))> = vec![
+                            ("Messenger", state.flow_messenger.totals()),
+                            ("Reverse", state.flow_reverse.totals()),
+                            ("Forward", state.flow_forward.totals()),
+                            ("Socks5", state.flow_socks5.totals()),
+                            ("Tunnel", state.flow_tunnel.totals()),
+                        ];
+                        for (name, (r, s)) in pairs {
+                            items.push((
+                                name.to_string(),
+                                fl::FlowItemInfo {
+                                    receive_bytes: r,
+                                    sendt_bytes: s,
+                                },
+                            ));
                         }
-                        .serialize(),
-                    ),
-                    fl::FLOW_MESSENGER | fl::FLOW_STOPWATCH => {
-                        Some(fl::flow_usize_dict_payload(&[]))
+                        Some(
+                            fl::FlowInfo {
+                                items,
+                                start: fl::process_start_binary(),
+                                now: fl::now_datetime_binary(),
+                            }
+                            .serialize(),
+                        )
+                    }
+                    fl::FLOW_MESSENGER => Some(fl::flow_usize_dict_payload(&state.flow_messenger.flows())),
+                    fl::FLOW_STOPWATCH => {
+                        Some(fl::flow_usize_dict_payload(&state.flow_messenger.stopwatch()))
                     }
                     fl::FLOW_REVERSE => {
                         let i = fl::ReverseFlowRequestInfo::deserialize(&payload)
                             .ok()
                             .flatten()
                             .unwrap_or_default();
-                        Some(
-                            fl::ReverseFlowResponseInfo {
-                                page: i.page,
-                                page_size: i.page_size,
-                                count: 0,
-                                data: Vec::new(),
-                            }
-                            .serialize(),
-                        )
+                        state.flow_reverse.update(now);
+                        Some(fl::reverse_flow_response(&state.flow_reverse, &i, "").serialize())
                     }
                     fl::FLOW_FORWARD => {
                         let i = fl::ForwardFlowRequestInfo::deserialize(&payload)
                             .ok()
                             .flatten()
                             .unwrap_or_default();
-                        Some(
-                            fl::ForwardFlowResponseInfo {
-                                page: i.page,
-                                page_size: i.page_size,
-                                count: 0,
-                                data: Vec::new(),
-                            }
-                            .serialize(),
-                        )
+                        state.flow_forward.update(now);
+                        Some(fl::forward_flow_response(&state.flow_forward, &i, "").serialize())
                     }
                     fl::FLOW_SOCKS5 => {
                         let i = fl::Socks5FlowRequestInfo::deserialize(&payload)
                             .ok()
                             .flatten()
                             .unwrap_or_default();
-                        Some(
-                            fl::Socks5FlowResponseInfo {
-                                page: i.page,
-                                page_size: i.page_size,
-                                count: 0,
-                                data: Vec::new(),
-                            }
-                            .serialize(),
-                        )
+                        state.flow_socks5.update(now);
+                        Some(fl::socks5_flow_response(&state.flow_socks5, &i, "").serialize())
                     }
                     fl::FLOW_TUNNEL => {
                         let i = fl::TunnelFlowRequestInfo::deserialize(&payload)
                             .ok()
                             .flatten()
                             .unwrap_or_default();
-                        Some(
-                            fl::TunnelFlowResponseInfo {
-                                page: i.page,
-                                page_size: i.page_size,
-                                count: 0,
-                                data: Vec::new(),
-                            }
-                            .serialize(),
-                        )
+                        state.flow_tunnel.update(now);
+                        Some(fl::tunnel_flow_response(&state.flow_tunnel, &i, "").serialize())
                     }
                     other => {
                         log::warn!("Flow 未知请求 id={other}");

@@ -1096,6 +1096,14 @@ pub struct SignalState {
     /// 白名单表（C# `WhiteListServerStore` 进程内版；`3701 Add`/`3702 Page`/`3703 Del` 管它，
     /// `Relay`/`Reverse` 的节点过滤各用 `TypeName = "Relay"`/`"Reverse"` 查）
     white_list: WhiteListStore,
+    /// C# `linker.messenger.flow.FlowRelay`（中继字节统计：`FlowMessengerIds.Relay` 2703 用）
+    flow_relay: Arc<rlinker_core::flow_stats::FlowStats>,
+    /// C# `linker.messenger.flow.FlowReverse`（内网穿透字节统计：2704 用）
+    flow_reverse: Arc<rlinker_core::flow_stats::FlowStats>,
+    /// C# `linker.messenger.flow.FlowMessenger`（按 messenger id 的收发字节 + 秒表：2702/2706 用）
+    flow_messenger: Arc<rlinker_core::flow_stats::MessengerFlowStats>,
+    /// C# `FlowResolver`（其它服务器上报的城市汇总：2705 Citys 用）
+    flow_resolver: Arc<rlinker_core::flow_stats::FlowResolverStats>,
 }
 
 impl Default for SignalState {
@@ -1112,10 +1120,19 @@ impl SignalState {
         }
         // 白名单表：Relay / Reverse 两个主控共用同一份（C# 各自查同一个 `IWhiteListServerStore`）
         let white_list = WhiteListStore::new();
-        let relay_master = RelayMaster::new_with_white_list(
-            Arc::new(rlinker_rt::relay_node::RelayNode::new()),
-            white_list.clone(),
-        );
+        let flow_relay = Arc::new(rlinker_core::flow_stats::FlowStats::new(
+            rlinker_core::flow_stats::FlowKind::Relay,
+        ));
+        let flow_reverse = Arc::new(rlinker_core::flow_stats::FlowStats::new(
+            rlinker_core::flow_stats::FlowKind::Reverse,
+        ));
+        let flow_messenger = Arc::new(rlinker_core::flow_stats::MessengerFlowStats::new());
+        let flow_resolver = Arc::new(rlinker_core::flow_stats::FlowResolverStats::new());
+        let relay_node = Arc::new(rlinker_rt::relay_node::RelayNode::new());
+        relay_node.set_flow_stats(flow_relay.clone());
+        let relay_master = RelayMaster::new_with_white_list(relay_node, white_list.clone());
+        let reverse_master = ReverseMaster::new_with_white_list(white_list.clone());
+        reverse_master.set_flow_stats(flow_reverse.clone());
         let updater_helper: UpdaterHelper;
         Self {
             clients: Arc::new(Mutex::new(HashMap::new())),
@@ -1139,8 +1156,12 @@ impl SignalState {
                 u
             },
             updater_helper,
-            reverse_master: ReverseMaster::new_with_white_list(white_list.clone()),
+            reverse_master,
             white_list,
+            flow_relay,
+            flow_reverse,
+            flow_messenger,
+            flow_resolver,
         }
     }
 
@@ -1329,6 +1350,78 @@ pub(crate) fn tick_ms() -> i64 {
 }
 
 /// 当前 Unix 秒（租约的「现在」，对齐 C# `DateTime.Now` 的时间基准）。
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// flow 统计的定时器：1s 刷 `FlowRelay`/`FlowReverse` 的 Diff（C# 双条件 `now - lastTicks <= 5000` 已内置），
+/// 每 5 轮刷一次 `FlowResolver`（C# `OnlineTask` 5s）。
+pub fn spawn_flow_task(state: SignalState) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut n: u32 = 0;
+        loop {
+            ticker.tick().await;
+            let now = now_ms();
+            state.flow_relay.tick(now);
+            state.flow_reverse.tick(now);
+            n = n.wrapping_add(1);
+            if n % 5 == 0 {
+                state.flow_resolver.tick(now);
+            }
+        }
+    });
+}
+
+/// 控制端口的 UDP 侧：`ResolverType.FlowReport(6)` 上报（C# `TcpServer` 同端口 TCP+UDP，
+/// 首字节 6 → `FlowResolver.Resolve`）。
+pub fn spawn_flow_report_listener(state: SignalState, host: String, port: u16) {
+    tokio::spawn(async move {
+        match tokio::net::UdpSocket::bind((host.as_str(), port)).await {
+            Ok(sock) => {
+                log::info!("control UDP listening on {host}:{port}（ResolverType.FlowReport=6）");
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    match sock.recv_from(&mut buf).await {
+                        Ok((n, from)) => {
+                            let data = &buf[..n];
+                            if n < 9 || data[0] != 6 {
+                                continue;
+                            }
+                            let online = i32::from_le_bytes([data[1], data[2], data[3], data[4]]);
+                            let total = i32::from_le_bytes([data[5], data[6], data[7], data[8]]);
+                            let nets = if n > 9 {
+                                match fl::parse_flow_citys(&data[9..]) {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        log::debug!("FlowReport nets 解析失败（来自 {from}）: {e}");
+                                        Vec::new()
+                                    }
+                                }
+                            } else {
+                                Vec::new()
+                            };
+                            let ip = match from.ip() {
+                                std::net::IpAddr::V4(v4) => v4.octets(),
+                                _ => [0, 0, 0, 0],
+                            };
+                            state.flow_resolver.on_report(ip, online, total, nets);
+                        }
+                        Err(e) => log::debug!("control UDP recv 失败: {e}"),
+                    }
+                }
+            }
+            Err(e) => log::warn!(
+                "control UDP 绑定 {host}:{port} 失败（FlowReport 接收不可用，与 beacon 端口是否冲突请检查）: {e}"
+            ),
+        }
+    });
+}
+
 fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1479,6 +1572,7 @@ async fn dial_node(
         }
     };
     let (conn, mut inbound) = MessengerConn::start(tls);
+    conn.set_flow_stats(state.flow_messenger.clone());
     let self_id = state.relay_master.node_id();
     let resp = conn
         .send_reply(
@@ -1602,6 +1696,7 @@ async fn dial_reverse_node(
         }
     };
     let (conn, mut inbound) = MessengerConn::start(tls);
+    conn.set_flow_stats(state.flow_messenger.clone());
     let self_id = state.reverse_master.node_id();
     let resp = conn
         .send_reply(
@@ -1725,6 +1820,7 @@ async fn handle_messenger(
         }
     };
     let (conn, mut inbound) = MessengerConn::start(tls);
+    conn.set_flow_stats(state.flow_messenger.clone());
     let conn_id = CONN_SEQ.fetch_add(1, Ordering::Relaxed);
     // C# `connection.Id`：登录后由 `SignInfo.MachineId` 设定
     let mut machine_id: Option<String> = None;
@@ -2793,31 +2889,75 @@ async fn handle_messenger(
                 let all = state.signs.all();
                 let total = all.len() as i64;
                 let online = all.iter().filter(|r| r.connected).count() as i64;
+                // C# `flowTransfer.GetFlows()`（每个 IFlow 一项：FlowName → 汇总收发）+ `"_"`（记录总数/在线数）
+                let mut items: Vec<(String, fl::FlowItemInfo)> = Vec::new();
+                let (mr, ms) = state.flow_messenger.totals();
+                items.push((
+                    "Messenger".to_string(),
+                    fl::FlowItemInfo {
+                        receive_bytes: mr,
+                        sendt_bytes: ms,
+                    },
+                ));
+                let (rr, rs) = state.flow_relay.totals();
+                items.push((
+                    "Relay".to_string(),
+                    fl::FlowItemInfo {
+                        receive_bytes: rr,
+                        sendt_bytes: rs,
+                    },
+                ));
+                let (vr, vs) = state.flow_reverse.totals();
+                items.push((
+                    "Reverse".to_string(),
+                    fl::FlowItemInfo {
+                        receive_bytes: vr,
+                        sendt_bytes: vs,
+                    },
+                ));
+                let (fr, fs) = state.flow_resolver.totals();
+                items.push((
+                    "flow".to_string(),
+                    fl::FlowItemInfo {
+                        receive_bytes: fr,
+                        sendt_bytes: fs,
+                    },
+                ));
+                items.push((
+                    "_".to_string(),
+                    fl::FlowItemInfo {
+                        receive_bytes: total,
+                        sendt_bytes: online,
+                    },
+                ));
                 let info = fl::FlowInfo {
-                    items: vec![(
-                        "_".to_string(),
-                        fl::FlowItemInfo {
-                            receive_bytes: total,
-                            sendt_bytes: online,
-                        },
-                    )],
+                    items,
                     start: fl::process_start_binary(),
                     now: fl::now_datetime_binary(),
                 };
                 send_resp(reply, request_id, RESPONSE_CODE_OK, info.serialize());
             }
             fl::FLOW_CITYS => {
-                // C# `Citys`(2705)：`flowResolver.GetCitys()`；本实现未移植城市库 → 空列表
-                send_resp(reply, request_id, RESPONSE_CODE_OK, fl::flow_citys_payload(&[]));
-            }
-            fl::FLOW_MESSENGER | fl::FLOW_STOPWATCH_SERVER => {
-                // C# `Messenger`(2702) / `StopwatchServer`(2706)：`Dictionary<ushort, FlowItemInfo>`；
-                // 本实现未做逐 messenger id 的字节/秒表统计 → 空字典
+                // C# `Citys`(2705)：`flowResolver.GetCitys()`（各服务器上报的城市汇总）
                 send_resp(
                     reply,
                     request_id,
                     RESPONSE_CODE_OK,
-                    fl::flow_usize_dict_payload(&[]),
+                    fl::flow_citys_payload(&state.flow_resolver.citys()),
+                );
+            }
+            fl::FLOW_MESSENGER | fl::FLOW_STOPWATCH_SERVER => {
+                // C# `Messenger`(2702) / `StopwatchServer`(2706)：`Dictionary<ushort, FlowItemInfo>`
+                let items = if wrap.messenger_id == fl::FLOW_MESSENGER {
+                    state.flow_messenger.flows()
+                } else {
+                    state.flow_messenger.stopwatch()
+                };
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    fl::flow_usize_dict_payload(&items),
                 );
             }
             fl::FLOW_RELAY => {
@@ -2829,14 +2969,23 @@ async fn handle_messenger(
                         continue;
                     }
                 };
-                if state.signs.get(machine_id.as_deref().unwrap_or_default()).is_none() {
-                    log::debug!("Flow Relay：未登录（conn_id={conn_id}），回空应答");
-                }
-                let resp = fl::RelayFlowResponseInfo {
-                    page: info.page,
-                    page_size: info.page_size,
-                    count: 0,
-                    data: Vec::new(),
+                state.flow_relay.update(now_ms());
+                let cache = machine_id
+                    .as_deref()
+                    .and_then(|m| state.signs.get(m));
+                let resp = match cache {
+                    // 未登录/查不到记录 → 空应答（保留 Page/PageSize），照 C#
+                    None => fl::RelayFlowResponseInfo {
+                        page: info.page,
+                        page_size: info.page_size,
+                        count: 0,
+                        data: Vec::new(),
+                    },
+                    // super → GroupId 置空（不过滤）；否则按自己的分组过滤
+                    Some(c) => {
+                        let gid = if c.super_ { String::new() } else { c.group_id.clone() };
+                        fl::relay_flow_response(&state.flow_relay, &info, &gid)
+                    }
                 };
                 send_resp(reply, request_id, RESPONSE_CODE_OK, resp.serialize());
             }
@@ -2849,11 +2998,21 @@ async fn handle_messenger(
                         continue;
                     }
                 };
-                let resp = fl::ReverseFlowResponseInfo {
-                    page: info.page,
-                    page_size: info.page_size,
-                    count: 0,
-                    data: Vec::new(),
+                state.flow_reverse.update(now_ms());
+                let cache = machine_id
+                    .as_deref()
+                    .and_then(|m| state.signs.get(m));
+                let resp = match cache {
+                    None => fl::ReverseFlowResponseInfo {
+                        page: info.page,
+                        page_size: info.page_size,
+                        count: 0,
+                        data: Vec::new(),
+                    },
+                    Some(c) => {
+                        let gid = if c.super_ { String::new() } else { c.group_id.clone() };
+                        fl::reverse_flow_response(&state.flow_reverse, &info, &gid)
+                    }
                 };
                 send_resp(reply, request_id, RESPONSE_CODE_OK, resp.serialize());
             }
@@ -4549,7 +4708,14 @@ async fn handle_messenger(
                                     &state.user_id_of(&from),
                                 ) {
                                     // 同进程：主控缓存 + 节点许可表一起写（C# 节点是经 2112 GetCache 拉）
-                                    state.relay_master.node().add_cache(&from, &to, flow as u64);
+                                    state.relay_master.node().add_cache_named(
+                                        &from,
+                                        &to,
+                                        flow as u64,
+                                        &from_name,
+                                        &to_entry.machine_name,
+                                        &group_id,
+                                    );
                                     log::info!(
                                         "Relay Ask：{from} → {to}（flow={flow}）已登记中继许可（TTL 15s）"
                                     );

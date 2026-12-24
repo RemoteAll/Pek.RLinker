@@ -50,12 +50,21 @@ impl InboundRequest {
     }
 }
 
+/// 等待中的一次 `SendReply`（带上 messenger id 与发送时刻，供 flow 统计用）。
+struct PendingReply {
+    messenger_id: u16,
+    sent_ms: u64,
+    tx: oneshot::Sender<MessageResponseWrap>,
+}
+
 /// 一条 messenger 连接的发送端（可克隆）。
 #[derive(Clone)]
 pub struct MessengerConn {
     tx: mpsc::Sender<Vec<u8>>,
-    pending: Arc<Mutex<HashMap<u32, oneshot::Sender<MessageResponseWrap>>>>,
+    pending: Arc<Mutex<HashMap<u32, PendingReply>>>,
     next_id: Arc<AtomicU32>,
+    /// flow 统计（C# `FlowMessenger` 的 `flows` / `stopwatchs`；宿主通过 `set_flow_stats` 挂上）
+    flow: Arc<std::sync::Mutex<Option<Arc<rlinker_core::flow_stats::MessengerFlowStats>>>>,
 }
 
 impl MessengerConn {
@@ -66,9 +75,10 @@ impl MessengerConn {
     {
         let (mut rd, mut wr) = tokio::io::split(stream);
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(1024);
-        let pending: Arc<Mutex<HashMap<u32, oneshot::Sender<MessageResponseWrap>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending: Arc<Mutex<HashMap<u32, PendingReply>>> = Arc::new(Mutex::new(HashMap::new()));
         let next_id = Arc::new(AtomicU32::new(0));
+        let flow: Arc<std::sync::Mutex<Option<Arc<rlinker_core::flow_stats::MessengerFlowStats>>>> =
+            Arc::new(std::sync::Mutex::new(None));
         let (incoming_tx, incoming_rx) = mpsc::channel::<InboundRequest>(256);
         // 最近一次读写的时间（心跳判空闲，C# `lastTicks`）。
         let last_activity = Arc::new(AtomicU64::new(now_ms()));
@@ -108,6 +118,7 @@ impl MessengerConn {
             let pending = pending.clone();
             let tx_reply = tx.clone();
             let last_r = last_activity.clone();
+            let flow_r = flow.clone();
             tokio::spawn(async move {
                 let mut acc: Vec<u8> = Vec::new();
                 let mut tmp = [0u8; 16 * 1024];
@@ -159,7 +170,15 @@ impl MessengerConn {
                             let waiter = pending.lock().await.remove(&resp.request_id);
                             match waiter {
                                 Some(w) => {
-                                    let _ = w.send(resp);
+                                    if let Some(st) = flow_r.lock().unwrap().clone() {
+                                        st.add(w.messenger_id, resp.payload.len() as i64, 0);
+                                        st.add_stopwatch(
+                                            w.messenger_id,
+                                            now_ms().saturating_sub(w.sent_ms) as i64,
+                                            true,
+                                        );
+                                    }
+                                    let _ = w.tx.send(resp);
                                 }
                                 None => log::debug!(
                                     "messenger 收到无等待者的响应 request_id={}",
@@ -177,12 +196,29 @@ impl MessengerConn {
                                     continue;
                                 }
                             };
+                            if let Some(st) = flow_r.lock().unwrap().clone() {
+                                st.add(wrap.messenger_id, frame.len() as i64, 0);
+                            }
                             let reply = if wrap.reply {
                                 let (rtx, rrx) = oneshot::channel::<MessageResponseWrap>();
                                 let tx2 = tx_reply.clone();
+                                let mid = wrap.messenger_id;
+                                let st2 = flow_r.clone();
+                                let t0 = now_ms();
                                 tokio::spawn(async move {
                                     if let Ok(resp) = rrx.await {
-                                        let _ = tx2.send(resp.to_array()).await;
+                                        let bytes = resp.to_array();
+                                        let n = bytes.len();
+                                        let _ = tx2.send(bytes).await;
+                                        // C# `ReplyOnly` 计 sent 长度；请求处理耗时写 stopwatch(REQUEST)
+                                        if let Some(st) = st2.lock().unwrap().clone() {
+                                            st.add(mid, 0, n as i64);
+                                            st.add_stopwatch(
+                                                mid,
+                                                now_ms().saturating_sub(t0) as i64,
+                                                true,
+                                            );
+                                        }
                                     }
                                 });
                                 Some(rtx)
@@ -202,7 +238,7 @@ impl MessengerConn {
                 // 连接结束：仍在等待的请求以 NOT_CONNECT 结束（对齐 C# `SendReply` 的 NOT_CONNECT 语义）
                 let mut map = pending.lock().await;
                 for (id, w) in map.drain() {
-                    let _ = w.send(MessageResponseWrap {
+                    let _ = w.tx.send(MessageResponseWrap {
                         code: RESPONSE_CODE_NOT_CONNECT,
                         request_id: id,
                         payload: Vec::new(),
@@ -216,6 +252,7 @@ impl MessengerConn {
                 tx,
                 pending,
                 next_id,
+                flow,
             },
             incoming_rx,
         )
@@ -239,7 +276,12 @@ impl MessengerConn {
             reply: false,
             payload,
         };
-        self.tx.send(wrap.to_array()).await.is_ok()
+        let frame = wrap.to_array();
+        let n = frame.len();
+        if let Some(st) = self.flow.lock().unwrap().clone() {
+            st.add(messenger_id, 0, n as i64);
+        }
+        self.tx.send(frame).await.is_ok()
     }
 
     /// C# `SendReply`：`Reply = true`，等响应（超时返回 `TIMEOUT`，发送失败返回 `NOT_CONNECT`）。
@@ -258,7 +300,15 @@ impl MessengerConn {
             payload,
         };
         let (otx, orx) = oneshot::channel();
-        self.pending.lock().await.insert(request_id, otx);
+        let sent_ms = now_ms();
+        self.pending.lock().await.insert(
+            request_id,
+            PendingReply {
+                messenger_id,
+                sent_ms,
+                tx: otx,
+            },
+        );
         if self.tx.send(wrap.to_array()).await.is_err() {
             self.pending.lock().await.remove(&request_id);
             return MessageResponseWrap {
@@ -271,6 +321,10 @@ impl MessengerConn {
             Ok(Ok(r)) => r,
             _ => {
                 self.pending.lock().await.remove(&request_id);
+                // C# `MessengerSender.cs:92`：SendReply 超时也补一条 stopwatch(REQUEST)
+                if let Some(st) = self.flow.lock().unwrap().clone() {
+                    st.add_stopwatch(messenger_id, now_ms().saturating_sub(sent_ms) as i64, true);
+                }
                 MessageResponseWrap {
                     code: RESPONSE_CODE_TIMEOUT,
                     request_id,
@@ -278,6 +332,11 @@ impl MessengerConn {
                 }
             }
         }
+    }
+
+    /// 挂 flow 统计器（C# `MessengerResolverFlow` / `MessengerSenderFlow` → `flow.FlowMessenger`）。
+    pub fn set_flow_stats(&self, s: Arc<rlinker_core::flow_stats::MessengerFlowStats>) {
+        *self.flow.lock().unwrap() = Some(s);
     }
 
     /// 连接是否已断开（写通道关闭）。
