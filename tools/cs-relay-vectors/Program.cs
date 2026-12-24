@@ -464,4 +464,23 @@ static linker.libs.ISymmetricCrypto Core_Crypto() => CryptoFactory.CreateSymmetr
     Emit("relay.wl.page_res.hex", Hex(MemoryPackSerializer.Serialize(pres)));
     var ost = new WhiteListOrderStatusInfo { Enabled = true, Type = "ifdian", Info = v };
     Emit("relay.wl.order_status.hex", Hex(MemoryPackSerializer.Serialize(ost)));
+    // `3704 Status` 无白名单条目时 `Info = null` → 0xff
+    var ost_null = new WhiteListOrderStatusInfo { Enabled = false, Type = "ifdian", Info = null };
+    Emit("relay.wl.status_null_hex", Hex(MemoryPackSerializer.Serialize(ost_null)));
+    // `3704`/`3705` 的载荷 `KeyValuePair<string,string>`（两串无对象头）
+    var kv = new KeyValuePair<string, string>("Reverse", "M1");
+    Emit("relay.wl.kv.hex", Hex(MemoryPackSerializer.Serialize(kv)));
+    // `3706 List` 的载荷 `KeyValuePair<string,List<string>>`
+    var kvl = new KeyValuePair<string, List<string>>("Reverse", new List<string> { "M1", "M2" });
+    Emit("relay.wl.kv_list.hex", Hex(MemoryPackSerializer.Serialize(kvl)));
+    // `3706 List` 的回应 `Dictionary<string, Dictionary<int,double>>`
+    var dict = new Dictionary<string, Dictionary<int, double>>
+    {
+        { "u_u1", new Dictionary<int, double> { { 1, 12.5 }, { 2, -1 } } },
+        { "m_m1", new Dictionary<int, double> { { 3, 0 } } },
+    };
+    Emit("relay.wl.list.hex", Hex(MemoryPackSerializer.Serialize(dict)));
+    // ★ `Dictionary<int,double>` 的每一项是 `KeyValuePair<int,double>` 结构体原样（MemoryPack `WriteUnmanaged`）：
+    // key(i32) + **4 字节 padding** + value(f64) = 16 字节（探针：`Dictionary<int,double>{{1,12.5}}` →
+    // `01000000 01000000 00000000 0000000000002940`）。
 }

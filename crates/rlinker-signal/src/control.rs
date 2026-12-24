@@ -54,7 +54,8 @@ use rlinker_core::reverse_signal::{
     ReverseServerNodeReportInfoOld, ReverseServerNodeStoreInfo,
 };
 use rlinker_core::white_list::{
-    white_list_messenger_ids as wl, WhiteListAddInfo, WhiteListDelInfo,
+    parse_kv_string_string, parse_kv_string_strings, wl_list_payload,
+    white_list_messenger_ids as wl, WhiteListAddInfo, WhiteListDelInfo, WhiteListOrderStatusInfo,
     WhiteListPageRequestInfo, WhiteListPageResultInfo,
 };
 use rlinker_core::tunnel_signal::{
@@ -1089,6 +1090,36 @@ impl SignalState {
             })
             .filter(|v| !v.is_empty())
             .unwrap_or_default()
+    }
+
+    /// 该机 ID 是否已登录（在线）。
+    pub fn online(&self, id: &str) -> bool {
+        self.clients.lock().unwrap().contains_key(id)
+    }
+
+    /// C# `signCaching.GetUserIds(ids)`：在线机里 `MachineId` 命中 `ids` 的 → 取 `UserId` 去重（按 `ids` 顺序）。
+    pub fn user_ids_of(&self, ids: &[String]) -> Vec<String> {
+        let map = self.clients.lock().unwrap();
+        let mut out: Vec<String> = Vec::new();
+        for id in ids {
+            if let Some(e) = map.get(id) {
+                let uid = e
+                    .args
+                    .iter()
+                    .find(|(k, _)| k == "userid")
+                    .map(|(_, v)| v.trim().to_string())
+                    .unwrap_or_default();
+                if !uid.is_empty() && !out.iter().any(|x| *x == uid) {
+                    out.push(uid);
+                }
+            }
+        }
+        out
+    }
+
+    /// 设定白名单配置（C# `server.json` 的 `WhiteList{Type,Value}`）。
+    pub fn set_white_list_config(&self, type_: &str, value: &str) {
+        self.white_list.set_config(type_, value);
     }
 
     /// C# `signCaching.Get(cache)`：同组的所有已登录客户端（除 `except` 自己），返回 (机 ID, 连接)。
@@ -3714,6 +3745,136 @@ async fn handle_messenger(
                 log::info!("white list Del：id={} → {deleted}", info.id);
                 send_resp(reply, request_id, RESPONSE_CODE_OK, HELPER_TRUE.to_vec());
             }
+            wl::STATUS => {
+                // C# `WhiteListServerMessenger.Status`（3704）：载荷 `KeyValuePair<string,string>` = (type, machineId)；
+                // 解不出来就当一个 `string`（type），machineId 取自己（C# catch 分支）。
+                // `cache`（自己）或 `cacheTo`（`Value` 指的机）不在线 → 回 `[0]`；否则
+                // `list = Get(type, [cacheTo.UserId], [cacheTo.MachineId])`，
+                // `Info = bandwidth<0 优先 → ==0 → 最大带宽（取第一个最大）`，回 `WhiteListOrderStatusInfo`
+                let parsed = parse_kv_string_string(&wrap.payload);
+                let Some(from) = machine_id.clone() else {
+                    send_resp(reply, request_id, RESPONSE_CODE_OK, HELPER_FALSE.to_vec());
+                    continue;
+                };
+                let (type_, target) = match parsed {
+                    Some((t, m)) => (t, m),
+                    None => {
+                        let t =
+                            parse_string_payload(&wrap.payload).unwrap_or_default();
+                        (t, from.clone())
+                    }
+                };
+                if !state.online(&from) || !state.online(&target) {
+                    log::debug!(
+                        "white list Status：{} 或 {} 不在线（conn_id={conn_id}），回 [0]",
+                        from,
+                        target
+                    );
+                    send_resp(reply, request_id, RESPONSE_CODE_OK, HELPER_FALSE.to_vec());
+                    continue;
+                }
+                let list = state.white_list.get(
+                    &type_,
+                    &[state.user_id_of(&target)],
+                    &[target.clone()],
+                );
+                let info = list
+                    .iter()
+                    .find(|c| c.bandwidth < 0.0)
+                    .or_else(|| list.iter().find(|c| c.bandwidth == 0.0))
+                    .or_else(|| {
+                        // C# `OrderByDescending(c => c.Bandwidth).FirstOrDefault()`（并列时取第一个）
+                        let mut best: Option<&rlinker_core::white_list::WhiteListInfo> = None;
+                        for c in list.iter() {
+                            if best.map(|b| c.bandwidth > b.bandwidth).unwrap_or(true) {
+                                best = Some(c);
+                            }
+                        }
+                        best
+                    })
+                    .cloned();
+                let (cfg_type, _) = state.white_list.config();
+                let status = WhiteListOrderStatusInfo {
+                    enabled: crate::wlist_order::check_enabled(&state.white_list),
+                    r#type: cfg_type,
+                    info,
+                };
+                log::debug!(
+                    "white list Status：type={type_} target={target} → enabled={} info={:?}",
+                    status.enabled,
+                    status.info.as_ref().map(|c| (c.id, c.bandwidth))
+                );
+                send_resp(reply, request_id, RESPONSE_CODE_OK, status.serialize());
+            }
+            wl::ADD_ORDER => {
+                // C# `WhiteListServerMessenger.AddOrder`（3705）：载荷 `KeyValuePair<string,string>` = (type, tradeNo)；
+                // 未登录 → 回字符串 `please sign in`；否则 `OrderTransfer.AddOrder(UserId, MachineId, key, value)`
+                let (type_, trade_no) = match parse_kv_string_string(&wrap.payload) {
+                    Some(v) => v,
+                    None => {
+                        log::warn!(
+                            "white list AddOrder 载荷解析失败（conn_id={conn_id}，{} 字节）",
+                            wrap.payload.len()
+                        );
+                        (String::new(), String::new())
+                    }
+                };
+                let Some(m) = machine_id.clone() else {
+                    send_resp(
+                        reply,
+                        request_id,
+                        RESPONSE_CODE_OK,
+                        string_payload("please sign in"),
+                    );
+                    continue;
+                };
+                let userid = state.user_id_of(&m);
+                let result = crate::wlist_order::add_order(
+                    &state.white_list,
+                    &userid,
+                    &m,
+                    &type_,
+                    &trade_no,
+                )
+                .await;
+                log::info!(
+                    "white list AddOrder：userid={userid} machine={m} type={type_} trade_no={trade_no} → {result:?}"
+                );
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    string_payload(&result),
+                );
+            }
+            wl::LIST => {
+                // C# `WhiteListServerMessenger.List`（3706）：载荷 `KeyValuePair<string, List<string>>`
+                // = (type, machineIds)；`userids = GetUserIds(machineIds)`；
+                // `whites = Get(type, userids, machineIds)`；
+                // 回 `Dictionary<string, Dictionary<int,double>>`：先 `u_{UserId}` 组、再 `m_{MachineId}` 组
+                // （每组内 `Id → Bandwidth`；C# `GroupBy` 保序、两段 `Concat`）。
+                let (type_, ids) = parse_kv_string_strings(&wrap.payload).unwrap_or_default();
+                let userids = state.user_ids_of(&ids);
+                let whites = state.white_list.get(&type_, &userids, &ids);
+                let mut entries: Vec<(String, Vec<(i32, f64)>)> = Vec::new();
+                let mut push = |key: String, id: i32, bw: f64| {
+                    match entries.iter_mut().find(|(k, _)| *k == key) {
+                        Some((_, items)) => items.push((id, bw)),
+                        None => entries.push((key, vec![(id, bw)])),
+                    }
+                };
+                for c in whites.iter().filter(|c| !c.user_id.trim().is_empty()) {
+                    push(format!("u_{}", c.user_id), c.id, c.bandwidth);
+                }
+                for c in whites.iter().filter(|c| !c.machine_id.trim().is_empty()) {
+                    push(format!("m_{}", c.machine_id), c.id, c.bandwidth);
+                }
+                log::debug!(
+                    "white list List：type={type_} ids={ids:?} userids={userids:?} → {} 组",
+                    entries.len()
+                );
+                send_resp(reply, request_id, RESPONSE_CODE_OK, wl_list_payload(&entries));
+            }
             rev::NODES => {
                 // C# `ReverseMessenger.Nodes`（2328）：未登录回空列表，否则
                 // `GetNodes(cache.Super, cache.UserId, cache.MachineId)`：非 super 只留 `Public && 白名单命中`
@@ -4158,6 +4319,231 @@ mod tests {
             )
             .await;
         assert_eq!(r.payload.as_slice(), &HELPER_TRUE[..], "Del 删不到也回 [1]");
+    }
+
+    /// 白名单订单消息 `3704 Status` / `3705 AddOrder` / `3706 List`（C# `WhiteListServerMessenger`）：
+    /// - 3704：`Info = bandwidth<0 优先 → ==0 → 最大`；任一端不在线 → `[0]`；单个 `string` 载荷回落成
+    ///   `(type, 自己)`；`Enabled = OrderTransfer.CheckEnabled()`；
+    /// - 3705：`ifdian` 未配 `Value` → `Ifdian userid and token not found`；
+    /// - 3706：`u_{UserId}` 组在前、`m_{MachineId}` 组在后（`Id → Bandwidth`）。
+    #[tokio::test]
+    async fn white_list_messenger_status_add_order_list_roundtrip() {
+        use rlinker_core::white_list::{
+            kv_string_string_payload, kv_string_strings_payload, now_utc_ticks, parse_wl_list_payload,
+            DotNetDateTime, WhiteListOrderStatusInfo, WhiteListInfo,
+        };
+        use tokio::io::AsyncWriteExt;
+
+        let acceptor = rlinker_rt::tls::acceptor().unwrap();
+        let state = SignalState::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let st = state.clone();
+        tokio::spawn(async move {
+            serve(listener, acceptor, st).await;
+        });
+
+        // 连接并登录（args 带 `userid`，C# `SignInArgsUserIdServer`）
+        async fn connect_as(port: u16, machine_id: &str, userid: &str) -> MessengerConn {
+            let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            tcp.write_all(&[RESOLVER_TYPE_MESSENGER]).await.unwrap();
+            let connector = rlinker_rt::tls::connector().unwrap();
+            let tls = connector
+                .connect(rlinker_rt::tls::server_name(), tcp)
+                .await
+                .unwrap();
+            let (conn, _inbound) = MessengerConn::start(tls);
+            let info = SignInfo {
+                machine_id: machine_id.to_string(),
+                machine_name: machine_id.to_string(),
+                group_id: "default".to_string(),
+                version: APP_VERSION.to_string(),
+                args: vec![
+                    ("signin-key".to_string(), "snltty".to_string()),
+                    ("signin-password".to_string(), "snltty".to_string()),
+                    ("userid".to_string(), userid.to_string()),
+                ],
+            };
+            let r = conn
+                .send_reply(SIGNIN_V_1_3_1, info.serialize(), Duration::from_secs(5))
+                .await;
+            assert_eq!(r.code, RESPONSE_CODE_OK, "登录应 OK（{machine_id}）");
+            conn
+        }
+
+        let sup = connect_as(port, "SUP", "").await;
+        let usr = connect_as(port, "USR", "u1").await;
+        let _usr2 = connect_as(port, "USR2", "u2").await;
+        let _usr3 = connect_as(port, "USR3", "u3").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let now = now_utc_ticks();
+        let mk = |ty: &str, uid: &str, mid: &str, bw: f64| WhiteListInfo {
+            id: 0,
+            r#type: ty.to_string(),
+            user_id: uid.to_string(),
+            machine_id: mid.to_string(),
+            name: String::new(),
+            remark: String::new(),
+            add_time: DotNetDateTime::default(),
+            use_time: DotNetDateTime::utc(now - 10_000_000),
+            end_time: DotNetDateTime::utc(now + 10_000_000_000),
+            trade_no: String::new(),
+            nodes: vec!["*".to_string()],
+            bandwidth: bw,
+        };
+        state.white_list.add(&mk("Reverse", "u1", "USR", 8.0)); // id 1
+        state.white_list.add(&mk("Reverse", "u2", "USR2", 0.0)); // id 2
+        state.white_list.add(&mk("Reverse", "u2", "USR2", -1.0)); // id 3
+        state.white_list.add(&mk("Reverse", "u3", "USR3", 5.0)); // id 4
+        state.white_list.add(&mk("Reverse", "u3", "USR3", 0.0)); // id 5
+
+        // ---- 3704 Status：命中一条（bandwidth 8）----
+        let r = usr
+            .send_reply(
+                wl::STATUS,
+                kv_string_string_payload("Reverse", "USR"),
+                Duration::from_secs(5),
+            )
+            .await;
+        let status = WhiteListOrderStatusInfo::deserialize(&r.payload)
+            .unwrap()
+            .expect("应解出 WhiteListOrderStatusInfo");
+        assert!(!status.enabled, "默认 Config.Value 空 → Enabled=false");
+        assert_eq!(status.r#type, "ifdian", "C# `Type = Config.Type`（默认 ifdian）");
+        let info = status.info.expect("应命中白名单条目");
+        assert_eq!(info.id, 1);
+        assert_eq!(info.bandwidth, 8.0);
+
+        // ---- `bandwidth < 0` 优先于 `== 0` 与最大 ----
+        let r = usr
+            .send_reply(
+                wl::STATUS,
+                kv_string_string_payload("Reverse", "USR2"),
+                Duration::from_secs(5),
+            )
+            .await;
+        let status = WhiteListOrderStatusInfo::deserialize(&r.payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            status.info.unwrap().id,
+            3,
+            "`FirstOrDefault(Bandwidth < 0)` 优先于 `== 0`"
+        );
+
+        // ---- `Bandwidth == 0` 优先于最大带宽 ----
+        let r = usr
+            .send_reply(
+                wl::STATUS,
+                kv_string_string_payload("Reverse", "USR3"),
+                Duration::from_secs(5),
+            )
+            .await;
+        let status = WhiteListOrderStatusInfo::deserialize(&r.payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            status.info.unwrap().id,
+            5,
+            "`FirstOrDefault(Bandwidth == 0)` 优先于最大带宽 5.0"
+        );
+
+        // ---- 目标不在线 → `[0]` ----
+        let r = usr
+            .send_reply(
+                wl::STATUS,
+                kv_string_string_payload("Reverse", "OFFLINE"),
+                Duration::from_secs(5),
+            )
+            .await;
+        assert_eq!(r.payload.as_slice(), &HELPER_FALSE[..], "对端不在线 → [0]");
+
+        // ---- 载荷是单个 `string` → (type, 自己) ----
+        let r = usr
+            .send_reply(
+                wl::STATUS,
+                string_payload("Reverse"),
+                Duration::from_secs(5),
+            )
+            .await;
+        let status = WhiteListOrderStatusInfo::deserialize(&r.payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.info.unwrap().id, 1, "回落成 (type, 自己=USR)");
+
+        // ---- 配好 `WhiteList.Value` → Enabled=true ----
+        state.set_white_list_config("ifdian", "u1&tok");
+        let r = usr
+            .send_reply(
+                wl::STATUS,
+                kv_string_string_payload("Reverse", "USR"),
+                Duration::from_secs(5),
+            )
+            .await;
+        let status = WhiteListOrderStatusInfo::deserialize(&r.payload)
+            .unwrap()
+            .unwrap();
+        assert!(status.enabled, "Value = u1&tok → CheckEnabled()=true");
+
+        // ---- 3705 AddOrder：默认 ifdian + Value 空 → 提示文案 ----
+        state.set_white_list_config("ifdian", "");
+        let r = usr
+            .send_reply(
+                wl::ADD_ORDER,
+                kv_string_string_payload("Reverse", "TT1"),
+                Duration::from_secs(5),
+            )
+            .await;
+        assert_eq!(
+            parse_string_payload(&r.payload).unwrap(),
+            "Ifdian userid and token not found"
+        );
+
+        // ---- 3706 List：u_u1 / m_USR / m_USR2 三组 ----
+        let r = sup
+            .send_reply(
+                wl::LIST,
+                kv_string_strings_payload(
+                    "Reverse",
+                    &[
+                        "USR".to_string(),
+                        "USR2".to_string(),
+                        "USR3".to_string(),
+                    ],
+                ),
+                Duration::from_secs(5),
+            )
+            .await;
+        let groups = parse_wl_list_payload(&r.payload).expect("应解出字典");
+        let keys: Vec<&str> = groups.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec!["u_u1", "u_u2", "u_u3", "m_USR", "m_USR2", "m_USR3"],
+            "u_ 组在前、m_ 组在后"
+        );
+        let g = |k: &str| -> Vec<(i32, f64)> {
+            groups
+                .iter()
+                .find(|(kk, _)| kk == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(g("u_u1"), vec![(1, 8.0)]);
+        assert_eq!(g("u_u2"), vec![(2, 0.0), (3, -1.0)]);
+        assert_eq!(g("u_u3"), vec![(4, 5.0), (5, 0.0)]);
+        assert_eq!(g("m_USR"), vec![(1, 8.0)]);
+        assert_eq!(g("m_USR2"), vec![(2, 0.0), (3, -1.0)]);
+        assert_eq!(g("m_USR3"), vec![(4, 5.0), (5, 0.0)]);
+        // 别的 type → 空字典
+        let r = sup
+            .send_reply(
+                wl::LIST,
+                kv_string_strings_payload("Relay", &["USR".to_string()]),
+                Duration::from_secs(5),
+            )
+            .await;
+        assert!(parse_wl_list_payload(&r.payload).unwrap().is_empty());
     }
 
     /// 2147 Masters：只有「可管理的 Master 边」连接能查；分页按 C# `Skip((Page - 1) * Size).Take(Size)`；

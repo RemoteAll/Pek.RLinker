@@ -89,6 +89,62 @@ pub fn now_utc_ticks() -> i64 {
     DOTNET_EPOCH_TICKS + (d.as_nanos() / 100) as i64
 }
 
+const TICKS_PER_DAY: i64 = 86_400 * 10_000_000;
+/// 0001-01-01 到 1970-01-01 的天数（Hinnant `days_from_civil` 的纪元差）。
+const DAYS_0001_TO_1970: i64 = 719_162;
+
+fn days_from_civil_0001(y: i32, m: i32, d: i32) -> i64 {
+    // Howard Hinnant `days_from_civil`（1970-01-01 = 0）+ 纪元差
+    let y = y as i64 - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468 + DAYS_0001_TO_1970
+}
+
+fn civil_from_days_0001(days: i64) -> (i32, i32, i32) {
+    let z = days - DAYS_0001_TO_1970 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    ((y + if m <= 2 { 1 } else { 0 }) as i32, m as i32, d as i32)
+}
+
+fn days_in_month(y: i32, m: i32) -> i32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+/// C# `DateTime.AddMonths(months)`：加月后日号超过目标月天数就截到该月最后一天，时间部分不变。
+pub fn add_months_ticks(ticks: i64, months: i32) -> i64 {
+    let days = ticks.div_euclid(TICKS_PER_DAY);
+    let tod = ticks.rem_euclid(TICKS_PER_DAY);
+    let (y, m, d) = civil_from_days_0001(days);
+    let total = y * 12 + (m - 1) + months;
+    let ny = total.div_euclid(12);
+    let nm = total.rem_euclid(12) + 1;
+    let nd = d.min(days_in_month(ny, nm));
+    days_from_civil_0001(ny, nm, nd) * TICKS_PER_DAY + tod
+}
+
 /// C# `WhiteListInfo`（12 个成员）。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WhiteListInfo {
@@ -319,7 +375,8 @@ impl WhiteListPageResultInfo {
 pub struct WhiteListOrderStatusInfo {
     pub enabled: bool,
     pub r#type: String,
-    pub info: WhiteListInfo,
+    /// C# `Info`（**可为 null**：没查到白名单条目 → 对象头 `0xff`）
+    pub info: Option<WhiteListInfo>,
 }
 
 impl WhiteListOrderStatusInfo {
@@ -328,7 +385,10 @@ impl WhiteListOrderStatusInfo {
         w.object_header(Some(3));
         w.boolean(self.enabled);
         w.string(Some(&self.r#type));
-        w.bytes(&self.info.serialize());
+        match &self.info {
+            Some(i) => w.bytes(&i.serialize()),
+            None => w.object_header(None),
+        }
         w.into_vec()
     }
 
@@ -339,7 +399,12 @@ impl WhiteListOrderStatusInfo {
         }
         let enabled = r.boolean()?;
         let r#type = r.string()?.unwrap_or_default();
-        let info = WhiteListInfo::deserialize(r.remaining_bytes())?.unwrap_or_default();
+        let rest = r.remaining_bytes();
+        let info = if rest.first() == Some(&0xff) {
+            None
+        } else {
+            WhiteListInfo::deserialize(rest)?
+        };
         Ok(Some(Self {
             enabled,
             r#type,
@@ -395,6 +460,76 @@ pub struct NodeWhiteListInfo {
     pub bandwidth: f64,
 }
 
+/// C# `KeyValuePair<string, string>` 的 MemoryPack 载荷（**两串无对象头**）：
+/// `3704 Status`（type + machineId）/ `3705 AddOrder`（type + tradeNo）用。
+pub fn kv_string_string_payload(k: &str, v: &str) -> Vec<u8> {
+    let mut w = MpWriter::new();
+    w.string(Some(k));
+    w.string(Some(v));
+    w.into_vec()
+}
+
+/// `KeyValuePair<string, string>` 解析失败（如 `3704 Status` 回退的单个 `string` 载荷）→ `None`。
+pub fn parse_kv_string_string(data: &[u8]) -> Option<(String, String)> {
+    let mut r = MpReader::new(data);
+    let k = r.string().ok()??;
+    let v = r.string().ok()??;
+    Some((k, v))
+}
+
+/// C# `KeyValuePair<string, List<string>>` 的 MemoryPack 载荷（字符串 + `i32` 个数 + 逐项串，无对象头）：
+/// `3706 List`（type + machineIds）用。
+pub fn kv_string_strings_payload(k: &str, ids: &[String]) -> Vec<u8> {
+    let mut w = MpWriter::new();
+    w.string(Some(k));
+    w.strings(ids);
+    w.into_vec()
+}
+
+pub fn parse_kv_string_strings(data: &[u8]) -> Option<(String, Vec<String>)> {
+    let mut r = MpReader::new(data);
+    let k = r.string().ok()??;
+    let ids = r.strings().ok()?.unwrap_or_default();
+    Some((k, ids))
+}
+
+/// C# `Dictionary<string, Dictionary<int,double>>`（`3706 List` 的回应）：
+/// `i32` 组数 →（每组）键串 + `i32` 条数 →（每条）**`KeyValuePair<int,double>` 结构体原样**：
+/// `i32` Id + **4 字节 padding** + `f64` Bandwidth（= MemoryPack `WriteUnmanaged`，16 字节/条）。
+pub fn wl_list_payload(entries: &[(String, Vec<(i32, f64)>)]) -> Vec<u8> {
+    let mut w = MpWriter::new();
+    w.collection_header(Some(entries.len()));
+    for (k, items) in entries {
+        w.string(Some(k));
+        w.collection_header(Some(items.len()));
+        for (id, bw) in items {
+            w.i32(*id);
+            w.i32(0); // KeyValuePair<int,double> 的 4 字节对齐 padding
+            w.f64(*bw);
+        }
+    }
+    w.into_vec()
+}
+
+pub fn parse_wl_list_payload(data: &[u8]) -> Option<Vec<(String, Vec<(i32, f64)>)>> {
+    let mut r = MpReader::new(data);
+    let n = r.collection_header().ok()??;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let k = r.string().ok()??;
+        let m = r.collection_header().ok()??;
+        let mut items = Vec::with_capacity(m);
+        for _ in 0..m {
+            let id = r.i32().ok()?;
+            r.i32().ok()?; // padding
+            let bw = r.f64().ok()?;
+            items.push((id, bw));
+        }
+        out.push((k, items));
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,6 +573,37 @@ mod tests {
         i.use_time = DotNetDateTime::utc(now + 1);
         i.end_time = DotNetDateTime::utc(now + 10);
         assert!(!i.active_at(now), "UseTime > now 不算");
+    }
+
+    /// C# `DateTime.AddMonths`：日号超目标月天数截到最后一天，时间部分不变；`DateTime.Now` 的 ticks 一律 UTC。
+    #[test]
+    fn add_months_matches_dotnet() {
+        let noon = 12 * 3600 * 10_000_000i64;
+        let md = |ticks: i64| {
+            let d = civil_from_days_0001(ticks.div_euclid(TICKS_PER_DAY));
+            (d, ticks.rem_euclid(TICKS_PER_DAY))
+        };
+        // 2026-01-31 +1 → 2026-02-28（平年）
+        let t = days_from_civil_0001(2026, 1, 31) * TICKS_PER_DAY + noon;
+        assert_eq!(md(add_months_ticks(t, 1)), ((2026, 2, 28), noon));
+        // 2024-01-31 +1 → 2024-02-29（闰年）
+        let t = days_from_civil_0001(2024, 1, 31) * TICKS_PER_DAY + noon;
+        assert_eq!(md(add_months_ticks(t, 1)), ((2024, 2, 29), noon));
+        // 2026-03-31 +1 → 2026-04-30
+        let t = days_from_civil_0001(2026, 3, 31) * TICKS_PER_DAY + noon;
+        assert_eq!(md(add_months_ticks(t, 1)), ((2026, 4, 30), noon));
+        // 2026-12-15 +1 → 2027-01-15（跨年）
+        let t = days_from_civil_0001(2026, 12, 15) * TICKS_PER_DAY + noon;
+        assert_eq!(md(add_months_ticks(t, 1)), ((2027, 1, 15), noon));
+        // 2026-03-31 -1 → 2026-02-28（负数）
+        let t = days_from_civil_0001(2026, 3, 31) * TICKS_PER_DAY + noon;
+        assert_eq!(md(add_months_ticks(t, -1)), ((2026, 2, 28), noon));
+        // 12 个月 = 加一年
+        let t = days_from_civil_0001(2026, 2, 28) * TICKS_PER_DAY + noon;
+        assert_eq!(md(add_months_ticks(t, 12)), ((2027, 2, 28), noon));
+        // 已知值回验：1970-01-01 起点（`DAYS_0001_TO_1970` = 719162）
+        assert_eq!(days_from_civil_0001(1970, 1, 1), 719_162);
+        assert_eq!(days_from_civil_0001(2000, 1, 1), 730_119, "2000-01-01 距 0001-01-01 天数");
     }
 
     /// `WhiteListInfo` / `WhiteListAddInfo` / `WhiteListDelInfo` / `WhiteListPageRequestInfo` /
@@ -501,7 +667,7 @@ mod tests {
         let ost = WhiteListOrderStatusInfo {
             enabled: true,
             r#type: "ifdian".to_string(),
-            info: v,
+            info: Some(v),
         };
         assert_eq!(
             WhiteListOrderStatusInfo::deserialize(&ost.serialize())
@@ -509,5 +675,31 @@ mod tests {
                 .unwrap(),
             ost
         );
+        // `Info = null` → 0xff（`3704 Status` 没查到白名单条目时）
+        let ost_null = WhiteListOrderStatusInfo {
+            enabled: false,
+            r#type: "ifdian".to_string(),
+            info: None,
+        };
+        assert_eq!(
+            WhiteListOrderStatusInfo::deserialize(&ost_null.serialize())
+                .unwrap()
+                .unwrap(),
+            ost_null
+        );
+        // `KeyValuePair<string,string>` / `KeyValuePair<string,List<string>>` / 字典
+        let kv = kv_string_string_payload("Reverse", "M1");
+        assert_eq!(parse_kv_string_string(&kv), Some(("Reverse".to_string(), "M1".to_string())));
+        let kvl = kv_string_strings_payload("Reverse", &["M1".to_string(), "M2".to_string()]);
+        assert_eq!(
+            parse_kv_string_strings(&kvl),
+            Some(("Reverse".to_string(), vec!["M1".to_string(), "M2".to_string()]))
+        );
+        let dict = vec![
+            ("u_u1".to_string(), vec![(1i32, 12.5f64), (2, -1.0)]),
+            ("m_m1".to_string(), vec![(3, 0.0)]),
+        ];
+        let bytes = wl_list_payload(&dict);
+        assert_eq!(parse_wl_list_payload(&bytes).unwrap(), dict);
     }
 }

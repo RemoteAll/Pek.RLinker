@@ -8,6 +8,7 @@ mod control;
 mod reverse;
 mod reverse_proxy;
 mod white_list;
+mod wlist_order;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -29,6 +30,8 @@ struct Args {
     update_check: bool,
     super_key: String,
     super_password: String,
+    wlist_type: String,
+    wlist_value: String,
 }
 
 fn parse_args() -> Args {
@@ -46,6 +49,9 @@ fn parse_args() -> Args {
     // C# `SignInConfigServerInfo.SuperKey/SuperPassword`（DEBUG 默认 `Helper.GlobalString` = "snltty"）
     let mut super_key = "snltty".to_string();
     let mut super_password = "snltty".to_string();
+    // C# `server.json` 的 `WhiteList{Type,Value}`（`3704 Status` 的 Type / Enabled、`3705 AddOrder` 用）
+    let mut wlist_type = "ifdian".to_string();
+    let mut wlist_value = String::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -80,6 +86,8 @@ fn parse_args() -> Args {
             }
             "--super-key" => super_key = args.next().unwrap_or(super_key),
             "--super-password" => super_password = args.next().unwrap_or(super_password),
+            "--wlist-type" => wlist_type = args.next().unwrap_or(wlist_type),
+            "--wlist-value" => wlist_value = args.next().unwrap_or(wlist_value),
             _ => {}
         }
     }
@@ -94,6 +102,8 @@ fn parse_args() -> Args {
         update_check,
         super_key,
         super_password,
+        wlist_type,
+        wlist_value,
     }
 }
 
@@ -157,6 +167,8 @@ async fn main() -> anyhow::Result<()> {
         update_check,
         super_key,
         super_password,
+        wlist_type,
+        wlist_value,
     } = parse_args();
     let ip: IpAddr = host.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
 
@@ -164,6 +176,7 @@ async fn main() -> anyhow::Result<()> {
     let acceptor = rlinker_rt::tls::acceptor()?;
     let state = SignalState::new();
     state.set_super(&super_key, &super_password);
+    state.set_white_list_config(&wlist_type, &wlist_value);
     let control_listener = TcpListener::bind((host.as_str(), control_port)).await?;
     log::info!("control TCP listening on {host}:{control_port}（ResolverType 分流：1=messenger(TLS)）");
     tokio::spawn(serve(control_listener, acceptor, state.clone()));

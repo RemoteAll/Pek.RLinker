@@ -31,10 +31,8 @@ pub const TYPE_REVERSE: &str = "Reverse";
 struct Inner {
     items: Vec<WhiteListInfo>,
     next_id: i32,
-    /// C# `WhiteListConfigServerInfo{ Type = "ifdian", Value = string.Empty }`（`3704 Status` 用；第 65 步接线）
-    #[allow(dead_code)]
+    /// C# `WhiteListConfigServerInfo{ Type = "ifdian", Value = string.Empty }`
     config_type: String,
-    #[allow(dead_code)]
     config_value: String,
 }
 
@@ -62,11 +60,23 @@ impl WhiteListStore {
         }
     }
 
-    /// C# `WhiteListServerStore.Config`（`WhiteListConfigServerInfo`；`3704 Status` 用，第 65 步接线）。
-    #[allow(dead_code)]
+    /// C# `WhiteListServerStore.Config`（`WhiteListConfigServerInfo`）。
     pub fn config(&self) -> (String, String) {
         let g = self.inner.lock().unwrap();
         (g.config_type.clone(), g.config_value.clone())
+    }
+
+    /// 设定 `WhiteListConfigServerInfo`（C# `server.json` 的 `WhiteList{Type,Value}`）。
+    pub fn set_config(&self, type_: &str, value: &str) {
+        let mut g = self.inner.lock().unwrap();
+        g.config_type = type_.to_string();
+        g.config_value = value.to_string();
+    }
+
+    /// C# `WhiteListServerStore.Get(tradeNo)`：按 `TradeNo` 找一项（**不看时间窗口**：C# 是 `liteCollection.FindOne`）。
+    pub fn get_by_trade_no(&self, trade_no: &str) -> Option<WhiteListInfo> {
+        let g = self.inner.lock().unwrap();
+        g.items.iter().find(|c| c.trade_no == trade_no).cloned()
     }
 
     /// C# `WhiteListServerStore.Add`：返回 `true`（C# 恒 `true`）。

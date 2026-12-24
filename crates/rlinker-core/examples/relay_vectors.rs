@@ -577,8 +577,34 @@ fn main() {
         let ost = WhiteListOrderStatusInfo {
             enabled: true,
             r#type: "ifdian".to_string(),
-            info: v,
+            info: Some(v),
         };
         emit("relay.wl.order_status.hex", &hex(&ost.serialize()));
+        let ost_null = WhiteListOrderStatusInfo {
+            enabled: false,
+            r#type: "ifdian".to_string(),
+            info: None,
+        };
+        emit("relay.wl.status_null_hex", &hex(&ost_null.serialize()));
+        emit(
+            "relay.wl.kv.hex",
+            &hex(&rlinker_core::white_list::kv_string_string_payload(
+                "Reverse", "M1",
+            )),
+        );
+        emit(
+            "relay.wl.kv_list.hex",
+            &hex(&rlinker_core::white_list::kv_string_strings_payload(
+                "Reverse",
+                &["M1".to_string(), "M2".to_string()],
+            )),
+        );
+        emit(
+            "relay.wl.list.hex",
+            &hex(&rlinker_core::white_list::wl_list_payload(&[
+                ("u_u1".to_string(), vec![(1i32, 12.5f64), (2, -1.0)]),
+                ("m_m1".to_string(), vec![(3, 0.0)]),
+            ])),
+        );
     }
 }
