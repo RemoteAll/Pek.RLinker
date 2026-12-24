@@ -54,9 +54,6 @@ struct Inner {
     sync2_server: bool,
 }
 
-// `get` / `version` / `get_current` / `state_snapshot` / `subscribe_self` / `sync2_server` / `my_id`
-// 是给第 63 步的 `/api/updater/*`（C# `UpdaterApiController`）用的，接线后删掉这两个 allow。
-#[allow(dead_code)]
 impl UpdaterClient {
     pub fn new(state: Arc<Mutex<UpdaterState>>, helper: UpdaterHelper, my_id: String) -> Self {
         let now = now_ms();
@@ -111,9 +108,14 @@ impl UpdaterClient {
         self.state.lock().unwrap().touch();
     }
 
-    /// 本机 `updateInfo` 快照（API/诊断用）。
-    pub fn state_snapshot(&self) -> UpdaterState {
-        self.state.lock().unwrap().clone()
+    /// C# `UpdaterApiController.SetInterval` → `IUpdaterCommonStore.SetInterval`。
+    pub fn set_interval(&self, sec: u64) {
+        self.helper.set_interval(sec);
+    }
+
+    /// C# `IUpdaterCommonStore.UpdateIntervalSeconds`。
+    pub fn interval_seconds(&self) -> u64 {
+        self.helper.interval_seconds()
     }
 
     /// C# `Update(UpdaterInfo)`（`2602 Update` 入站 / `UpdateTask` 回灌）：
@@ -431,6 +433,11 @@ mod tests {
         assert!(!c.sync2_server(), "C# `UpdaterConfigClientInfo.Sync2Server` 默认 false");
         c.set_sync2_server(true);
         assert!(c.sync2_server());
+        // C# `UpdaterApiController.SetInterval` → `IUpdaterCommonStore.SetInterval`
+        //（Rust 端是内存配置：无运行期配置文件）
+        assert_eq!(c.interval_seconds(), 3600, "mk_client 传的 interval_seconds");
+        c.set_interval(120);
+        assert_eq!(c.interval_seconds(), 120);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

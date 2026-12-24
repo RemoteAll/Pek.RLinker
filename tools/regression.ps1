@@ -6,7 +6,7 @@ Set-Location $root
 $fail = 0
 $minCore = 132
 $minRt = 35
-$minAgent = 4
+$minAgent = 5
 
 function Run-Tests($pkg, $minPassed, $label) {
     $out = & cargo test -p $pkg 2>&1

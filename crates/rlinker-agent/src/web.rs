@@ -486,6 +486,59 @@ fn reverse_info_from_json(
     Ok(info)
 }
 
+/// `UpdaterInfo` → JSON（`/api/updater/msg` 用；C# `UpdaterInfo` 7 个成员）。
+fn updater_info_json(i: &rlinker_core::updater_signal::UpdaterInfo) -> serde_json::Value {
+    serde_json::json!({
+        "version": i.version,
+        "msg": i.msg,
+        "date_time": i.date_time,
+        "machine_id": i.machine_id,
+        "status": i.status,
+        "length": i.length,
+        "current": i.current,
+    })
+}
+
+/// `UpdaterInfo170` → JSON（`/api/updater/{server,current,list}` 用；C# `UpdaterInfo170` 7 个成员）。
+fn updater_info170_json(i: &rlinker_core::updater_signal::UpdaterInfo170) -> serde_json::Value {
+    serde_json::json!({
+        "machine_id": i.machine_id,
+        "version": i.version,
+        "status": i.status,
+        "length": i.length,
+        "current": i.current,
+        "server_version": i.server_version,
+        "sync2_server": i.sync2_server,
+    })
+}
+
+/// JSON → `UpdaterConfirmInfo`（`/api/updater/confirm` 用；C# `UpdaterConfirmInfo` 4 个成员）。
+fn updater_confirm_from_json(
+    v: &serde_json::Value,
+) -> rlinker_core::updater_signal::UpdaterConfirmInfo {
+    rlinker_core::updater_signal::UpdaterConfirmInfo {
+        machine_id: v
+            .get("machine_id")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string()),
+        version: v.get("version").and_then(|x| x.as_str()).map(|s| s.to_string()),
+        group_all: v.get("group_all").and_then(|x| x.as_bool()).unwrap_or(false),
+        all: v.get("all").and_then(|x| x.as_bool()).unwrap_or(false),
+    }
+}
+
+/// `/api/updater/{confirm,exit,check}` 的 `machine_id`（C# `param.Content`）：支持裸字符串或 `{"machine_id":"…"}`。
+fn updater_content_from_json(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        _ => v
+            .get("machine_id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+    }
+}
+
 /// `LeaseInfo` → JSON。
 fn lease_info_json(info: &rlinker_core::tuntap_signal::LeaseInfo) -> serde_json::Value {
     serde_json::json!({
@@ -2406,6 +2459,271 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         });
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
+    if method == "GET" && path == "/api/updater/secretkey" {
+        // C# `UpdaterApiController.GetSecretKey` → `updaterClientStore.Info`（`UpdaterConfigClientInfo{Sync2Server}`）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let resp = serde_json::json!({
+            "ok": true,
+            "sync2_server": state.updater.sync2_server(),
+            "interval": state.updater.interval_seconds(),
+        });
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/updater/setsync2server" {
+        // C# `UpdaterApiController.SetSync2Server`：`updaterClientStore.SetSync2Server(bool.Parse(param.Content))`
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                let resp = serde_json::json!({"ok": false, "error": format!("bad json: {e}")});
+                return respond_json(&mut stream, 400, &resp.to_string()).await;
+            }
+        };
+        let value = match &v {
+            serde_json::Value::Bool(b) => Some(*b),
+            _ => v
+                .get("sync2_server")
+                .and_then(|x| x.as_bool())
+                .or_else(|| v.get("value").and_then(|x| x.as_bool())),
+        };
+        let Some(value) = value else {
+            let resp = serde_json::json!({"ok": false, "error": "缺少 sync2_server（true/false）"});
+            return respond_json(&mut stream, 400, &resp.to_string()).await;
+        };
+        state.updater.set_sync2_server(value);
+        let resp = serde_json::json!({"ok": true, "sync2_server": state.updater.sync2_server()});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/updater/setinterval" {
+        // C# `UpdaterApiController.SetInterval`：`updaterCommonTransfer.SetInterval(int.Parse(param.Content))`
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                let resp = serde_json::json!({"ok": false, "error": format!("bad json: {e}")});
+                return respond_json(&mut stream, 400, &resp.to_string()).await;
+            }
+        };
+        let sec = match &v {
+            serde_json::Value::Number(n) => n.as_u64(),
+            serde_json::Value::String(s) => s.trim().parse::<u64>().ok(),
+            _ => v
+                .get("interval")
+                .and_then(|x| x.as_u64())
+                .or_else(|| v.get("interval_seconds").and_then(|x| x.as_u64())),
+        };
+        let Some(sec) = sec else {
+            let resp = serde_json::json!({"ok": false, "error": "缺少 interval（秒，非负整数）"});
+            return respond_json(&mut stream, 400, &resp.to_string()).await;
+        };
+        state.updater.set_interval(sec);
+        let resp = serde_json::json!({"ok": true, "interval": state.updater.interval_seconds()});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "GET" && path == "/api/updater/server" {
+        // C# `UpdaterApiController.GetServer` → SendReply 2617 `UpdateServer170`；失败回默认空 `UpdaterInfo170`
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let info = t.signal.updater_update_server170().await.unwrap_or_default();
+        let resp = serde_json::json!({"ok": true, "info": updater_info170_json(&info)});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "GET" && path == "/api/updater/msg" {
+        // C# `UpdaterApiController.GetMsg` → SendReply 2614 `Msg`；失败回默认空 `UpdaterInfo`
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let info = t.signal.updater_msg().await.unwrap_or_default();
+        let resp = serde_json::json!({"ok": true, "info": updater_info_json(&info)});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/updater/confirmserver" {
+        // C# `UpdaterApiController.ConfirmServer` → SendOnly 2608 `ConfirmServer{Version = content}`
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                let resp = serde_json::json!({"ok": false, "error": format!("bad json: {e}")});
+                return respond_json(&mut stream, 400, &resp.to_string()).await;
+            }
+        };
+        let version = match &v {
+            serde_json::Value::String(s) => s.clone(),
+            _ => v
+                .get("version")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+        };
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let sent = t.signal.updater_confirm_server(&version).await;
+        let resp = serde_json::json!({"ok": sent, "version": version});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/updater/exitserver" {
+        // C# `UpdaterApiController.ExitServer` → SendOnly 2609 `ExitServer{Version = ""}`
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let sent = t.signal.updater_exit_server().await;
+        let resp = serde_json::json!({"ok": sent});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "GET" && path == "/api/updater/current" {
+        // C# `UpdaterApiController.GetCurrent`：`updateInfos[自己的 id]`，没有 → `new UpdaterInfo170{}`
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let info = state.updater.get_current().unwrap_or_default();
+        let resp = serde_json::json!({"ok": true, "info": updater_info170_json(&info)});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "GET" && path == "/api/updater/list" {
+        // C# `UpdaterApiController.Get`：`Version.Eq(hashCode)` 不相等才回 `List`（相等只回 `HashCode`）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let hash_code = query_param(query, "hash_code")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let version = state.updater.version();
+        let resp = if version != hash_code {
+            let map = state.updater.get();
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let list: Vec<serde_json::Value> =
+                keys.iter().map(|k| updater_info170_json(&map[*k])).collect();
+            serde_json::json!({"ok": true, "hash_code": version, "list": list})
+        } else {
+            serde_json::json!({"ok": true, "hash_code": version})
+        };
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/updater/confirm" {
+        // C# `UpdaterApiController.Confirm`：不是本机（或 All/GroupAll）→ SendReply 2603，须回 `[1]`；
+        // 是本机（或 All/GroupAll）→ 本地 `Confirm(Version)`
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                let resp = serde_json::json!({"ok": false, "error": format!("bad json: {e}")});
+                return respond_json(&mut stream, 400, &resp.to_string()).await;
+            }
+        };
+        let confirm = updater_confirm_from_json(&v);
+        let my_id = state.updater.my_id().to_string();
+        let is_me = confirm.machine_id.as_deref() == Some(my_id.as_str());
+        if confirm.all || confirm.group_all || !is_me {
+            let Some(t) = state.get_transfer() else {
+                return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+            };
+            if !t.signal.updater_confirm_forward(&confirm).await {
+                let resp = serde_json::json!({"ok": false, "error": "2603 确认转发失败（对端不在线或未返回 [1]）"});
+                return respond_json(&mut stream, 200, &resp.to_string()).await;
+            }
+        }
+        if is_me || confirm.all || confirm.group_all {
+            let ver = confirm.version.clone().unwrap_or_default();
+            log::info!("updater Confirm（本地）：version={ver:?}");
+            state.updater.confirm(&ver);
+        }
+        return respond_json(&mut stream, 200, r#"{"ok":true}"#).await;
+    }
+    if method == "POST" && path == "/api/updater/exit" {
+        // C# `UpdaterApiController.Exit`：content 空 或 == 自己 → `Helper.AppExit(1)`；否则 SendOnly 2605
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                let resp = serde_json::json!({"ok": false, "error": format!("bad json: {e}")});
+                return respond_json(&mut stream, 400, &resp.to_string()).await;
+            }
+        };
+        let mid = updater_content_from_json(&v).trim().to_string();
+        let my_id = state.updater.my_id().to_string();
+        if mid.is_empty() || mid == my_id {
+            log::warn!("updater Exit：本机重启（C# `Helper.AppExit(1)`）");
+            // 先把响应发出去（C# 是 `Environment.Exit` 直接退），再退出进程
+            let r = respond_json(&mut stream, 200, r#"{"ok":true}"#).await;
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                std::process::exit(1);
+            });
+            return r;
+        }
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let sent = t.signal.updater_exit_forward(&mid).await;
+        let resp = serde_json::json!({"ok": sent, "machine_id": mid});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/updater/subscribe" {
+        // C# `UpdaterApiController.Subscribe`：本地 `updaterTransfer.Subscribe()`（无参）+ SendOnly 2611
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        state.updater.subscribe_self();
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let sent = t.signal.updater_subscribe_forward().await;
+        let resp = serde_json::json!({"ok": sent});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/updater/check" {
+        // C# `UpdaterApiController.Check`：content != 自己（含空）→ SendOnly 2613（空载荷 = EmptyArray）；
+        // content 空 或 == 自己 → 本地 `updaterTransfer.Check()`
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                let resp = serde_json::json!({"ok": false, "error": format!("bad json: {e}")});
+                return respond_json(&mut stream, 400, &resp.to_string()).await;
+            }
+        };
+        let mid = updater_content_from_json(&v).trim().to_string();
+        let my_id = state.updater.my_id().to_string();
+        let Some(t) = state.get_transfer() else {
+            return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
+        };
+        let mut forwarded = false;
+        if mid != my_id {
+            forwarded = t.signal.updater_check_forward(&mid).await;
+        }
+        let local = mid.is_empty() || mid == my_id;
+        if local {
+            state.updater.check(&t.signal);
+        }
+        let resp = serde_json::json!({"ok": true, "forwarded": forwarded, "local": local});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
     if method == "POST" && path == "/api/tuntap/subscribeping" {
         // C# `TuntapApiController.SubscribePing` → `TuntapPingTransfer.SubscribePing()`：
         // 网卡 Running && 距上次 > 3000ms && 没在跑 → ping 一次各端
@@ -3269,3 +3587,70 @@ async function stopVnet(){
 }
 loadAll();
 </script></body></html>"##;
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `/api/updater/*` 的 JSON 帮手：字段名跟 C# DTO 的 7 个成员一一对应（蛇形）；
+    /// `UpdaterConfirmInfo` / `param.Content` 的解析容错。
+    #[test]
+    fn updater_json_helpers_match_csharp_fields() {
+        let info = rlinker_core::updater_signal::UpdaterInfo170 {
+            machine_id: Some("A".to_string()),
+            version: Some("v1.0.0".to_string()),
+            status: 3,
+            length: 100,
+            current: 40,
+            server_version: Some("v2.0.22".to_string()),
+            sync2_server: true,
+        };
+        let j = updater_info170_json(&info);
+        assert_eq!(j["machine_id"], "A");
+        assert_eq!(j["version"], "v1.0.0");
+        assert_eq!(j["status"], 3);
+        assert_eq!(j["length"], 100);
+        assert_eq!(j["current"], 40);
+        assert_eq!(j["server_version"], "v2.0.22");
+        assert_eq!(j["sync2_server"], true);
+        // 空对象（C# `new UpdaterInfo170{}`）→ 各字段 null / 0 / false
+        let empty = updater_info170_json(&Default::default());
+        assert!(empty["machine_id"].is_null() && empty["version"].is_null());
+        assert_eq!(empty["status"], 0);
+        assert_eq!(empty["sync2_server"], false);
+
+        let msg = rlinker_core::updater_signal::UpdaterInfo {
+            version: Some("v1.0.0".to_string()),
+            msg: Some(vec!["a".to_string(), "b".to_string()]),
+            date_time: Some("2026-12-24 00:00:00".to_string()),
+            machine_id: None,
+            status: 2,
+            length: 0,
+            current: 0,
+        };
+        let jm = updater_info_json(&msg);
+        assert_eq!(jm["version"], "v1.0.0");
+        assert_eq!(jm["msg"][1], "b");
+        assert_eq!(jm["date_time"], "2026-12-24 00:00:00");
+        assert!(jm["machine_id"].is_null(), "C# `Msg` 的 MachineId 未赋值 → null");
+
+        let c = updater_confirm_from_json(&serde_json::json!({
+            "machine_id": "B", "version": "v1", "all": true, "group_all": false
+        }));
+        assert_eq!(c.machine_id.as_deref(), Some("B"));
+        assert_eq!(c.version.as_deref(), Some("v1"));
+        assert!(c.all);
+        assert!(!c.group_all);
+        let d = updater_confirm_from_json(&serde_json::json!({}));
+        assert!(d.machine_id.is_none() && d.version.is_none() && !d.all && !d.group_all);
+
+        // C# `param.Content`：裸字符串 / 对象 / 缺省
+        assert_eq!(updater_content_from_json(&serde_json::json!("X")), "X");
+        assert_eq!(
+            updater_content_from_json(&serde_json::json!({"machine_id": "Y"})),
+            "Y"
+        );
+        assert_eq!(updater_content_from_json(&serde_json::json!({})), "");
+    }
+}

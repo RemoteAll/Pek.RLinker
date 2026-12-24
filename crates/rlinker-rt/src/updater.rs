@@ -156,6 +156,17 @@ impl UpdaterHelper {
         *self.cfg.lock().unwrap() = cfg;
     }
 
+    /// C# `IUpdaterCommonStore.SetInterval`（`UpdaterApiController.SetInterval`）：
+    /// 改更新检查间隔（秒）。C# 写配置文件 `UpdateIntervalSeconds`；Rust 端是内存配置（无运行期配置文件）。
+    pub fn set_interval(&self, sec: u64) {
+        self.cfg.lock().unwrap().interval_seconds = sec;
+    }
+
+    /// C# `IUpdaterCommonStore.UpdateIntervalSeconds`。
+    pub fn interval_seconds(&self) -> u64 {
+        self.cfg.lock().unwrap().interval_seconds
+    }
+
     /// C# `UpdaterInstaller.Clear()`：递归删 `./**/*.temp`（上次更新留下的备份）。
     pub fn clear(&self) {
         clear_files_with_ext(&self.dir, ".temp");
