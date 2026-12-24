@@ -34,6 +34,9 @@ fn parse_args() -> AgentConfig {
         control_port: 18080,
         beacon_port: 18081,
         web_port: 18090,
+        // 面板 HTTPS（自签证书）：默认关；`--web-tls` 或面板「配置」页开
+        web_tls: false,
+        web_tls_sans: Vec::new(),
         kcp: false,
         fec: false,
         relay: false,
@@ -85,6 +88,19 @@ fn parse_args() -> AgentConfig {
             }
             "--web-port" => {
                 cfg.web_port = args.next().and_then(|v| v.parse().ok()).unwrap_or(cfg.web_port)
+            }
+            // 面板 HTTPS（自签证书；同一端口同时接受 http/https）
+            "--web-tls" => cfg.web_tls = true,
+            // 写进证书 SAN 的额外名字（域名/公网 IP，可重复或逗号分隔）
+            "--web-tls-san" => {
+                if let Some(v) = args.next() {
+                    for s in v.split(',') {
+                        let s = s.trim();
+                        if !s.is_empty() {
+                            cfg.web_tls_sans.push(s.to_string());
+                        }
+                    }
+                }
             }
             "--kcp" => cfg.kcp = true,
             "--fec" => cfg.fec = true,
@@ -449,6 +465,7 @@ async fn main() -> anyhow::Result<()> {
         })),
         updater,
         connected: AtomicBool::new(true),
+        web_tls_active: AtomicBool::new(false),
         resign_retrying: AtomicBool::new(false),
         super_: AtomicBool::new(is_super),
         transfer: Mutex::new(None),

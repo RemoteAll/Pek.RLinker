@@ -27,6 +27,8 @@ libc = "0.2"
 anyhow = "1"
 log = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# 面板 HTTPS（自签证书 PEM 解析）用；与 `dhrust::net::panel_cert` 同一套 PEM
+rustls-pemfile = "2"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
 

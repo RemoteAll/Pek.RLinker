@@ -50,6 +50,43 @@ pub fn server_config() -> io::Result<Arc<ServerConfig>> {
     Ok(Arc::new(cfg))
 }
 
+/// 用**外部 PEM**（证书链 + 私钥）构建服务端 TLS 配置 —— 面板 HTTPS 用。
+///
+/// 与隧道内部自签证书（[`server_config`]，进程内 rcgen 现造）互不相干：面板证书是要给浏览器看的，
+/// 走生态公共库 `dhrust::net::panel_cert`（`{base}/Config/keys/panel.pem` + `panel.key`，
+/// 自签叶子 `CA:FALSE`、SAN 含 localhost/回环 + 本机全部网卡 IPv4、10 年、不自动续签）。
+pub fn server_config_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> io::Result<Arc<ServerConfig>> {
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut &cert_pem[..])
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| io_err("解析面板证书 PEM 失败", e))?;
+    if certs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "面板证书 PEM 里没有 CERTIFICATE 块",
+        ));
+    }
+    let key = rustls_pemfile::private_key(&mut &key_pem[..])
+        .map_err(|e| io_err("解析面板私钥 PEM 失败", e))?
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "面板私钥 PEM 里没有 PRIVATE KEY 块")
+        })?;
+    let provider = ring_provider();
+    let mut cfg = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io_err("TLS 版本配置失败", e))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| io_err("面板证书/私钥装载失败", e))?;
+    // 面板只有 HTTP/1.1（同生态 `HttpServer` 也不谈 h2）
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+/// 面板 HTTPS 的 acceptor（PEM 版）；同 [`acceptor`] 只是证书来源不同。
+pub fn acceptor_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> io::Result<TlsAcceptor> {
+    Ok(TlsAcceptor::from(server_config_from_pem(cert_pem, key_pem)?))
+}
+
 /// 接受任意服务端证书（对齐 C# `ValidateServerCertificate` 恒 true）。
 #[derive(Debug)]
 struct AcceptAnyServerCert(Arc<rustls::crypto::CryptoProvider>);
@@ -124,4 +161,35 @@ pub fn connector() -> io::Result<TlsConnector> {
 /// 客户端握手的 SNI 名（服务端不校链，名字无实际校验作用）。
 pub fn server_name() -> ServerName<'static> {
     ServerName::try_from("linker").expect("固定域名解析失败")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 第 109 步：面板 HTTPS 用**外部 PEM**（`dhrust::net::panel_cert` 生成的 rcgen 自签证书）建 acceptor。
+    /// 这里用同源 PEM 验证「正常 PEM 能装载、垃圾 PEM 明确报错（不 panic）」。
+    #[test]
+    fn server_config_from_pem_accepts_rcgen_pem_and_rejects_garbage() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_pem = cert.cert.pem().into_bytes();
+        let key_pem = cert.key_pair.serialize_pem().into_bytes();
+
+        assert!(
+            server_config_from_pem(&cert_pem, &key_pem).is_ok(),
+            "rcgen 自签 PEM 应能装载"
+        );
+        assert!(
+            acceptor_from_pem(&cert_pem, &key_pem).is_ok(),
+            "应能建出 acceptor"
+        );
+        assert!(
+            server_config_from_pem(b"not a pem", &key_pem).is_err(),
+            "垃圾证书应失败"
+        );
+        assert!(
+            server_config_from_pem(&cert_pem, b"not a pem").is_err(),
+            "垃圾私钥应失败"
+        );
+    }
 }

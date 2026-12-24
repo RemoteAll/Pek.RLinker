@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 
 use rlinker_core::vnet;
 use rlinker_rt::forward_proxy::ForwardProxy;
@@ -29,6 +29,12 @@ pub struct AgentConfig {
     pub control_port: u16,
     pub beacon_port: u16,
     pub web_port: u16,
+    /// 面板 HTTPS（自签证书；**同一端口**同时接受 `http://` 与 `https://`，见 `serve()`）
+    #[serde(default)]
+    pub web_tls: bool,
+    /// 写进证书 SAN 的额外名字（域名 / 云主机公网 IP；默认只含 localhost + 本机网卡 IPv4）
+    #[serde(default)]
+    pub web_tls_sans: Vec<String>,
     /// UDP 隧道是否启用 KCP 可靠层（默认关，新打洞隧道的双方一致）
     #[serde(default)]
     pub kcp: bool,
@@ -1300,6 +1306,8 @@ const RESIGN_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_sec
 pub struct AppState {
     pub config: Mutex<AgentConfig>,
     pub connected: AtomicBool,
+    /// 本次进程是否**真的**在用 TLS 监听面板（证书加载失败时降级为纯 HTTP → false）
+    pub web_tls_active: AtomicBool,
     /// C# `SignInClientTransfer.SignInTask` 的「未连接 → 重登」是否已有后台重试在跑
     /// （避免 10s 定时与 `ResignIn` 失败分支各 spawn 一条，互相抢登录）
     pub resign_retrying: AtomicBool,
@@ -2129,10 +2137,55 @@ struct CloseBody {
     local_port: u16,
 }
 
+/// 部署根目录（exe 所在目录）：`panel_cert` 把证书落 `{base}/Config/keys/panel.{pem,key}`
+/// （与本项目的运行期配置 `rlinker-agent.config.json` 同处，均属「程序自生成、不入仓库/发布包」）。
+pub(crate) fn agent_base_dir() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
 /// 启动 Web 配置服务。
+///
+/// **自签证书**走生态公共库 `dhrust::net::panel_cert`（唯一实现：路径约定 / SAN / 状态 JSON / 导入脚本）；
+/// **同一端口同时跑 HTTP 与 HTTPS**：accept 后 peek 首字节，`0x16`（TLS ClientHello）→ TLS 握手，
+/// 其余按明文 HTTP 交给同一个处理器（语义与 `dhrust::net::http::HttpServer::bind_tls_dual` 一致）。
+/// 证书准备失败时**明确告警并降级**为纯 HTTP（不静默）。
 pub async fn serve(state: Arc<AppState>) {
-    let port = state.config.lock().unwrap().web_port;
+    let (port, tls_enabled, extra_sans) = {
+        let c = state.config.lock().unwrap();
+        (c.web_port, c.web_tls, c.web_tls_sans.clone())
+    };
     let addr = format!("0.0.0.0:{port}");
+    let acceptor = if tls_enabled {
+        match dhrust::net::panel_cert::ensure_pem_with(&agent_base_dir(), &extra_sans) {
+            Ok(cert) => {
+                if cert.generated {
+                    log::info!(
+                        "已生成面板自签证书：{}（浏览器首次访问 https://… 前请在面板下载证书并导入信任）",
+                        cert.cert_path.display()
+                    );
+                }
+                match rlinker_rt::tls::acceptor_from_pem(&cert.cert_pem, &cert.key_pem) {
+                    Ok(a) => {
+                        state.web_tls_active.store(true, Ordering::SeqCst);
+                        Some(a)
+                    }
+                    Err(e) => {
+                        log::warn!("面板 TLS 装载失败，降级为纯 HTTP（http://{addr}）：{e}");
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                log::warn!("面板自签证书准备失败，降级为纯 HTTP（http://{addr}）：{e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let listener = match TcpListener::bind(&addr).await {
         Ok(l) => l,
         Err(e) => {
@@ -2140,13 +2193,35 @@ pub async fn serve(state: Arc<AppState>) {
             return;
         }
     };
-    log::info!("web config listening on http://{addr}  (token required for /api/*)");
+    match &acceptor {
+        Some(_) => log::info!(
+            "web config listening on https://{addr}（同端口同时接受 http://，按首字节 0x16 区分）  (token required for /api/*)"
+        ),
+        None => log::info!("web config listening on http://{addr}  (token required for /api/*)"),
+    }
     loop {
         match listener.accept().await {
             Ok((stream, _peer)) => {
                 let st = state.clone();
+                let acc = acceptor.clone();
                 tokio::spawn(async move {
-                    let _ = handle_conn(stream, st).await;
+                    let Some(acceptor) = acc else {
+                        let _ = handle_conn(stream, st).await;
+                        return;
+                    };
+                    // 同端口分流：peek 首字节不动缓冲（TLS ClientHello 恒为 0x16）
+                    let mut first = [0u8; 1];
+                    match stream.peek(&mut first).await {
+                        Ok(1) if first[0] == 0x16 => match acceptor.accept(stream).await {
+                            Ok(tls) => {
+                                let _ = handle_conn(tls, st).await;
+                            }
+                            Err(e) => log::debug!("面板 TLS 握手失败：{e}"),
+                        },
+                        _ => {
+                            let _ = handle_conn(stream, st).await;
+                        }
+                    }
                 });
             }
             Err(_) => continue,
@@ -2154,7 +2229,10 @@ pub async fn serve(state: Arc<AppState>) {
     }
 }
 
-async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Result<()> {
+async fn handle_conn<S>(mut stream: S, state: Arc<AppState>) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     // 读取到请求头结束
     let mut raw: Vec<u8> = Vec::new();
     let mut tmp = [0u8; 4096];
@@ -2242,6 +2320,17 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
                     if let Some(p) = v.get("beacon_port").and_then(|x| x.as_u64()) {
                         cfg.beacon_port = p as u16;
                     }
+                    if let Some(b) = v.get("web_tls").and_then(|x| x.as_bool()) {
+                        cfg.web_tls = b;
+                    }
+                    if let Some(arr) = v.get("web_tls_sans").and_then(|x| x.as_array()) {
+                        cfg.web_tls_sans = arr
+                            .iter()
+                            .filter_map(|x| x.as_str())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                    }
                     if let Some(b) = v.get("kcp").and_then(|x| x.as_bool()) {
                         cfg.kcp = b;
                         if let Some(t) = state.transfer.lock().unwrap().as_mut() {
@@ -2291,6 +2380,82 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
             Err(e) => {
                 let msg = format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#);
                 return respond_json(&mut stream, 400, &msg).await;
+            }
+        }
+    }
+    // ---------------- 面板 HTTPS（自签证书；同一端口 HTTP+HTTPS） ----------------
+    if method == "GET" && path == "/api/tls" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let (enabled, port) = {
+            let c = state.config.lock().unwrap();
+            (c.web_tls, c.web_port)
+        };
+        let active = state.web_tls_active.load(Ordering::SeqCst);
+        let st = dhrust::net::panel_cert::status(
+            &agent_base_dir(),
+            enabled,
+            active,
+            &format!("0.0.0.0:{port}"),
+        );
+        return respond_json(&mut stream, 200, &st.to_string()).await;
+    }
+    if method == "POST" && path == "/api/tls/renew" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let extra = state.config.lock().unwrap().web_tls_sans.clone();
+        match dhrust::net::panel_cert::renew_with(&agent_base_dir(), &extra) {
+            Ok(c) => {
+                log::info!("面板自签证书已重签：{}（重启服务后生效）", c.cert_path.display());
+                let msg = serde_json::json!({
+                    "ok": true,
+                    "note": "证书已重签，重启服务后生效",
+                    "path": c.cert_path.display().to_string(),
+                });
+                return respond_json(&mut stream, 200, &msg.to_string()).await;
+            }
+            Err(e) => {
+                log::warn!("面板自签证书重签失败：{e}");
+                let msg = serde_json::json!({ "ok": false, "error": e });
+                return respond_json(&mut stream, 200, &msg.to_string()).await;
+            }
+        }
+    }
+    if method == "GET" && path == "/api/tls/cert" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let extra = state.config.lock().unwrap().web_tls_sans.clone();
+        match dhrust::net::panel_cert::ensure_pem_with(&agent_base_dir(), &extra) {
+            Ok(c) => {
+                return respond_download(&mut stream, "panel.pem", "application/x-pem-file", &c.cert_pem)
+                    .await
+            }
+            Err(e) => {
+                let msg = serde_json::json!({ "ok": false, "error": e });
+                return respond_json(&mut stream, 200, &msg.to_string()).await;
+            }
+        }
+    }
+    if method == "GET" && path == "/api/tls/install" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let os = query_param(query, "os").unwrap_or_else(|| "win".to_string());
+        match dhrust::net::panel_cert::install_script(&agent_base_dir(), &os) {
+            Ok((name, script)) => {
+                let (name, ctype) = if name.ends_with(".cmd") {
+                    (name, "application/octet-stream")
+                } else {
+                    (name, "application/x-sh")
+                };
+                return respond_download(&mut stream, &name, ctype, script.as_bytes()).await;
+            }
+            Err(e) => {
+                let msg = serde_json::json!({ "ok": false, "error": e });
+                return respond_json(&mut stream, 200, &msg.to_string()).await;
             }
         }
     }
@@ -6935,7 +7100,10 @@ fn authorized(headers: &str, query: &str, token: &str) -> bool {
     false
 }
 
-async fn respond_json(stream: &mut TcpStream, code: u16, body: &str) -> std::io::Result<()> {
+async fn respond_json<S>(stream: &mut S, code: u16, body: &str) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
     let reason = match code {
         200 => "OK",
         400 => "Bad Request",
@@ -6954,11 +7122,14 @@ async fn respond_json(stream: &mut TcpStream, code: u16, body: &str) -> std::io:
 }
 
 /// 静态资源（面板 css / js）：不缓存（面板随二进制更新）。
-async fn respond_asset(
-    stream: &mut TcpStream,
+async fn respond_asset<S>(
+    stream: &mut S,
     content_type: &str,
     body: &str,
-) -> std::io::Result<()> {
+) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
     let resp = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
         body.len(),
@@ -6968,7 +7139,29 @@ async fn respond_asset(
     stream.shutdown().await
 }
 
-async fn respond_html(stream: &mut TcpStream, html: &str) -> std::io::Result<()> {
+/// 文件下载（证书 PEM / 一键导入信任脚本）：`Content-Disposition: attachment`。
+async fn respond_download<S>(
+    stream: &mut S,
+    filename: &str,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Disposition: attachment; filename=\"{filename}\"\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body).await?;
+    stream.shutdown().await
+}
+
+async fn respond_html<S>(stream: &mut S, html: &str) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
     let resp = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         html.len(),

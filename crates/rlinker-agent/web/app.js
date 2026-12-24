@@ -683,7 +683,10 @@ async function loadConfig() {
   $('cfg-fec').checked = !!j.fec;
   $('cfg-relay').checked = !!j.relay;
   $('cfg-relayonly').checked = !!j.relay_only;
+  $('cfg-tls').checked = !!j.web_tls;
+  $('cfg-tls-sans').value = (j.web_tls_sans || []).join(',');
   $('cfg-meta').textContent = '机 ID ' + (j.machine_id || '') + ' · 机名 ' + (j.machine_name || '（默认）') + ' · 分组 ' + (j.group_id || '');
+  loadTls();
 }
 function renderConfig() {
   if ($('panel-config').innerHTML) return;
@@ -700,11 +703,25 @@ function renderConfig() {
     <div class="form-group"><label><input id="cfg-fec" type="checkbox"> UDP 隧道启用块级 FEC（优先于 KCP）</label></div>
     <div class="form-group"><label><input id="cfg-relay" type="checkbox"> P2P 失败时回退服务端中继</label></div>
     <div class="form-group"><label><input id="cfg-relayonly" type="checkbox"> 跳过 P2P，直接走服务端中继</label></div>
+    <div class="form-group"><label><input id="cfg-tls" type="checkbox"> 启用面板 HTTPS（自签证书；<b>同一端口</b>同时接受 http:// 与 https://）</label></div>
+    <div class="form-group"><label>证书额外 SAN（域名 / 公网 IP，逗号分隔；默认含 localhost + 本机网卡 IPv4）</label><input id="cfg-tls-sans" type="text" placeholder="如 1.2.3.4,linker.example.com"></div>
     <div class="toolbar">
       <button class="btn btn-primary" onclick="saveConfig()">保存配置</button>
       <button class="btn btn-ghost" onclick="loadConfig()">重新读取</button>
     </div>
-    <div class="muted">保存会写 rlinker-agent.config.json 并热更新 kcp/fec/relay 开关；地址/端口需重启生效。</div>
+    <div class="muted">保存会写 rlinker-agent.config.json 并热更新 kcp/fec/relay 开关；地址/端口/HTTPS 需重启生效。</div>
+  </div>
+  <div class="card">
+    <div class="section-title">面板 TLS 证书（自签 · /api/tls）</div>
+    <div class="muted mb-16" id="tls-meta">读取中…</div>
+    <div class="toolbar">
+      <button class="btn btn-ghost" onclick="loadTls()">刷新状态</button>
+      <button class="btn btn-ghost" onclick="dlTls('cert')">下载证书</button>
+      <button class="btn btn-ghost" onclick="dlTls('win')">导入脚本(.cmd)</button>
+      <button class="btn btn-ghost" onclick="dlTls('unix')">导入脚本(.sh)</button>
+      <button class="btn btn-danger" onclick="renewTls()">重签证书</button>
+    </div>
+    <div class="muted" id="tls-url"></div>
   </div>`;
 }
 async function saveConfig() {
@@ -713,11 +730,43 @@ async function saveConfig() {
     control_port: Number(($('cfg-cport').value || '0')),
     beacon_port: Number(($('cfg-bport').value || '0')),
     kcp: $('cfg-kcp').checked, fec: $('cfg-fec').checked,
-    relay: $('cfg-relay').checked, relay_only: $('cfg-relayonly').checked
+    relay: $('cfg-relay').checked, relay_only: $('cfg-relayonly').checked,
+    web_tls: $('cfg-tls').checked,
+    web_tls_sans: ($('cfg-tls-sans').value || '').split(',').map(s => s.trim()).filter(s => s)
   };
   const j = await api('/api/config', { method: 'POST', body: JSON.stringify(body) });
   if (j && j.ok) { toast(j.note || '已保存', 'success'); loadConfig(); }
   else { toast('保存失败：' + ((j && j.error) || '未知原因'), 'error'); }
+}
+/* 面板 HTTPS：自签证书状态 / 下载 / 重签（证书由 dhrust::net::panel_cert 统一生成） */
+async function loadTls() {
+  const el = $('tls-meta');
+  if (!el) return;
+  let j = null;
+  try { j = await api('/api/tls'); } catch (e) { return; }
+  if (!j) return;
+  let html = '配置启用：' + (j.enabled ? '是' : '否')
+    + ' · 本次运行 TLS：' + (j.active ? '是' : '否')
+    + ' · 证书：' + (j.exists ? ('已存在（剩余 ' + j.daysLeft + ' 天，到期 ' + esc(j.notAfter) + '）') : '未生成（勾选启用并重启后自动生成）');
+  if (j.exists) {
+    html += '<br>路径：<span class="mono">' + esc(j.path) + '</span>'
+      + '<br>SAN：<span class="mono">' + esc((j.sans || []).join(', ')) + '</span>'
+      + '<br>SHA256：<span class="mono">' + esc(j.sha256) + '</span>';
+  }
+  el.innerHTML = html;
+  $('tls-url').textContent = '访问地址：' + (j.panelUrl || '') + '（同端口同时接受 http:// 与 https://，首次用 https 需先下载证书并导入信任）';
+}
+function dlTls(kind) {
+  const t = encodeURIComponent(token);
+  const url = kind === 'cert' ? ('/api/tls/cert?token=' + t) : ('/api/tls/install?os=' + kind + '&token=' + t);
+  window.open(url, '_blank');
+}
+async function renewTls() {
+  const ok = await dlgConfirm('重签面板证书', '确定重新签发面板自签证书吗？重签后需要重启服务才生效，浏览器也要重新导入信任。', '重签', true);
+  if (!ok) return;
+  const j = await api('/api/tls/renew', { method: 'POST' });
+  if (j && j.ok) { toast(j.note || '证书已重签', 'success'); loadTls(); }
+  else { toast('重签失败：' + ((j && j.error) || '未知原因'), 'error'); }
 }
 
 /* ── 启动 ─────────────────────────────────────────────── */

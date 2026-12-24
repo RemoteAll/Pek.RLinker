@@ -14,6 +14,7 @@ log = { workspace = true }
 if-addrs = "0.13"
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
 rcgen = { workspace = true }
 # C# `UpdaterHelper`：`HttpClient`（检查/下载）+ `ZipFile.OpenRead`（解压 updater.zip）
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }

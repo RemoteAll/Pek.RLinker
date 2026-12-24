@@ -17,7 +17,8 @@ serde_json = { workspace = true }
 log = { workspace = true }
 # 项目自己的通用日志（`dhrust::logs`：控制台 + `Log/` 按天文件 + `log` 门面桥接；
 # 与其它项目同一套，见 2026-12-04 规范）
-dhrust = { path = "../../../DH.RustBase", features = ["log-bridge"] }
+# `net-tls`：面板 HTTPS 自签证书用 `dhrust::net::panel_cert`（生态唯一实现，勿自写第二份）
+dhrust = { path = "../../../DH.RustBase", features = ["log-bridge", "net-tls"] }
 anyhow = { workspace = true }
 rand = { workspace = true }
 
