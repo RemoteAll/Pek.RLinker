@@ -315,6 +315,34 @@ internal static class Program
             Emit("payload.signin.setname", MemoryPackSerializer.Serialize<linker.messenger.signin.SignInConfigSetNameInfo>(setName));
             var pushArg = new linker.messenger.signin.SignInPushArgInfo { Key = "k", Value = "v" };
             Emit("payload.signin.pusharg", MemoryPackSerializer.Serialize<linker.messenger.signin.SignInPushArgInfo>(pushArg));
+
+        // ---- 直连消息 payload（2011/2013/2015/2017/2019/2021/2023/2025/2027）----
+        var mesh = new linker.messenger.tunnel.TunnelMeshInfo { Enabled = true, Bandwidth = 10, MachineName = "M1" };
+        Emit("payload.tunnel.mesh_info", MemoryPackSerializer.Serialize(mesh));
+        var setRoute = new linker.messenger.tunnel.TunnelSetRouteLevelInfo { MachineId = "A", RouteLevelPlus = 2, PortMapWan = 1, PortMapLan = 3, InIp = IPAddress.Parse("192.168.1.10"), Mesh = mesh };
+        Emit("payload.tunnel.set_route_level", MemoryPackSerializer.Serialize(setRoute));
+        var iface = new linker.messenger.tunnel.TunnelInterfaceInfo { Name = "eth0", Desc = "Intel", Mac = "AA-BB-CC-DD-EE-FF", Ips = new[] { IPAddress.Parse("192.168.1.10"), IPAddress.Parse("fe80::1") } };
+        Emit("payload.tunnel.interface_info", MemoryPackSerializer.Serialize(iface));
+        var net = new linker.messenger.tunnel.TunnelLocalNetworkInfo { MachineId = "A", HostName = "A-pc", Lans = new[] { iface }, Routes = new[] { IPAddress.Parse("10.0.0.1") } };
+        Emit("payload.tunnel.network_info", MemoryPackSerializer.Serialize(net));
+        var item = new linker.tunnel.transport.TunnelTransportItemInfo { Name = "udp", Label = "UDP", ProtocolType = "udp", Disabled = false, Reverse = true, SSL = true, BufferSize = 4, Order = 1, Addr = Addrs.Ipv6 | Addrs.Ipv4 | Addrs.Lan, TunnelType = TunnelType.P2P, EnableAddr = true };
+        Emit("payload.tunnel.transport_item", MemoryPackSerializer.Serialize(item));
+        var itemSet = new linker.messenger.tunnel.TunnelTransportItemSetInfo
+        {
+            MachineId = "A",
+            Data = new List<linker.tunnel.transport.TunnelTransportItemInfo>
+            {
+                item,
+                new linker.tunnel.transport.TunnelTransportItemInfo { Name = "tcp", Label = "TCP", ProtocolType = "tcp", Disabled = true, Reverse = false, SSL = false, BufferSize = 2, Order = 9, Addr = Addrs.Ipv4, TunnelType = TunnelType.Relay, EnableAddr = false }
+            }
+        };
+        Emit("payload.tunnel.transport_item_set", MemoryPackSerializer.Serialize(itemSet));
+        var pm = new linker.upnp.PortMappingInfo { ClientIp = IPAddress.Parse("192.168.1.20"), PublicPort = 8080, PrivatePort = 80, ProtocolType = System.Net.Sockets.ProtocolType.Tcp, Enabled = true, Description = "desc", LeaseDuration = 3600, DeviceType = linker.upnp.DeviceType.Upnp, Deletable = true };
+        Emit("payload.tunnel.port_mapping", MemoryPackSerializer.Serialize(pm));
+        Emit("payload.tunnel.port_mapping_list", MemoryPackSerializer.Serialize(new List<linker.upnp.PortMappingInfo> { pm }));
+        Emit("payload.tunnel.kvp_upnp_add", MemoryPackSerializer.Serialize(new KeyValuePair<string, linker.upnp.PortMappingInfo>("A", pm)));
+        Emit("payload.tunnel.kvp_upnp_del", MemoryPackSerializer.Serialize(new KeyValuePair<string, KeyValuePair<int, System.Net.Sockets.ProtocolType>>("A", new KeyValuePair<int, System.Net.Sockets.ProtocolType>(8080, System.Net.Sockets.ProtocolType.Udp))));
+        Emit("payload.tunnel.bind_ips", MemoryPackSerializer.Serialize(new List<string> { "192.168.1.10", "10.0.0.1" }));
         }
     }
 }

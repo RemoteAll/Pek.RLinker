@@ -16,9 +16,13 @@ use rlinker_core::signin_signal::{
 };
 use rlinker_core::tunnel_signal::{
     begin_forward_request, begin_request, fail_forward_request, fail_request,
-    info_forward_request, info_request, response_frame, success_forward_request, success_request,
-    IpEndPoint, TunnelTransportInfo, TunnelTransportWanPortInfo, TunnelWanPortProtocolInfo,
-    HELPER_TRUE,
+    info_forward_request, info_request, ip_strings_payload, kvp_port_del_payload,
+    kvp_port_mapping_payload, response_frame, success_forward_request, success_request, IpEndPoint,
+    PortMappingInfo, TunnelInterfaceInfo, TunnelLocalNetworkInfo, TunnelMeshInfo,
+    TunnelSetRouteLevelInfo, TunnelTransportInfo, TunnelTransportItemInfo,
+    TunnelTransportItemSetInfo, TunnelTransportWanPortInfo, TunnelWanPortProtocolInfo,
+    ADDRS_DEFAULT, ADDRS_IPV4, DEVICE_TYPE_UPNP, HELPER_TRUE, PROTOCOL_TYPE_TCP,
+    PROTOCOL_TYPE_UDP, TUNNEL_TYPE_P2P, TUNNEL_TYPE_RELAY,
 };
 
 fn emit(key: &str, bytes: &[u8]) {
@@ -378,5 +382,95 @@ fn main() {
             value: "v".to_string(),
         };
         emit("payload.signin.pusharg", &push_arg.serialize());
+
+        // ---- 直连消息 payload（2011/2013/2015/2017/2019/2021/2023/2025/2027）----
+        let mesh = TunnelMeshInfo {
+            enabled: true,
+            bandwidth: 10,
+            machine_name: "M1".to_string(),
+        };
+        emit("payload.tunnel.mesh_info", &mesh.serialize());
+        let set_route = TunnelSetRouteLevelInfo {
+            machine_id: "A".to_string(),
+            route_level_plus: 2,
+            port_map_wan: 1,
+            port_map_lan: 3,
+            in_ip: ip("192.168.1.10"),
+            mesh: Some(Box::new(mesh)),
+        };
+        emit("payload.tunnel.set_route_level", &set_route.serialize());
+        let iface = TunnelInterfaceInfo {
+            name: "eth0".to_string(),
+            desc: "Intel".to_string(),
+            mac: "AA-BB-CC-DD-EE-FF".to_string(),
+            ips: vec![ip("192.168.1.10"), ip("fe80::1")],
+        };
+        emit("payload.tunnel.interface_info", &iface.serialize());
+        let net = TunnelLocalNetworkInfo {
+            machine_id: "A".to_string(),
+            host_name: "A-pc".to_string(),
+            lans: vec![iface],
+            routes: vec![ip("10.0.0.1")],
+        };
+        emit("payload.tunnel.network_info", &net.serialize());
+        let item = TunnelTransportItemInfo {
+            name: "udp".to_string(),
+            label: "UDP".to_string(),
+            protocol_type: "udp".to_string(),
+            disabled: false,
+            reverse: true,
+            ssl: true,
+            buffer_size: 4,
+            order: 1,
+            addr: ADDRS_DEFAULT,
+            tunnel_type: TUNNEL_TYPE_P2P,
+            enable_addr: true,
+        };
+        emit("payload.tunnel.transport_item", &item.serialize());
+        let item_set = TunnelTransportItemSetInfo {
+            machine_id: "A".to_string(),
+            data: vec![
+                item,
+                TunnelTransportItemInfo {
+                    name: "tcp".to_string(),
+                    label: "TCP".to_string(),
+                    protocol_type: "tcp".to_string(),
+                    disabled: true,
+                    reverse: false,
+                    ssl: false,
+                    buffer_size: 2,
+                    order: 9,
+                    addr: ADDRS_IPV4,
+                    tunnel_type: TUNNEL_TYPE_RELAY,
+                    enable_addr: false,
+                },
+            ],
+        };
+        emit("payload.tunnel.transport_item_set", &item_set.serialize());
+        let pm = PortMappingInfo {
+            client_ip: ip("192.168.1.20"),
+            public_port: 8080,
+            private_port: 80,
+            protocol_type: PROTOCOL_TYPE_TCP,
+            enabled: true,
+            description: "desc".to_string(),
+            lease_duration: 3600,
+            device_type: DEVICE_TYPE_UPNP,
+            deletable: true,
+        };
+        emit("payload.tunnel.port_mapping", &pm.serialize());
+        let mut pm_list = MpWriter::new();
+        pm_list.collection_header(Some(1));
+        pm.serialize_into(&mut pm_list);
+        emit("payload.tunnel.port_mapping_list", &pm_list.into_vec());
+        emit("payload.tunnel.kvp_upnp_add", &kvp_port_mapping_payload("A", &pm));
+        emit(
+            "payload.tunnel.kvp_upnp_del",
+            &kvp_port_del_payload("A", 8080, PROTOCOL_TYPE_UDP),
+        );
+        emit(
+            "payload.tunnel.bind_ips",
+            &ip_strings_payload(&["192.168.1.10".to_string(), "10.0.0.1".to_string()]),
+        );
     }
 }

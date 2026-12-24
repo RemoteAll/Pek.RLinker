@@ -318,6 +318,531 @@ impl TunnelTransportInfo {
     }
 }
 
+// ---- 直连消息（2011/2013/2015/2017/2019/2021/2023/2025/2027）的 payload DTO ----
+// 对应 C# `TunnelSerializer.cs`：`TunnelRelayInfoFormatter` = `TunnelMeshInfo`(3) /
+// `TunnelSetRouteLevelInfoFormatter`(6) / `TunnelNetworkInfoFormatter` = `TunnelLocalNetworkInfo`(4) /
+// `TunnelInterfaceInfoFormatter`(4) / `TunnelTransportItemInfoFormatter`(11) /
+// `TunnelTransportItemSetInfoFormatter`(2) / `PortMappingInfoFormatter`(9)。
+
+/// C# `Addrs`（`[Flags] byte`）：Ipv6=1 / Ipv4=2 / Lan=4。
+pub const ADDRS_IPV6: u8 = 1;
+pub const ADDRS_IPV4: u8 = 2;
+pub const ADDRS_LAN: u8 = 4;
+/// C# `TunnelTransportItemInfo.Addr` 默认值 = `Addrs.Ipv6 | Addrs.Ipv4 | Addrs.Lan`。
+pub const ADDRS_DEFAULT: u8 = ADDRS_IPV6 | ADDRS_IPV4 | ADDRS_LAN;
+/// C# `TunnelType`（byte）：P2P=0 / Relay=1 / Mesh=2。
+pub const TUNNEL_TYPE_P2P: u8 = 0;
+pub const TUNNEL_TYPE_RELAY: u8 = 1;
+pub const TUNNEL_TYPE_MESH: u8 = 2;
+/// C# `System.Net.Sockets.ProtocolType`（int）：Tcp=6 / Udp=17。
+pub const PROTOCOL_TYPE_TCP: i32 = 6;
+pub const PROTOCOL_TYPE_UDP: i32 = 17;
+/// C# `DeviceType`（byte）：None=0 / Upnp=1 / Pmp=2 / Pcp=4 / All=255。
+pub const DEVICE_TYPE_NONE: u8 = 0;
+pub const DEVICE_TYPE_UPNP: u8 = 1;
+pub const DEVICE_TYPE_PMP: u8 = 2;
+pub const DEVICE_TYPE_PCP: u8 = 4;
+pub const DEVICE_TYPE_ALL: u8 = 255;
+
+/// 对应 C# `linker.messenger.tunnel.TunnelMeshInfo`（`TunnelRelayInfoFormatter`，3 成员）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TunnelMeshInfo {
+    pub enabled: bool,
+    pub bandwidth: i32,
+    pub machine_name: String,
+}
+
+impl TunnelMeshInfo {
+    pub fn serialize_into(&self, w: &mut MpWriter) {
+        w.object_header(Some(3));
+        w.boolean(self.enabled);
+        w.i32(self.bandwidth);
+        w.string(Some(&self.machine_name));
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.serialize_into(&mut w);
+        w.into_vec()
+    }
+
+    pub fn deserialize_from(r: &mut MpReader) -> Result<Option<Self>, String> {
+        let Some(_count) = r.object_header()? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            enabled: r.boolean()?,
+            bandwidth: r.i32()?,
+            machine_name: r.string()?.unwrap_or_default(),
+        }))
+    }
+
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        Self::deserialize_from(&mut r)
+    }
+}
+
+/// 对应 C# `linker.messenger.tunnel.TunnelSetRouteLevelInfo`（`2011 RouteLevel` 的载荷，6 成员）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TunnelSetRouteLevelInfo {
+    pub machine_id: String,
+    pub route_level_plus: i32,
+    pub port_map_wan: i32,
+    pub port_map_lan: i32,
+    /// C# `IPAddress InIp`（默认 `IPAddress.Any`）
+    pub in_ip: IpAddr,
+    pub mesh: Option<Box<TunnelMeshInfo>>,
+}
+
+impl Default for TunnelSetRouteLevelInfo {
+    fn default() -> Self {
+        Self {
+            machine_id: String::new(),
+            route_level_plus: 0,
+            port_map_wan: 0,
+            port_map_lan: 0,
+            in_ip: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            mesh: None,
+        }
+    }
+}
+
+impl TunnelSetRouteLevelInfo {
+    /// 对应 `TunnelSetRouteLevelInfoFormatter.Serialize`（成员数 6）。
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        w.object_header(Some(6));
+        w.string(Some(&self.machine_id));
+        w.i32(self.route_level_plus);
+        w.i32(self.port_map_wan);
+        w.i32(self.port_map_lan);
+        write_ip_address(&mut w, &self.in_ip);
+        match &self.mesh {
+            Some(m) => m.serialize_into(&mut w),
+            None => w.object_header(None),
+        }
+        w.into_vec()
+    }
+
+    /// 对应 `TunnelSetRouteLevelInfoFormatter.Deserialize`（`count > 4` 才读 InIp，`count > 5` 才读 Mesh）。
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        let Some(count) = r.object_header()? else {
+            return Ok(None);
+        };
+        let machine_id = r.string()?.unwrap_or_default();
+        let route_level_plus = r.i32()?;
+        let port_map_wan = r.i32()?;
+        let port_map_lan = r.i32()?;
+        let mut in_ip = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+        if count > 4 {
+            if let Some(ip) = read_ip_address(&mut r)? {
+                in_ip = ip;
+            }
+        }
+        let mut mesh = None;
+        if count > 5 {
+            mesh = TunnelMeshInfo::deserialize_from(&mut r)?.map(Box::new);
+        }
+        Ok(Some(Self {
+            machine_id,
+            route_level_plus,
+            port_map_wan,
+            port_map_lan,
+            in_ip,
+            mesh,
+        }))
+    }
+}
+
+/// 对应 C# `linker.messenger.tunnel.TunnelInterfaceInfo`（`TunnelInterfaceInfoFormatter`，4 成员）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TunnelInterfaceInfo {
+    pub name: String,
+    pub desc: String,
+    pub mac: String,
+    pub ips: Vec<IpAddr>,
+}
+
+impl TunnelInterfaceInfo {
+    pub fn serialize_into(&self, w: &mut MpWriter) {
+        w.object_header(Some(4));
+        w.string(Some(&self.name));
+        w.string(Some(&self.desc));
+        w.string(Some(&self.mac));
+        w.collection_header(Some(self.ips.len()));
+        for ip in &self.ips {
+            write_ip_address(w, ip);
+        }
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.serialize_into(&mut w);
+        w.into_vec()
+    }
+
+    pub fn deserialize_from(r: &mut MpReader) -> Result<Option<Self>, String> {
+        let Some(_count) = r.object_header()? else {
+            return Ok(None);
+        };
+        let name = r.string()?.unwrap_or_default();
+        let desc = r.string()?.unwrap_or_default();
+        let mac = r.string()?.unwrap_or_default();
+        let ips = read_ip_array(r)?;
+        Ok(Some(Self {
+            name,
+            desc,
+            mac,
+            ips,
+        }))
+    }
+
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        Self::deserialize_from(&mut r)
+    }
+}
+
+fn read_ip_array(r: &mut MpReader) -> Result<Vec<IpAddr>, String> {
+    let mut out = Vec::new();
+    if let Some(n) = r.collection_header()? {
+        out.reserve(n);
+        for _ in 0..n {
+            if let Some(ip) = read_ip_address(r)? {
+                out.push(ip);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 对应 C# `linker.messenger.tunnel.TunnelLocalNetworkInfo`（`2013 Network` 的应答，4 成员）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TunnelLocalNetworkInfo {
+    pub machine_id: String,
+    pub host_name: String,
+    pub lans: Vec<TunnelInterfaceInfo>,
+    pub routes: Vec<IpAddr>,
+}
+
+impl TunnelLocalNetworkInfo {
+    /// 对应 `TunnelNetworkInfoFormatter.Serialize`（成员数 4）。
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        w.object_header(Some(4));
+        w.string(Some(&self.machine_id));
+        w.string(Some(&self.host_name));
+        w.collection_header(Some(self.lans.len()));
+        for i in &self.lans {
+            i.serialize_into(&mut w);
+        }
+        w.collection_header(Some(self.routes.len()));
+        for ip in &self.routes {
+            write_ip_address(&mut w, ip);
+        }
+        w.into_vec()
+    }
+
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        let Some(_count) = r.object_header()? else {
+            return Ok(None);
+        };
+        let machine_id = r.string()?.unwrap_or_default();
+        let host_name = r.string()?.unwrap_or_default();
+        let mut lans = Vec::new();
+        if let Some(n) = r.collection_header()? {
+            lans.reserve(n);
+            for _ in 0..n {
+                if let Some(i) = TunnelInterfaceInfo::deserialize_from(&mut r)? {
+                    lans.push(i);
+                }
+            }
+        }
+        let routes = read_ip_array(&mut r)?;
+        Ok(Some(Self {
+            machine_id,
+            host_name,
+            lans,
+            routes,
+        }))
+    }
+}
+
+/// 对应 C# `linker.tunnel.transport.TunnelTransportItemInfo`（`TunnelTransportItemInfoFormatter`，11 成员）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TunnelTransportItemInfo {
+    pub name: String,
+    pub label: String,
+    pub protocol_type: String,
+    pub disabled: bool,
+    pub reverse: bool,
+    pub ssl: bool,
+    pub buffer_size: u8,
+    pub order: u8,
+    /// C# `Addrs`（`[Flags] byte`，默认 `Ipv6|Ipv4|Lan`）
+    pub addr: u8,
+    /// C# `TunnelType`（byte）
+    pub tunnel_type: u8,
+    pub enable_addr: bool,
+}
+
+impl Default for TunnelTransportItemInfo {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            label: String::new(),
+            protocol_type: String::new(),
+            disabled: false,
+            reverse: true,
+            ssl: true,
+            buffer_size: 4,
+            order: 0,
+            addr: ADDRS_DEFAULT,
+            tunnel_type: TUNNEL_TYPE_P2P,
+            enable_addr: false,
+        }
+    }
+}
+
+impl TunnelTransportItemInfo {
+    /// 对应 `TunnelTransportItemInfoFormatter.Serialize`（成员数 11）。
+    pub fn serialize_into(&self, w: &mut MpWriter) {
+        w.object_header(Some(11));
+        w.string(Some(&self.name));
+        w.string(Some(&self.label));
+        w.string(Some(&self.protocol_type));
+        w.boolean(self.disabled);
+        w.boolean(self.reverse);
+        w.boolean(self.ssl);
+        w.u8(self.buffer_size);
+        w.u8(self.order);
+        w.u8(self.addr);
+        w.u8(self.tunnel_type);
+        w.boolean(self.enable_addr);
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.serialize_into(&mut w);
+        w.into_vec()
+    }
+
+    /// 对应 `TunnelTransportItemInfoFormatter.Deserialize`（`count > 8/9/10` 才读最后三项）。
+    pub fn deserialize_from(r: &mut MpReader) -> Result<Option<Self>, String> {
+        let Some(count) = r.object_header()? else {
+            return Ok(None);
+        };
+        let mut out = Self {
+            name: r.string()?.unwrap_or_default(),
+            label: r.string()?.unwrap_or_default(),
+            protocol_type: r.string()?.unwrap_or_default(),
+            disabled: r.boolean()?,
+            reverse: r.boolean()?,
+            ssl: r.boolean()?,
+            buffer_size: r.u8()?,
+            order: r.u8()?,
+            ..Default::default()
+        };
+        if count > 8 {
+            out.addr = r.u8()?;
+        }
+        if count > 9 {
+            out.tunnel_type = r.u8()?;
+        }
+        if count > 10 {
+            out.enable_addr = r.boolean()?;
+        }
+        Ok(Some(out))
+    }
+
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        Self::deserialize_from(&mut r)
+    }
+}
+
+/// 对应 C# `linker.messenger.tunnel.TunnelTransportItemSetInfo`（`2017 TransportSet` 的载荷，2 成员）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TunnelTransportItemSetInfo {
+    pub machine_id: String,
+    pub data: Vec<TunnelTransportItemInfo>,
+}
+
+impl TunnelTransportItemSetInfo {
+    /// 对应 `TunnelTransportItemSetInfoFormatter.Serialize`（成员数 2）。
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        w.object_header(Some(2));
+        w.string(Some(&self.machine_id));
+        w.collection_header(Some(self.data.len()));
+        for i in &self.data {
+            i.serialize_into(&mut w);
+        }
+        w.into_vec()
+    }
+
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        let Some(_count) = r.object_header()? else {
+            return Ok(None);
+        };
+        let machine_id = r.string()?.unwrap_or_default();
+        let mut items = Vec::new();
+        if let Some(n) = r.collection_header()? {
+            items.reserve(n);
+            for _ in 0..n {
+                if let Some(i) = TunnelTransportItemInfo::deserialize_from(&mut r)? {
+                    items.push(i);
+                }
+            }
+        }
+        Ok(Some(Self {
+            machine_id,
+            data: items,
+        }))
+    }
+}
+
+/// 对应 C# `linker.upnp.PortMappingInfo`（`PortMappingInfoFormatter`，9 成员）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortMappingInfo {
+    pub client_ip: IpAddr,
+    pub public_port: i32,
+    pub private_port: i32,
+    /// C# `System.Net.Sockets.ProtocolType`（int：Tcp=6 / Udp=17）
+    pub protocol_type: i32,
+    pub enabled: bool,
+    pub description: String,
+    pub lease_duration: i32,
+    /// C# `DeviceType`（byte）
+    pub device_type: u8,
+    pub deletable: bool,
+}
+
+impl Default for PortMappingInfo {
+    fn default() -> Self {
+        Self {
+            client_ip: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            public_port: 0,
+            private_port: 0,
+            protocol_type: 0,
+            enabled: false,
+            description: String::new(),
+            lease_duration: 0,
+            device_type: DEVICE_TYPE_NONE,
+            deletable: false,
+        }
+    }
+}
+
+impl PortMappingInfo {
+    /// 对应 `PortMappingInfoFormatter.Serialize`（成员数 9）。
+    pub fn serialize_into(&self, w: &mut MpWriter) {
+        w.object_header(Some(9));
+        write_ip_address(w, &self.client_ip);
+        w.i32(self.public_port);
+        w.i32(self.private_port);
+        w.i32(self.protocol_type);
+        w.boolean(self.enabled);
+        w.string(Some(&self.description));
+        w.i32(self.lease_duration);
+        w.u8(self.device_type);
+        w.boolean(self.deletable);
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.serialize_into(&mut w);
+        w.into_vec()
+    }
+
+    pub fn deserialize_from(r: &mut MpReader) -> Result<Option<Self>, String> {
+        let Some(_count) = r.object_header()? else {
+            return Ok(None);
+        };
+        let client_ip = read_ip_address(r)?
+            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        Ok(Some(Self {
+            client_ip,
+            public_port: r.i32()?,
+            private_port: r.i32()?,
+            protocol_type: r.i32()?,
+            enabled: r.boolean()?,
+            description: r.string()?.unwrap_or_default(),
+            lease_duration: r.i32()?,
+            device_type: r.u8()?,
+            deletable: r.boolean()?,
+        }))
+    }
+
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        Self::deserialize_from(&mut r)
+    }
+}
+
+/// `2023 UpnpAdd` 的载荷：C# `KeyValuePair<string, PortMappingInfo>`（struct，MemoryPack 直接写两个字段，
+/// **没有对象头**）；`2024 UpnpAddForward` 也是同一个载荷（首个字符串 = 目标机 ID）。
+pub fn kvp_port_mapping_payload(machine_id: &str, info: &PortMappingInfo) -> Vec<u8> {
+    let mut w = MpWriter::new();
+    w.string(Some(machine_id));
+    info.serialize_into(&mut w);
+    w.into_vec()
+}
+
+/// 解析 `KeyValuePair<string, PortMappingInfo>`（返回 `(machine_id, info)`）。
+pub fn parse_kvp_port_mapping(data: &[u8]) -> Result<(String, PortMappingInfo), String> {
+    let mut r = MpReader::new(data);
+    let machine_id = r.string()?.unwrap_or_default();
+    let info = PortMappingInfo::deserialize_from(&mut r)?
+        .ok_or_else(|| "KeyValuePair<string, PortMappingInfo> 的 Value 为 null".to_string())?;
+    Ok((machine_id, info))
+}
+
+/// `2025 UpnpDel` 的载荷：C# `KeyValuePair<string, KeyValuePair<int, ProtocolType>>`（两段 struct，无对象头）。
+pub fn kvp_port_del_payload(machine_id: &str, public_port: i32, protocol_type: i32) -> Vec<u8> {
+    let mut w = MpWriter::new();
+    w.string(Some(machine_id));
+    w.i32(public_port);
+    w.i32(protocol_type);
+    w.into_vec()
+}
+
+/// 解析 `KeyValuePair<string, KeyValuePair<int, ProtocolType>>`（返回 `(machine_id, 端口, 协议)`）。
+pub fn parse_kvp_port_del(data: &[u8]) -> Result<(String, i32, i32), String> {
+    let mut r = MpReader::new(data);
+    let machine_id = r.string()?.unwrap_or_default();
+    let port = r.i32()?;
+    let protocol_type = r.i32()?;
+    Ok((machine_id, port, protocol_type))
+}
+
+/// `2027 BindIps` 的应答：C# `serialize(NetworkHelper.GetIPV4())` → `List<string>`。
+pub fn ip_strings_payload(ips: &[String]) -> Vec<u8> {
+    let mut w = MpWriter::new();
+    w.collection_header(Some(ips.len()));
+    for ip in ips {
+        w.string(Some(ip));
+    }
+    w.into_vec()
+}
+
+/// 解析 `List<string>`（`2027 BindIps` 的应答 / `2028 BindIpsForward` 要转发的应答）。
+pub fn parse_ip_strings(data: &[u8]) -> Result<Vec<String>, String> {
+    let mut r = MpReader::new(data);
+    let mut out = Vec::new();
+    if let Some(n) = r.collection_header()? {
+        out.reserve(n);
+        for _ in 0..n {
+            out.push(r.string()?.unwrap_or_default());
+        }
+    }
+    Ok(out)
+}
+
 // ---- 消息级：MessageRequestWrap + MemoryPack payload 的整帧 ----
 // 对齐 C# `TunnelClientMessengerAdapter`（客户端→服务端：XxxForward）与 `TunnelServerMessenger`（服务端→对端：Xxx）。
 
@@ -688,6 +1213,168 @@ mod tests {
         assert!(TunnelTransportInfo::deserialize(&[0xff]).unwrap().is_none());
         // 截断要报错
         assert!(TunnelTransportInfo::deserialize(&bytes[..bytes.len() - 3]).is_err());
+    }
+
+    /// 直连消息 payload（2011/2013/2015/2017/2019/2021/2023/2025/2027）：
+    /// 前后缀照 C# 实测（完整逐字节比对由 `tools/align-cs-payload.ps1` 的 11 条 `payload.tunnel.*` 做）+ 往返相等。
+    #[test]
+    fn direct_message_payloads_roundtrip() {
+        let mesh = TunnelMeshInfo {
+            enabled: true,
+            bandwidth: 10,
+            machine_name: "M1".to_string(),
+        };
+        let m = mesh.serialize();
+        assert_eq!(hex(&m), "03010a000000fdffffff020000004d31");
+        assert_eq!(TunnelMeshInfo::deserialize(&m).unwrap().unwrap(), mesh);
+
+        // 6 成员：头 06 + MachineId + 三个 i32 + IPAddress + Mesh
+        let set_route = TunnelSetRouteLevelInfo {
+            machine_id: "A".to_string(),
+            route_level_plus: 2,
+            port_map_wan: 1,
+            port_map_lan: 3,
+            in_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+            mesh: Some(Box::new(mesh.clone())),
+        };
+        let b = set_route.serialize();
+        assert!(hex(&b).starts_with("06feffffff0100000041020000000100000003000000080000000500000004c0a8010a03"));
+        assert_eq!(
+            TunnelSetRouteLevelInfo::deserialize(&b).unwrap().unwrap(),
+            set_route
+        );
+        // `count = 4`（C# 老版本不写 InIp/Mesh）→ 回落 IPAddress.Any + mesh=None
+        let mut w = MpWriter::new();
+        w.object_header(Some(4));
+        w.string(Some("A"));
+        w.i32(1);
+        w.i32(2);
+        w.i32(3);
+        let old = TunnelSetRouteLevelInfo::deserialize(&w.into_vec())
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.in_ip, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        assert!(old.mesh.is_none());
+
+        let iface = TunnelInterfaceInfo {
+            name: "eth0".to_string(),
+            desc: "Intel".to_string(),
+            mac: "AA-BB-CC-DD-EE-FF".to_string(),
+            ips: vec![
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+                "fe80::1".parse::<Ipv6Addr>().unwrap().into(),
+            ],
+        };
+        let b = iface.serialize();
+        assert!(hex(&b).starts_with("04fbffffff0400000065746830faffffff05000000496e74656c"));
+        assert_eq!(TunnelInterfaceInfo::deserialize(&b).unwrap().unwrap(), iface);
+
+        let net = TunnelLocalNetworkInfo {
+            machine_id: "A".to_string(),
+            host_name: "A-pc".to_string(),
+            lans: vec![iface],
+            routes: vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))],
+        };
+        let b = net.serialize();
+        assert!(hex(&b).ends_with("010000000800000005000000040a000001"), "路由数组结尾不符");
+        assert_eq!(TunnelLocalNetworkInfo::deserialize(&b).unwrap().unwrap(), net);
+
+        // 11 成员：Name/Label/ProtocolType + 3 bool + 2 byte + Addrs + TunnelType + EnableAddr
+        let item = TunnelTransportItemInfo {
+            name: "udp".to_string(),
+            label: "UDP".to_string(),
+            protocol_type: "udp".to_string(),
+            disabled: false,
+            reverse: true,
+            ssl: true,
+            buffer_size: 4,
+            order: 1,
+            addr: ADDRS_DEFAULT,
+            tunnel_type: TUNNEL_TYPE_P2P,
+            enable_addr: true,
+        };
+        let b = item.serialize();
+        assert_eq!(
+            hex(&b),
+            "0bfcffffff03000000756470fcffffff03000000554450fcffffff030000007564700001010401070001"
+        );
+        assert_eq!(
+            TunnelTransportItemInfo::deserialize(&b).unwrap().unwrap(),
+            item
+        );
+        // 默认值照 C#（Reverse=true / SSL=true / BufferSize=4 / Addr=7）
+        let d = TunnelTransportItemInfo::default();
+        assert!(d.reverse && d.ssl && d.buffer_size == 4 && d.addr == ADDRS_DEFAULT);
+
+        let set = TunnelTransportItemSetInfo {
+            machine_id: "A".to_string(),
+            data: vec![
+                item,
+                TunnelTransportItemInfo {
+                    name: "tcp".to_string(),
+                    label: "TCP".to_string(),
+                    protocol_type: "tcp".to_string(),
+                    disabled: true,
+                    reverse: false,
+                    ssl: false,
+                    buffer_size: 2,
+                    order: 9,
+                    addr: ADDRS_IPV4,
+                    tunnel_type: TUNNEL_TYPE_RELAY,
+                    enable_addr: false,
+                },
+            ],
+        };
+        let b = set.serialize();
+        assert!(hex(&b).starts_with("02feffffff0100000041020000000bfcffffff"));
+        assert_eq!(
+            TunnelTransportItemSetInfo::deserialize(&b).unwrap().unwrap(),
+            set
+        );
+
+        let pm = PortMappingInfo {
+            client_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+            public_port: 8080,
+            private_port: 80,
+            protocol_type: PROTOCOL_TYPE_TCP,
+            enabled: true,
+            description: "desc".to_string(),
+            lease_duration: 3600,
+            device_type: DEVICE_TYPE_UPNP,
+            deletable: true,
+        };
+        let pb = pm.serialize();
+        assert_eq!(
+            hex(&pb),
+            "09080000000500000004c0a80114901f0000500000000600000001fbffffff0400000064657363100e00000101"
+        );
+        assert_eq!(PortMappingInfo::deserialize(&pb).unwrap().unwrap(), pm);
+
+        // KVP 两串（无对象头）：UpnpAdd / UpnpDel
+        let add = kvp_port_mapping_payload("A", &pm);
+        assert_eq!(
+            hex(&add),
+            format!("feffffff0100000041{}", hex(&pb)),
+            "KeyValuePair<string, PortMappingInfo> = string + PortMappingInfo"
+        );
+        let (mid, got) = parse_kvp_port_mapping(&add).unwrap();
+        assert_eq!(mid, "A");
+        assert_eq!(got, pm);
+
+        let del = kvp_port_del_payload("A", 8080, PROTOCOL_TYPE_UDP);
+        assert_eq!(hex(&del), "feffffff0100000041901f000011000000");
+        assert_eq!(
+            parse_kvp_port_del(&del).unwrap(),
+            ("A".to_string(), 8080, PROTOCOL_TYPE_UDP)
+        );
+
+        // BindIps：List<string>
+        let ips = ip_strings_payload(&["192.168.1.10".to_string(), "10.0.0.1".to_string()]);
+        assert!(hex(&ips).starts_with("02000000f3ffffff0c000000"));
+        assert_eq!(
+            parse_ip_strings(&ips).unwrap(),
+            vec!["192.168.1.10".to_string(), "10.0.0.1".to_string()]
+        );
     }
 
     #[test]
