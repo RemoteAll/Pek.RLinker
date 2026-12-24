@@ -115,7 +115,7 @@ impl RelayMessageInfo {
 
 /// C# `RelayServerNodeStoreInfo`（`IRelayServerConfigStore.cs`；formatter 只写 20 个成员）。
 ///
-/// 注意 C# `RelayServerNodeReportInfoOld` / `RelayCacheInfo` 等别的 relay 类型暂未移植（等接服务端时再补）。
+/// 第 100 步补上 `RelayServerNodeReportInfoOld`（`2128 NodeReport` 旧版上报的载荷）。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RelayServerNodeStoreInfo {
     pub node_id: String,
@@ -402,6 +402,124 @@ impl RelayServerNodeReportInfo {
             bandwidth_ratio: r.f64()?,
             master_count: r.i32()?,
         }))
+    }
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        Self::deserialize_from(&mut r)
+    }
+}
+
+// ---------------- RelayServerNodeReportInfoOld（2128 旧版节点上报） ----------------
+
+/// C# `RelayServerNodeReportInfoOld`（`IRelayServerConfigStore.cs:95`；formatter
+/// `RelayServerNodeReportInfoFormatterOld` 写 **17** 个成员，后 4 个读时带 `count > 13/14/15/16` 门槛）。
+/// `2128 NodeReport`（旧版节点上报）的载荷。
+#[derive(Clone, Debug, PartialEq)]
+pub struct RelayServerNodeReportInfoOld {
+    pub id: String,
+    pub name: String,
+    pub max_connection: i32,
+    pub max_bandwidth: f64,
+    pub max_bandwidth_total: f64,
+    pub max_gb_total: f64,
+    pub max_gb_total_last_bytes: i64,
+    pub connection_ratio: f64,
+    pub bandwidth_ratio: f64,
+    pub public: bool,
+    pub delay: i32,
+    pub end_point: Option<IpEndPoint>,
+    pub last_ticks: i64,
+    pub url: String,
+    /// `TunnelProtocolType`（`byte`：None=0 / Tcp=1 / Udp=2 / All=255；C# 默认 `Tcp`）
+    pub allow_protocol: u8,
+    pub sync2_server: bool,
+    pub version: String,
+}
+
+impl Default for RelayServerNodeReportInfoOld {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            max_connection: 0,
+            max_bandwidth: 0.0,
+            max_bandwidth_total: 0.0,
+            max_gb_total: 0.0,
+            max_gb_total_last_bytes: 0,
+            connection_ratio: 0.0,
+            bandwidth_ratio: 0.0,
+            public: false,
+            delay: 0,
+            end_point: None,
+            last_ticks: 0,
+            // C# `RelayServerNodeReportInfoOld.Url` 的默认值
+            url: "https://linker-doc.snltty.com".to_string(),
+            // C# `AllowProtocol = TunnelProtocolType.Tcp`
+            allow_protocol: 1,
+            sync2_server: false,
+            version: String::new(),
+        }
+    }
+}
+
+impl RelayServerNodeReportInfoOld {
+    pub fn serialize_into(&self, w: &mut MpWriter) {
+        w.object_header(Some(17));
+        w.string(Some(&self.id));
+        w.string(Some(&self.name));
+        w.i32(self.max_connection);
+        w.f64(self.max_bandwidth);
+        w.f64(self.max_bandwidth_total);
+        w.f64(self.max_gb_total);
+        w.i64(self.max_gb_total_last_bytes);
+        w.f64(self.connection_ratio);
+        w.f64(self.bandwidth_ratio);
+        w.boolean(self.public);
+        w.i32(self.delay);
+        write_ip_endpoint(w, self.end_point.as_ref());
+        w.i64(self.last_ticks);
+        w.string(Some(&self.url));
+        w.u8(self.allow_protocol);
+        w.boolean(self.sync2_server);
+        w.string(Some(&self.version));
+    }
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.serialize_into(&mut w);
+        w.into_vec()
+    }
+    pub fn deserialize_from(r: &mut MpReader) -> Result<Option<Self>, String> {
+        let Some(count) = r.object_header()? else {
+            return Ok(None);
+        };
+        let mut v = Self::default();
+        v.id = r.string()?.unwrap_or_default();
+        v.name = r.string()?.unwrap_or_default();
+        v.max_connection = r.i32()?;
+        v.max_bandwidth = r.f64()?;
+        v.max_bandwidth_total = r.f64()?;
+        v.max_gb_total = r.f64()?;
+        v.max_gb_total_last_bytes = r.i64()?;
+        v.connection_ratio = r.f64()?;
+        v.bandwidth_ratio = r.f64()?;
+        v.public = r.boolean()?;
+        v.delay = r.i32()?;
+        v.end_point = read_ip_endpoint(r)?;
+        v.last_ticks = r.i64()?;
+        // C#：`if (count > 13) Url; if (count > 14) AllowProtocol; if (count > 15) Sync2Server; if (count > 16) Version`
+        if count > 13 {
+            v.url = r.string()?.unwrap_or_default();
+        }
+        if count > 14 {
+            v.allow_protocol = r.u8()?;
+        }
+        if count > 15 {
+            v.sync2_server = r.boolean()?;
+        }
+        if count > 16 {
+            v.version = r.string()?.unwrap_or_default();
+        }
+        Ok(Some(v))
     }
     pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
         let mut r = MpReader::new(data);
@@ -1592,5 +1710,70 @@ mod tests {
         let mut bad = frame.clone();
         bad[0] = 1;
         assert!(parse_relay_handshake_frame(&bad).is_err());
+    }
+
+    /// 第 100 步：`RelayServerNodeReportInfoOld`（17 成员；后 4 个带 `count > 13/14/15/16` 门槛）。
+    #[test]
+    fn relay_report_info_old_roundtrip_and_count_gates() {
+        let v = RelayServerNodeReportInfoOld {
+            id: "NODE-OLD".to_string(),
+            name: "old-node".to_string(),
+            max_connection: 100,
+            max_bandwidth: 12.5,
+            max_bandwidth_total: 50.0,
+            max_gb_total: 1000.0,
+            max_gb_total_last_bytes: 1234567,
+            connection_ratio: 0.25,
+            bandwidth_ratio: 1.5,
+            public: true,
+            delay: 30,
+            end_point: Some(IpEndPoint {
+                addr: "203.0.113.7".parse().unwrap(),
+                port: 1802,
+            }),
+            last_ticks: 123456789,
+            url: "https://linker-doc.snltty.com".to_string(),
+            allow_protocol: 1,
+            sync2_server: true,
+            version: "v2.0.22".to_string(),
+        };
+        let b = v.serialize();
+        assert_eq!(b[0], 17, "对象头 = 成员数 17");
+        assert_eq!(
+            RelayServerNodeReportInfoOld::deserialize(&b).unwrap(),
+            Some(v.clone())
+        );
+        // 默认值照 C#：Url / AllowProtocol=Tcp
+        let d = RelayServerNodeReportInfoOld::default();
+        assert_eq!(d.url, "https://linker-doc.snltty.com");
+        assert_eq!(d.allow_protocol, 1);
+        // null → 0xff
+        assert_eq!(
+            RelayServerNodeReportInfoOld::deserialize(&[0xff]).unwrap(),
+            None
+        );
+        // 老版本少写字段（count=13）：url/allow_protocol/sync2_server/version 保持默认
+        let mut w = MpWriter::new();
+        w.object_header(Some(13));
+        w.string(Some("N13"));
+        w.string(Some("n13"));
+        w.i32(0);
+        w.f64(0.0);
+        w.f64(0.0);
+        w.f64(0.0);
+        w.i64(0);
+        w.f64(0.0);
+        w.f64(0.0);
+        w.boolean(false);
+        w.i32(0);
+        w.collection_header(None);
+        w.i64(0);
+        let old = RelayServerNodeReportInfoOld::deserialize(&w.into_vec())
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.id, "N13");
+        assert_eq!(old.url, RelayServerNodeReportInfoOld::default().url);
+        assert_eq!(old.allow_protocol, 1);
+        assert_eq!(old.version, String::new());
     }
 }

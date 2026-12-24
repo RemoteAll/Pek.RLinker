@@ -19,6 +19,7 @@ MemoryPackFormatterProvider.Register(new RelayMessageInfoFormatter());
 MemoryPackFormatterProvider.Register(new RelayAskResultInfoFormatter());
 MemoryPackFormatterProvider.Register(new RelayServerNodeStoreInfoFormatter());
 MemoryPackFormatterProvider.Register(new RelayServerNodeReportInfoFormatter());
+MemoryPackFormatterProvider.Register(new RelayServerNodeReportInfoFormatterOld());
 MemoryPackFormatterProvider.Register(new NodeShareInfoFormatter());
 MemoryPackFormatterProvider.Register(new IPEndPointFormatter());
 MemoryPackFormatterProvider.Register(new MastersRequestInfoFormatter());
@@ -483,4 +484,33 @@ static linker.libs.ISymmetricCrypto Core_Crypto() => CryptoFactory.CreateSymmetr
     // ★ `Dictionary<int,double>` 的每一项是 `KeyValuePair<int,double>` 结构体原样（MemoryPack `WriteUnmanaged`）：
     // key(i32) + **4 字节 padding** + value(f64) = 16 字节（探针：`Dictionary<int,double>{{1,12.5}}` →
     // `01000000 01000000 00000000 0000000000002940`）。
+
+// ---- 2128 旧版节点上报：RelayServerNodeReportInfoOld（17 成员） ----
+{
+    var old = new RelayServerNodeReportInfoOld
+    {
+        Id = "NODE-OLD",
+        Name = "old-node",
+        MaxConnection = 100,
+        MaxBandwidth = 12.5,
+        MaxBandwidthTotal = 50,
+        MaxGbTotal = 1000,
+        MaxGbTotalLastBytes = 1234567,
+        ConnectionRatio = 0.25,
+        BandwidthRatio = 1.5,
+        Public = true,
+        Delay = 30,
+        EndPoint = new System.Net.IPEndPoint(System.Net.IPAddress.Parse("203.0.113.7"), 1802),
+        LastTicks = 123456789,
+        Url = "https://linker-doc.snltty.com",
+        AllowProtocol = TunnelProtocolType.Tcp,
+        Sync2Server = true,
+        Version = "v2.0.22",
+    };
+    var oldBytes = MemoryPackSerializer.Serialize(old);
+    Emit("relay.reportold.hex", Hex(oldBytes));
+    var oldBack = MemoryPackSerializer.Deserialize<RelayServerNodeReportInfoOld>(oldBytes);
+    Emit("relay.reportold.roundtrip",
+        $"{oldBack.Id}/{oldBack.Name}/{oldBack.MaxConnection}/{oldBack.MaxBandwidth}/{oldBack.MaxBandwidthTotal}/{oldBack.MaxGbTotal}/{oldBack.MaxGbTotalLastBytes}/{oldBack.ConnectionRatio}/{oldBack.BandwidthRatio}/{(oldBack.Public ? 1 : 0)}/{oldBack.Delay}/{oldBack.EndPoint}/{oldBack.LastTicks}/{oldBack.Url}/{(byte)oldBack.AllowProtocol}/{(oldBack.Sync2Server ? 1 : 0)}/{oldBack.Version}");
+}
 }

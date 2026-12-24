@@ -61,10 +61,12 @@ use rlinker_core::relay_signal::{
     parse_relay_get_cache_request, parse_relay_signin_request, MasterConnInfo,
     MasterDenyAddInfo, MasterDenyDelInfo, MasterDenyStoreInfo, MasterDenyStoreRequestInfo,
     MasterDenyStoreResponseInfo, MastersRequestInfo, MastersResponseInfo, NodeShareInfo,
-    RelayAskResultInfo, RelayCacheInfo, RelayServerNodeReportInfo, RelayServerNodeStoreInfo,
+    RelayAskResultInfo, RelayCacheInfo, RelayServerNodeReportInfo, RelayServerNodeReportInfoOld,
+    RelayServerNodeStoreInfo,
     RELAY_ASK, RELAY_DENYS, RELAY_DENYS_ADD, RELAY_DENYS_ADD_FORWARD, RELAY_DENYS_DEL,
     RELAY_DENYS_DEL_FORWARD, RELAY_DENYS_FORWARD, RELAY_GET_CACHE, RELAY_IMPORT, RELAY_MASTERS,
-    RELAY_EXIT, RELAY_EXIT_FORWARD, RELAY_MASTERS_FORWARD, RELAY_NODES, RELAY_REMOVE, RELAY_REPORT,
+    RELAY_EXIT, RELAY_EXIT_FORWARD, RELAY_MASTERS_FORWARD, RELAY_NODE_REPORT, RELAY_NODES,
+    RELAY_REMOVE, RELAY_REPORT,
     RELAY_SHARE, RELAY_SHARE_FORWARD, RELAY_SIGNIN, RELAY_UPDATE, RELAY_UPDATE_FORWARD,
     RELAY_UPGRADE, RELAY_UPGRADE_FORWARD, TUNNEL_PROTOCOL_TCP,
 };
@@ -895,6 +897,40 @@ impl RelayMaster {
             },
         );
         String::new()
+    }
+
+    /// C# `NodeReportTransfer.Report(id, name, host)` → `RelayServerNodeStore.Add(new RelayServerNodeStoreInfo
+    /// { NodeId = id, Name = name, Host = host })`：**节点已在表里就直接 false（不覆盖）**，
+    /// 否则插一条只有 `NodeId/Name/Host` 的记录（其余用 C# 类默认值）。`2128 NodeReport` 走这里。
+    fn node_add_legacy(&self, node_id: &str, name: &str, host: &str) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        if g.nodes.contains_key(node_id) {
+            log::debug!(
+                "relay 旧版 NodeReport（2128）：节点 {node_id} 已在表里，跳过插入（C# Add 返回 false）"
+            );
+            return false;
+        }
+        g.nodes.insert(
+            node_id.to_string(),
+            RelayServerNodeStoreInfo {
+                node_id: node_id.to_string(),
+                name: name.to_string(),
+                host: host.to_string(),
+                // C# `RelayServerNodeStoreInfo` / `RelayServerNodeInfo` 的类默认值
+                protocol: TUNNEL_PROTOCOL_TCP,
+                url: "https://linker.snltty.com".to_string(),
+                logo: "https://linker.snltty.com/img/logo.png".to_string(),
+                bandwidth_each: 50,
+                ..Default::default()
+            },
+        );
+        true
+    }
+
+    /// 测试用：取节点表里的某条记录（`2128` 单测要看插进去的默认值）。
+    #[cfg(test)]
+    fn node_of(&self, node_id: &str) -> Option<RelayServerNodeStoreInfo> {
+        self.inner.lock().unwrap().nodes.get(node_id).cloned()
     }
 
     /// C# `NodeReportTransfer.Remove(nodeId)`（2139）。
@@ -4418,6 +4454,42 @@ async fn handle_messenger(
                     }
                 };
                 send_resp(reply, request_id, RESPONSE_CODE_OK, payload);
+            }
+            RELAY_NODE_REPORT => {
+                // C# `RelayMessenger.NodeReport`（2128，**旧版节点上报**）：
+                // payload = `RelayServerNodeReportInfoOld`；`EndPoint.Address` 是 `Any`/`Loopback` 时改用连接的地址 →
+                // `nodeReportTransfer.Report(Id, Name, EndPoint.ToString())`（= `nodeStore.Add`，节点已在表里就不插）→
+                // 回 `serialize(VersionHelper.Version)`（**不是 `[1]`**；载荷坏了也照样回版本串，C# 是 try/catch 后写）
+                let resp_payload = string_payload(APP_VERSION);
+                match RelayServerNodeReportInfoOld::deserialize(&wrap.payload) {
+                    Ok(Some(info)) => match info.end_point {
+                        Some(mut e) => {
+                            if e.addr.is_unspecified() || e.addr.is_loopback() {
+                                e.addr = peer.ip();
+                            }
+                            let host = std::net::SocketAddr::new(e.addr, e.port).to_string();
+                            let added =
+                                state.relay_master.node_add_legacy(&info.id, &info.name, &host);
+                            log::info!(
+                                "relay 旧版 NodeReport（2128）：id={} name={} host={host} 节点表插入={added}",
+                                info.id,
+                                info.name
+                            );
+                        }
+                        None => log::warn!(
+                            "relay 旧版 NodeReport（2128）：EndPoint 为 null（id={}，来自 {peer}），跳过节点表插入",
+                            info.id
+                        ),
+                    },
+                    Ok(None) => log::warn!(
+                        "relay 旧版 NodeReport（2128）载荷为 null（conn_id={conn_id}，来自 {peer}），只回版本串"
+                    ),
+                    Err(e) => log::warn!(
+                        "relay 旧版 NodeReport（2128）载荷解析失败（conn_id={conn_id}，{} 字节，来自 {peer}）: {e}",
+                        wrap.payload.len()
+                    ),
+                }
+                send_resp(reply, request_id, RESPONSE_CODE_OK, resp_payload);
             }
             RELAY_REPORT => {
                 // C# `RelayMessenger.Report`（2135，主控侧）：payload = `RelayServerNodeReportInfo`；
@@ -8208,5 +8280,109 @@ mod tests {
         )
         .await;
         assert!(r.is_err() || r.unwrap().code != RESPONSE_CODE_OK, "跨组不应成功回应");
+    }
+
+    /// 第 100 步：`2128 NodeReport`（旧版节点上报）——`nodeStore.Add`（不在表里才插）+ 回 `serialize(版本串)`。
+    #[tokio::test]
+    async fn relay_legacy_node_report_adds_node_and_replies_version() {
+        use rlinker_core::relay_signal::{RelayServerNodeReportInfoOld, RELAY_NODE_REPORT};
+        use rlinker_core::tunnel_signal::IpEndPoint;
+        use tokio::io::AsyncWriteExt;
+
+        let acceptor = rlinker_rt::tls::acceptor().unwrap();
+        let state = SignalState::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let st = state.clone();
+        tokio::spawn(async move {
+            serve(listener, acceptor, st).await;
+        });
+
+        // 登录（super 口令）
+        let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        tcp.write_all(&[RESOLVER_TYPE_MESSENGER]).await.unwrap();
+        let connector = rlinker_rt::tls::connector().unwrap();
+        let tls = connector
+            .connect(rlinker_rt::tls::server_name(), tcp)
+            .await
+            .unwrap();
+        let (conn, _in) = MessengerConn::start(tls);
+        let info = SignInfo {
+            machine_id: "NODE-OLD".to_string(),
+            machine_name: "old-pc".to_string(),
+            group_id: "default".to_string(),
+            version: APP_VERSION.to_string(),
+            args: vec![
+                ("signin-key".to_string(), "snltty".to_string()),
+                ("signin-password".to_string(), "snltty".to_string()),
+            ],
+        };
+        let r = conn
+            .send_reply(SIGNIN_V_1_3_1, info.serialize(), Duration::from_secs(5))
+            .await;
+        assert_eq!(r.code, RESPONSE_CODE_OK, "登录应 OK");
+
+        // 第一次：节点不在表里 → 插入（NodeId / Name / Host + C# 类默认值）
+        let old = RelayServerNodeReportInfoOld {
+            id: "NODE-OLD".to_string(),
+            name: "old-node".to_string(),
+            end_point: Some(IpEndPoint {
+                addr: "203.0.113.7".parse().unwrap(),
+                port: 1802,
+            }),
+            ..Default::default()
+        };
+        let r = conn
+            .send_reply(RELAY_NODE_REPORT, old.serialize(), Duration::from_secs(5))
+            .await;
+        assert_eq!(r.code, RESPONSE_CODE_OK);
+        assert_eq!(
+            rlinker_core::tuntap_signal::parse_string_payload(&r.payload).unwrap(),
+            APP_VERSION,
+            "2128 回的是 serialize(版本串)，不是 [1]"
+        );
+        let n = state.relay_master.node_of("NODE-OLD").expect("应插入节点");
+        assert_eq!(n.name, "old-node");
+        assert_eq!(n.host, "203.0.113.7:1802");
+        assert_eq!(n.protocol, TUNNEL_PROTOCOL_TCP, "默认 TunnelProtocolType.Tcp");
+        assert_eq!(n.bandwidth_each, 50);
+        assert_eq!(n.url, "https://linker.snltty.com");
+        assert_eq!(n.logo, "https://linker.snltty.com/img/logo.png");
+        assert!(!n.public, "默认 Public=false");
+
+        // 第二次：节点已在表里 → 不覆盖（C# Add 返回 false）
+        let old2 = RelayServerNodeReportInfoOld {
+            name: "changed".to_string(),
+            ..old.clone()
+        };
+        let r = conn
+            .send_reply(RELAY_NODE_REPORT, old2.serialize(), Duration::from_secs(5))
+            .await;
+        assert_eq!(r.code, RESPONSE_CODE_OK);
+        assert_eq!(
+            state.relay_master.node_of("NODE-OLD").unwrap().name,
+            "old-node",
+            "已在表里不覆盖"
+        );
+
+        // `EndPoint` 是 Any → 用连接地址（这里 127.0.0.1）替换
+        let old3 = RelayServerNodeReportInfoOld {
+            id: "NODE-LOOP".to_string(),
+            name: "loop-node".to_string(),
+            end_point: Some(IpEndPoint {
+                addr: "0.0.0.0".parse().unwrap(),
+                port: 1802,
+            }),
+            ..Default::default()
+        };
+        let r = conn
+            .send_reply(RELAY_NODE_REPORT, old3.serialize(), Duration::from_secs(5))
+            .await;
+        assert_eq!(r.code, RESPONSE_CODE_OK);
+        assert_eq!(
+            state.relay_master.node_of("NODE-LOOP").unwrap().host,
+            "127.0.0.1:1802",
+            "Any/Loopback → 连接地址"
+        );
     }
 }

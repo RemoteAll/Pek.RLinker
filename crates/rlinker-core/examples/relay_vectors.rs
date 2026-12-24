@@ -607,4 +607,61 @@ fn main() {
             ])),
         );
     }
+
+    // ---- 2128 旧版节点上报：RelayServerNodeReportInfoOld（17 成员） ----
+    {
+        let old = rlinker_core::relay_signal::RelayServerNodeReportInfoOld {
+            id: "NODE-OLD".to_string(),
+            name: "old-node".to_string(),
+            max_connection: 100,
+            max_bandwidth: 12.5,
+            max_bandwidth_total: 50.0,
+            max_gb_total: 1000.0,
+            max_gb_total_last_bytes: 1234567,
+            connection_ratio: 0.25,
+            bandwidth_ratio: 1.5,
+            public: true,
+            delay: 30,
+            end_point: Some(IpEndPoint {
+                addr: "203.0.113.7".parse().unwrap(),
+                port: 1802,
+            }),
+            last_ticks: 123456789,
+            url: "https://linker-doc.snltty.com".to_string(),
+            allow_protocol: 1,
+            sync2_server: true,
+            version: "v2.0.22".to_string(),
+        };
+        let b = old.serialize();
+        emit("relay.reportold.hex", &hex(&b));
+        let back = rlinker_core::relay_signal::RelayServerNodeReportInfoOld::deserialize(&b)
+            .unwrap()
+            .unwrap();
+        emit(
+            "relay.reportold.roundtrip",
+            &format!(
+                "{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}",
+                back.id,
+                back.name,
+                back.max_connection,
+                back.max_bandwidth,
+                back.max_bandwidth_total,
+                back.max_gb_total,
+                back.max_gb_total_last_bytes,
+                back.connection_ratio,
+                back.bandwidth_ratio,
+                if back.public { 1 } else { 0 },
+                back.delay,
+                back.end_point
+                    .as_ref()
+                    .map(|e| format!("{}:{}", e.addr, e.port))
+                    .unwrap_or_default(),
+                back.last_ticks,
+                back.url,
+                back.allow_protocol,
+                if back.sync2_server { 1 } else { 0 },
+                back.version
+            ),
+        );
+    }
 }
