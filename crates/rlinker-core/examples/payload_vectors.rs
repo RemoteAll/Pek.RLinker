@@ -3,11 +3,17 @@
 //! 对端：C# `tools/cs-payload-vectors`（真 MemoryPack 1.21.3 + 真 `TunnelSerializer.cs` / `IPEndPointFormatter.cs` /
 //! `IPAddressFormatter.cs`）。两边输出逐行逐字节一致（`tools/align-cs-payload.ps1` 对比）。
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use rlinker_core::memorypack::MpWriter;
 use rlinker_core::messenger::RESPONSE_CODE_OK;
-use rlinker_core::signin_signal::{signin_request, signin_response, SignInResponseInfo, SignInfo};
+use rlinker_core::signin_signal::{
+    signin_names_payload, signin_request, signin_response, signin_user_ids_payload,
+    SignCacheInfoWire, SignInConfigSetNameInfo, SignInIdsRequestInfo, SignInIdsResponseInfo,
+    SignInIdsResponseItemInfo, SignInListRequestInfo, SignInListResponseInfo,
+    SignInNamesResponseItemInfo, SignInPushArgInfo, SignInResponseInfo, SignInUserIdsResponseItemInfo,
+    SignInfo,
+};
 use rlinker_core::tunnel_signal::{
     begin_forward_request, begin_request, fail_forward_request, fail_request,
     info_forward_request, info_request, response_frame, success_forward_request, success_request,
@@ -288,5 +294,89 @@ fn main() {
             "payload.signin.resp.frame",
             &signin_response(0x1122_3350, 0, &resp),
         );
+
+        // ---- 第 68 步：SignInMessengerIds 其余消息的 DTO ----
+        let cache_wire = SignCacheInfoWire {
+            machine_id: "A".to_string(),
+            machine_name: "A-pc".to_string(),
+            version: "v2.0.22".to_string(),
+            group_id: "default".to_string(),
+            last_sign_in: 0,
+            args: vec![
+                ("userid".to_string(), "u1".to_string()),
+                ("avatar".to_string(), "av".to_string()),
+            ],
+            ip: Some(IpEndPoint {
+                addr: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+                port: 1024,
+            }),
+            connected: true,
+        };
+        emit("payload.signin.cacheinfo", &cache_wire.serialize());
+        let list_req = SignInListRequestInfo {
+            page: 1,
+            size: 20,
+            name: "A".to_string(),
+            ids: vec!["A".to_string(), "B".to_string()],
+            asc: true,
+            prop: "Version".to_string(),
+        };
+        emit("payload.signin.list_req", &list_req.serialize());
+        let list_resp = SignInListResponseInfo {
+            request: list_req.clone(),
+            count: 3,
+            list: vec![cache_wire.clone()],
+        };
+        emit("payload.signin.list_resp", &list_resp.serialize());
+        let ids_req = SignInIdsRequestInfo {
+            page: 2,
+            size: 10,
+            name: "pc".to_string(),
+        };
+        emit("payload.signin.ids_req", &ids_req.serialize());
+        let ids_resp = SignInIdsResponseInfo {
+            request: ids_req.clone(),
+            count: 1,
+            list: vec![SignInIdsResponseItemInfo {
+                machine_id: "A".to_string(),
+                machine_name: "A-pc".to_string(),
+            }],
+        };
+        emit("payload.signin.ids_resp", &ids_resp.serialize());
+        emit(
+            "payload.signin.names",
+            &signin_names_payload(&[
+                SignInNamesResponseItemInfo {
+                    machine_id: "A".to_string(),
+                    machine_name: "A-pc".to_string(),
+                    online: true,
+                },
+                SignInNamesResponseItemInfo {
+                    machine_id: "B".to_string(),
+                    machine_name: "B-pc".to_string(),
+                    online: false,
+                },
+            ]),
+        );
+        emit(
+            "payload.signin.userids",
+            &signin_user_ids_payload(&[SignInUserIdsResponseItemInfo {
+                machine_id: "A".to_string(),
+                machine_name: "A-pc".to_string(),
+                user_id: "u1".to_string(),
+                online: true,
+            }]),
+        );
+        let set_name = SignInConfigSetNameInfo {
+            id: "A".to_string(),
+            name: "A2".to_string(),
+            avatar: "av".to_string(),
+        };
+        emit("payload.signin.setname", &set_name.serialize());
+        let push_arg = SignInPushArgInfo {
+            key: "k".to_string(),
+            value: "v".to_string(),
+        };
+        emit("payload.signin.pusharg", &push_arg.serialize());
     }
 }

@@ -50,6 +50,16 @@ internal static class Program
         MemoryPackFormatterProvider.Register(new PortMappingInfoFormatter());
         MemoryPackFormatterProvider.Register(new SignInfoFormatter());
         MemoryPackFormatterProvider.Register(new SignInResponseInfoFormatter());
+        MemoryPackFormatterProvider.Register(new SignCacheInfoFormatter());
+        MemoryPackFormatterProvider.Register(new SignInListRequestInfoFormatter());
+        MemoryPackFormatterProvider.Register(new SignInListResponseInfoFormatter());
+        MemoryPackFormatterProvider.Register(new SignInIdsRequestInfoFormatter());
+        MemoryPackFormatterProvider.Register(new SignInIdsResponseInfoFormatter());
+        MemoryPackFormatterProvider.Register(new SignInIdsResponseItemInfoFormatter());
+        MemoryPackFormatterProvider.Register(new SignInNamesResponseItemInfoFormatter());
+        MemoryPackFormatterProvider.Register(new SignInUserIdsResponseItemInfoFormatter());
+        MemoryPackFormatterProvider.Register(new SignInConfigSetNameInfoFormatter());
+        MemoryPackFormatterProvider.Register(new SignInPushArgInfoFormatter());
 
         // ---- 原始类型（先看 MemoryPack 基础编码）----
         Emit("payload.u8", MemoryPackSerializer.Serialize<byte>(0x7f));
@@ -277,6 +287,34 @@ internal static class Program
             var respBytes = new byte[respLen];
             Array.Copy(respArr, respBytes, respLen);
             Emit("payload.signin.resp.frame", respBytes);
+
+            // ---- 第 68 步：SignInMessengerIds 其余消息（1 List / 4 SetNameForward / 14 Names / 15 PushArg / 20 UserIds）----
+            var cacheWire = new linker.messenger.signin.SignCacheInfo
+            {
+                MachineId = "A",
+                MachineName = "A-pc",
+                Version = "v2.0.22",
+                GroupId = "default",
+                LastSignIn = default(DateTime),
+                Args = new Dictionary<string, string> { ["userid"] = "u1", ["avatar"] = "av" },
+                IP = new IPEndPoint(IPAddress.Parse("192.168.1.10"), 1024),
+                Connected = true,
+            };
+            Emit("payload.signin.cacheinfo", MemoryPackSerializer.Serialize<linker.messenger.signin.SignCacheInfo>(cacheWire));
+            var listReq = new linker.messenger.signin.SignInListRequestInfo { Page = 1, Size = 20, Name = "A", Ids = new[] { "A", "B" }, Asc = true, Prop = "Version" };
+            Emit("payload.signin.list_req", MemoryPackSerializer.Serialize<linker.messenger.signin.SignInListRequestInfo>(listReq));
+            var listResp = new linker.messenger.signin.SignInListResponseInfo { Request = listReq, Count = 3, List = new List<linker.messenger.signin.SignCacheInfo> { cacheWire } };
+            Emit("payload.signin.list_resp", MemoryPackSerializer.Serialize<linker.messenger.signin.SignInListResponseInfo>(listResp));
+            var idsReq = new linker.messenger.signin.SignInIdsRequestInfo { Page = 2, Size = 10, Name = "pc" };
+            Emit("payload.signin.ids_req", MemoryPackSerializer.Serialize<linker.messenger.signin.SignInIdsRequestInfo>(idsReq));
+            var idsResp = new linker.messenger.signin.SignInIdsResponseInfo { Request = idsReq, Count = 1, List = new List<linker.messenger.signin.SignInIdsResponseItemInfo> { new linker.messenger.signin.SignInIdsResponseItemInfo { MachineId = "A", MachineName = "A-pc" } } };
+            Emit("payload.signin.ids_resp", MemoryPackSerializer.Serialize<linker.messenger.signin.SignInIdsResponseInfo>(idsResp));
+            Emit("payload.signin.names", MemoryPackSerializer.Serialize(new List<linker.messenger.signin.SignInNamesResponseItemInfo> { new linker.messenger.signin.SignInNamesResponseItemInfo { MachineId = "A", MachineName = "A-pc", Online = true }, new linker.messenger.signin.SignInNamesResponseItemInfo { MachineId = "B", MachineName = "B-pc", Online = false } }));
+            Emit("payload.signin.userids", MemoryPackSerializer.Serialize(new List<linker.messenger.signin.SignInUserIdsResponseItemInfo> { new linker.messenger.signin.SignInUserIdsResponseItemInfo { MachineId = "A", MachineName = "A-pc", UserId = "u1", Online = true } }));
+            var setName = new linker.messenger.signin.SignInConfigSetNameInfo { Id = "A", Name = "A2", Avatar = "av" };
+            Emit("payload.signin.setname", MemoryPackSerializer.Serialize<linker.messenger.signin.SignInConfigSetNameInfo>(setName));
+            var pushArg = new linker.messenger.signin.SignInPushArgInfo { Key = "k", Value = "v" };
+            Emit("payload.signin.pusharg", MemoryPackSerializer.Serialize<linker.messenger.signin.SignInPushArgInfo>(pushArg));
         }
     }
 }

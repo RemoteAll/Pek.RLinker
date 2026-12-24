@@ -17,6 +17,7 @@
 
 use std::sync::Mutex;
 
+use rlinker_core::tunnel_signal::IpEndPoint;
 use rlinker_core::white_list::{now_utc_ticks, DotNetDateTime};
 use pek_rcode::DbValue;
 
@@ -49,6 +50,8 @@ pub struct SignRecord {
     pub order: u32,
     /// C# `LastTicks`（`Environment.TickCount64`；仅内存，`ClearTask` 用它判「60 秒内活跃」）。
     pub last_ticks: i64,
+    /// C# `SignCacheInfo.IP`（连接地址；线上登录时写入，仅内存，不落库 —— `List`/`Ids` 的筛选与回复要用）。
+    pub ip: Option<IpEndPoint>,
 }
 
 impl Default for SignRecord {
@@ -66,6 +69,7 @@ impl Default for SignRecord {
             connected: false,
             order: u32::MAX,
             last_ticks: 0,
+            ip: None,
         }
     }
 }
@@ -167,6 +171,7 @@ impl SignStore {
         args: &[(String, String)],
         super_: bool,
         user_id: &str,
+        ip: Option<IpEndPoint>,
     ) -> bool {
         let mut g = self.inner.lock().unwrap();
         let ticks = now_ticks_ms();
@@ -181,6 +186,7 @@ impl SignStore {
                 rec.user_id = user_id.to_string();
                 rec.connected = true;
                 rec.last_ticks = ticks;
+                rec.ip = ip.clone();
                 false
             }
             None => {
@@ -198,6 +204,7 @@ impl SignStore {
                     connected: true,
                     order: u32::MAX,
                     last_ticks: ticks,
+                    ip: ip.clone(),
                 };
                 g.records.push(rec);
                 true
@@ -311,6 +318,42 @@ impl SignStore {
                 if let Err(e) = db.session.execute(&sql, &params) {
                     log::warn!("sign store 落盘失败（exp_many {} 条）：{e}", chunk.len());
                 }
+            }
+        }
+    }
+
+    /// C# `SignInServerCaching.Get(cache)`：同 `GroupId` 的**全部**记录（含离线的；`List`/`Ids`/`Names`/`Exists` 用）。
+    pub fn group_all(&self, group_id: &str) -> Vec<SignRecord> {
+        let g = self.inner.lock().unwrap();
+        g.records.iter().filter(|r| r.group_id == group_id).cloned().collect()
+    }
+
+    /// C# `SignInServerCaching.Get(name, count)`（`20 UserIds` 用）：**不分组的全部**记录里
+    /// `MachineName` 或 `MachineId` 包含 `name` 的前 `count` 条。
+    pub fn get_by_name(&self, name: &str, count: usize) -> Vec<SignRecord> {
+        let g = self.inner.lock().unwrap();
+        g.records
+            .iter()
+            .filter(|r| r.machine_name.contains(name) || r.machine_id.contains(name))
+            .take(count)
+            .cloned()
+            .collect()
+    }
+
+    /// C# `SignInServerMessenger.SetOrder`（10）：把同组全部记录的 `Order` 重置成 `uint.MaxValue`，
+    /// 再按 `ids` 顺序给命中的记录 `Order = 下标`（内存态，C# 也不落库）。
+    pub fn set_order(&self, group_id: &str, ids: &[String]) {
+        let mut g = self.inner.lock().unwrap();
+        for r in g.records.iter_mut().filter(|r| r.group_id == group_id) {
+            r.order = u32::MAX;
+        }
+        for (i, id) in ids.iter().enumerate() {
+            if let Some(r) = g
+                .records
+                .iter_mut()
+                .find(|r| r.group_id == group_id && r.machine_id == *id)
+            {
+                r.order = i as u32;
             }
         }
     }
@@ -469,6 +512,7 @@ fn row_to_record(row: &pek_rcode::DbRow) -> Option<SignRecord> {
         connected: int(9) != 0,
         order: int(10) as u32,
         last_ticks: 0,
+        ip: None,
     })
 }
 
@@ -552,13 +596,14 @@ mod tests {
             "g1",
             &[("userid".to_string(), "u1".to_string())],
             false,
-            "u1"
+            "u1",
+            None
         ));
-        assert!(a.sign_in("m2", "B", "v2.0.22", "g1", &[], true, ""));
+        assert!(a.sign_in("m2", "B", "v2.0.22", "g1", &[], true, "", None));
         // 同机再次登录：不是新机（C# `has == true` 走 Update）
-        assert!(!a.sign_in("m1", "A2", "v2.0.23", "g1", &[], false, "u1"));
+        assert!(!a.sign_in("m1", "A2", "v2.0.23", "g1", &[], false, "u1", None));
         // 组内另一个组
-        assert!(a.sign_in("m3", "C", "v2.0.23", "g2", &[], false, ""));
+        assert!(a.sign_in("m3", "C", "v2.0.23", "g2", &[], false, "", None));
         // m2 断开 → 离线；m1 在线
         a.set_connected("m2", false);
         a.set_connected("m3", false);

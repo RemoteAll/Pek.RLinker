@@ -9,7 +9,7 @@ use std::net::IpAddr;
 
 use crate::memorypack::{MpReader, MpWriter};
 use crate::messenger::{MessageRequestWrap, MessageResponseWrap};
-use crate::tunnel_signal::IpEndPoint;
+use crate::tunnel_signal::{read_ip_endpoint, write_ip_endpoint, IpEndPoint};
 
 /// 对应 C# `SignInMessengerIds.SignIn_V_1_3_1`。
 pub const SIGNIN_V_1_3_1: u16 = 13;
@@ -27,6 +27,25 @@ pub const SIGNIN_PUSH_ARG: u16 = 15;
 pub const SIGNIN_OFFLINES: u16 = 16;
 pub const SIGNIN_EXP: u16 = 17;
 pub const SIGNIN_CHECK_SUPER: u16 = 19;
+
+/// 第 68 步补齐的 `SignInMessengerIds` 其余条目（照 C# 全表）：
+/// `SignIn = 0`（服务端直接关连接）、`List = 1`、`Delete = 2`、`SetName = 3`（客户端）、
+/// `SetNameForward = 4`、`Ids = 8`、`Exists = 9`、`SetOrder = 10`、`Online = 11`、`NewId = 12`、
+/// `Names = 14`、`UserIds = 20`、`Hosts = 21`、`None = 99`。
+pub const SIGNIN_SIGNIN: u16 = 0;
+pub const SIGNIN_LIST: u16 = 1;
+pub const SIGNIN_DELETE: u16 = 2;
+pub const SIGNIN_SET_NAME: u16 = 3;
+pub const SIGNIN_SET_NAME_FORWARD: u16 = 4;
+pub const SIGNIN_IDS: u16 = 8;
+pub const SIGNIN_EXISTS: u16 = 9;
+pub const SIGNIN_SET_ORDER: u16 = 10;
+pub const SIGNIN_ONLINE: u16 = 11;
+pub const SIGNIN_NEW_ID: u16 = 12;
+pub const SIGNIN_NAMES: u16 = 14;
+pub const SIGNIN_USERIDS: u16 = 20;
+pub const SIGNIN_HOSTS: u16 = 21;
+pub const SIGNIN_NONE: u16 = 99;
 
 /// 对应 C# `linker.messenger.signin.SignInPushArgInfo`（`SignInPushArgInfoFormatter`：对象头 2 + Key + Value）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -52,6 +71,337 @@ impl SignInPushArgInfo {
         let key = r.string()?.unwrap_or_default();
         let value = r.string()?.unwrap_or_default();
         Ok(Some(Self { key, value }))
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// 第 68 步：`SignInMessengerIds` 其余消息的 DTO（1:1 C# `SignInSerializer.cs` 的 formatter）。
+// 每个类型给 `write(&self, w: &mut MpWriter)`（嵌套时直接内联写 —— MemoryPack 嵌套对象**没有**长度前缀）
+// 与 `serialize(&self) -> Vec<u8>`。
+// ---------------------------------------------------------------------------
+
+/// C# `SignCacheInfo`（`SignCacheInfoFormatter`：对象头 8）。
+/// 只用于 `List`(1) 的回复项（`MachineId, MachineName, Version, GroupId, LastSignIn, Args, IP, Connected`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignCacheInfoWire {
+    pub machine_id: String,
+    pub machine_name: String,
+    pub version: String,
+    pub group_id: String,
+    /// `LastSignIn`（`DateTime.ToBinary()` 的 i64）。
+    pub last_sign_in: i64,
+    /// C# `Args` 是 `Dictionary<string,string>`（`List` 回复里只留 `userid`/`avatar` 两键）。
+    pub args: Vec<(String, String)>,
+    pub ip: Option<IpEndPoint>,
+    pub connected: bool,
+}
+
+impl SignCacheInfoWire {
+    pub fn write(&self, w: &mut MpWriter) {
+        w.object_header(Some(8));
+        w.string(Some(&self.machine_id));
+        w.string(Some(&self.machine_name));
+        w.string(Some(&self.version));
+        w.string(Some(&self.group_id));
+        w.datetime(self.last_sign_in);
+        w.collection_header(Some(self.args.len()));
+        for (k, v) in &self.args {
+            w.string(Some(k));
+            w.string(Some(v));
+        }
+        write_ip_endpoint(w, self.ip.as_ref());
+        w.boolean(self.connected);
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.write(&mut w);
+        w.into_vec()
+    }
+
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        let Some(_count) = r.object_header()? else {
+            return Ok(None);
+        };
+        let machine_id = r.string()?.unwrap_or_default();
+        let machine_name = r.string()?.unwrap_or_default();
+        let version = r.string()?.unwrap_or_default();
+        let group_id = r.string()?.unwrap_or_default();
+        let last_sign_in = r.datetime()?;
+        let mut args = Vec::new();
+        if let Some(n) = r.collection_header()? {
+            args.reserve(n);
+            for _ in 0..n {
+                let k = r.string()?.unwrap_or_default();
+                let v = r.string()?.unwrap_or_default();
+                args.push((k, v));
+            }
+        }
+        let ip = read_ip_endpoint(&mut r)?;
+        let connected = r.boolean()?;
+        Ok(Some(Self {
+            machine_id,
+            machine_name,
+            version,
+            group_id,
+            last_sign_in,
+            args,
+            ip,
+            connected,
+        }))
+    }
+}
+
+/// C# `SignInListRequestInfo`（formatter 成员 6：Page, Size, Name, Ids, Asc, Prop）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignInListRequestInfo {
+    pub page: i32,
+    pub size: i32,
+    pub name: String,
+    pub ids: Vec<String>,
+    pub asc: bool,
+    pub prop: String,
+}
+
+impl SignInListRequestInfo {
+    pub fn write(&self, w: &mut MpWriter) {
+        w.object_header(Some(6));
+        w.i32(self.page);
+        w.i32(self.size);
+        w.string(Some(&self.name));
+        w.strings(&self.ids);
+        w.boolean(self.asc);
+        w.string(Some(&self.prop));
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.write(&mut w);
+        w.into_vec()
+    }
+
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        let Some(_count) = r.object_header()? else {
+            return Ok(None);
+        };
+        let page = r.i32()?;
+        let size = r.i32()?;
+        let name = r.string()?.unwrap_or_default();
+        let ids = r.strings()?.unwrap_or_default();
+        let asc = r.boolean()?;
+        let prop = r.string()?.unwrap_or_default();
+        Ok(Some(Self {
+            page,
+            size,
+            name,
+            ids,
+            asc,
+            prop,
+        }))
+    }
+}
+
+/// C# `SignInListResponseInfo`（formatter 成员 3：Request, Count, List）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignInListResponseInfo {
+    pub request: SignInListRequestInfo,
+    pub count: i32,
+    pub list: Vec<SignCacheInfoWire>,
+}
+
+impl SignInListResponseInfo {
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        w.object_header(Some(3));
+        self.request.write(&mut w);
+        w.i32(self.count);
+        w.collection_header(Some(self.list.len()));
+        for item in &self.list {
+            item.write(&mut w);
+        }
+        w.into_vec()
+    }
+}
+
+/// C# `SignInIdsRequestInfo`（formatter 成员 3：Page, Size, Name）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignInIdsRequestInfo {
+    pub page: i32,
+    pub size: i32,
+    pub name: String,
+}
+
+impl SignInIdsRequestInfo {
+    pub fn write(&self, w: &mut MpWriter) {
+        w.object_header(Some(3));
+        w.i32(self.page);
+        w.i32(self.size);
+        w.string(Some(&self.name));
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.write(&mut w);
+        w.into_vec()
+    }
+
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        let Some(_count) = r.object_header()? else {
+            return Ok(None);
+        };
+        let page = r.i32()?;
+        let size = r.i32()?;
+        let name = r.string()?.unwrap_or_default();
+        Ok(Some(Self { page, size, name }))
+    }
+}
+
+/// C# `SignInIdsResponseItemInfo`（formatter 成员 2：MachineId, MachineName）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignInIdsResponseItemInfo {
+    pub machine_id: String,
+    pub machine_name: String,
+}
+
+impl SignInIdsResponseItemInfo {
+    pub fn write(&self, w: &mut MpWriter) {
+        w.object_header(Some(2));
+        w.string(Some(&self.machine_id));
+        w.string(Some(&self.machine_name));
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.write(&mut w);
+        w.into_vec()
+    }
+}
+
+/// C# `SignInIdsResponseInfo`（formatter 成员 3：Request, Count, List）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignInIdsResponseInfo {
+    pub request: SignInIdsRequestInfo,
+    pub count: i32,
+    pub list: Vec<SignInIdsResponseItemInfo>,
+}
+
+impl SignInIdsResponseInfo {
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        w.object_header(Some(3));
+        self.request.write(&mut w);
+        w.i32(self.count);
+        w.collection_header(Some(self.list.len()));
+        for item in &self.list {
+            item.write(&mut w);
+        }
+        w.into_vec()
+    }
+}
+
+/// C# `SignInNamesResponseItemInfo`（formatter 成员 3：MachineId, MachineName, Online）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignInNamesResponseItemInfo {
+    pub machine_id: String,
+    pub machine_name: String,
+    pub online: bool,
+}
+
+impl SignInNamesResponseItemInfo {
+    pub fn write(&self, w: &mut MpWriter) {
+        w.object_header(Some(3));
+        w.string(Some(&self.machine_id));
+        w.string(Some(&self.machine_name));
+        w.boolean(self.online);
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.write(&mut w);
+        w.into_vec()
+    }
+}
+
+/// `List<SignInNamesResponseItemInfo>`（`14 Names` 的回复体）。
+pub fn signin_names_payload(items: &[SignInNamesResponseItemInfo]) -> Vec<u8> {
+    let mut w = MpWriter::new();
+    w.collection_header(Some(items.len()));
+    for it in items {
+        it.write(&mut w);
+    }
+    w.into_vec()
+}
+
+/// C# `SignInUserIdsResponseItemInfo`（formatter 成员 4：MachineId, MachineName, UserId, Online）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignInUserIdsResponseItemInfo {
+    pub machine_id: String,
+    pub machine_name: String,
+    pub user_id: String,
+    pub online: bool,
+}
+
+impl SignInUserIdsResponseItemInfo {
+    pub fn write(&self, w: &mut MpWriter) {
+        w.object_header(Some(4));
+        w.string(Some(&self.machine_id));
+        w.string(Some(&self.machine_name));
+        w.string(Some(&self.user_id));
+        w.boolean(self.online);
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.write(&mut w);
+        w.into_vec()
+    }
+}
+
+/// `List<SignInUserIdsResponseItemInfo>`（`20 UserIds` 的回复体）。
+pub fn signin_user_ids_payload(items: &[SignInUserIdsResponseItemInfo]) -> Vec<u8> {
+    let mut w = MpWriter::new();
+    w.collection_header(Some(items.len()));
+    for it in items {
+        it.write(&mut w);
+    }
+    w.into_vec()
+}
+
+/// C# `SignInConfigSetNameInfo`（formatter 成员 3：Id, Name, Avatar）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignInConfigSetNameInfo {
+    pub id: String,
+    pub name: String,
+    pub avatar: String,
+}
+
+impl SignInConfigSetNameInfo {
+    pub fn write(&self, w: &mut MpWriter) {
+        w.object_header(Some(3));
+        w.string(Some(&self.id));
+        w.string(Some(&self.name));
+        w.string(Some(&self.avatar));
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.write(&mut w);
+        w.into_vec()
+    }
+
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        let Some(_count) = r.object_header()? else {
+            return Ok(None);
+        };
+        let id = r.string()?.unwrap_or_default();
+        let name = r.string()?.unwrap_or_default();
+        let avatar = r.string()?.unwrap_or_default();
+        Ok(Some(Self { id, name, avatar }))
     }
 }
 

@@ -19,8 +19,14 @@ use rlinker_core::messenger::{
     RESPONSE_CODE_OK,
 };
 use rlinker_core::signin_signal::{
-    new_object_id, SignInPushArgInfo, SignInResponseInfo, SignInfo, APP_VERSION, SIGNIN_CHECK_SUPER,
-    SIGNIN_EXP, SIGNIN_OFFLINES, SIGNIN_PUSH_ARG, SIGNIN_V_1_3_1, SIGNIN_VERSION,
+    ip_endpoint_to_string, new_object_id, signin_names_payload, signin_user_ids_payload,
+    SignCacheInfoWire, SignInConfigSetNameInfo, SignInIdsRequestInfo, SignInIdsResponseInfo,
+    SignInIdsResponseItemInfo, SignInListRequestInfo, SignInListResponseInfo,
+    SignInNamesResponseItemInfo, SignInPushArgInfo, SignInResponseInfo, SignInUserIdsResponseItemInfo,
+    SignInfo, APP_VERSION, SIGNIN_CHECK_SUPER, SIGNIN_DELETE, SIGNIN_EXP, SIGNIN_EXISTS, SIGNIN_IDS,
+    SIGNIN_LIST, SIGNIN_NAMES, SIGNIN_NEW_ID, SIGNIN_OFFLINES, SIGNIN_ONLINE, SIGNIN_PUSH_ARG,
+    SIGNIN_SET_NAME, SIGNIN_SET_NAME_FORWARD, SIGNIN_SET_ORDER, SIGNIN_SIGNIN, SIGNIN_USERIDS,
+    SIGNIN_V_1_3_1, SIGNIN_VERSION,
 };
 use rlinker_core::tuntap_signal::{
     guid_payload, parse_kv_string_guid_payload, parse_string_payload, string_payload,
@@ -99,6 +105,14 @@ struct ClientEntry {
     super_: bool,
     /// C# `SignCacheInfo.Args`（登录时的 `SignInfo.Args`）；`15 PushArg` 会 `TryAdd` 新键值。
     args: Vec<(String, String)>,
+}
+
+/// `SignCacheInfo.IP.ToString()`（`List` 的 `Name` 匹配用；无 IP → 空串）。
+fn ip_text(ip: &Option<IpEndPoint>) -> String {
+    match ip {
+        Some(ep) => ip_endpoint_to_string(ep),
+        None => String::new(),
+    }
 }
 
 /// `KeyValuePair<string, string>` 的 MemoryPack 载荷（两串顺序写，无对象头；C# `UpgradeForward`）。
@@ -1734,6 +1748,10 @@ async fn handle_messenger(
                     &info.args,
                     is_super,
                     &user_id,
+                    Some(IpEndPoint {
+                        addr: peer.ip(),
+                        port: peer.port(),
+                    }),
                 );
                 if is_new_machine {
                     log::info!("新机器写入登录记录：{machine_id_new}（group={group_id}）");
@@ -1840,6 +1858,337 @@ async fn handle_messenger(
                         wrap.payload.len()
                     ),
                 }
+            }
+            SIGNIN_SIGNIN => {
+                // C# `SignInServerMessenger.SignIn`（0，已被 `SignIn_V_1_3_1`=13 取代）：`connection.Dispose(); return;`
+                log::info!("收到旧版 SignIn(0)（conn_id={conn_id}），按 C# 直接关闭连接");
+                break;
+            }
+            SIGNIN_LIST => {
+                // C# `SignInServerMessenger.List`（1）：同组机器分页列表，回复的 `List` 首项固定是自己，
+                // 且每项 `Args` 只留 `userid` / `avatar` 两键。
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("List 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let req = match SignInListRequestInfo::deserialize(&wrap.payload) {
+                    Ok(Some(r)) => r,
+                    Ok(None) => {
+                        log::warn!("List 请求为 null（来自 {from}）");
+                        continue;
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "List 请求解析失败（来自 {from}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        continue;
+                    }
+                };
+                let Some(me) = state.signs.get(&from) else {
+                    log::warn!("List：{from} 不在登录记录里，不回复（C# 找不到 cache 就直接 return）");
+                    continue;
+                };
+                let mut list: Vec<crate::sign_store::SignRecord> = state
+                    .signs
+                    .group_all(&me.group_id)
+                    .into_iter()
+                    .filter(|c| c.machine_id != me.machine_id)
+                    .collect();
+                if !req.name.trim().is_empty() {
+                    let name = req.name.clone();
+                    list.retain(|c| {
+                        c.version.contains(&name)
+                            || ip_text(&c.ip).contains(&name)
+                            || c.machine_name.contains(&name)
+                            || req.ids.iter().any(|i| *i == c.machine_id)
+                    });
+                } else if !req.ids.is_empty() {
+                    list.retain(|c| req.ids.iter().any(|i| *i == c.machine_id));
+                }
+                if !req.prop.trim().is_empty() {
+                    // C# 的 `"MachineId"` 分支实际按 **MachineName** 排（原样照抄）
+                    match req.prop.as_str() {
+                        "MachineId" => list.sort_by(|a, b| {
+                            if req.asc {
+                                a.machine_name.cmp(&b.machine_name)
+                            } else {
+                                b.machine_name.cmp(&a.machine_name)
+                            }
+                        }),
+                        "Version" => list.sort_by(|a, b| {
+                            if req.asc {
+                                a.version.cmp(&b.version)
+                            } else {
+                                b.version.cmp(&a.version)
+                            }
+                        }),
+                        _ => list.sort_by(|a, b| {
+                            if req.asc {
+                                a.order.cmp(&b.order)
+                            } else {
+                                b.order.cmp(&a.order)
+                            }
+                        }),
+                    }
+                }
+                // C# `int count = list.Count(); list = list.Skip((Page-1)*Size).Take(Size);`
+                let count = list.len() as i32;
+                let size = req.size.max(0) as usize;
+                let page = req.page.max(1) as usize;
+                let mut items: Vec<crate::sign_store::SignRecord> = vec![me];
+                items.extend(list.into_iter().skip((page - 1) * size).take(size));
+                let list_wire: Vec<SignCacheInfoWire> = items
+                    .into_iter()
+                    .map(|c| SignCacheInfoWire {
+                        machine_id: c.machine_id.clone(),
+                        machine_name: c.machine_name.clone(),
+                        version: c.version.clone(),
+                        group_id: c.group_id.clone(),
+                        last_sign_in: c.last_sign_in.to_binary(),
+                        args: c
+                            .args
+                            .iter()
+                            .filter(|(k, _)| k == "userid" || k == "avatar")
+                            .cloned()
+                            .collect(),
+                        ip: c.ip.clone(),
+                        connected: c.connected,
+                    })
+                    .collect();
+                let resp = SignInListResponseInfo {
+                    request: req,
+                    count,
+                    list: list_wire,
+                };
+                send_resp(reply, request_id, RESPONSE_CODE_OK, resp.serialize());
+            }
+            SIGNIN_DELETE => {
+                // C# `Delete`（2）：`TryGet(conn.Id, machineid)`（同组且在线）→ `TryRemove`（删记录，不回包）
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("Delete 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let target = parse_string_payload(&wrap.payload).unwrap_or_default();
+                if state.lookup(&from, &target).is_some() {
+                    // C# `signCaching.TryRemove`：`Clients.TryRemove` + `signInStore.Delete(cache.Id)`
+                    let ok = state.signs.remove(&target);
+                    state.clients.lock().unwrap().remove(&target);
+                    log::info!("Delete：{from} 删除登录记录 {target} → {ok}");
+                } else {
+                    log::warn!("Delete：{from} → {target} 不在线或不同组，忽略");
+                }
+            }
+            SIGNIN_SET_NAME_FORWARD => {
+                // C# `SetNameForward`（4）：同组且目标不是自己 → SendOnly `3 SetName` 转发给目标
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("SetNameForward 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let info = match SignInConfigSetNameInfo::deserialize(&wrap.payload) {
+                    Ok(Some(i)) => i,
+                    Ok(None) => {
+                        log::warn!("SetNameForward 请求为 null（来自 {from}）");
+                        continue;
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "SetNameForward 解析失败（来自 {from}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        continue;
+                    }
+                };
+                if let Some((_, _, to)) = state.lookup(&from, &info.id) {
+                    if info.id != from {
+                        to.conn
+                            .send_only(SIGNIN_SET_NAME, wrap.payload.clone())
+                            .await;
+                        log::debug!("SetNameForward：{from} → {} 已转发 SetName", info.id);
+                    }
+                } else {
+                    log::warn!("SetNameForward：{from} → {} 不在线或不同组，忽略", info.id);
+                }
+            }
+            SIGNIN_IDS => {
+                // C# `Ids`（8）：同组列表按 `MachineName`/`LastSignIn`/`Version` 三级降序（照抄照写的顺序），
+                // 再按 `Name`（`MachineName.Contains`）过滤 + 分页，只回 `MachineId`/`MachineName`。
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("Ids 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let req = match SignInIdsRequestInfo::deserialize(&wrap.payload) {
+                    Ok(Some(r)) => r,
+                    Ok(None) => {
+                        log::warn!("Ids 请求为 null（来自 {from}）");
+                        continue;
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Ids 请求解析失败（来自 {from}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        continue;
+                    }
+                };
+                let Some(me) = state.signs.get(&from) else {
+                    log::warn!("Ids：{from} 不在登录记录里，不回复");
+                    continue;
+                };
+                let mut list: Vec<crate::sign_store::SignRecord> =
+                    state.signs.group_all(&me.group_id);
+                // C# `OrderByDescending(MachineName).OrderByDescending(LastSignIn).OrderByDescending(Version)`
+                // → 依次做三次稳定排序（最后一次为主键）
+                list.sort_by(|a, b| b.machine_name.cmp(&a.machine_name));
+                list.sort_by(|a, b| b.last_sign_in.ticks.cmp(&a.last_sign_in.ticks));
+                list.sort_by(|a, b| b.version.cmp(&a.version));
+                if !req.name.trim().is_empty() {
+                    let name = req.name.clone();
+                    list.retain(|c| c.machine_name.contains(&name));
+                }
+                let count = list.len() as i32;
+                let size = req.size.max(0) as usize;
+                let page = req.page.max(1) as usize;
+                let items: Vec<SignInIdsResponseItemInfo> = list
+                    .into_iter()
+                    .skip((page - 1) * size)
+                    .take(size)
+                    .map(|c| SignInIdsResponseItemInfo {
+                        machine_id: c.machine_id,
+                        machine_name: c.machine_name,
+                    })
+                    .collect();
+                let resp = SignInIdsResponseInfo {
+                    request: req,
+                    count,
+                    list: items,
+                };
+                send_resp(reply, request_id, RESPONSE_CODE_OK, resp.serialize());
+            }
+            SIGNIN_EXISTS => {
+                // C# `Exists`（9）：同组全部 MachineId 数组
+                // （★ C# 那里 `serializer.Serialize(IEnumerable<string>)` 传的是 LINQ 迭代器，MemoryPack 无
+                //  `IEnumerable<string>` formatter；这里按 `List<string>` 写，语义等价）
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("Exists 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let ids: Vec<String> = match state.signs.get(&from) {
+                    Some(me) => state
+                        .signs
+                        .group_all(&me.group_id)
+                        .into_iter()
+                        .map(|c| c.machine_id)
+                        .collect(),
+                    None => Vec::new(),
+                };
+                let mut w = rlinker_core::memorypack::MpWriter::new();
+                w.strings(&ids);
+                send_resp(reply, request_id, RESPONSE_CODE_OK, w.into_vec());
+            }
+            SIGNIN_SET_ORDER => {
+                // C# `SetOrder`（10，SendOnly）：整组 Order 重置 `int.MaxValue`，再按 ids 顺序写 0,1,2…
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("SetOrder 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let ids = {
+                    let mut r = rlinker_core::memorypack::MpReader::new(&wrap.payload);
+                    r.strings().unwrap_or(None).unwrap_or_default()
+                };
+                if let Some(me) = state.signs.get(&from) {
+                    state.signs.set_order(&me.group_id, &ids);
+                    log::debug!("SetOrder：{from} 设置 {} 台机器的顺序", ids.len());
+                }
+            }
+            SIGNIN_ONLINE => {
+                // C# `Online`（11）：`TryGet(conn.Id, machineId)` 同组 && 目标在线 → `[1]`，否则 `[0]`
+                let target = parse_string_payload(&wrap.payload).unwrap_or_default();
+                let ok = match &machine_id {
+                    Some(from) => state
+                        .lookup(from, &target)
+                        .map(|(_, _, to)| to.conn_id != 0)
+                        .unwrap_or(false),
+                    None => false,
+                };
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    if ok {
+                        HELPER_TRUE.to_vec()
+                    } else {
+                        HELPER_FALSE.to_vec()
+                    },
+                );
+            }
+            SIGNIN_NEW_ID => {
+                // C# `NewId`（12）：回 `signCaching.NewId()`（MongoDB ObjectId 24 hex）
+                let id = state.new_id();
+                send_resp(reply, request_id, RESPONSE_CODE_OK, string_payload(&id));
+            }
+            SIGNIN_NAMES => {
+                // C# `Names`（14）：同组 `List<SignInNamesResponseItemInfo{MachineId,MachineName,Online}>`
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("Names 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let Some(me) = state.signs.get(&from) else {
+                    log::warn!("Names：{from} 不在登录记录里，不回复");
+                    continue;
+                };
+                let items: Vec<SignInNamesResponseItemInfo> = state
+                    .signs
+                    .group_all(&me.group_id)
+                    .into_iter()
+                    .map(|c| SignInNamesResponseItemInfo {
+                        machine_id: c.machine_id,
+                        machine_name: c.machine_name,
+                        online: c.connected,
+                    })
+                    .collect();
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    signin_names_payload(&items),
+                );
+            }
+            SIGNIN_USERIDS => {
+                // C# `UserIds`（20）：只有 super 能查；`Get(name, 10)`（不分组的全部机器里
+                // `MachineName`/`MachineId` 包含 name 的前 10 条）→ `SignInUserIdsResponseItemInfo` 列表
+                let name = parse_string_payload(&wrap.payload).unwrap_or_default();
+                let is_super = match &machine_id {
+                    Some(from) => state
+                        .clients
+                        .lock()
+                        .unwrap()
+                        .get(from)
+                        .map(|e| e.super_)
+                        .unwrap_or(false),
+                    None => false,
+                };
+                let items: Vec<SignInUserIdsResponseItemInfo> = if is_super {
+                    state
+                        .signs
+                        .get_by_name(&name, 10)
+                        .into_iter()
+                        .map(|c| SignInUserIdsResponseItemInfo {
+                            machine_id: c.machine_id,
+                            machine_name: c.machine_name,
+                            user_id: c.user_id,
+                            online: c.connected,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                send_resp(
+                    reply,
+                    request_id,
+                    RESPONSE_CODE_OK,
+                    signin_user_ids_payload(&items),
+                );
             }
             SIGNIN_OFFLINES => {
                 // C# `SignInServerMessenger.Offlines`（16）：同组离线（`Connected == false`）∩ 请求列表；
@@ -5376,5 +5725,233 @@ mod tests {
             let n = &g.nodes[&b_id];
             assert_eq!(n.name, "default", "主控节点表 Update 只改 3 字段");
         }
+    }
+
+    /// 第 68 步：`SignInMessengerIds` 其余消息（1 List / 2 Delete / 4 SetNameForward / 8 Ids / 9 Exists /
+    /// 10 SetOrder / 11 Online / 12 NewId / 14 Names / 20 UserIds）服务端行为。
+    #[tokio::test]
+    async fn signin_extra_messages_match_csharp() {
+        use rlinker_core::signin_signal::{
+            signin_names_payload, signin_user_ids_payload, SignCacheInfoWire,
+            SignInConfigSetNameInfo,
+            SignInIdsRequestInfo, SignInIdsResponseInfo, SignInListRequestInfo,
+            SignInListResponseInfo, SignInNamesResponseItemInfo, SignInUserIdsResponseItemInfo,
+            SIGNIN_DELETE, SIGNIN_EXISTS, SIGNIN_IDS, SIGNIN_LIST, SIGNIN_NAMES, SIGNIN_NEW_ID,
+            SIGNIN_ONLINE, SIGNIN_SET_NAME, SIGNIN_SET_NAME_FORWARD, SIGNIN_SET_ORDER, SIGNIN_USERIDS,
+        };
+        use tokio::io::AsyncWriteExt;
+
+        let acceptor = rlinker_rt::tls::acceptor().unwrap();
+        let state = SignalState::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let st = state.clone();
+        tokio::spawn(async move {
+            serve(listener, acceptor, st).await;
+        });
+
+        /// 登录一台机；返回 (conn, 入站请求流)
+        async fn connect(
+            port: u16,
+            machine_id: &str,
+            machine_name: &str,
+            group: &str,
+            super_: bool,
+            userid: &str,
+        ) -> (
+            MessengerConn,
+            tokio::sync::mpsc::Receiver<InboundRequest>,
+        ) {
+            let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            tcp.write_all(&[RESOLVER_TYPE_MESSENGER]).await.unwrap();
+            let connector = rlinker_rt::tls::connector().unwrap();
+            let tls = connector
+                .connect(rlinker_rt::tls::server_name(), tcp)
+                .await
+                .unwrap();
+            let (conn, inbound) = MessengerConn::start(tls);
+            let (k, p) = if super_ {
+                ("snltty", "snltty")
+            } else {
+                ("no-key", "no-pwd")
+            };
+            let mut args = vec![
+                ("signin-key".to_string(), k.to_string()),
+                ("signin-password".to_string(), p.to_string()),
+            ];
+            if !userid.is_empty() {
+                args.push(("userid".to_string(), userid.to_string()));
+            }
+            let info = SignInfo {
+                machine_id: machine_id.to_string(),
+                machine_name: machine_name.to_string(),
+                group_id: group.to_string(),
+                version: APP_VERSION.to_string(),
+                args,
+            };
+            let r = conn
+                .send_reply(SIGNIN_V_1_3_1, info.serialize(), Duration::from_secs(5))
+                .await;
+            assert_eq!(r.code, RESPONSE_CODE_OK, "登录应 OK（{machine_id}）");
+            (conn, inbound)
+        }
+
+        let (a, _a_in) = connect(port, "A", "A-pc", "default", false, "u1").await;
+        let (b, mut b_in) = connect(port, "B", "B-pc", "default", false, "u2").await;
+        let (_c, _c_in) = connect(port, "C", "C-pc", "other", false, "u3").await;
+        let (sup, _sup_in) = connect(port, "SUP", "S-pc", "default", true, "u9").await;
+
+        // ---- 12 NewId：回 24 位 hex 字符串（MongoDB ObjectId）----
+        let r = a
+            .send_reply(SIGNIN_NEW_ID, Vec::new(), Duration::from_secs(5))
+            .await;
+        assert_eq!(r.code, RESPONSE_CODE_OK);
+        let mut mr = rlinker_core::memorypack::MpReader::new(&r.payload);
+        let id = mr.string().unwrap().unwrap_or_default();
+        assert_eq!(id.len(), 24, "NewId 应是 24 位 ObjectId：{id}");
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+
+        // ---- 14 Names：同组（A/B/SUP），不含别的组 C；全部在线 ----
+        let r = a
+            .send_reply(SIGNIN_NAMES, Vec::new(), Duration::from_secs(5))
+            .await;
+        assert_eq!(r.payload.as_slice(), &signin_names_payload(&[
+            SignInNamesResponseItemInfo { machine_id: "A".to_string(), machine_name: "A-pc".to_string(), online: true },
+            SignInNamesResponseItemInfo { machine_id: "B".to_string(), machine_name: "B-pc".to_string(), online: true },
+            SignInNamesResponseItemInfo { machine_id: "SUP".to_string(), machine_name: "S-pc".to_string(), online: true },
+        ])[..], "Names 应回同组三台（按 MachineId 排序：signs ORDER BY MachineId）");
+
+        // ---- 11 Online：同组在线 → [1]；不存在 / 别组 → [0] ----
+        let r = a
+            .send_reply(SIGNIN_ONLINE, string_payload("B"), Duration::from_secs(5))
+            .await;
+        assert_eq!(r.payload.as_slice(), &HELPER_TRUE[..], "B 同组在线 → [1]");
+        let r = a
+            .send_reply(SIGNIN_ONLINE, string_payload("ZZ"), Duration::from_secs(5))
+            .await;
+        assert_eq!(r.payload.as_slice(), &HELPER_FALSE[..], "不存在 → [0]");
+        let r = a
+            .send_reply(SIGNIN_ONLINE, string_payload("C"), Duration::from_secs(5))
+            .await;
+        assert_eq!(r.payload.as_slice(), &HELPER_FALSE[..], "别的组 → [0]");
+
+        // ---- 9 Exists：同组全部 MachineId ----
+        let r = a
+            .send_reply(SIGNIN_EXISTS, Vec::new(), Duration::from_secs(5))
+            .await;
+        let mut mr = rlinker_core::memorypack::MpReader::new(&r.payload);
+        assert_eq!(
+            mr.strings().unwrap().unwrap_or_default(),
+            vec!["A".to_string(), "B".to_string(), "SUP".to_string()]
+        );
+
+        // ---- 1 List：首项是自己，别的组不出现；Args 只留 userid/avatar ----
+        let req = SignInListRequestInfo {
+            page: 1,
+            size: 10,
+            name: String::new(),
+            ids: Vec::new(),
+            asc: false,
+            prop: String::new(),
+        };
+        let r = a
+            .send_reply(SIGNIN_LIST, req.serialize(), Duration::from_secs(5))
+            .await;
+        let mut mr = rlinker_core::memorypack::MpReader::new(&r.payload);
+        assert_eq!(mr.object_header().unwrap(), Some(3), "ListResponse 对象头 3");
+        // Request 回显（6 成员）
+        let mut rq = SignInListRequestInfo::deserialize(mr.remaining_bytes()).unwrap().unwrap();
+        rq.page = 1;
+        let used = rq.serialize().len();
+        mr.skip(used).unwrap();
+        let count = mr.i32().unwrap();
+        assert_eq!(count, 2, "同组除自己外 = B、SUP");
+        let n = mr.collection_header().unwrap().unwrap();
+        assert_eq!(n, 3, "首项自己 + 2 台");
+        let first = SignCacheInfoWire::deserialize(mr.remaining_bytes()).unwrap().unwrap();
+        assert_eq!(first.machine_id, "A", "首项应是自己");
+        assert!(first.connected);
+        assert_eq!(
+            first.args,
+            vec![("userid".to_string(), "u1".to_string())],
+            "Args 只留 userid/avatar"
+        );
+
+        // ---- 8 Ids：同组列表（含自己），分页 + Name 过滤 ----
+        let req = SignInIdsRequestInfo {
+            page: 1,
+            size: 10,
+            name: String::new(),
+        };
+        let r = a
+            .send_reply(SIGNIN_IDS, req.serialize(), Duration::from_secs(5))
+            .await;
+        let mut mr = rlinker_core::memorypack::MpReader::new(&r.payload);
+        assert_eq!(mr.object_header().unwrap(), Some(3));
+        let _ = SignInIdsRequestInfo::deserialize(mr.remaining_bytes()).unwrap().unwrap();
+        let used = SignInIdsRequestInfo { page: 1, size: 10, name: String::new() }.serialize().len();
+        mr.skip(used).unwrap();
+        let count = mr.i32().unwrap();
+        assert_eq!(count, 3, "Ids 含自己（C# `Get(cache)` 不去自己）");
+        // 只有名字匹配 B-pc 的
+        let req = SignInIdsRequestInfo { page: 1, size: 10, name: "B-".to_string() };
+        let r = a
+            .send_reply(SIGNIN_IDS, req.serialize(), Duration::from_secs(5))
+            .await;
+        let mut mr = rlinker_core::memorypack::MpReader::new(&r.payload);
+        assert_eq!(mr.object_header().unwrap(), Some(3));
+        let _ = SignInIdsRequestInfo::deserialize(mr.remaining_bytes()).unwrap().unwrap();
+        mr.skip(req.serialize().len()).unwrap();
+        assert_eq!(mr.i32().unwrap(), 1, "按 MachineName 过滤后 1 台");
+        let n = mr.collection_header().unwrap().unwrap();
+        assert_eq!(n, 1);
+        let item = mr.remaining_bytes();
+        assert_eq!(item[0], 2, "SignInIdsResponseItemInfo 对象头 2");
+
+        // ---- 10 SetOrder（SendOnly）：整组重置再按 ids 写 0,1,2… ----
+        let mut w = rlinker_core::memorypack::MpWriter::new();
+        w.strings(&["SUP".to_string(), "B".to_string()]);
+        a.send_only(SIGNIN_SET_ORDER, w.into_vec()).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(state.signs.get("SUP").unwrap().order, 0, "SUP → 0");
+        assert_eq!(state.signs.get("B").unwrap().order, 1, "B → 1");
+        assert_eq!(state.signs.get("A").unwrap().order, u32::MAX, "没在 ids 里的重置为 MaxValue");
+
+        // ---- 4 SetNameForward：同组且目标不是自己 → 目标收到 SendOnly `3 SetName` ----
+        let info = SignInConfigSetNameInfo {
+            id: "B".to_string(),
+            name: "B2".to_string(),
+            avatar: "av".to_string(),
+        };
+        a.send_only(SIGNIN_SET_NAME_FORWARD, info.serialize()).await;
+        let got = tokio::time::timeout(Duration::from_secs(3), b_in.recv())
+            .await
+            .expect("B 应在 3s 内收到 SetName")
+            .expect("B 的入站流不应关");
+        assert_eq!(got.wrap.messenger_id, SIGNIN_SET_NAME, "转发成 3 SetName");
+        assert_eq!(got.wrap.payload, info.serialize());
+        assert!(!got.wrap.reply, "SendOnly");
+
+        // ---- 20 UserIds：非 super 回空；super 回匹配项（含 user_id）----
+        let r = a
+            .send_reply(SIGNIN_USERIDS, string_payload("B"), Duration::from_secs(5))
+            .await;
+        assert_eq!(r.payload.as_slice(), &signin_user_ids_payload(&[])[..], "非 super 回空");
+        let r = sup
+            .send_reply(SIGNIN_USERIDS, string_payload("pc"), Duration::from_secs(5))
+            .await;
+        let mut mr = rlinker_core::memorypack::MpReader::new(&r.payload);
+        let n = mr.collection_header().unwrap().unwrap();
+        assert_eq!(n, 4, "4 台机的名字都含 pc（A-pc/B-pc/C-pc/S-pc）");
+        let _ = (mr.object_header().unwrap(), mr.object_header().unwrap());
+
+        // ---- 2 Delete：删掉 B（记录表 + 在线表都摘）----
+        a.send_only(SIGNIN_DELETE, string_payload("B")).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(state.signs.get("B").is_none(), "B 的记录应被删");
+        assert!(!state.clients.lock().unwrap().contains_key("B"), "B 的在线条目也应被摘");
+        let _ = SignInIdsResponseInfo::default();
+        let _ = SignInListResponseInfo::default();
+        let _ = SignInUserIdsResponseItemInfo::default();
     }
 }
