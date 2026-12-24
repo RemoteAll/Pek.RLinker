@@ -6,6 +6,7 @@ pub mod forward_proxy;
 pub mod icmp;
 pub mod messenger_conn;
 pub mod net;
+pub mod port_map;
 pub mod portmap;
 pub mod relay_node;
 pub mod relay_transport;

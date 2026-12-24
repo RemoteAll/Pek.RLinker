@@ -217,6 +217,35 @@ fn fec_take_batch(pending: &std::sync::Mutex<Vec<u8>>, max_count: usize, max_byt
 
 /// 启动 UDP 连接。`mode` 选择数据面：原始 / KCP 可靠层 / 块级 FEC。
 #[allow(clippy::too_many_arguments)]
+/// UDP 数据报来源。
+///
+/// - `Socket`：普通隧道（P2P NAT / relay）自己 `recv_from` 读；
+/// - `Inbox`：`UdpPortMap` 这类**服务端**连接（多个对端共用一个监听 socket，C# `TunnelConnectionUdp{ Receive = false }`，
+///   由 transport 的 `ReceiveAsync` 解复用后调 `ProcessWrite`）—— 数据报由外部按对端筛好后从 channel 喂进来，
+///   来源地址恒为 `remote`。
+pub enum UdpRecv {
+    Socket,
+    Inbox(mpsc::Receiver<Vec<u8>>),
+}
+
+/// 读一个 UDP 数据报：`inbox` 有值走 channel，否则 `recv_from`；失败/关闭 → `None`。
+async fn next_dgram(
+    sock: &UdpSocket,
+    inbox: &mut Option<mpsc::Receiver<Vec<u8>>>,
+    buf: &mut Vec<u8>,
+    remote: SocketAddr,
+) -> Option<(usize, SocketAddr)> {
+    match inbox {
+        Some(rx) => {
+            let d = rx.recv().await?;
+            let n = d.len().min(buf.len());
+            buf[..n].copy_from_slice(&d[..n]);
+            Some((n, remote))
+        }
+        None => sock.recv_from(buf).await.ok(),
+    }
+}
+
 pub async fn start_udp(
     socket: Arc<UdpSocket>,
     remote: SocketAddr,
@@ -226,6 +255,33 @@ pub async fn start_udp(
     ssl: bool,
     password: Option<String>,
     mode: UdpMode,
+) -> (TunnelConn, mpsc::Receiver<Vec<u8>>) {
+    start_udp_recv(
+        socket,
+        remote,
+        remote_machine_id,
+        transaction_id,
+        transport_name,
+        ssl,
+        password,
+        mode,
+        UdpRecv::Socket,
+    )
+    .await
+}
+
+/// 同 [`start_udp`]，但数据报来源可指定（`UdpRecv::Inbox` 给 `UdpPortMap` 服务端用）。
+#[allow(clippy::too_many_arguments)]
+pub async fn start_udp_recv(
+    socket: Arc<UdpSocket>,
+    remote: SocketAddr,
+    remote_machine_id: String,
+    transaction_id: String,
+    transport_name: String,
+    ssl: bool,
+    password: Option<String>,
+    mode: UdpMode,
+    recv: UdpRecv,
 ) -> (TunnelConn, mpsc::Receiver<Vec<u8>>) {
     let use_kcp = mode == UdpMode::Kcp;
     // FEC 编解码器先建好：`LinkerFecCodec::new` 会 `Validate()`，失败按 C# 同样「FEC 不启用」回退到原始 UDP
@@ -256,6 +312,11 @@ pub async fn start_udp(
         password.map(|p| Arc::new(SymmetricGcm::new(&p)))
     } else {
         None
+    };
+    // 数据报来源（三个接收分支各取一次；只有一条分支会执行）
+    let inbox: Option<mpsc::Receiver<Vec<u8>>> = match recv {
+        UdpRecv::Socket => None,
+        UdpRecv::Inbox(rx) => Some(rx),
     };
 
     if use_kcp {
@@ -316,18 +377,17 @@ pub async fn start_udp(
             let closed = closed.clone();
             let kcp = kcp.clone();
             let out_tx = out_tx.clone();
+            let mut inbox = inbox;
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 64 * 1024];
                 loop {
                     if closed.load(Ordering::Relaxed) {
                         break;
                     }
-                    let (n, _from) = match sock.recv_from(&mut buf).await {
-                        Ok(v) => v,
-                        Err(e) => {
-                            log::warn!("udp recv failed: {e}");
-                            break;
-                        }
+                    let Some((n, _from)) = next_dgram(&sock, &mut inbox, &mut buf, remote).await
+                    else {
+                        log::warn!("udp recv 结束（{}）", if inbox.is_some() { "inbox 关闭" } else { "socket 出错" });
+                        break;
                     };
                     if n == 0 {
                         continue;
@@ -544,6 +604,7 @@ pub async fn start_udp(
             let pending = pending.clone();
             let notify = notify.clone();
             let out_tx = out_tx.clone();
+            let mut inbox = inbox;
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 64 * 1024];
                 let mut decode_buffer = vec![0u8; fec_options.max_decode_buffer_size()];
@@ -551,12 +612,10 @@ pub async fn start_udp(
                     if closed.load(Ordering::Relaxed) {
                         break;
                     }
-                    let (n, _from) = match sock.recv_from(&mut buf).await {
-                        Ok(v) => v,
-                        Err(e) => {
-                            log::warn!("udp recv failed: {e}");
-                            break;
-                        }
+                    let Some((n, _from)) = next_dgram(&sock, &mut inbox, &mut buf, remote).await
+                    else {
+                        log::warn!("udp recv 结束（{}）", if inbox.is_some() { "inbox 关闭" } else { "socket 出错" });
+                        break;
                     };
                     if n == 0 {
                         continue;
@@ -650,18 +709,16 @@ pub async fn start_udp(
         let sock = socket.clone();
         let crypto = crypto.clone();
         let closed = closed.clone();
+        let mut inbox = inbox;
         tokio::spawn(async move {
             let mut buf = vec![0u8; 64 * 1024];
             loop {
                 if closed.load(Ordering::Relaxed) {
                     break;
                 }
-                let (n, from) = match sock.recv_from(&mut buf).await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        log::warn!("udp recv failed: {e}");
-                        break;
-                    }
+                let Some((n, from)) = next_dgram(&sock, &mut inbox, &mut buf, remote).await else {
+                    log::warn!("udp recv 结束（{}）", if inbox.is_some() { "inbox 关闭" } else { "socket 出错" });
+                    break;
                 };
                 if n == 0 {
                     continue;
