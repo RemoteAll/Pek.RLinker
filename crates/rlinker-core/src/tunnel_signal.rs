@@ -820,7 +820,7 @@ pub fn parse_kvp_port_del(data: &[u8]) -> Result<(String, i32, i32), String> {
     Ok((machine_id, port, protocol_type))
 }
 
-/// `2027 BindIps` 的应答：C# `serialize(NetworkHelper.GetIPV4())` → `List<string>`。
+/// `2028 BindIps` 的应答：C# `serialize(NetworkHelper.GetIPV4())` → `List<string>`。
 pub fn ip_strings_payload(ips: &[String]) -> Vec<u8> {
     let mut w = MpWriter::new();
     w.collection_header(Some(ips.len()));
@@ -830,7 +830,7 @@ pub fn ip_strings_payload(ips: &[String]) -> Vec<u8> {
     w.into_vec()
 }
 
-/// 解析 `List<string>`（`2027 BindIps` 的应答 / `2028 BindIpsForward` 要转发的应答）。
+/// 解析 `List<string>`（`2028 BindIps` 的应答 / `2028 BindIpsForward` 要转发的应答）。
 pub fn parse_ip_strings(data: &[u8]) -> Result<Vec<String>, String> {
     let mut r = MpReader::new(data);
     let mut out = Vec::new();

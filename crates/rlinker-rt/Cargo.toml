@@ -10,6 +10,8 @@ tokio = { workspace = true }
 socket2 = { workspace = true }
 rand = { workspace = true }
 log = { workspace = true }
+# 本机网卡枚举（C# `NetworkHelper.GetIPV4` / `TunnelNetworkTransfer.GetInterfaces` 的 `NetworkInterface.GetAllNetworkInterfaces`）
+if-addrs = "0.13"
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 rcgen = { workspace = true }

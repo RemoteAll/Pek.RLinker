@@ -144,3 +144,59 @@ pub fn tcp_client_socket_for(bind_port: u16, target: SocketAddr) -> io::Result<T
     sock.set_nonblocking(true)?;
     Ok(TcpSocket::from_std_stream(sock.into()))
 }
+
+/// 本机网卡列表（`(名字, IP 列表)`）。对应 C# `TunnelNetworkTransfer.GetInterfaces()`：
+/// `NetworkInterface.GetAllNetworkInterfaces()` → 取 UnicastAddresses（IPv4 全要；IPv6 丢 `fe80::/10` 链路本地）
+/// → 过滤掉「没有 IP」与「含 127.0.0.1（回环）」的接口。
+/// 偏差：`if-addrs` 拿不到 `Description` 与 MAC，`desc`/`mac` 留空（结构里只回 名字 + IP）。
+pub fn local_interfaces() -> Vec<(String, Vec<IpAddr>)> {
+    let mut groups: Vec<(String, Vec<IpAddr>)> = Vec::new();
+    let Ok(list) = if_addrs::get_if_addrs() else {
+        return groups;
+    };
+    for a in list {
+        // `if-addrs 0.13`：`Interface { name, addr: IfAddr }`（`IfAddr::V4/V6` 各有 `ip` 字段）
+        let ip = match &a.addr {
+            if_addrs::IfAddr::V4(v4) => IpAddr::V4(v4.ip),
+            if_addrs::IfAddr::V6(v6) => IpAddr::V6(v6.ip),
+        };
+        if let IpAddr::V6(v6) = ip {
+            // C# 只丢 fe80::/10 链路本地（其它 IPv6 保留）
+            if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                continue;
+            }
+        }
+        let name = a.name.clone();
+        match groups.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, ips)) => {
+                if !ips.contains(&ip) {
+                    ips.push(ip);
+                }
+            }
+            None => groups.push((name, vec![ip])),
+        }
+    }
+    groups
+        .into_iter()
+        .filter(|(_, ips)| {
+            !ips.is_empty() && !ips.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST))
+        })
+        .collect()
+}
+
+/// 本机所有非回环 IPv4。对应 C# `NetworkHelper.GetIPV4()`：
+/// `InterNetwork` + 去 `IsIPv4MappedToIPv6` + 去 `IPAddress.Loopback` + 去重（保持发现顺序）。
+pub fn local_ipv4s() -> Vec<Ipv4Addr> {
+    let mut out: Vec<Ipv4Addr> = Vec::new();
+    let Ok(list) = if_addrs::get_if_addrs() else {
+        return out;
+    };
+    for a in list {
+        if let if_addrs::IfAddr::V4(v4) = &a.addr {
+            if v4.ip != Ipv4Addr::LOCALHOST && !out.contains(&v4.ip) {
+                out.push(v4.ip);
+            }
+        }
+    }
+    out
+}

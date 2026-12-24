@@ -3,6 +3,7 @@
 //! 嵌入式/服务器/桌面共用：连接信令服务、与其他 agent 打洞、建立隧道并回显验证；
 //! 同时启动 Web 配置面板（HTTP）供浏览器 / Tauri / 手机端统一配置。
 
+mod tunnel_direct;
 mod updater;
 mod web;
 
@@ -384,6 +385,7 @@ async fn main() -> anyhow::Result<()> {
         forwards: Mutex::new(Vec::new()),
         vnet: Mutex::new(web::VnetState::default()),
         portmap: Mutex::new(web::PortMapState::default()),
+        tunnel_direct: Mutex::new(tunnel_direct::TunnelDirectState::new()),
         token,
     });
     // 虚拟网卡收包任务（TuntapProxy 的 ip_sink → 写设备 / 网对网转发）
@@ -855,6 +857,39 @@ async fn main() -> anyhow::Result<()> {
             SignalEvent::UpdaterSubscribe { machine_id } => {
                 log::debug!("UpdaterSubscribe：{machine_id} 订阅了本机更新状态");
                 state.updater.subscribe_machine(&machine_id);
+            }
+            SignalEvent::TunnelDirectNotify { id, payload } => {
+                // C# `TunnelClientMessenger` 的通知类直连消息（2011 RouteLevel / 2023 UpnpAdd / 2025 UpnpDel）
+                let msg = state
+                    .tunnel_direct
+                    .lock()
+                    .unwrap()
+                    .notify(id, &payload);
+                log::info!("Tunnel 直连通知 {id}：{msg}");
+            }
+            SignalEvent::TunnelDirectRequest {
+                id,
+                payload,
+                respond,
+            } => {
+                // C# `TunnelClientMessenger` 的请求类直连消息（2013/2015/2017/2019/2021/2028）：
+                // 2019 UpnpGet 要拿 agent 端口映射状态里的「设备上报映射」，一起传进去
+                let reply = {
+                    let device = tunnel_direct::from_core_mappings(
+                        &state.portmap.lock().unwrap().mappings,
+                    );
+                    let my_id = state.config.lock().unwrap().machine_id.clone();
+                    let mut g = state.tunnel_direct.lock().unwrap();
+                    g.request(id, &payload, &my_id, &device)
+                };
+                match &reply {
+                    Some(p) => log::debug!("Tunnel 直连请求 {id} 已应答（{} 字节）", p.len()),
+                    None => log::warn!(
+                        "Tunnel 直连请求 {id} 无法应答（载荷 {} 字节，回 ERROR）",
+                        payload.len()
+                    ),
+                }
+                let _ = respond.send(reply);
             }
             SignalEvent::UpdaterCheck => {
                 log::debug!("UpdaterCheck：服务端让本机马上查更新");

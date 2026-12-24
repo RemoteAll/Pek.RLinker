@@ -1236,6 +1236,8 @@ pub struct AppState {
     pub portmap: Mutex<PortMapState>,
     /// 更新客户端（C# `UpdaterClientTransfer`：`/api/updater/*` 与 2615/2620 状态机，第 62 步）
     pub updater: crate::updater::UpdaterClient,
+    /// TunnelMessenger **直连**消息状态（C# `TunnelClientStore` 的路由层级/传输项表 + `PortMappingUtility` 本地映射表）
+    pub tunnel_direct: Mutex<crate::tunnel_direct::TunnelDirectState>,
     pub token: String,
 }
 

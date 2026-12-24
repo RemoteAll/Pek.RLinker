@@ -107,6 +107,17 @@ pub enum SignalEvent {
     UpdaterSubscribe { machine_id: String },
     /// Updater `Check`（2612）：马上查一次服务端更新（C# `UpdaterClientMessenger.Check`）
     UpdaterCheck,
+    /// TunnelMessenger 直连**通知**（`2011 RouteLevel` / `2023 UpnpAdd` / `2025 UpnpDel`，
+    /// 服务端 `SendOnly` 或对端不等回包）：`id` = 直连消息号，`payload` = 原始载荷，不回包。
+    TunnelDirectNotify { id: u16, payload: Vec<u8> },
+    /// TunnelMessenger 直连**请求**（`2013 Network` / `2015 TransportGet` / `2017 TransportSet` /
+    /// `2019 UpnpGet` / `2021 UpnpGetLocal` / `2028 BindIps`）：上层算好后通过 `respond` 给 `Some(payload)`（→ OK）
+    /// 或 `None`（→ ERROR 空载荷）。
+    TunnelDirectRequest {
+        id: u16,
+        payload: Vec<u8>,
+        respond: oneshot::Sender<Option<Vec<u8>>>,
+    },
 }
 
 /// 信令客户端句柄。
@@ -1131,6 +1142,54 @@ async fn handle_inbound(
                     req.wrap.payload.len()
                 ),
             }
+        }
+        // ---- TunnelMessenger 直连消息（agent 侧，C# `TunnelClientMessenger`）----
+        // 通知类（不等回包）：2011 RouteLevel / 2023 UpnpAdd / 2025 UpnpDel
+        id if id == tunnel_messenger_ids::ROUTE_LEVEL
+            || id == tunnel_messenger_ids::UPNP_ADD
+            || id == tunnel_messenger_ids::UPNP_DEL =>
+        {
+            if ev_tx
+                .send(SignalEvent::TunnelDirectNotify {
+                    id,
+                    payload: req.wrap.payload.clone(),
+                })
+                .await
+                .is_err()
+            {
+                log::debug!("Tunnel 直连通知 {id} 无法送出（上层已退出）");
+            }
+        }
+        // 请求类（要回包）：2013 Network / 2015 TransportGet / 2017 TransportSet /
+        // 2019 UpnpGet / 2021 UpnpGetLocal / 2028 BindIps
+        id if id == tunnel_messenger_ids::NETWORK
+            || id == tunnel_messenger_ids::TRANSPORT_GET
+            || id == tunnel_messenger_ids::TRANSPORT_SET
+            || id == tunnel_messenger_ids::UPNP_GET
+            || id == tunnel_messenger_ids::UPNP_GET_LOCAL
+            || id == tunnel_messenger_ids::BIND_IPS =>
+        {
+            let (otx, orx) = oneshot::channel();
+            if ev_tx
+                .send(SignalEvent::TunnelDirectRequest {
+                    id,
+                    payload: req.wrap.payload.clone(),
+                    respond: otx,
+                })
+                .await
+                .is_err()
+            {
+                req.respond(RESPONSE_CODE_ERROR, Vec::new());
+                return;
+            }
+            tokio::spawn(async move {
+                let (code, payload) = match orx.await {
+                    Ok(Some(p)) => (RESPONSE_CODE_OK, p),
+                    Ok(None) => (RESPONSE_CODE_ERROR, Vec::new()),
+                    Err(_) => return,
+                };
+                req.respond(code, payload);
+            });
         }
         TT_RUN => {
             // C# `TuntapClientMessenger.Run`（2200）：重启虚拟网卡设备
