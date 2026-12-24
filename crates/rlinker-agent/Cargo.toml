@@ -15,7 +15,9 @@ tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
-env_logger = { workspace = true }
+# 项目自己的通用日志（`dhrust::logs`：控制台 + `Log/` 按天文件 + `log` 门面桥接；
+# 与其它项目同一套，见 2026-12-04 规范）
+dhrust = { path = "../../../DH.RustBase", features = ["log-bridge"] }
 anyhow = { workspace = true }
 rand = { workspace = true }
 

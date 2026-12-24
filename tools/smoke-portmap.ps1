@@ -21,7 +21,24 @@ function GetApi($port, $path) {
     return (Invoke-WebRequest -Uri ("http://127.0.0.1:$port$path") -Method GET -Headers $hdr -TimeoutSec 10 -UseBasicParsing).Content
 }
 
+# 等某 TCP 端口进入监听（debug 构建的 signal 从起到 control 端口监听实测 ~3.5s；
+# 原先固定 `Start-Sleep -Milliseconds 800` 会让 agent 撞 `os error 10061`、10s 重试后冒烟已超时 → 假失败）
+function Wait-Port([int]$port, [int]$timeoutMs = 15000) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
+        try {
+            $hit = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() |
+                Where-Object { $_.Port -eq $port } | Select-Object -First 1
+            if ($hit) { return $true }
+        } catch { }
+        Start-Sleep -Milliseconds 200
+    }
+    return $false
+}
+
 $sig = Start-Bg (Join-Path $bin 'rlinker-signal.exe') @('--host','127.0.0.1','--control-port','18680','--beacon-port','18681') 'spm-sig.out.txt' 'spm-sig.err.txt'
+# 等 signal 控制端口监听（debug 构建 ~3.5s；原先固定 sleep 800ms 会假失败）
+if (-not (Wait-Port 18680 15000)) { Write-Output 'SIGNAL-PORT-NOT-LISTENING' }
 $igd = Start-Bg 'python' @('tools\mock-igd.py','18123') 'spm-igd.out.txt' 'spm-igd.err.txt'
 Start-Sleep -Milliseconds 800
 $a = Start-Bg (Join-Path $bin 'rlinker-agent.exe') @('--machine-id','A','--server','127.0.0.1','--control-port','18680','--beacon-port','18681','--web-port','18690','--token','test') 'spm-a.out.txt' 'spm-a.err.txt'

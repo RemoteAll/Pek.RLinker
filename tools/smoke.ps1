@@ -11,8 +11,24 @@ function Start-Bg($exe, $argsArr, $outName, $errName) {
         -RedirectStandardOutput $o -RedirectStandardError $e -PassThru -WindowStyle Hidden
 }
 
+# 等某 TCP 端口进入监听（debug 构建的 signal 从起到 control 端口监听实测 ~3.5s；
+# 原先固定 `Start-Sleep -Milliseconds 800` 会让 agent 撞 `os error 10061`、10s 重试后冒烟已超时 → 假失败）
+function Wait-Port([int]$port, [int]$timeoutMs = 15000) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
+        try {
+            $hit = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() |
+                Where-Object { $_.Port -eq $port } | Select-Object -First 1
+            if ($hit) { return $true }
+        } catch { }
+        Start-Sleep -Milliseconds 200
+    }
+    return $false
+}
+
 $sig = Start-Bg 'rlinker-signal.exe' @('--host','127.0.0.1','--control-port','18080','--beacon-port','18081') 'sig.out.txt' 'sig.err.txt'
-Start-Sleep -Milliseconds 800
+# 等 signal 控制端口监听（debug 构建 ~3.5s；原先固定 sleep 800ms 会假失败）
+if (-not (Wait-Port 18080 15000)) { Write-Output 'SIGNAL-PORT-NOT-LISTENING' }
 
 # 等信令端口真正可连（否则 agent 会抢在 listen 之前启动，直接 connection refused 退出）
 for ($i = 0; $i -lt 60; $i++) {

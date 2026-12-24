@@ -38,8 +38,24 @@ function EchoRoundTrip($port, [byte[]]$bytes) {
     return ,$got.ToArray()
 }
 
+# 等某 TCP 端口进入监听（debug 构建的 signal 从起到 control 端口监听实测 ~3.5s；
+# 原先固定 `Start-Sleep -Milliseconds 800` 会让 agent 撞 `os error 10061`、10s 重试后冒烟已超时 → 假失败）
+function Wait-Port([int]$port, [int]$timeoutMs = 15000) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
+        try {
+            $hit = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() |
+                Where-Object { $_.Port -eq $port } | Select-Object -First 1
+            if ($hit) { return $true }
+        } catch { }
+        Start-Sleep -Milliseconds 200
+    }
+    return $false
+}
+
 $sig = Start-Bg 'rlinker-signal.exe' @('--host','127.0.0.1','--control-port','18480','--beacon-port','18481') 'skcp-sig.out.txt' 'skcp-sig.err.txt'
-Start-Sleep -Milliseconds 800
+# 等 signal 控制端口监听（debug 构建 ~3.5s；原先固定 sleep 800ms 会假失败）
+if (-not (Wait-Port 18480 15000)) { Write-Output 'SIGNAL-PORT-NOT-LISTENING' }
 $a = Start-Bg 'rlinker-agent.exe' @('--machine-id','A','--server','127.0.0.1','--control-port','18480','--beacon-port','18481','--web-port','18490','--token','test','--kcp') 'skcp-a.out.txt' 'skcp-a.err.txt'
 $b = Start-Bg 'rlinker-agent.exe' @('--machine-id','B','--server','127.0.0.1','--control-port','18480','--beacon-port','18481','--web-port','18491','--token','test','--kcp','--echo-port','19400') 'skcp-b.out.txt' 'skcp-b.err.txt'
 Start-Sleep -Milliseconds 1500

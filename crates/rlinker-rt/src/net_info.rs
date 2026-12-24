@@ -140,7 +140,10 @@ pub fn spawn_refresh_net(
         let mut isp_done = false;
         let mut pos_done = false;
         let mut nat_done = false;
-        let mut warned = false;
+        // 每路连续失败计数：第 1 次 `warn!`、之后重复只 `debug!`（自己按「日志规范」压重复，不是为了对齐 C#）
+        let mut fail_isp = 0u32;
+        let mut fail_pos = 0u32;
+        let mut fail_nat = 0u32;
         loop {
             let round = tokio::time::timeout(ROUND_TIMEOUT, async {
                 tokio::join!(
@@ -193,7 +196,17 @@ pub fn spawn_refresh_net(
                         isp_done = true;
                         any = true;
                     }
-                    Err(e) => log::debug!("公网信息刷新：ISP 一路未成功：{e}"),
+                    Err(e) => {
+                        fail_isp += 1;
+                        if fail_isp == 1 {
+                            log::warn!(
+                                "公网信息刷新：ISP 一路失败（首次）：{e}；{}s 后重试",
+                                RETRY_DELAY.as_secs()
+                            );
+                        } else {
+                            log::debug!("公网信息刷新：ISP 一路仍失败（第 {fail_isp} 次）：{e}");
+                        }
+                    }
                 }
             }
             if let Some(r) = pos_r {
@@ -206,7 +219,17 @@ pub fn spawn_refresh_net(
                         pos_done = true;
                         any = true;
                     }
-                    Err(e) => log::debug!("公网信息刷新：位置一路未成功：{e}"),
+                    Err(e) => {
+                        fail_pos += 1;
+                        if fail_pos == 1 {
+                            log::warn!(
+                                "公网信息刷新：位置一路失败（首次）：{e}；{}s 后重试",
+                                RETRY_DELAY.as_secs()
+                            );
+                        } else {
+                            log::debug!("公网信息刷新：位置一路仍失败（第 {fail_pos} 次）：{e}");
+                        }
+                    }
                 }
             }
             if let Some(r) = nat_r {
@@ -216,7 +239,17 @@ pub fn spawn_refresh_net(
                         nat_done = true;
                         any = true;
                     }
-                    Err(e) => log::debug!("公网信息刷新：NAT 一路未成功：{e}"),
+                    Err(e) => {
+                        fail_nat += 1;
+                        if fail_nat == 1 {
+                            log::warn!(
+                                "公网信息刷新：NAT 一路失败（首次）：{e}；{}s 后重试",
+                                RETRY_DELAY.as_secs()
+                            );
+                        } else {
+                            log::debug!("公网信息刷新：NAT 一路仍失败（第 {fail_nat} 次）：{e}");
+                        }
+                    }
                 }
             }
 
@@ -235,17 +268,6 @@ pub fn spawn_refresh_net(
                         );
                     }
                 }
-                warned = false;
-            } else if !warned {
-                // 只在「连续失败的第一轮」告警，避免离线时每 10s 刷日志
-                warned = true;
-                log::warn!(
-                    "公网信息刷新：本轮 isp/position/nat 三路均未成功（isp={} pos={} nat={}），{}s 后重试（每路失败原因见 debug 日志）",
-                    isp_done,
-                    pos_done,
-                    nat_done,
-                    RETRY_DELAY.as_secs()
-                );
             }
 
             if isp_done && pos_done && nat_done {

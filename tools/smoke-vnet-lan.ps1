@@ -15,8 +15,24 @@ function Start-Bg($exe, $argsArr, $outName, $errName) {
 # A(vip 10.0.0.1/24) 上报 B 的 LAN：192.168.50.0/24（可用，报两次去重）
 #   + 10.0.0.0/24（与 vip 网段重复，应被剔除）
 # 期望：派生路由只有一条 192.168.50.0/24 → B；inject 到 192.168.50.7 送达；10.0.0.7 无路由
+# 等某 TCP 端口进入监听（debug 构建的 signal 从起到 control 端口监听实测 ~3.5s；
+# 原先固定 `Start-Sleep -Milliseconds 800` 会让 agent 撞 `os error 10061`、10s 重试后冒烟已超时 → 假失败）
+function Wait-Port([int]$port, [int]$timeoutMs = 15000) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
+        try {
+            $hit = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() |
+                Where-Object { $_.Port -eq $port } | Select-Object -First 1
+            if ($hit) { return $true }
+        } catch { }
+        Start-Sleep -Milliseconds 200
+    }
+    return $false
+}
+
 $sig = Start-Bg 'rlinker-signal.exe' @('--host','127.0.0.1','--control-port','18080','--beacon-port','18081') 'svr-sig.out.txt' 'svr-sig.err.txt'
-Start-Sleep -Milliseconds 800
+# 等 signal 控制端口监听（debug 构建 ~3.5s；原先固定 sleep 800ms 会假失败）
+if (-not (Wait-Port 18080 15000)) { Write-Output 'SIGNAL-PORT-NOT-LISTENING' }
 $a = Start-Bg 'rlinker-agent.exe' @('--machine-id','A','--server','127.0.0.1','--control-port','18080','--beacon-port','18081','--web-port','18090','--token','test') 'svr-a.out.txt' 'svr-a.err.txt'
 $b = Start-Bg 'rlinker-agent.exe' @('--machine-id','B','--server','127.0.0.1','--control-port','18080','--beacon-port','18081','--web-port','18091','--token','test') 'svr-b.out.txt' 'svr-b.err.txt'
 Start-Sleep -Milliseconds 1800

@@ -192,7 +192,10 @@ fn parse_vnet_cli() -> Option<VnetCli> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    // 日志：走项目自己的 `dhrust::logs`（控制台 + `Log/` 按天文件，`log` 门面桥接；级别 `RUST_LOG`，默认 Info）
+    // —— 与其它 Rust 项目同一套（2026-12-04 规范）；不再用 env_logger，也不照 C# `LoggerHelper` 的级别处理。
+    let log_base = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    dhrust::logs::bridge::init(log_base.join("Log"), true, dhrust::logs::level_from_env());
     let config = parse_args();
     // token：命令行 --token 指定；否则随机生成并打印
     let token = {

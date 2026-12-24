@@ -38,3 +38,5 @@ tools/cs-decenter-vectors/bin/
 tools/cs-decenter-vectors/obj/
 tools/cs-relay-vectors/bin/
 tools/cs-relay-vectors/obj/
+# `dhrust::logs` 按天日志目录
+Log/

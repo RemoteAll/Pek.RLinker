@@ -14,8 +14,24 @@ function Start-Bg($exe, $argsArr, $outName, $errName) {
 # decenter 同步（C# DecenterMessenger 2812/2813/2814/2816）端到端：
 # A、B 各自在 /api/vnet 上报自己的 VIP + 自报 LAN，不手工配对端 peers / lans；
 # 期望：A 通过 decenter 收到 B 的 TuntapInfo → 自动派生 192.168.70.0/24 → B，并能把包送给 B
+# 等某 TCP 端口进入监听（debug 构建的 signal 从起到 control 端口监听实测 ~3.5s；
+# 原先固定 `Start-Sleep -Milliseconds 800` 会让 agent 撞 `os error 10061`、10s 重试后冒烟已超时 → 假失败）
+function Wait-Port([int]$port, [int]$timeoutMs = 15000) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
+        try {
+            $hit = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() |
+                Where-Object { $_.Port -eq $port } | Select-Object -First 1
+            if ($hit) { return $true }
+        } catch { }
+        Start-Sleep -Milliseconds 200
+    }
+    return $false
+}
+
 $sig = Start-Bg 'rlinker-signal.exe' @('--host','127.0.0.1','--control-port','18080','--beacon-port','18081') 'svr-sig.out.txt' 'svr-sig.err.txt'
-Start-Sleep -Milliseconds 800
+# 等 signal 控制端口监听（debug 构建 ~3.5s；原先固定 sleep 800ms 会假失败）
+if (-not (Wait-Port 18080 15000)) { Write-Output 'SIGNAL-PORT-NOT-LISTENING' }
 $a = Start-Bg 'rlinker-agent.exe' @('--machine-id','A','--server','127.0.0.1','--control-port','18080','--beacon-port','18081','--web-port','18090','--token','test') 'svr-a.out.txt' 'svr-a.err.txt'
 $b = Start-Bg 'rlinker-agent.exe' @('--machine-id','B','--server','127.0.0.1','--control-port','18080','--beacon-port','18081','--web-port','18091','--token','test') 'svr-b.out.txt' 'svr-b.err.txt'
 Start-Sleep -Milliseconds 1800
