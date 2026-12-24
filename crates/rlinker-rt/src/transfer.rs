@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::connection::{start_stream, TunnelConn};
+use crate::port_map::{TcpPortMap, UdpPortMap, TCP_PORTMAP_NAME, UDP_PORTMAP_NAME};
 use crate::relay_transport::{relay_connect_answerer, relay_connect_initiator};
 use crate::signaling::SignalClient;
 use crate::stun_client::{query_binding, StunServer};
@@ -118,6 +119,14 @@ fn apply_in_ip(remote: SocketAddr, in_ip: Option<IpAddr>) -> SocketAddr {
     }
 }
 
+/// C# `TunnelDirection` 的线上取值（`Forward = 0`、`Reverse = 1`）。
+fn direction_u8(d: TunnelDirection) -> u8 {
+    match d {
+        TunnelDirection::Forward => 0,
+        TunnelDirection::Reverse => 1,
+    }
+}
+
 /// 从 `share` + 兜底 `local_ip` 算出 `WanPortInfo` 的 4 个字段
 /// （`LocalIps` / `RouteLevel` / `PortMapLan` / `PortMapWan`），见 [`Transfer::wan_port_fields`]。
 fn wan_port_fields_of(
@@ -165,6 +174,10 @@ pub struct Transfer {
     pub relay_only: bool,
     /// C# `TunnelClientStore` + `networkInfo` + `TunnelUpnpTransfer.{MapInfo,WanIp}`（跨 `Clone` 共享，见 [`TunnelShare`]）
     pub share: Arc<std::sync::Mutex<TunnelShare>>,
+    /// C# `TransportUdpPortMap`（`Order = 1`）：`SetMap` 里 `Listen`，对端来连固定端口（见 [`crate::port_map`]）
+    pub udp_port_map: Arc<UdpPortMap>,
+    /// C# `TransportTcpPortMap`（`Order = 2`）
+    pub tcp_port_map: Arc<TcpPortMap>,
 }
 
 impl Transfer {
@@ -175,6 +188,17 @@ impl Transfer {
         beacon_port: u16,
         stun_fallback: Option<StunServer>,
     ) -> Self {
+        let udp_port_map = Arc::new(UdpPortMap::new());
+        // C# `TransportUdpPortMap` 构造里的 `CleanTask()`：30s 一轮，摘「没绑连接且 15s 没动」/「连接已断」的会话
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            let pm = udp_port_map.clone();
+            h.spawn(async move {
+                loop {
+                    tokio::time::sleep(crate::port_map::CLEAN_INTERVAL).await;
+                    pm.cleanup();
+                }
+            });
+        }
         Self {
             machine_name: machine_id.clone(),
             machine_id,
@@ -189,6 +213,8 @@ impl Transfer {
             relay: false,
             relay_only: false,
             share: Arc::new(std::sync::Mutex::new(TunnelShare::default())),
+            udp_port_map,
+            tcp_port_map: Arc::new(TcpPortMap::new()),
         }
     }
 
@@ -205,9 +231,30 @@ impl Transfer {
         if lan > 0 {
             self.set_map(lan, wan);
         } else if let Some(IpAddr::V4(v4)) = local_ip_toward(self.beacon_addr()).await {
-            // C# `tunnelUpnpTransfer.SetMap(18180 + ip.GetAddressBytes()[3])`（内外网端口相同）
-            let port = 18180 + v4.octets()[3] as i32;
-            self.set_map(port, port);
+            // C# `tunnelUpnpTransfer.SetMap(18180 + ip.GetAddressBytes()[3])`（内外网端口相同）。
+            // 偏差（见 `default_map_port`）：端口被别的进程占了就顺延，端口空闲时与 C# 完全一致。
+            let base = 18180 + v4.octets()[3] as i32;
+            // 已经在监听（上次 refresh 挑好的端口）→ 沿用，避免每次 refresh 都顺延一位
+            let reuse = match self.udp_port_map.listening_port().await {
+                Some(p) if self.tcp_port_map.listening_port().await == Some(p) => Some(p),
+                _ => None,
+            };
+            if let Some(p) = reuse {
+                self.set_map_announce(p as i32, p as i32);
+                log::debug!("tunnel SetMap：沿用已监听的默认端口 {p}");
+            } else {
+                match self.pick_default_map_port(base).await {
+                    Some((port, udp, tcp)) => {
+                        self.set_map_announce(port, port);
+                        self.udp_port_map.listen_on(port as u16, udp).await;
+                        self.tcp_port_map.listen_on(port as u16, tcp).await;
+                    }
+                    None => log::warn!(
+                        "tunnel SetMap：端口映射默认端口 {base}..{} 都被占用，跳过监听与 UPnP 下发",
+                        base + 7
+                    ),
+                }
+            }
         }
 
         // C# `NetworkHelper.GetRouteLevel(tunnelMessengerAdapter.ServerHost.ToString())`
@@ -248,7 +295,57 @@ impl Transfer {
     ///   失败只 warn；
     /// - C# 末尾还有 `transportTcpPortMap.Listen(privatePort)` / `transportUdpPortMap.Listen(privatePort)`
     ///   —— `TcpPortMap` / `UdpPortMap` 两种传输未移植，这里不做。
+    /// C# `RefreshNetwork` 的默认端口分支要用的「挑一个能独占绑上的端口」（UDP + TCP 都要空）。
+    ///
+    /// 偏差：C# 直接把 `18180 + ip[3]` 用来 `SetMap`，两个 agent 在同一台机器上会算出同一个端口，
+    /// 两边都用 `SO_REUSEADDR` 绑上去 —— 实测（Windows）握手包/数据报会被对方的 socket 抢走，
+    /// 连接约 2/3 概率建不起来。这里改成**独占绑定**（`SO_REUSEADDR` 关掉），被占就 +1 顺延（最多 8 个）。
+    /// 端口空闲时结果与 C# 相同；对端连的是我们公布的 `PortMapWan`，所以互通不受影响。
+    async fn pick_default_map_port(
+        &self,
+        base: i32,
+    ) -> Option<(i32, tokio::net::UdpSocket, std::net::TcpListener)> {
+        for i in 0..8 {
+            let p = base + i;
+            if p <= 0 || p > u16::MAX as i32 {
+                break;
+            }
+            let Ok(udp) = crate::net::bind_udp_dual_exclusive(p as u16) else {
+                continue;
+            };
+            let Ok(tcp) = crate::net::bind_tcp_dual_exclusive(p as u16) else {
+                continue;
+            };
+            if i > 0 {
+                log::info!(
+                    "tunnel SetMap：默认端口映射端口 {base} 被占用，顺延到 {p}（同机多实例避让）"
+                );
+            }
+            return Some((p, udp, tcp));
+        }
+        None
+    }
+
+    /// C# `TunnelUpnpTransfer.SetMap(privatePort, publicPort)`：记账 + 下发 UPnP + 两端 `Listen`。
     fn set_map(&self, private_port: i32, public_port: i32) {
+        self.set_map_announce(private_port, public_port);
+        if private_port <= 0 || private_port > u16::MAX as i32 {
+            return;
+        }
+        // C# `TunnelUpnpTransfer.SetMap` 末尾：`_ = transportTcpPortMap.Listen(privatePort)` /
+        // `_ = transportUdpPortMap.Listen(privatePort)`（对端按 PortMapWan 来连的就是这两个监听）
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            let (tcp_pm, udp_pm) = (self.tcp_port_map.clone(), self.udp_port_map.clone());
+            let p = private_port as u16;
+            h.spawn(async move {
+                tcp_pm.listen(p).await;
+                udp_pm.listen(p).await;
+            });
+        }
+    }
+
+    /// `SetMap(private, public)` 的「记账 + 下发 UPnP」部分（不含 `Listen`）。
+    fn set_map_announce(&self, private_port: i32, public_port: i32) {
         self.delete_map();
         {
             let mut s = self.share.lock().unwrap();
@@ -479,6 +576,19 @@ impl Transfer {
         transaction_id: &str,
     ) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
         if !self.relay_only {
+        // 端口映射传输：C# `TransportUdpPortMap`（Order 1）/ `TransportTcpPortMap`（Order 2），
+        // 两者 `AllowWanPortProtocolType = Tcp | Udp` → 按协议表顺序 UDP → TCP 各试一次，
+        // 每个传输内部再 `Forward → Reverse`（C# `TunnelTransfer.GetConnection` 的 `for (i = 0; i <= Reverse; i++)`）
+        for name in [UDP_PORTMAP_NAME, TCP_PORTMAP_NAME] {
+            for proto in [WanPortProtocolType::UDP, WanPortProtocolType::TCP] {
+                if let Some(r) = self
+                    .connect_portmap(name, remote_machine_id, transaction_id, proto)
+                    .await
+                {
+                    return Some(r);
+                }
+            }
+        }
         for proto in [WanPortProtocolType::UDP, WanPortProtocolType::TCP] {
             let Some(local) = self.build_wan_port_info(proto).await else {
                 continue;
@@ -530,6 +640,191 @@ impl Transfer {
             log::warn!("服务端中继建立失败（对端 {remote_machine_id}）");
         }
         None
+    }
+
+    /// 端口映射传输的 `ConnectForward`（`name` = `UdpPortMap` / `TcpPortMap`）。
+    async fn portmap_connect_forward(
+        &self,
+        name: &str,
+        info: &TunnelTransportInfo,
+    ) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
+        if name == UDP_PORTMAP_NAME {
+            let mode = crate::transport::udp_mode_of(info);
+            self.udp_port_map
+                .connect_forward(info, &info.local.machine_id, info.ssl, mode)
+                .await
+        } else {
+            self.tcp_port_map
+                .connect_forward(info, &info.local.machine_id, info.ssl)
+                .await
+        }
+    }
+
+    /// 端口映射传输的发起侧（C# `TransportUdpPortMap.ConnectAsync` / `TransportTcpPortMap.ConnectAsync`）：
+    /// - `Forward`：`PortMapWan == 0` 直接跳过；`SendConnectBegin` → 100ms → `ConnectForward` → 成功回 `Success`；
+    /// - `Reverse`：先登记 `WaitConnect`（等对方来连**本机**端口映射）→ `SendConnectBegin` → 等结果。
+    async fn connect_portmap(
+        &self,
+        name: &str,
+        remote_machine_id: &str,
+        transaction_id: &str,
+        proto: WanPortProtocolType,
+    ) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
+        let Some(local) = self.build_wan_port_info(proto).await else {
+            return None;
+        };
+        let Some(remote) = self
+            .signal
+            .get_remote_wan_port(remote_machine_id, proto.0)
+            .await
+        else {
+            return None;
+        };
+        for direction in [TunnelDirection::Forward, TunnelDirection::Reverse] {
+            if direction == TunnelDirection::Forward && remote.port_map_wan <= 0 {
+                log::debug!(
+                    "{name}（{proto:?}）跳过 Forward：对端 {remote_machine_id} 没配端口映射（PortMapWan=0）"
+                );
+                continue;
+            }
+            if direction == TunnelDirection::Reverse && local.port_map_wan <= 0 {
+                log::debug!(
+                    "{name}（{proto:?}）跳过 Reverse：本端没配端口映射（PortMapWan=0）"
+                );
+                continue;
+            }
+            let mut info =
+                self.build_transport_info(local.clone(), remote.clone(), proto, transaction_id);
+            info.transport_name = name.to_string();
+            info.direction = direction;
+            if info.remote_endpoints.is_empty() {
+                continue;
+            }
+            let result = match direction {
+                TunnelDirection::Forward => {
+                    if !self.signal.send_begin(&info).await {
+                        log::warn!(
+                            "BeginForward 未成功（对端 {remote_machine_id} 未回执 [1]），放弃传输 {name}（{proto:?}）"
+                        );
+                        continue;
+                    }
+                    // C# `await Task.Delay(100)`（给对方 `WaitConnect` 的登记留时间）
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    self.portmap_connect_forward(name, &info).await
+                }
+                TunnelDirection::Reverse => {
+                    let flow = info.flow_id;
+                    let tid = info.transaction_id.clone();
+                    let rid = info.remote.machine_id.clone();
+                    let ssl = info.ssl;
+                    if name == UDP_PORTMAP_NAME {
+                        let mode = crate::transport::udp_mode_of(&info);
+                        let pm = self.udp_port_map.clone();
+                        let local_id = info.local.machine_id.clone();
+                        let task = tokio::spawn(async move {
+                            pm.wait_connect(&rid, flow, &tid, ssl, local_id, mode).await
+                        });
+                        if !self.signal.send_begin(&info).await {
+                            task.abort();
+                            continue;
+                        }
+                        task.await.ok().flatten()
+                    } else {
+                        let pm = self.tcp_port_map.clone();
+                        let task = tokio::spawn(async move {
+                            pm.wait_connect(&rid, flow, &tid, ssl).await
+                        });
+                        if !self.signal.send_begin(&info).await {
+                            task.abort();
+                            continue;
+                        }
+                        task.await.ok().flatten()
+                    }
+                }
+            };
+            match result {
+                Some((mut conn, rx)) => {
+                    // C#：`Direction = info.Direction`、`Mode = Client(0)`、`Type = P2P(0)`
+                    conn.direction = direction_u8(direction);
+                    conn.mode = 0;
+                    conn.type_ = 0;
+                    self.signal.send_success(&info).await;
+                    log::info!(
+                        "{name} 隧道已建立（{direction:?} → {remote_machine_id}，通道 {transaction_id}，{proto:?}）"
+                    );
+                    return Some((conn, rx));
+                }
+                None => {
+                    self.signal.send_fail(&info).await;
+                }
+            }
+        }
+        None
+    }
+
+    /// 端口映射传输的应答侧（C# `TransportUdpPortMap.OnBegin` / `TransportTcpPortMap.OnBegin`）：
+    /// `Direction == Forward` → 等对方来连（`WaitConnect`）；否则 → 我去连对端（`ConnectForward`）。
+    async fn on_begin_portmap(
+        &self,
+        info: TunnelTransportInfo,
+    ) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
+        let name = info.transport_name.clone();
+        let is_udp = name == UDP_PORTMAP_NAME;
+        let ssl = info.ssl;
+        let flow = info.flow_id;
+        let tid = info.transaction_id.clone();
+        let local_id = info.local.machine_id.clone();
+        let remote_id = info.remote.machine_id.clone();
+        let direction = info.direction;
+        let result = match direction {
+            TunnelDirection::Forward => {
+                if info.local.port_map_wan <= 0 {
+                    log::warn!(
+                        "{name} OnBegin WaitConnect：本端 {local_id} 没配端口映射（PortMapWan=0），放弃"
+                    );
+                    self.signal.send_fail(&info).await;
+                    return None;
+                }
+                if is_udp {
+                    let mode = crate::transport::udp_mode_of(&info);
+                    self.udp_port_map
+                        .wait_connect(&remote_id, flow, &tid, ssl, local_id.clone(), mode)
+                        .await
+                } else {
+                    self.tcp_port_map
+                        .wait_connect(&remote_id, flow, &tid, ssl)
+                        .await
+                }
+            }
+            TunnelDirection::Reverse => {
+                if info.remote.port_map_wan <= 0 {
+                    log::warn!(
+                        "{name} OnBegin ConnectForward：对端 {remote_id} 没配端口映射（PortMapWan=0），放弃"
+                    );
+                    self.signal.send_fail(&info).await;
+                    return None;
+                }
+                self.portmap_connect_forward(&name, &info).await
+            }
+        };
+        match result {
+            Some((mut conn, rx)) => {
+                // C#：`Direction = info.Direction`、`Mode = Server(1)`（等对方来连的那一端）、`Type = P2P(0)`
+                conn.direction = direction_u8(direction);
+                conn.mode = 1;
+                conn.type_ = 0;
+                // C# `OnBegin` 的 Forward 分支**不**回 `Success`（由发起方 `ConnectAsync` 回）；Reverse 分支要回
+                if direction == TunnelDirection::Reverse {
+                    self.signal.send_success(&info).await;
+                }
+                Some((conn, rx))
+            }
+            None => {
+                log::warn!("{name} OnBegin 未建立连接（对端 {remote_id}，通道 {tid}）");
+                self.signal.send_fail(&info).await;
+                None
+            }
+        }
     }
 
     /// 发起服务端中继（对齐 C# `TransportRelay.ConnectAsync`）：
@@ -658,6 +953,10 @@ impl Transfer {
         let transport_type = info.transport_type;
         info.remote_endpoints =
             parse_remote_endpoints(&info.local, &info.remote, transport_type, Addrs::ALL, &[]);
+        // 端口映射传输（C# `TransportUdpPortMap.OnBegin` / `TransportTcpPortMap.OnBegin`）
+        if info.transport_name == UDP_PORTMAP_NAME || info.transport_name == TCP_PORTMAP_NAME {
+            return self.on_begin_portmap(info).await;
+        }
         // 应答方：加密口令 = 本端机 ID（= local.machine_id）
         let password = info.local.machine_id.clone();
         let result = match transport_type {

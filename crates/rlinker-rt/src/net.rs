@@ -69,6 +69,30 @@ pub fn bind_udp_dual(port: u16) -> io::Result<UdpSocket> {
     UdpSocket::from_std(std_sock)
 }
 
+/// 双栈 UDP 绑定，**不设 `SO_REUSEADDR`**：端口被占会返回错误。
+/// 用于端口映射的「默认端口」抢占检测（同机多 agent 时顺延到下一个空闲端口）。
+pub fn bind_udp_dual_exclusive(port: u16) -> io::Result<UdpSocket> {
+    let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_only_v6(false)?;
+    let addr: SocketAddr = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0));
+    sock.bind(&addr.into())?;
+    sock.set_nonblocking(true)?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    ignore_udp_connreset(&std_sock);
+    UdpSocket::from_std(std_sock)
+}
+
+/// 双栈 TCP 绑定，**不设 `SO_REUSEADDR`**：端口被占会返回错误。
+pub fn bind_tcp_dual_exclusive(port: u16) -> io::Result<std::net::TcpListener> {
+    let sock = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_only_v6(false)?;
+    let addr: SocketAddr = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0));
+    sock.bind(&addr.into())?;
+    sock.listen(1024)?;
+    sock.set_nonblocking(true)?;
+    Ok(sock.into())
+}
+
 /// 创建普通 UDP socket（按地址族绑定 `0.0.0.0:port` 或 `[::]:port`）。
 pub fn bind_udp_family(port: u16, ipv6: bool) -> io::Result<UdpSocket> {
     let domain = if ipv6 { Domain::IPV6 } else { Domain::IPV4 };
@@ -87,6 +111,20 @@ pub fn bind_udp_family(port: u16, ipv6: bool) -> io::Result<UdpSocket> {
     let std_sock: std::net::UdpSocket = sock.into();
     ignore_udp_connreset(&std_sock);
     UdpSocket::from_std(std_sock)
+}
+
+/// 创建双栈 TCP 监听（绑定 `[::]:port`，`IPV6_V6ONLY=false`，`SO_REUSEADDR`）。
+/// C# `TransportTcpPortMap.Listen` / `TransportTcpP2PNAT`：`new Socket(IPv6Any, Stream, Tcp)` +
+/// `IPv6Only(false)` + `Bind` + `Listen(int.MaxValue)`。
+pub fn bind_tcp_dual(port: u16) -> io::Result<std::net::TcpListener> {
+    let sock = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_only_v6(false)?;
+    sock.set_reuse_address(true)?;
+    let addr: SocketAddr = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0));
+    sock.bind(&addr.into())?;
+    sock.listen(1024)?;
+    sock.set_nonblocking(true)?;
+    Ok(sock.into())
 }
 
 /// Windows 下关闭「UDP ICMP 端口不可达 → recv_from 返回 10054」行为（对应 linker `WindowsUdpBug`）。

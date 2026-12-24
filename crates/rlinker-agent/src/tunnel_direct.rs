@@ -57,10 +57,40 @@ impl Default for TunnelDirectState {
             net: std::sync::Arc::new(std::sync::Mutex::new(
                 rlinker_core::net_info::TunnelNetInfo::default(),
             )),
-            transports: HashMap::new(),
+            transports: default_transports_table(),
             local_mappings: HashMap::new(),
         }
     }
+}
+
+/// C# `TunnelTransfer.RebuildTransports()`（启动时把已实现的 `ITunnelTransport` 写进 `snltty` 默认表）：
+/// `SetTunnelTransports(Helper.GlobalString, transports)` → 每个传输一条 `TunnelTransportItemInfo`。
+/// 本项目实现到 4 个传输，字段照各家 C# 类的 `Name` / `Label` / `ProtocolType` / `Order`
+/// （`Reverse/SSL/EnableAddr = true`、`BufferSize = 4`、`Addr = Addrs.All`、`TunnelType = P2P`）。
+pub fn default_transports_table() -> HashMap<String, Vec<TunnelTransportItemInfo>> {
+    let mut m = HashMap::new();
+    m.insert(GLOBAL_STRING.to_string(), default_transports());
+    m
+}
+
+/// C# `Order` 升序：`UdpPortMap`(1) → `TcpPortMap`(2) → `UdpP2PNAT`(3) → `TcpP2PNAT`(4)。
+pub fn default_transports() -> Vec<TunnelTransportItemInfo> {
+    [
+        ("UdpPortMap", "UDP、端口映射", "Udp", 1u8),
+        ("TcpPortMap", "TCP、端口映射", "Tcp", 2),
+        ("UdpP2PNAT", "UDP、同时打开", "Udp", 3),
+        ("TcpP2PNAT", "TCP、同时打开", "Tcp", 4),
+    ]
+    .iter()
+    .map(|(name, label, proto, order)| TunnelTransportItemInfo {
+        name: name.to_string(),
+        label: label.to_string(),
+        protocol_type: proto.to_string(),
+        order: *order,
+        enable_addr: true,
+        ..TunnelTransportItemInfo::default()
+    })
+    .collect()
 }
 
 impl TunnelDirectState {
@@ -661,9 +691,14 @@ mod tests {
     #[test]
     fn transport_get_set_and_global_fallback() {
         let mut st = TunnelDirectState::new();
-        // 空表 → 空列表（数量 0）
+        // 第 102 步：启动即有 `snltty` 默认表（C# `RebuildTransports`）→ 查不到的人回落到它（4 项）
         let out = st.request(tm::TRANSPORT_GET, &string_payload("A"), "me", &[]).unwrap();
-        assert_eq!(out, vec![0, 0, 0, 0], "空表应是 collection_header(0)");
+        let mut r = MpReader::new(&out);
+        assert_eq!(r.collection_header().unwrap(), Some(4), "默认表 4 个传输");
+        assert_eq!(
+            TunnelTransportItemInfo::deserialize_from(&mut r).unwrap().unwrap().name,
+            "UdpPortMap"
+        );
 
         // Set：写 A 的表（C# machineId 非空白才写）
         let set = TunnelTransportItemSetInfo {
@@ -682,7 +717,8 @@ mod tests {
         assert_eq!(first.addr, ADDRS_DEFAULT);
         assert_eq!(first.tunnel_type, TUNNEL_TYPE_P2P);
         let out = st.request(tm::TRANSPORT_GET, &string_payload("B"), "me", &[]).unwrap();
-        assert_eq!(out, vec![0, 0, 0, 0], "B 没表、也没有 snltty 表 → 空");
+        let mut r = MpReader::new(&out);
+        assert_eq!(r.collection_header().unwrap(), Some(4), "B 没表 → 回落 snltty 默认表（4 项）");
 
         // snltty 表 = 本机默认表，任何查不到的人都回落到它
         let set_global = TunnelTransportItemSetInfo {
@@ -775,5 +811,32 @@ mod tests {
         assert_eq!(n, rlinker_rt::net::local_ipv4s().len());
         // 未知 id → None
         assert!(st.request(9999, &[], "me", &[]).is_none());
+    }
+
+    /// 第 102 步：默认传输表 = C# `RebuildTransports`（`snltty` 键，4 个已实现传输按 `Order` 升序）。
+    #[test]
+    fn default_transports_table_matches_csharp_rebuild() {
+        let st = TunnelDirectState::new();
+        let list = st.get_tunnel_transports(GLOBAL_STRING);
+        let names: Vec<&str> = list.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["UdpPortMap", "TcpPortMap", "UdpP2PNAT", "TcpP2PNAT"],
+            "C# `Order` 1/2/3/4"
+        );
+        let orders: Vec<u8> = list.iter().map(|i| i.order).collect();
+        assert_eq!(orders, vec![1, 2, 3, 4]);
+        assert_eq!(list[0].label, "UDP、端口映射");
+        assert_eq!(list[1].label, "TCP、端口映射");
+        assert_eq!(list[0].protocol_type, "Udp");
+        assert_eq!(list[1].protocol_type, "Tcp");
+        for i in &list {
+            assert!(i.reverse && i.ssl && i.enable_addr, "C# 四个传输都是 Reverse/SSL/EnableAddr=true");
+            assert!(!i.disabled);
+            assert_eq!(i.buffer_size, 4);
+            assert_eq!(i.addr, rlinker_core::tunnel_signal::ADDRS_DEFAULT);
+        }
+        // 查别的机器（表里没有）也回落 `snltty` 默认表
+        assert_eq!(st.get_tunnel_transports("ZZZ").len(), 4);
     }
 }

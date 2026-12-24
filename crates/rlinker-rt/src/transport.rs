@@ -123,27 +123,7 @@ pub async fn udp_p2p_nat(
 
         // 数据面模式：configure["fec"]（对齐 C# `TunnelConnectionUdp.InitializeFec`：值是
         // `[{"SourceSymbols":10,"RepairSymbols":4}]` 的 repair profile JSON）优先于 configure["kcp"]
-        let use_kcp = info
-            .configure
-            .get("kcp")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        let mode = if let Some(fec) = info.configure.get("fec") {
-            match rlinker_core::fec_linker::options_from_configure_value(fec) {
-                Some(o) => UdpMode::Fec(Box::new(o)),
-                None => {
-                    log::warn!(
-                        "configure.fec={fec:?} 不是合法的 repair profile JSON（形如 \
-                         [{{\"SourceSymbols\":10,\"RepairSymbols\":4}}]，且末点 SourceSymbols 必须为 10），已忽略"
-                    );
-                    if use_kcp { UdpMode::Kcp } else { UdpMode::Raw }
-                }
-            }
-        } else if use_kcp {
-            UdpMode::Kcp
-        } else {
-            UdpMode::Raw
-        };
+        let mode = udp_mode_of(info);
         let (conn, rx) = start_udp(
             sock,
             remote,
@@ -243,4 +223,31 @@ pub async fn tcp_p2p_nat(
         return Some((conn, rx));
     }
     None
+}
+
+/// `configure` → UDP 数据面模式（对齐 C# `TunnelConnectionUdp`：`InitializeFec` **优先于** KCP；
+/// `configure["fec"]` 的值是 `[{"SourceSymbols":10,"RepairSymbols":4}]` 的 repair profile JSON，
+/// `configure["kcp"] = "1"` 才开 KCP）。端口映射（`UdpPortMap`）与 `UdpP2PNAT` 共用同一套判定。
+pub(crate) fn udp_mode_of(info: &TunnelTransportInfo) -> UdpMode {
+    let use_kcp = info
+        .configure
+        .get("kcp")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if let Some(fec) = info.configure.get("fec") {
+        match rlinker_core::fec_linker::options_from_configure_value(fec) {
+            Some(o) => return UdpMode::Fec(Box::new(o)),
+            None => {
+                log::warn!(
+                    "configure.fec={fec:?} 不是合法的 repair profile JSON（形如 \
+                     [{{\"SourceSymbols\":10,\"RepairSymbols\":4}}]，且末点 SourceSymbols 必须为 10），已忽略"
+                );
+            }
+        }
+    }
+    if use_kcp {
+        UdpMode::Kcp
+    } else {
+        UdpMode::Raw
+    }
 }
