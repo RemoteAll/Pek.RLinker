@@ -107,6 +107,36 @@ struct ClientEntry {
     args: Vec<(String, String)>,
 }
 
+/// 解析「对象头 + 首个成员是 string」的载荷，返回该首个字符串
+/// （`TunnelSetRouteLevelInfo` 的 `MachineId`、`TunnelTransportItemSetInfo` 的 `MachineId` 都是首成员）。
+fn parse_object_first_string(data: &[u8]) -> Result<String, String> {
+    let mut r = rlinker_core::memorypack::MpReader::new(data);
+    let _hdr = r.object_header()?;
+    Ok(r.string()?.unwrap_or_default())
+}
+
+/// 解析 `KeyValuePair<string, …>` 载荷的首个字符串（= `Key`；KVP 无对象头）。
+fn parse_first_string_payload(data: &[u8]) -> Result<String, String> {
+    let mut r = rlinker_core::memorypack::MpReader::new(data);
+    Ok(r.string()?.unwrap_or_default())
+}
+
+/// 把「对象头(N) + 首个字符串 + 其余字节」载荷的首个字符串换成 `new_first`，其余字节原样保留
+/// （C# `TransportSetForward` 的 `info.MachineId = connection.Id` + 重新序列化）。
+fn rebuild_first_string_payload(data: &[u8], new_first: &str) -> Result<Vec<u8>, String> {
+    let mut r = rlinker_core::memorypack::MpReader::new(data);
+    let Some(count) = r.object_header()? else {
+        return Err("载荷为 null".to_string());
+    };
+    let _old = r.string()?;
+    let rest = r.remaining_bytes().to_vec();
+    let mut w = rlinker_core::memorypack::MpWriter::new();
+    w.object_header(Some(count));
+    w.string(Some(new_first));
+    w.bytes(&rest);
+    Ok(w.into_vec())
+}
+
 /// `SignCacheInfo.IP.ToString()`（`List` 的 `Name` 匹配用；无 IP → 空串）。
 fn ip_text(ip: &Option<IpEndPoint>) -> String {
     match ip {
@@ -2376,6 +2406,204 @@ async fn handle_messenger(
                     tunnel_messenger_ids::SUCCESS
                 };
                 to.conn.send_only(target_mid, w.serialize()).await;
+            }
+            tunnel_messenger_ids::ROUTE_LEVEL_FORWARD => {
+                // C# `TunnelServerMessenger.RouteLevelForward`（2012）：payload = `TunnelSetRouteLevelInfo`（对象头 6，
+                // 首成员 `MachineId`）→ SendOnly `RouteLevel`(2011) **原样转发**（不回包）
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("RouteLevelForward 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let target = match parse_object_first_string(&wrap.payload) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        log::warn!(
+                            "RouteLevelForward 载荷解析失败（来自 {from}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        continue;
+                    }
+                };
+                let Some((_, _, to)) = state.lookup(&from, &target) else {
+                    log::warn!("RouteLevelForward 找不到目标：{from} → {target}（不在线或不同组），忽略");
+                    continue;
+                };
+                to.conn
+                    .send_only(tunnel_messenger_ids::ROUTE_LEVEL, wrap.payload.clone())
+                    .await;
+            }
+            tunnel_messenger_ids::NETWORK_FORWARD
+            | tunnel_messenger_ids::UPNP_GET_FORWARD
+            | tunnel_messenger_ids::UPNP_GET_LOCAL_FORWARD
+            | tunnel_messenger_ids::BIND_IPS_FORWARD => {
+                // 这 4 条形状一样：payload = string(目标机 ID) → SendReply 对应的直连消息（**空载荷**）
+                // → 对端回什么都原样回给请求方（C# 只在对端 `Code == OK && Data.Length > 0` 时才 ReplyOnly）
+                //   `NetworkForward`(2014) → `Network`(2013)  `UpnpGetForward`(2020) → `UpnpGet`(2019)
+                //   `UpnpGetLocalForward`(2022) → `UpnpGetLocal`(2021)  `BindIpsForward`(2028) → `BindIps`(2027)
+                let (label, target_mid) = match wrap.messenger_id {
+                    tunnel_messenger_ids::NETWORK_FORWARD => {
+                        ("NetworkForward", tunnel_messenger_ids::NETWORK)
+                    }
+                    tunnel_messenger_ids::UPNP_GET_FORWARD => {
+                        ("UpnpGetForward", tunnel_messenger_ids::UPNP_GET)
+                    }
+                    tunnel_messenger_ids::UPNP_GET_LOCAL_FORWARD => {
+                        ("UpnpGetLocalForward", tunnel_messenger_ids::UPNP_GET_LOCAL)
+                    }
+                    _ => ("BindIpsForward", tunnel_messenger_ids::BIND_IPS),
+                };
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("{label} 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let target = match parse_string_payload(&wrap.payload) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        log::warn!(
+                            "{label} 载荷解析失败（来自 {from}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        continue;
+                    }
+                };
+                let Some((_, _, to)) = state.lookup(&from, &target) else {
+                    log::warn!("{label} 找不到目标：{from} → {target}（不在线或不同组），忽略");
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let resp = to.conn.send_reply(target_mid, Vec::new(), SIGNAL_TIMEOUT).await;
+                    if resp.code == RESPONSE_CODE_OK && !resp.payload.is_empty() {
+                        send_resp(reply, request_id, RESPONSE_CODE_OK, resp.payload);
+                    } else {
+                        log::debug!(
+                            "{label}：目标 {target} 没有回数据（code={}，{} 字节），不回复",
+                            resp.code,
+                            resp.payload.len()
+                        );
+                    }
+                });
+            }
+            tunnel_messenger_ids::TRANSPORT_GET_FORWARD => {
+                // C# `TransportGetForward`（2016）：payload = string(目标机 ID)；
+                // 给对端 SendReply `TransportGet`(2015)，**载荷 = serialize(connection.Id)（自己）** → 原样回给请求方
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("TransportGetForward 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let target = match parse_string_payload(&wrap.payload) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        log::warn!(
+                            "TransportGetForward 载荷解析失败（来自 {from}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        continue;
+                    }
+                };
+                let Some((_, _, to)) = state.lookup(&from, &target) else {
+                    log::warn!("TransportGetForward 找不到目标：{from} → {target}（不在线或不同组），忽略");
+                    continue;
+                };
+                let ask = string_payload(&from);
+                tokio::spawn(async move {
+                    let resp = to
+                        .conn
+                        .send_reply(tunnel_messenger_ids::TRANSPORT_GET, ask, SIGNAL_TIMEOUT)
+                        .await;
+                    if resp.code == RESPONSE_CODE_OK && !resp.payload.is_empty() {
+                        send_resp(reply, request_id, RESPONSE_CODE_OK, resp.payload);
+                    } else {
+                        log::debug!(
+                            "TransportGetForward：目标 {target} 没有回数据（code={}，{} 字节），不回复",
+                            resp.code,
+                            resp.payload.len()
+                        );
+                    }
+                });
+            }
+            tunnel_messenger_ids::TRANSPORT_SET_FORWARD => {
+                // C# `TransportSetForward`（2018）：payload = `TunnelTransportItemSetInfo`（对象头 2：MachineId + Data）；
+                // **把 MachineId 换成请求方自己的**（`info.MachineId = connection.Id`）后 SendReply 对端
+                // `TransportSet`(2017)，再把对端回的数据原样回给请求方
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("TransportSetForward 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let target = match parse_object_first_string(&wrap.payload) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        log::warn!(
+                            "TransportSetForward 载荷解析失败（来自 {from}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        continue;
+                    }
+                };
+                let Some((_, _, to)) = state.lookup(&from, &target) else {
+                    log::warn!("TransportSetForward 找不到目标：{from} → {target}（不在线或不同组），忽略");
+                    continue;
+                };
+                let payload = match rebuild_first_string_payload(&wrap.payload, &from) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        log::warn!(
+                            "TransportSetForward 重写 MachineId 失败（来自 {from}）：{e}"
+                        );
+                        continue;
+                    }
+                };
+                tokio::spawn(async move {
+                    let resp = to
+                        .conn
+                        .send_reply(tunnel_messenger_ids::TRANSPORT_SET, payload, SIGNAL_TIMEOUT)
+                        .await;
+                    if resp.code == RESPONSE_CODE_OK && !resp.payload.is_empty() {
+                        send_resp(reply, request_id, RESPONSE_CODE_OK, resp.payload);
+                    } else {
+                        log::debug!(
+                            "TransportSetForward：目标 {target} 没有回数据（code={}，{} 字节），不回复",
+                            resp.code,
+                            resp.payload.len()
+                        );
+                    }
+                });
+            }
+            tunnel_messenger_ids::UPNP_ADD_FORWARD | tunnel_messenger_ids::UPNP_DEL_FORWARD => {
+                // C# `UpnpAddForward`(2024) / `UpnpDelForward`(2026)：payload 是 `KeyValuePair<string, …>`
+                // （无对象头，首个字符串 = 目标机 ID）→ SendReply 对端 `UpnpAdd`(2023)/`UpnpDel`(2025)
+                // （**原样载荷**），无论对端结果如何都回请求方 `[1]`（`Helper.TrueArray`）
+                let is_add = wrap.messenger_id == tunnel_messenger_ids::UPNP_ADD_FORWARD;
+                let (label, target_mid) = if is_add {
+                    ("UpnpAddForward", tunnel_messenger_ids::UPNP_ADD)
+                } else {
+                    ("UpnpDelForward", tunnel_messenger_ids::UPNP_DEL)
+                };
+                let Some(from) = machine_id.clone() else {
+                    log::warn!("{label} 未登录（conn_id={conn_id}），忽略");
+                    continue;
+                };
+                let target = match parse_first_string_payload(&wrap.payload) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        log::warn!(
+                            "{label} 载荷解析失败（来自 {from}，{} 字节）: {e}",
+                            wrap.payload.len()
+                        );
+                        continue;
+                    }
+                };
+                let Some((_, _, to)) = state.lookup(&from, &target) else {
+                    log::warn!("{label} 找不到目标：{from} → {target}（不在线或不同组），忽略");
+                    continue;
+                };
+                let payload = wrap.payload.clone();
+                tokio::spawn(async move {
+                    let resp = to.conn.send_reply(target_mid, payload, SIGNAL_TIMEOUT).await;
+                    if resp.code != RESPONSE_CODE_OK {
+                        log::debug!("{label}：目标 {target} 回 code={}", resp.code);
+                    }
+                    send_resp(reply, request_id, RESPONSE_CODE_OK, HELPER_TRUE.to_vec());
+                });
             }
             TT_RUN_FORWARD | TT_STOP_FORWARD => {
                 // C# `TuntapServerMessenger.RunForward/StopForward`（2201/2203）：payload = string(目标机 ID)
@@ -6102,5 +6330,174 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(state.signs.get("B").is_none(), "B 的记录应被删");
         assert!(!state.clients.lock().unwrap().contains_key("B"), "B 的在线条目也应被摘");
+    }
+
+    /// 第 71 步：TunnelMessenger 其余 `*Forward` 服务端分支（2012/2014/2016/2018/2020/2022/2024/2026/2028）。
+    #[tokio::test]
+    async fn tunnel_forward_messages_match_csharp() {
+        use rlinker_core::messenger::tunnel_messenger_ids as tm;
+        use tokio::io::AsyncWriteExt;
+
+        let acceptor = rlinker_rt::tls::acceptor().unwrap();
+        let state = SignalState::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let st = state.clone();
+        tokio::spawn(async move {
+            serve(listener, acceptor, st).await;
+        });
+
+        async fn connect(
+            port: u16,
+            machine_id: &str,
+        ) -> (
+            MessengerConn,
+            tokio::sync::mpsc::Receiver<InboundRequest>,
+        ) {
+            let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            tcp.write_all(&[RESOLVER_TYPE_MESSENGER]).await.unwrap();
+            let connector = rlinker_rt::tls::connector().unwrap();
+            let tls = connector
+                .connect(rlinker_rt::tls::server_name(), tcp)
+                .await
+                .unwrap();
+            let (conn, inbound) = MessengerConn::start(tls);
+            let info = SignInfo {
+                machine_id: machine_id.to_string(),
+                machine_name: format!("{machine_id}-pc"),
+                group_id: "default".to_string(),
+                version: APP_VERSION.to_string(),
+                args: vec![
+                    ("signin-key".to_string(), "snltty".to_string()),
+                    ("signin-password".to_string(), "snltty".to_string()),
+                ],
+            };
+            let r = conn
+                .send_reply(SIGNIN_V_1_3_1, info.serialize(), Duration::from_secs(5))
+                .await;
+            assert_eq!(r.code, RESPONSE_CODE_OK, "登录应 OK（{machine_id}）");
+            (conn, inbound)
+        }
+
+        let (a, _a_in) = connect(port, "A").await;
+        let (b, mut b_in) = connect(port, "B").await;
+
+        // ---- 2012 RouteLevelForward：payload 原样转成 SendOnly 2011 RouteLevel ----
+        let mut w = rlinker_core::memorypack::MpWriter::new();
+        w.object_header(Some(6));
+        w.string(Some("B"));
+        w.boolean(true);
+        w.boolean(false);
+        w.boolean(true);
+        w.boolean(false);
+        w.boolean(true);
+        let route_payload = w.into_vec();
+        a.send_only(tm::ROUTE_LEVEL_FORWARD, route_payload.clone()).await;
+        let got = tokio::time::timeout(Duration::from_secs(3), b_in.recv())
+            .await
+            .expect("B 应收到 RouteLevel")
+            .expect("B 入站流不应关");
+        assert_eq!(got.wrap.messenger_id, tm::ROUTE_LEVEL, "转发成 2011 RouteLevel");
+        assert_eq!(got.wrap.payload, route_payload, "载荷原样");
+        assert!(!got.wrap.reply, "SendOnly");
+
+        // ---- 2016 TransportGetForward：对端收到的载荷是 string(请求方) ----
+        let a2 = a.clone();
+        let h = tokio::spawn(async move {
+            a2.send_reply(tm::TRANSPORT_GET_FORWARD, string_payload("B"), Duration::from_secs(5))
+                .await
+        });
+        let got = tokio::time::timeout(Duration::from_secs(3), b_in.recv())
+            .await
+            .expect("B 应收到 TransportGet")
+            .expect("B 入站流不应关");
+        assert_eq!(got.wrap.messenger_id, tm::TRANSPORT_GET);
+        assert_eq!(got.wrap.payload, string_payload("A"), "载荷应是请求方机 ID");
+        assert!(got.wrap.reply, "SendReply");
+        got.respond(RESPONSE_CODE_OK, b"data-get".to_vec());
+        let r = h.await.unwrap();
+        assert_eq!(r.payload.as_slice(), b"data-get", "请求方应拿到对端数据");
+
+        // ---- 2014 NetworkForward / 2020 UpnpGetForward / 2022 UpnpGetLocalForward / 2028 BindIpsForward ----
+        for (fwd, direct) in [
+            (tm::NETWORK_FORWARD, tm::NETWORK),
+            (tm::UPNP_GET_FORWARD, tm::UPNP_GET),
+            (tm::UPNP_GET_LOCAL_FORWARD, tm::UPNP_GET_LOCAL),
+            (tm::BIND_IPS_FORWARD, tm::BIND_IPS),
+        ] {
+            let a2 = a.clone();
+            let h = tokio::spawn(async move {
+                a2.send_reply(fwd, string_payload("B"), Duration::from_secs(5)).await
+            });
+            let got = tokio::time::timeout(Duration::from_secs(3), b_in.recv())
+                .await
+                .expect("B 应收到直连消息")
+                .expect("B 入站流不应关");
+            assert_eq!(got.wrap.messenger_id, direct, "fwd={fwd} 应转成 {direct}");
+            assert!(got.wrap.payload.is_empty(), "直连消息空载荷");
+            got.respond(RESPONSE_CODE_OK, vec![9, 9]);
+            let r = h.await.unwrap();
+            assert_eq!(r.payload.as_slice(), &[9, 9], "原样回给请求方（fwd={fwd}）");
+        }
+
+        // ---- 2018 TransportSetForward：MachineId 被换成请求方（A） ----
+        let mut w = rlinker_core::memorypack::MpWriter::new();
+        w.object_header(Some(2));
+        w.string(Some("B"));
+        w.bytes(&[1, 2, 3, 4]); // 模拟 Data 字节（原样保留）
+        let set_payload = w.into_vec();
+        let a2 = a.clone();
+        let h = tokio::spawn(async move {
+            a2.send_reply(tm::TRANSPORT_SET_FORWARD, set_payload, Duration::from_secs(5))
+                .await
+        });
+        let got = tokio::time::timeout(Duration::from_secs(3), b_in.recv())
+            .await
+            .expect("B 应收到 TransportSet")
+            .expect("B 入站流不应关");
+        assert_eq!(got.wrap.messenger_id, tm::TRANSPORT_SET);
+        let mut w2 = rlinker_core::memorypack::MpWriter::new();
+        w2.object_header(Some(2));
+        w2.string(Some("A"));
+        w2.bytes(&[1, 2, 3, 4]);
+        assert_eq!(got.wrap.payload, w2.into_vec(), "MachineId 应换成请求方，Data 原样");
+        got.respond(RESPONSE_CODE_OK, vec![1]);
+        let r = h.await.unwrap();
+        assert_eq!(r.payload.as_slice(), &[1]);
+
+        // ---- 2024 UpnpAddForward / 2026 UpnpDelForward：原样转发，请求方恒得 [1] ----
+        for (fwd, direct) in [
+            (tm::UPNP_ADD_FORWARD, tm::UPNP_ADD),
+            (tm::UPNP_DEL_FORWARD, tm::UPNP_DEL),
+        ] {
+            let mut w = rlinker_core::memorypack::MpWriter::new();
+            w.string(Some("B"));
+            w.bytes(&[7, 7, 7]);
+            let payload = w.into_vec();
+            let a2 = a.clone();
+            let p2 = payload.clone();
+            let h = tokio::spawn(async move {
+                a2.send_reply(fwd, p2, Duration::from_secs(5)).await
+            });
+            let got = tokio::time::timeout(Duration::from_secs(3), b_in.recv())
+                .await
+                .expect("B 应收到 Upnp 消息")
+                .expect("B 入站流不应关");
+            assert_eq!(got.wrap.messenger_id, direct);
+            assert_eq!(got.wrap.payload, payload, "原样转发");
+            got.respond(RESPONSE_CODE_ERROR, Vec::new());
+            let r = h.await.unwrap();
+            assert_eq!(r.payload.as_slice(), &HELPER_TRUE[..], "恒回 [1]（fwd={fwd}）");
+        }
+
+        // ---- 找不到目标 / 不同组：不回复（C# `TryGet` 失败就直接 return） ----
+        // 不同组：新建 C（other 组）不应被 A 找到
+        let (_c, _c_in) = connect(port, "C").await;
+        let r = tokio::time::timeout(
+            Duration::from_millis(600),
+            a.send_reply(tm::BIND_IPS_FORWARD, string_payload("C"), Duration::from_millis(300)),
+        )
+        .await;
+        assert!(r.is_err() || r.unwrap().code != RESPONSE_CODE_OK, "跨组不应成功回应");
     }
 }
