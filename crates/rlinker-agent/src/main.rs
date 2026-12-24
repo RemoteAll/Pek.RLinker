@@ -39,6 +39,11 @@ fn parse_args() -> AgentConfig {
         // C# DEBUG：`SignInClientServerInfo.SuperKey/SuperPassword = Helper.GlobalString`（"snltty"）
         super_key: "snltty".to_string(),
         super_password: "snltty".to_string(),
+        // C# `SignInClientGroupInfo.Password` 默认是随机 Guid（并持久化到 client.json）；
+        // 本项目无配置文件（纯 CLI），默认空 = 不改写分组（服务端 `IsNullOrWhiteSpace` 跳过）
+        group_password: String::new(),
+        userid: String::new(),
+        avatar: String::new(),
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -62,6 +67,9 @@ fn parse_args() -> AgentConfig {
             "--relay-only" => cfg.relay_only = true,
             "--super-key" => cfg.super_key = args.next().unwrap_or(cfg.super_key),
             "--super-password" => cfg.super_password = args.next().unwrap_or(cfg.super_password),
+            "--group-password" => cfg.group_password = args.next().unwrap_or(cfg.group_password),
+            "--userid" => cfg.userid = args.next().unwrap_or(cfg.userid),
+            "--avatar" => cfg.avatar = args.next().unwrap_or(cfg.avatar),
             _ => {}
         }
     }
@@ -207,28 +215,50 @@ async fn main() -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("无法解析信令服务器地址 {}", config.server_host))?;
     let control_addr = SocketAddr::new(server_ip, config.control_port);
 
-    // 连接信令服务（C# 对齐：先 TLS 握手 + `SignIn_V_1_3_1` 登录，再建旧中继通道）
-    let sign_info = SignInfo {
-        machine_id: config.machine_id.clone(),
-        machine_name: if config.machine_name.is_empty() {
-            config.machine_id.clone()
-        } else {
-            config.machine_name.clone()
-        },
-        group_id: config.group_id.clone(),
-        version: rlinker_core::signin_signal::APP_VERSION.to_string(),
-        // C# `SignInArgsSuperClient.Invoke`：`args.TryAdd("signin-key", Server.SuperKey)` + `"signin-password"`
-        args: vec![
-            ("signin-key".to_string(), config.super_key.clone()),
-            ("signin-password".to_string(), config.super_password.clone()),
-        ],
+    // C# `SignInClientTransfer.SignIn2Server`：发包前先 `signInArgsTransfer.Invoke(host, args)` 组装登录参数
+    // （Top `signin-gpwd` → `signin-key`/`signin-password` → `machineKey`/`machineStr` → `version` → `userid`/`avatar`）
+    let machine_name = if config.machine_name.is_empty() {
+        config.machine_id.clone()
+    } else {
+        config.machine_name.clone()
     };
+    let machine_key = rlinker_rt::sys_id::system_id();
+    let machine_str = rlinker_rt::sys_id::system_str();
+    let sign_args = rlinker_core::signin_signal::signin_client_args(
+        &config.group_password,
+        &config.super_key,
+        &config.super_password,
+        &machine_key,
+        &machine_str,
+        &config.userid,
+        &config.avatar,
+    );
+    log::info!("登录参数：machineStr={machine_str} machineKey={machine_key}");
+    // 连接信令服务（C# 对齐：先 TLS 握手 + `SignIn_V_1_3_1` 登录，再建旧中继通道）
     // C# `SignInClientTransfer.SignInTask`（`SetIntervalLong(..., 10000)`）未连接分支：连不上就每 10s 重试，
     // 直到成功（此前本项目首次失败直接 `?` 退出，服务端晚起就再也连不上）
     let (signal, mut events) = {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
+            let args = match &sign_args {
+                Ok(v) => v.clone(),
+                Err(e) => {
+                    log::error!(
+                        "登录参数组装失败（第 {attempt} 次）：{e}；{}s 后重试",
+                        SIGNIN_RETRY_INTERVAL.as_secs()
+                    );
+                    tokio::time::sleep(SIGNIN_RETRY_INTERVAL).await;
+                    continue;
+                }
+            };
+            let sign_info = SignInfo {
+                machine_id: config.machine_id.clone(),
+                machine_name: machine_name.clone(),
+                group_id: config.group_id.clone(),
+                version: rlinker_core::signin_signal::APP_VERSION.to_string(),
+                args,
+            };
             match signaling::connect(control_addr, &sign_info).await {
                 Ok(v) => break v,
                 Err(e) => {
@@ -279,7 +309,7 @@ async fn main() -> anyhow::Result<()> {
         config.beacon_port,
         Some(StunServer::new(server_ip.to_string(), config.beacon_port)),
     );
-    transfer.machine_name = sign_info.machine_name.clone();
+    transfer.machine_name = machine_name.clone();
     transfer.local_ip = net::egress_local_ip(control_addr).await;
     if let Some(ip) = transfer.local_ip {
         log::info!("egress local ip: {ip}");

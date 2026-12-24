@@ -47,6 +47,15 @@ pub struct AgentConfig {
     /// C# `SignInClientServerInfo.SuperPassword`（登录 args `signin-password`）
     #[serde(default)]
     pub super_password: String,
+    /// C# `SignInClientGroupInfo.Password`（登录 args `signin-gpwd`；非空白 → 服务端把分组改写成 `{group}->{pwd}`）
+    #[serde(default)]
+    pub group_password: String,
+    /// C# `SignInClientServerInfo.UserId`（登录 args `userid`）
+    #[serde(default)]
+    pub userid: String,
+    /// C# `SignInClientStore.Avatar`（登录 args `avatar`）
+    #[serde(default)]
+    pub avatar: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

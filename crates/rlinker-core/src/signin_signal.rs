@@ -773,6 +773,47 @@ pub fn signin_version_compare(v1: &str, v2: &str, abs: bool) -> i32 {
     }
 }
 
+/// C# `SignInArgsMachineKeyClient.Invoke` 取不到唯一编号时的返回串（`SignInArgsTransfer.Invoke` 遇非空白即失败）。
+pub const SIGNIN_ARG_MACHINE_KEY_FAIL: &str = "get machine key fail";
+
+/// 对应 C# `SignInArgsTransfer.Invoke(host, args)`：客户端登录参数，按 `SignInArgsLevel` 降序
+/// （`OrderByDescending` 是稳定排序，同 Level 保持注册顺序），`args.TryAdd` 语义 = 同键只留第一个：
+/// 1. Top `SignInArgsGroupPasswordClient` → `signin-gpwd`；
+/// 2. Default `SignInArgsSuperClient` → `signin-key` + `signin-password`；
+/// 3. Default `SignInArgsMachineKeyClient` → `machineKey` + `machineStr`（`machineKey` 空白 → `Err("get machine key fail")`）；
+/// 4. Default `SignInArgsVersionClient` → `version`；
+/// 5. Default `SignInArgsUserIdClient` → `userid` + `avatar`。
+/// 未移植：`SignInArgsAction`（Bottom，JSON 规则）、`SignInArgsNet`（`tunnelNet`，经纬度 JSON）。
+pub fn signin_client_args(
+    group_password: &str,
+    super_key: &str,
+    super_password: &str,
+    machine_key: &str,
+    machine_str: &str,
+    userid: &str,
+    avatar: &str,
+) -> Result<Vec<(String, String)>, String> {
+    if machine_key.trim().is_empty() {
+        return Err(SIGNIN_ARG_MACHINE_KEY_FAIL.to_string());
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (k, v) in [
+        ("signin-gpwd", group_password),
+        ("signin-key", super_key),
+        ("signin-password", super_password),
+        ("machineKey", machine_key),
+        ("machineStr", machine_str),
+        ("version", APP_VERSION),
+        ("userid", userid),
+        ("avatar", avatar),
+    ] {
+        if !out.iter().any(|(k2, _)| k2 == k) {
+            out.push((k.to_string(), v.to_string()));
+        }
+    }
+    Ok(out)
+}
+
 /// 新机 ID（对齐 C# `SignInServerStore.NewId()` → MongoDB `ObjectId.NewObjectId().ToString()`）：
 /// 24 位小写十六进制 = 4 字节秒级时间戳 + 5 字节进程随机 + 3 字节计数器（均大端）。
 pub fn new_object_id(now_secs: u32, random5: [u8; 5], counter: u32) -> String {
@@ -790,6 +831,35 @@ mod tests {
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// 客户端登录参数：键序 = C# `SignInArgsTransfer.Invoke` 的 Level 降序（Top 先），空 machineKey → 固定文案。
+    #[test]
+    fn signin_client_args_match_csharp_order() {
+        let a = signin_client_args("p1", "k", "p", "mk", "windows-11-any", "u1", "av").unwrap();
+        let keys: Vec<&str> = a.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "signin-gpwd", "signin-key", "signin-password", "machineKey", "machineStr",
+                "version", "userid", "avatar"
+            ]
+        );
+        assert_eq!(a.iter().find(|(k, _)| k == "version").unwrap().1, APP_VERSION);
+        assert_eq!(a.iter().find(|(k, _)| k == "signin-gpwd").unwrap().1, "p1");
+        assert_eq!(a.iter().find(|(k, _)| k == "machineStr").unwrap().1, "windows-11-any");
+        // 空白 machineKey → C# `SignInArgsMachineKeyClient` 的失败文案（`IsNullOrWhiteSpace`）
+        assert_eq!(
+            signin_client_args("", "k", "p", "", "", "u1", "av"),
+            Err("get machine key fail".to_string())
+        );
+        assert_eq!(
+            signin_client_args("", "k", "p", "  ", "", "u1", "av"),
+            Err("get machine key fail".to_string())
+        );
+        // 空 gpwd 照发（服务端空白不改写分组）
+        let b = signin_client_args("", "k", "p", "mk", "s", "", "").unwrap();
+        assert_eq!(b.iter().find(|(k, _)| k == "signin-gpwd").unwrap().1, "");
     }
 
     /// C# `VersionHelper.Compare` 实测值（artifacts/vcheck 用真 `VersionHelper.cs` 跑出来的）。
