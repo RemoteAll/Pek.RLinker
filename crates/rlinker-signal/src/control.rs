@@ -103,6 +103,10 @@ use tokio::sync::{oneshot, Notify};
 use tokio_rustls::TlsAcceptor;
 
 /// 首字节：C# `ResolverType.Messenger` = 1。
+/// C# `ResolverType.Wan`(0)：`TunnelServerWanResolver` —— 回客户端公网 `IP:端口`（XOR 0xFF）
+const RESOLVER_TYPE_WAN: u8 = 0;
+/// C# `ResolverType.RelayReport`(7)：`RelayServerReportResolver` —— 1 字节长度 + key，再转 messenger
+const RESOLVER_TYPE_RELAY_REPORT: u8 = 7;
 const RESOLVER_TYPE_MESSENGER: u8 = 1;
 /// 首字节：C# `ResolverType.Relay` = 2（**中继节点与 messenger 共用控制端口**，靠首字节分流；
 /// C# `TcpServer` 同：`RelayServerResolver` 挂在 `ServicePort` 上；C# 客户端 `GetEndpoint` 把回环节点地址
@@ -1136,6 +1140,10 @@ pub struct SignalState {
     flow_relay: Arc<rlinker_core::flow_stats::FlowStats>,
     /// C# `linker.messenger.flow.FlowReverse`（内网穿透字节统计：2704 用）
     flow_reverse: Arc<rlinker_core::flow_stats::FlowStats>,
+    /// C# `linker.messenger.flow.RelayReportFlow`（`ResolverType.RelayReport` 的收发字节）
+    flow_relay_report: Arc<rlinker_core::flow_stats::FlowStats>,
+    /// C# `linker.messenger.flow.FlowExternal`（`ResolverType.Wan` 的收发字节）
+    flow_external: Arc<rlinker_core::flow_stats::FlowStats>,
     /// C# `linker.messenger.flow.FlowMessenger`（按 messenger id 的收发字节 + 秒表：2702/2706 用）
     flow_messenger: Arc<rlinker_core::flow_stats::MessengerFlowStats>,
     /// C# `FlowResolver`（其它服务器上报的城市汇总：2705 Citys 用）
@@ -1165,6 +1173,12 @@ impl SignalState {
         ));
         let flow_reverse = Arc::new(rlinker_core::flow_stats::FlowStats::new(
             rlinker_core::flow_stats::FlowKind::Reverse,
+        ));
+        let flow_relay_report = Arc::new(rlinker_core::flow_stats::FlowStats::new(
+            rlinker_core::flow_stats::FlowKind::RelayReport,
+        ));
+        let flow_external = Arc::new(rlinker_core::flow_stats::FlowStats::new(
+            rlinker_core::flow_stats::FlowKind::External,
         ));
         let flow_messenger = Arc::new(rlinker_core::flow_stats::MessengerFlowStats::new());
         let flow_resolver = Arc::new(rlinker_core::flow_stats::FlowResolverStats::new());
@@ -1200,6 +1214,8 @@ impl SignalState {
             white_list,
             flow_relay,
             flow_reverse,
+            flow_relay_report,
+            flow_external,
             flow_messenger,
             flow_resolver,
             // C# `Config.cs:62-63` 默认都是 true
@@ -1566,6 +1582,20 @@ pub fn spawn_flow_report_listener(state: SignalState, host: String, port: u16) {
                     match sock.recv_from(&mut buf).await {
                         Ok((n, from)) => {
                             let data = &buf[..n];
+                            if n == 0 {
+                                continue;
+                            }
+                            // C# `ResolverType.Wan`(0)：UDP 版 —— `TunnelServerWanResolver.Resolve(socket, ep, memory)`
+                            // （`Add(memory.Length, 0)` → 回 `BuildSendData(ep)` → `Add(0, send.Length)`）
+                            if data[0] == RESOLVER_TYPE_WAN {
+                                state.flow_external.add_bytes(n as i64, 0);
+                                let reply = wan_resolver_reply(from.ip(), from.port());
+                                state.flow_external.add_bytes(0, reply.len() as i64);
+                                if let Err(e) = sock.send_to(&reply, from).await {
+                                    log::debug!("Wan resolver（UDP）回写失败（{from}）: {e}");
+                                }
+                                continue;
+                            }
                             if n < 9 || data[0] != 6 {
                                 continue;
                             }
@@ -1597,6 +1627,53 @@ pub fn spawn_flow_report_listener(state: SignalState, host: String, port: u16) {
             ),
         }
     });
+}
+
+/// C# `TunnelServerWanResolver.BuildSendData(data, ep)`：
+/// `[family][ip 字节][port u16 LE]` 逐字节 `^ 0xFF`，尾部拼 `Sha256(TickCount64 字符串)` 的前
+/// `Random(16..32)` 个 hex 字符（防网改写外网 IP）。
+fn wan_resolver_reply(ip: std::net::IpAddr, port: u16) -> Vec<u8> {
+    // C# `ep.MapToIPv4()`：v4 原样；v4-mapped 取映射地址；其余 v6 取低 32 位
+    let v4: [u8; 4] = match ip {
+        std::net::IpAddr::V4(v4) => v4.octets(),
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.octets(),
+            None => {
+                let s = v6.segments();
+                [
+                    (s[6] >> 8) as u8,
+                    (s[6] & 0xff) as u8,
+                    (s[7] >> 8) as u8,
+                    (s[7] & 0xff) as u8,
+                ]
+            }
+        },
+    };
+    let mut out = Vec::with_capacity(1 + 4 + 2 + 32);
+    out.push(2u8); // AddressFamily.InterNetwork
+    out.extend_from_slice(&v4);
+    out.extend_from_slice(&port.to_le_bytes());
+    for b in out.iter_mut() {
+        *b ^= 0xFF;
+    }
+    // C# `Environment.TickCount64.ToString().Sha256().SubStr(0, new Random().Next(16, 32))`
+    let tail_len = 16 + (rand_u32() as usize % 17); // 16..=32
+    let mut body = out;
+    body.extend_from_slice(sha256_hex_tick().as_bytes()[..tail_len].as_ref());
+    body
+}
+
+/// `Sha256(TickCount64 十进制字符串)` 的 hex（C# `Environment.TickCount64.ToString().Sha256()`）。
+fn sha256_hex_tick() -> String {
+    use sha2::{Digest, Sha256};
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    // C# `TickCount64` = 开机毫秒；这里取「开机以来毫秒」的近似（用途只是随机尾巴）
+    let text = format!("{ms}");
+    let digest = Sha256::digest(text.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn now_secs() -> i64 {
@@ -1954,6 +2031,43 @@ async fn handle_client(stream: TcpStream, peer: SocketAddr, acceptor: TlsAccepto
         }
     }
     match first[0] {
+        RESOLVER_TYPE_WAN => {
+            // C# `TunnelServerWanResolver.Resolve(socket, memory)`：回本端观测到的公网 `IP:端口`
+            // （XOR 0xFF + 随机 SHA256 尾巴防网关改写），计 `FlowExternal`（`Add(memory.Length, 0)` + `Add(0, send.Length)`）
+            state.flow_external.add_bytes(1, 0);
+            let reply = wan_resolver_reply(peer.ip(), peer.port());
+            use tokio::io::AsyncWriteExt;
+            let mut stream = stream;
+            state.flow_external.add_bytes(0, reply.len() as i64);
+            if let Err(e) = stream.write_all(&reply).await {
+                log::debug!("Wan resolver 回写失败（{peer}）: {e}");
+            }
+            let _ = stream.shutdown().await;
+        }
+        RESOLVER_TYPE_RELAY_REPORT => {
+            // C# `RelayServerReportResolver.Resolve`：先读 1 字节长度 + 该长度的 key 字符串
+            // （`Add(memory.Length, length)`），随后 `messengerResolver.BeginReceiveServer(socket, EmptyArray)`
+            use tokio::io::AsyncReadExt;
+            let mut stream = stream;
+            let mut len = [0u8; 1];
+            if stream.read_exact(&mut len).await.is_err() {
+                return;
+            }
+            let mut key = vec![0u8; len[0] as usize];
+            if stream.read_exact(&mut key).await.is_err() {
+                return;
+            }
+            // C# `Add(memory.Length, length)`：收 = 首字节 + 长度字节 + key，发 = 0
+            state
+                .flow_relay_report
+                .add_bytes(1 + 1 + key.len() as i64, 0);
+            log::debug!(
+                "RelayReport resolver（{peer}）：key={:?}（{} 字节）→ 转 messenger",
+                String::from_utf8_lossy(&key),
+                key.len()
+            );
+            handle_messenger(stream, peer, acceptor, state).await;
+        }
         RESOLVER_TYPE_MESSENGER => handle_messenger(stream, peer, acceptor, state).await,
         // C# `NodeConnectionResolver.Resolve` → `messengerResolver.BeginReceiveServer(socket, EmptyArray)`：
         // 与 messenger 同一条握手（TLS）+ 同一套消息（2134 SignIn / 2147 Masters ...）
@@ -3101,6 +3215,22 @@ async fn handle_messenger(
                     fl::FlowItemInfo {
                         receive_bytes: rr,
                         sendt_bytes: rs,
+                    },
+                ));
+                let (lr, ls) = state.flow_relay_report.totals();
+                items.push((
+                    "RelayReport".to_string(),
+                    fl::FlowItemInfo {
+                        receive_bytes: lr,
+                        sendt_bytes: ls,
+                    },
+                ));
+                let (er, es) = state.flow_external.totals();
+                items.push((
+                    "External".to_string(),
+                    fl::FlowItemInfo {
+                        receive_bytes: er,
+                        sendt_bytes: es,
                     },
                 ));
                 let (vr, vs) = state.flow_reverse.totals();
@@ -7934,6 +8064,138 @@ mod tests {
     /// 第 69 步：rt 客户端侧 signin 方法（`SignalClient::signin_*`）对着本服务的端到端往返
     /// （`CheckSuper` / `Names` / `Ids` / `List` / `Online` / `NewId` / `Exp` / `Offlines` /
     /// `Exists` / `UserIds` / `SetOrder` / `Delete`）。
+    /// 第 106 步：`ResolverType.Wan`(0) —— C# `TunnelServerWanResolver`（TCP 与 UDP 两条路）：
+    /// 回 XOR 0xFF 的 `[family][ip][port]` + SHA256 尾巴；`FlowExternal` 记了收发字节。
+    #[tokio::test]
+    async fn wan_resolver_replies_public_endpoint_tcp_and_udp() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn unpack(buf: &[u8]) -> (u8, [u8; 4], u16) {
+            let dec: Vec<u8> = buf[..7].iter().map(|b| b ^ 0xFF).collect();
+            (
+                dec[0],
+                [dec[1], dec[2], dec[3], dec[4]],
+                u16::from_le_bytes([dec[5], dec[6]]),
+            )
+        }
+
+        let acceptor = rlinker_rt::tls::acceptor().unwrap();
+        let state = SignalState::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let st = state.clone();
+        tokio::spawn(async move {
+            serve(listener, acceptor, st).await;
+        });
+
+        // ---- TCP：C# `TunnelWanPortProtocolLinkerTcp.GetAsync` 的报文 ----
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let local_port = s.local_addr().unwrap().port();
+        let mut payload = vec![0u8; 2 + 20];
+        payload[0] = 0; // ResolverType.Wan
+        payload[1] = 7;
+        s.write_all(&payload).await.unwrap();
+        let mut buf = vec![0u8; 256];
+        let mut n = 0usize;
+        while n < 7 + 16 {
+            let k = s.read(&mut buf[n..]).await.unwrap();
+            if k == 0 {
+                break;
+            }
+            n += k;
+        }
+        assert!(n >= 7 + 16, "Wan 回包太短：{n}");
+        let (family, ip, p) = unpack(&buf[..n]);
+        assert_eq!(family, 2, "AddressFamily.InterNetwork");
+        assert_eq!(ip, [127, 0, 0, 1]);
+        assert_eq!(p, local_port, "应回客户端自己的源端口");
+        let (r, w) = state.flow_external.totals();
+        assert!(r > 0 && w > 0, "FlowExternal 应有收发字节：{r}/{w}");
+
+        // ---- UDP：C# `TunnelWanPortProtocolLinkerUdp.GetAsync` ----
+        let probe = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let uport = probe.local_addr().unwrap().port();
+        drop(probe);
+        spawn_flow_report_listener(state.clone(), "127.0.0.1".to_string(), uport);
+        let cli = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cli_local = cli.local_addr().unwrap();
+        let mut up = vec![0u8; 2 + 20];
+        up[0] = 0;
+        up[1] = 3;
+        cli.send_to(&up, ("127.0.0.1", uport)).await.unwrap();
+        let mut ubuf = vec![0u8; 256];
+        let (un, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            cli.recv_from(&mut ubuf),
+        )
+        .await
+        .expect("UDP Wan 应有回包")
+        .unwrap();
+        assert!(un >= 7 + 16, "UDP Wan 回包太短：{un}");
+        let (ufamily, uip, uport_reply) = unpack(&ubuf[..un]);
+        assert_eq!(ufamily, 2);
+        assert_eq!(uip, [127, 0, 0, 1]);
+        assert_eq!(uport_reply, cli_local.port(), "UDP 应回客户端自己的源端口");
+    }
+
+    /// 第 106 步：`ResolverType.RelayReport`(7) —— C# `RelayServerReportResolver`：
+    /// 读 1 字节长度 + key 字符串后交给 `messengerResolver.BeginReceiveServer`（TLS 握手）；
+    /// `FlowRelayReport` 记收到的字节。
+    #[tokio::test]
+    async fn relay_report_resolver_reads_key_then_hands_to_messenger() {
+        use tokio::io::AsyncWriteExt;
+
+        let acceptor = rlinker_rt::tls::acceptor().unwrap();
+        let state = SignalState::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let st = state.clone();
+        tokio::spawn(async move {
+            serve(listener, acceptor, st).await;
+        });
+
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(&[7u8, 3, b'k', b'e', b'y']).await.unwrap();
+        let connector = rlinker_rt::tls::connector().unwrap();
+        let tls = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            connector.connect(rlinker_rt::tls::server_name(), s),
+        )
+        .await
+        .expect("TLS 握手不应超时");
+        assert!(
+            tls.is_ok(),
+            "RelayReport 前缀之后应转 messenger（TLS 握手成功）：{:?}",
+            tls.err()
+        );
+        let (r, _s) = state.flow_relay_report.totals();
+        assert_eq!(r, 5, "FlowRelayReport 收字节 = 首字节 + 长度字节 + key(3)");
+
+        // `2701 List`（C# `flowTransfer.GetFlows()`）：新补的两个 IFlow 项要在表里，顺序照 C# `AddFlows`
+        let (client, _ev) = rlinker_rt::signaling::connect(
+            format!("127.0.0.1:{port}").parse().unwrap(),
+            &rlinker_core::signin_signal::SignInfo {
+                machine_id: "F".to_string(),
+                machine_name: "F-pc".to_string(),
+                group_id: "default".to_string(),
+                version: APP_VERSION.to_string(),
+                args: vec![
+                    ("signin-key".to_string(), "no-key".to_string()),
+                    ("signin-password".to_string(), "no-pwd".to_string()),
+                ],
+            },
+        )
+        .await
+        .expect("客户端登录应成功");
+        let info = client.flow_list().await;
+        let names: Vec<&str> = info.items.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["Messenger", "Relay", "RelayReport", "External", "Reverse", "flow", "_"],
+            "2701 List 的 flow 项应含 RelayReport / External"
+        );
+    }
+
     /// 第 105 步：relay 客户端 6 个 Forward（`2140 UpdateForward` / `2144 UpgradeForward` /
     /// `2146 MastersForward` / `2148 DenysForward` / `2150 DenysAddForward` / `2152 DenysDelForward`）——
     /// 客户端（rt `SignalClient::relay_*_forward`）登入**主控** → 主控经可管理 Node 边转发到**节点**。

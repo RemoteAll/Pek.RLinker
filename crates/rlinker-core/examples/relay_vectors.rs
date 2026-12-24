@@ -78,6 +78,7 @@ fn main() {
         public: true,
         last_ticks: 123456,
         manageable: false,
+        delay: 0,
         share_key: String::new(),
     };
     let nbytes = node.serialize();
@@ -133,6 +134,7 @@ fn main() {
         public: false,
         last_ticks: 0,
         manageable: false,
+        delay: 0,
         share_key: String::new(),
     };
     emit("relay.node.udp_hex", &hex(&p.serialize()));

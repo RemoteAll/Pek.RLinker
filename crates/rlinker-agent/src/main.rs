@@ -423,6 +423,14 @@ async fn main() -> anyhow::Result<()> {
         config: Mutex::new(config.clone()),
         // C# `IRelayClientStore`（`DefaultNodeId` 默认空 / `DefaultProtocol` 默认 `None`=0）
         relay_default: Mutex::new((String::new(), 0u8)),
+        // C# `RelayClientTestTransfer`：`Nodes` 缓存 + `lastTicksManager`（构造即 tick → 首轮必刷新）
+        relay_nodes: Mutex::new(Vec::new()),
+        relay_subscribe_ms: std::sync::atomic::AtomicU64::new(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+        ),
         // C# `SignInClientTransfer.ReSignIn()` 要重组的登录上下文（第 104 步）
         signin_ctx: Mutex::new(Some(web::SignInCtx {
             control_addr,
@@ -884,6 +892,42 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    // 中继节点订阅（C# `RelayClientTestTransfer.TestTask`：`SetIntervalLong(..., 3000)`）——
+    // 只在「最近 3s 有人看（`/api/relay/subscribe` 刷新过时间戳）」或「表为空」时才 `2105 Nodes` 拉表，
+    // 再逐节点 ping 1000ms 填 `Delay`（`c.Delay = rtt / -1`）。
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let touched = now.saturating_sub(
+                    st.relay_subscribe_ms.load(std::sync::atomic::Ordering::Relaxed),
+                ) <= 3000;
+                let empty = st.relay_nodes.lock().unwrap().is_empty();
+                if !(touched || empty) {
+                    continue;
+                }
+                let Some(t) = st.get_transfer() else {
+                    continue;
+                };
+                let mut nodes = t.signal.relay_nodes().await;
+                let signal_ip = *st.signal_ip.lock().unwrap();
+                for n in nodes.iter_mut() {
+                    n.delay = web::relay_node_ping_delay(&n.host, signal_ip, n.delay).await;
+                }
+                log::debug!(
+                    "relay 节点订阅：{} 个节点（delay={:?}）",
+                    nodes.len(),
+                    nodes.iter().map(|n| n.delay).collect::<Vec<_>>()
+                );
+                *st.relay_nodes.lock().unwrap() = nodes;
+            }
+        });
+    }
     // 租约续期（C# `LeaseClientTreansfer.LeaseExpTask`：每 60s 发一次 `LeaseExp`）
     {
         let st = state.clone();

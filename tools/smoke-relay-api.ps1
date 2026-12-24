@@ -92,6 +92,21 @@ foreach ($case in @(
     } catch { Write-Output ("$($case.p)-ERR: " + $_.Exception.Message); $ok = $false }
 }
 
+# 5) 第 106 步：`/api/relay/subscribe`（C# `RelayClientTestTransfer`）—— 回缓存的节点表（含 ping 出来的 `delay`），
+#    并刷新「有人在看」时间戳（3s 任务据此去 `2105` 拉表 + ping）
+try {
+    $sub = (Invoke-WebRequest -Uri 'http://127.0.0.1:18650/api/relay/subscribe' -Headers $hdr -TimeoutSec 10 -UseBasicParsing).Content
+    Write-Output ("SUBSCRIBE: " + $sub)
+    if ($sub -match '"ok":true' -and $sub -match '"nodes":\[') { Write-Output 'SUBSCRIBE-OK' } else { Write-Output 'SUBSCRIBE-FAIL'; $ok = $false }
+} catch { Write-Output ("SUBSCRIBE-ERR: " + $_.Exception.Message); $ok = $false }
+
+# 6) 第 106 步：`2701 List`（flow 项）应含新补的 RelayReport / External（agent `/api/flow/getflows`）
+try {
+    $fl = (Invoke-WebRequest -Uri 'http://127.0.0.1:18650/api/flow/getflows' -Headers $hdr -TimeoutSec 10 -UseBasicParsing).Content
+    Write-Output ("FLOWLIST: " + $fl)
+    if ($fl -match 'RelayReport' -and $fl -match 'External') { Write-Output 'FLOWLIST-OK' } else { Write-Output 'FLOWLIST-FAIL'; $ok = $false }
+} catch { Write-Output ("FLOWLIST-ERR: " + $_.Exception.Message); $ok = $false }
+
 foreach ($p in @($a, $b, $sig)) {
     try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
 }

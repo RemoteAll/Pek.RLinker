@@ -139,6 +139,9 @@ pub struct RelayServerNodeStoreInfo {
     pub public: bool,
     pub last_ticks: i64,
     pub manageable: bool,
+    /// C# `RelayServerNodeStoreInfo.Delay`（继承自 `RelayServerNodeReportInfo`；**不上线**——
+    /// 客户端 `RelayClientTestTransfer` ping 后填，`/api/relay/subscribe` 回的就是带 Delay 的缓存表）
+    pub delay: i32,
     /// C# `RelayServerNodeStoreInfo.ShareKey`（**不上线**：formatter 只写 20 个成员）
     pub share_key: String,
 }
@@ -197,7 +200,8 @@ impl RelayServerNodeStoreInfo {
             public: r.boolean()?,
             last_ticks: r.i64()?,
             manageable: r.boolean()?,
-            // 不上线（C# formatter 不写 ShareKey）
+            // 不上线（C# formatter 不写 Delay / ShareKey）：Delay 由客户端 ping 后填
+            delay: 0,
             share_key: String::new(),
         }))
     }
@@ -1381,6 +1385,7 @@ mod tests {
             public: true,
             last_ticks: 123456,
             manageable: false,
+            delay: 0,
             share_key: String::new(),
         };
         let ask = RelayAskResultInfo {

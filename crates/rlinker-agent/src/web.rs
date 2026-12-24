@@ -427,7 +427,7 @@ pub async fn run_forward_test(wrap: &mut rlinker_core::tuntap_signal::ForwardTes
     }
 }
 
-/// `RelayServerNodeStoreInfo` → JSON（`/api/relay/*` 用）。
+/// `RelayServerNodeStoreInfo` → JSON（`/api/relay/*` 用；`delay` 是客户端 ping 的结果，不上线）。
 fn relay_node_json(n: &rlinker_core::relay_signal::RelayServerNodeStoreInfo) -> serde_json::Value {
     serde_json::json!({
         "node_id": n.node_id,
@@ -435,7 +435,61 @@ fn relay_node_json(n: &rlinker_core::relay_signal::RelayServerNodeStoreInfo) -> 
         "host": n.host,
         "protocol": n.protocol,
         "bandwidth_each": n.bandwidth_each,
+        "delay": n.delay,
     })
+}
+
+/// C# `NetworkHelper.GetEndPoint(host, 1802)`：`host` 或 `host:port` → `(域名/IP, 端口)`（不解析域名）。
+fn split_host_port(host: &str, default_port: u16) -> (String, u16) {
+    let parts: Vec<&str> = host.split(':').collect();
+    if parts.len() == 2 {
+        (
+            parts[..parts.len() - 1].join(":"),
+            parts[1].parse::<u16>().unwrap_or(default_port),
+        )
+    } else {
+        (host.to_string(), default_port)
+    }
+}
+
+/// C# `RelayClientTestTransfer.TaskRelay` 里的单节点 ping：
+/// `GetEndPoint(c.Host, 1802)` → 地址是 `Any`/`Loopback` 时用**信令服务器地址**（`signInClientState.Connection.Address`）
+/// → `ping 1000ms` → `Delay = rtt`（失败 `-1`；解析/解析域名失败保持原值，同 C# `catch {}`）。
+pub(crate) async fn relay_node_ping_delay(
+    host: &str,
+    signal_ip: Option<std::net::IpAddr>,
+    keep: i32,
+) -> i32 {
+    let (domain, _port) = split_host_port(host, 1802);
+    let ip = match domain.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip,
+        Err(_) => match tokio::net::lookup_host((domain.as_str(), 0)).await {
+            Ok(mut it) => match it.next() {
+                Some(a) => a.ip(),
+                None => return keep,
+            },
+            Err(_) => return keep,
+        },
+    };
+    let ip = match ip {
+        std::net::IpAddr::V4(v4) if v4.is_unspecified() || v4.is_loopback() => match signal_ip {
+            Some(sip) => sip,
+            None => return keep,
+        },
+        std::net::IpAddr::V6(v6) if v6.is_unspecified() || v6.is_loopback() => match signal_ip {
+            Some(sip) => sip,
+            None => return keep,
+        },
+        other => other,
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => match rlinker_rt::icmp::ping(v4, 1000).await {
+            Some(rtt) => rtt as i32,
+            None => -1,
+        },
+        // C# `Ping` 支持 v6；本项目 `rt::icmp::ping` 只有 v4 → 记 -1（等同 ping 不通）
+        std::net::IpAddr::V6(_) => -1,
+    }
 }
 
 /// JSON → `RelayServerNodeStoreInfo`（`/api/relay/update` 用；键名与 [`relay_node_json`] 一致，字段可省）。
@@ -467,6 +521,7 @@ fn relay_node_from_json(v: &serde_json::Value) -> rlinker_core::relay_signal::Re
         public: b("public"),
         last_ticks: i64v("last_ticks"),
         manageable: b("manageable"),
+        delay: i("delay"),
         share_key: String::new(),
     }
 }
@@ -1338,6 +1393,11 @@ pub struct AppState {
     pub signin_ctx: Mutex<Option<SignInCtx>>,
     /// C# `IRelayClientStore`（`DefaultNodeId` / `DefaultProtocol`；`RelaySyncDefault` 同步的就是它）
     pub relay_default: Mutex<(String, u8)>,
+    /// C# `RelayClientTestTransfer.Nodes`（`2105` 拉回来的节点表 + 逐节点 ping 的 `Delay`；`/api/relay/subscribe` 回它）
+    pub relay_nodes: Mutex<Vec<rlinker_core::relay_signal::RelayServerNodeStoreInfo>>,
+    /// C# `RelayClientTestTransfer.lastTicksManager`（毫秒）：`/api/relay/subscribe` 时刷新，
+    /// 3s 任务只在「最近 3s 有人看」或「表为空」时才去拉节点（`DiffLessEqual(3000) || Nodes.Count <= 0`）
+    pub relay_subscribe_ms: std::sync::atomic::AtomicU64,
     pub token: String,
 }
 
@@ -2794,6 +2854,22 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
             return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
         };
         let nodes = t.signal.relay_nodes().await;
+        let resp = serde_json::json!({
+            "ok": true,
+            "nodes": nodes.iter().map(relay_node_json).collect::<Vec<_>>(),
+        });
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "GET" && path == "/api/relay/subscribe" {
+        // C# `RelayApiController.Subscribe` → `relayTestTransfer.Subscribe()`（刷新「有人在看」时间戳）
+        // + 回 `relayTestTransfer.Nodes`（2105 的缓存表，含 ping 出来的 `Delay`）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        state
+            .relay_subscribe_ms
+            .store(now_ms().max(0) as u64, std::sync::atomic::Ordering::Relaxed);
+        let nodes = state.relay_nodes.lock().unwrap().clone();
         let resp = serde_json::json!({
             "ok": true,
             "nodes": nodes.iter().map(relay_node_json).collect::<Vec<_>>(),
@@ -6983,6 +7059,30 @@ loadAll();
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 第 106 步：C# `NetworkHelper.GetEndPoint(host, 1802)` 的 host 拆分 ——
+    /// 无 `:` → 默认端口 1802；`host:port` → 取该端口（C# `hostArr.Length == 2` 才拆）。
+    #[test]
+    fn relay_host_split_matches_csharp_get_endpoint() {
+        assert_eq!(
+            split_host_port("1.2.3.4", 1802),
+            ("1.2.3.4".to_string(), 1802)
+        );
+        assert_eq!(
+            split_host_port("1.2.3.4:1900", 1802),
+            ("1.2.3.4".to_string(), 1900)
+        );
+        assert_eq!(
+            split_host_port("relay.example.com", 1802),
+            ("relay.example.com".to_string(), 1802)
+        );
+        assert_eq!(
+            split_host_port("relay.example.com:1803", 1802),
+            ("relay.example.com".to_string(), 1803)
+        );
+        // C# `host.Split(':')` 长度不是 2 时不拆（IPv6 字面量走这一支）
+        assert_eq!(split_host_port("::1", 1802), ("::1".to_string(), 1802));
+    }
 
     /// `/api/updater/*` 的 JSON 帮手：字段名跟 C# DTO 的 7 个成员一一对应（蛇形）；
     /// `UpdaterConfirmInfo` / `param.Content` 的解析容错。

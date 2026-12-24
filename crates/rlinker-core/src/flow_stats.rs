@@ -24,6 +24,10 @@ pub enum FlowKind {
     Forward,
     Socks5,
     Tunnel,
+    /// C# `RelayReportFlow`（`FlowName = "RelayReport"`：`ResolverType.RelayReport` 的收发字节）
+    RelayReport,
+    /// C# `FlowExternal`（`FlowName = "External"`：`ResolverType.Wan` 的收发字节）
+    External,
 }
 
 impl FlowKind {
@@ -35,6 +39,8 @@ impl FlowKind {
             FlowKind::Forward => "Forward",
             FlowKind::Socks5 => "Socks5",
             FlowKind::Tunnel => "Tunnel",
+            FlowKind::RelayReport => "RelayReport",
+            FlowKind::External => "External",
         }
     }
 }
@@ -222,6 +228,14 @@ impl FlowStats {
             it.mode = mode;
         }
         it.receive_bytes += 1;
+    }
+
+    /// C# `FlowExternal.Add` / `RelayReportFlow.Add`：只有汇总收发，**没有明细项**
+    /// （`GetItems() => string.Empty`）。
+    pub fn add_bytes(&self, recv: i64, sent: i64) {
+        let mut g = self.inner.lock().unwrap();
+        g.receive_bytes += recv;
+        g.sendt_bytes += sent;
     }
 
     /// C# `FlowXxx.GetFlows(requestInfo)`：过滤 + 排序 + `Skip((Page-1)*PageSize).Take(PageSize)`；
@@ -479,6 +493,20 @@ mod tests {
             order,
             order_type,
         }
+    }
+
+    /// 第 106 步：`FlowKind::RelayReport` / `External`（C# `RelayReportFlow` / `FlowExternal`）——
+    /// FlowName 就是 `GetFlows()` 的 key；`add_bytes` 只累汇总、不出明细项（C# `GetItems() => ""`）。
+    #[test]
+    fn external_and_relay_report_flow_kinds_match_csharp() {
+        assert_eq!(FlowKind::RelayReport.name(), "RelayReport");
+        assert_eq!(FlowKind::External.name(), "External");
+        let f = FlowStats::new(FlowKind::External);
+        f.add_bytes(10, 3);
+        f.add_bytes(5, 0);
+        assert_eq!(f.totals(), (15, 3));
+        let page = f.get_flows(&FlowQuery::default());
+        assert_eq!(page.count, 0, "这两个 flow 没有明细项（C# GetItems 为空串）");
     }
 
     #[test]

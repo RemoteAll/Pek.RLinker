@@ -81,7 +81,7 @@
    - ~~`TunnelFlowItemInfo.Direction/Mode` 恒 0~~ ✅ 第 93 步已修（`TunnelConn` 加 `direction/mode/type_` 并在 `Transfer` 四个建连出口回填）；
      `Mesh`（Type=2）本项目无对应传输；
    - agent 侧 `Reverse` 恒 0（客户端没有 `ReverseProxy` 实例）；
-   - C# 的 `RelayReportFlow` / `FlowExternal` 两个 `IFlow` 在本项目 signal 没有对应 resolver（`RelayServerReportResolver` / `TunnelServerWanResolver` 未移植）→ `List` 里不出现这两项；
+   - ~~C# 的 `RelayReportFlow` / `FlowExternal` 两个 `IFlow` 在本项目 signal 没有对应 resolver~~ ✅ 第 106 步补上（`ResolverType.Wan`(0) TCP+UDP、`ResolverType.RelayReport`(7) → 转 messenger；`2701 List` 增两项）；
    - `FlowReverse` 的 `flow_key` = 端口串（HTTP 用域名）、`group_id` 取 `ReverseAddInfo.group_id`。
 4. **时间**：`FlowInfo.Start/Now` 已按 C# 用 **Local kind**（`rt::tz::local_tz_offset_seconds`）；其它个别处仍用 UTC（例如月度流量重置按 UTC 月）。
 5. **开关走环境变量而非配置文件**（C# 是 `server.json` / `client.json`）：
@@ -102,13 +102,13 @@
 | 2 | ~~`SignInArgsNet`（`tunnelNet`）~~ ✅ 第 96 步 | `SignInArgsNet.cs`、`TunnelNetworkTransfer.GetIsp/GetPosition` | `core::net_info`（解析 + JSON）+ `signin_client_args` 末位 `tunnelNet` + `rt::net_info::spawn_refresh_net`（`UploadNet` → `15 PushArg`）；`smoke-netinfo.ps1` 实测 isp/city/nat 三路均成功 |
 | 3 | ~~`Refresh()`~~ ✅ 第 95/96/97 步（`RefreshRouteLevel` / `RefreshNet` / `tunnelTransfer.Refresh`）；★ `UdpPortMap`/`TcpPortMap` 两种传输已写并接进 `Transfer`（第 101/102 步，偏差：默认端口被占时独占顺延） | `TunnelNetworkTransfer.cs:72~140` | `RefreshNet` = 并发 `GetIsp`/`GetPosition`/`GetNat`（外网 + STUN）→ `UploadNet`；`RefreshRouteLevel` = `NetworkHelper.GetRouteLevel(host)`（**本机 traceroute**：Windows 用 TTL 1..5 的 ICMP `Ping`（`PingOptions{Ttl, DontFragment}`），Linux 用 `traceroute -4 -m 5 -w 1`）→ 写 `Network.RouteLevel/RouteIPs/LocalIPs` → `SetNetwork`。**依赖**：`rt::icmp` 现有 `ping` 不暴露 TTL/状态/来源地址，要加一个扩展（`IcmpSendEcho` 传 `IP_OPTION_INFORMATION{Ttl,Flags=DF}`，读 `ICMP_ECHO_REPLY.Status/Address`）；Linux 分支要起子进程 |
 | 4 | ~~`Network.Routes`~~ ✅ 第 95 步（`Network.Net` ✅ 第 96 步）（`route_level` 探测 + 2013 的 `routes` 填真值 + `POST /api/tunnel/refresh`） | `TunnelNetworkTransfer.cs:263`（`Routes = tunnelClientStore.Network.RouteIPs`） | 由 `rt::route_level::get_route_level` 填 `TunnelDirectState.route_ips` |
-| 5 | relay 余项（客户端侧 ✅ 第 105 步） | `client\RelayApiController.cs`、`client\RelaySync.cs` | 第 105 步补了客户端 7 个 `*Forward`（2140/2142/2144/2146/2148/2150/2152）+ `/api/relay/*` 9 端点 + `RelayDefault` 配置同步；**仍缺**：`RelayClientTestTransfer`（3s 拉 2105 + 逐节点 ping 填 `Delay`、`/api/relay/Subscribe` 返回缓存表）、`RelayServerReportResolver` / `FlowExternal` 两个 `IFlow`（见 §二.3） |
+| 5 | ~~relay 余项~~ ✅ 第 105/106 步 | `client\RelayApiController.cs`、`client\RelaySync.cs`、`client\RelayClientTestTransfer.cs`、`flow\FlowExternal.cs`、`flow\FlowRelayReport.cs` | 第 105 步：客户端 7 个 `*Forward` + `/api/relay/*` 9 端点 + `RelayDefault` 同步；第 106 步：节点订阅/`Delay` ping（`/api/relay/subscribe` 缓存表）+ `ResolverType.Wan`(0) 与 `ResolverType.RelayReport`(7) 两个 resolver + `FlowExternal`/`RelayReportFlow` 两个 IFlow；**残留偏差**：`rt::icmp::ping` 只做 v4（C# `Ping` 双栈） |
 | 6 | ~~flow `Tunnel` 的 `Direction/Mode`~~ ✅ 第 93 步完成 | `ITunnelConnection.Direction/Mode` | `TunnelConn` 加 `direction/mode/type_` 并在 `Transfer` 回填 |
 | 7 | **Zig 端** | `zig/` | 用户 2026-12-23 口径：**后置**，先把 Rust↔C# 对齐与互通做好 |
 
 > **进度（第 95/96 步已落地）**：④ `Network.Routes`（第 95 步）、③ 的 `RefreshRouteLevel`（第 95 步）、
 > ② `SignInArgsNet` 与 ③ 的 `RefreshNet`（第 96 步）都已完成；
-> 剩下：⑤ relay 余项的两项（`RelayClientTestTransfer` 订阅/ping、`RelayServerReportResolver`/`FlowExternal` 两个 `IFlow`）、⑦ Zig 端；① `ReSignIn` 第 104 步完成、⑤ 客户端侧 7 个 `*Forward` 第 105 步完成；
+> 剩下：⑦ Zig 端（用户口径后置）、Tauri 打包；① `ReSignIn` 第 104 步、⑤ relay 余项 第 105/106 步均已清零；
 > `InIp` 参与 `GetWanPortAsync`。（`UdpPortMap`/`TcpPortMap` 两种传输已在第 101/102 步补齐并接线）
 
 ## 四、处理原则（长期有效）
