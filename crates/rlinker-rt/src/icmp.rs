@@ -124,7 +124,7 @@ fn ping_blocking(ip: Ipv4Addr, timeout_ms: u64) -> Option<u32> {
     let sum = checksum(&pkt);
     pkt[2..4].copy_from_slice(&sum.to_be_bytes());
 
-    let dest: std::net::SocketAddr = SocketAddrV4::new(ip, 0).into();
+    let dest = socket2::SockAddr::from(SocketAddrV4::new(ip, 0));
     let t0 = Instant::now();
     if let Err(e) = sock.send_to(&pkt, &dest) {
         log::debug!("ICMP ping {ip}：发送失败（{e}）");

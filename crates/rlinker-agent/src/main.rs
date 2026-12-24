@@ -407,11 +407,16 @@ async fn main() -> anyhow::Result<()> {
         socks5_cidr: Mutex::new(Vec::new()),
         wan_ip: Mutex::new(local_wan),
         socks5_lans: Mutex::new(Vec::new()),
+        signal_ip: Mutex::new(None),
+        socks5_version: std::sync::atomic::AtomicU64::new(0),
+        socks5_push_seq: std::sync::atomic::AtomicU64::new(0),
         token,
     });
     // 虚拟网卡收包任务（TuntapProxy 的 ip_sink → 写设备 / 网对网转发）
     state.spawn_vnet_rx();
     state.set_transfer(transfer.clone());
+    // C# `SignInClientState.Connection.Address`（`SignInRouteExclusionPolicy` 用）
+    *state.signal_ip.lock().unwrap() = Some(server_ip);
     // C# `UpdaterClientTransfer.Init`（首次登录成功）：`UpdateTask()`（先跑一次 2620 再按 3s/15s 定时）
     // + `updateInfo.Update()`
     state.updater.spawn_update_task(signal.clone());
@@ -660,10 +665,17 @@ async fn main() -> anyhow::Result<()> {
             let mut last_own: Option<Vec<u8>> = None;
             let mut need_push = true;
             let mut tick: u32 = 0;
+            let mut last_seq: u64 = 0;
             loop {
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 if !st.connected.load(std::sync::atomic::Ordering::Relaxed) {
                     continue;
+                }
+                // C# `Socks5Decenter.Refresh()` → `PushVersion.Increment()`（API `refresh` 递增 `socks5_push_seq`）
+                let seq = st.socks5_push_seq.load(std::sync::atomic::Ordering::Relaxed);
+                if seq != last_seq {
+                    last_seq = seq;
+                    need_push = true;
                 }
                 let own = web::socks5_own_info(&st, &my_id);
                 let bytes = own.serialize();
@@ -708,6 +720,8 @@ async fn main() -> anyhow::Result<()> {
                         }
                         if changed > 0 {
                             web::socks5_cidr_rebuild(&st);
+                            st.socks5_version
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             log::info!("decenter Pull(socks5)：更新 {changed} 个对端 Socks5Info");
                         }
                     }
@@ -981,6 +995,9 @@ async fn main() -> anyhow::Result<()> {
                             let mid = info.machine_id.clone();
                             state.socks5_infos.lock().unwrap().insert(mid.clone(), info);
                             web::socks5_cidr_rebuild(&state);
+                            state
+                                .socks5_version
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             log::info!("decenter Notify(socks5)：更新对端 {mid} 的 Socks5Info");
                         }
                         Ok(None) => log::warn!("decenter Notify(socks5)：载荷为 null"),

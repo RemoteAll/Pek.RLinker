@@ -210,28 +210,27 @@ async fn send_hid(info: &WakeupSendInfo) -> bool {
     true
 }
 
-/// C# `ComNames`：串口设备路径列表（Windows 用 `COM1..COM256` 试探；Linux/macOS 扫 `/dev`）。
+/// C# `ComNames`：串口设备路径列表（Windows 走注册表 `SERIALCOMM` → `\.\COMn`；Linux/macOS 扫 `/dev`）。
 pub fn com_names() -> Vec<String> {
     let mut out = Vec::new();
     if cfg!(windows) {
-        // C# `HidSharp.DeviceList.Local.GetSerialDevices()`：Windows 用 SetupAPI 枚举
-        // `GUID_DEVINTERFACE_COMPORT` 的设备接口路径（`\\?\acpi#pnp0501#..` 这种）
+        // 实测（`artifacts/hidprobe`，真 HidSharp 2.1.0）：`GetSerialDevices()` 的 `DevicePath` 是
+        //   `\\.\COM4` 这种（不是 SetupAPI 设备接口路径）→ 读注册表 `HARDWARE\DEVICEMAP\SERIALCOMM`
         #[cfg(windows)]
         {
-            out = win::device_paths(&win::GUID_DEVINTERFACE_COMPORT);
+            out = win_com::com_devices();
         }
         if out.is_empty() {
-            // 回落：`COM1..COM256` 试探（拿不到 SetupAPI 路径时）
+            // 回落：`COM1..COM256` 试探（注册表拿不到时）
             for n in 1..=256u32 {
-                let name = format!("COM{n}");
-                let path = format!("\\\\.\\{name}");
+                let path = format!("\\\\.\\COM{n}");
                 if std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
                     .open(&path)
                     .is_ok()
                 {
-                    out.push(name);
+                    out.push(path);
                 }
             }
         }
@@ -401,11 +400,6 @@ mod win {
     pub const GUID_DEVINTERFACE_HID: [u8; 16] = [
         0xB2, 0x55, 0x1E, 0x4D, 0x6F, 0xF1, 0xCF, 0x11, 0x88, 0xCB, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30,
     ];
-    /// `GUID_DEVINTERFACE_COMPORT` = `{86E0D1E0-8089-11D0-9CE4-08003E301F73}`（内存字节序）
-    pub const GUID_DEVINTERFACE_COMPORT: [u8; 16] = [
-        0xE0, 0xD1, 0xE0, 0x86, 0x89, 0x80, 0xD0, 0x11, 0x9C, 0xE4, 0x08, 0x00, 0x3E, 0x30, 0x1F, 0x73,
-    ];
-
     /// 枚举一类设备接口的 `DevicePath`（`SetupDiGetClassDevsW` + `SetupDiEnumDeviceInterfaces` +
     /// `SetupDiGetDeviceInterfaceDetailW`）。与 HidSharp `Device.DevicePath` 同源。
     pub fn device_paths(guid: &[u8; 16]) -> Vec<String> {
@@ -476,7 +470,8 @@ mod win {
     }
 
     /// 给已打开的串口句柄设 DCB（9600 8N1、二进制模式）。
-    /// 偏差：HidSharp 打开串口时用的具体波特率未从其源码证实，这里按最常见的 9600 8N1。
+    /// 实测（`artifacts/hidprobe`，真 HidSharp 2.1.0）：`SerialStream` 默认
+    /// `BaudRate=9600 DataBits=8 Parity=None StopBits=1` → 与本实现一致。
     pub fn configure_comm(handle: isize) -> Result<(), String> {
         unsafe {
             let mut dcb: Dcb = std::mem::zeroed();
@@ -493,6 +488,117 @@ mod win {
                 return Err("SetCommState 失败".to_string());
             }
             Ok(())
+        }
+    }
+}
+
+/// Windows 串口枚举：读注册表 `HKLM\HARDWARE\DEVICEMAP\SERIALCOMM`（值的数据是 `COM4` 这种串）
+/// → `\\.\COM4`（与实测的 HidSharp `DevicePath` 一致）。
+#[cfg(windows)]
+mod win_com {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            subkey: *const u16,
+            options: u32,
+            sam: u32,
+            result: *mut isize,
+        ) -> i32;
+        fn RegEnumValueW(
+            hkey: isize,
+            index: u32,
+            value_name: *mut u16,
+            name_len: *mut u32,
+            reserved: *mut u32,
+            ty: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    const HKEY_LOCAL_MACHINE: isize = 0x80000002u32 as i32 as isize;
+    const KEY_READ: u32 = 0x20019;
+    const ERROR_SUCCESS: i32 = 0;
+    const ERROR_MORE_DATA: i32 = 234;
+    const ERROR_NO_MORE_ITEMS: i32 = 259;
+
+    /// 返回 `\\.\COMx`（同 HidSharp `GetSerialDevices()` 的 `DevicePath`）。
+    pub fn com_devices() -> Vec<String> {
+        let mut out = Vec::new();
+        unsafe {
+            let sub: Vec<u16> = "HARDWARE\\DEVICEMAP\\SERIALCOMM"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut key: isize = 0;
+            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub.as_ptr(), 0, KEY_READ, &mut key)
+                != ERROR_SUCCESS
+            {
+                return out;
+            }
+            for idx in 0..64u32 {
+                let mut name = [0u16; 256];
+                let mut name_len = name.len() as u32;
+                let mut ty: u32 = 0;
+                let mut data = [0u8; 256];
+                let mut data_len = data.len() as u32;
+                let rc = RegEnumValueW(
+                    key,
+                    idx,
+                    name.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    &mut ty,
+                    data.as_mut_ptr(),
+                    &mut data_len,
+                );
+                if rc == ERROR_NO_MORE_ITEMS {
+                    break;
+                }
+                if rc != ERROR_SUCCESS && rc != ERROR_MORE_DATA {
+                    continue;
+                }
+                // REG_SZ：UTF-16LE 宽串（以 0 结尾）
+                let wide: Vec<u16> = data[..data_len as usize]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .take_while(|c| *c != 0)
+                    .collect();
+                if wide.is_empty() {
+                    continue;
+                }
+                let name = String::from_utf16_lossy(&wide);
+                out.push(format!("\\\\.\\{}", name.trim()));
+            }
+            RegCloseKey(key);
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 设备枚举冒烟：打印实际结果；Windows 上断言路径形态 = HidSharp 实测的形态
+    /// （串口 `\\.\COMn`、HID `\\?\hid#...`）。
+    #[test]
+    fn enum_smoke_prints_devices() {
+        let coms = com_names();
+        let hids = hid_ids();
+        println!("com_names({})={coms:?}", coms.len());
+        println!("hid_ids({})={hids:?}", hids.len());
+        if cfg!(windows) {
+            for c in &coms {
+                assert!(c.starts_with(r"\\.\"), "com path should start with dot-backslash-dot-backslash: {c:?}");
+            }
+            for h in &hids {
+                assert!(h.starts_with(r"\\?\hid#"), "hid path should look like \\?\\hid#...: {h:?}");
+            }
         }
     }
 }

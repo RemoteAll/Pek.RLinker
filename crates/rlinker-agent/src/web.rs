@@ -1272,6 +1272,12 @@ pub struct AppState {
     pub wan_ip: Mutex<Option<std::net::IpAddr>>,
     /// C# `ISocks5Store.Lans`（本机 socks5 的网段映射定义；`Socks5Update`/decenter `GetData` 用）
     pub socks5_lans: Mutex<Vec<rlinker_core::socks5_signal::Socks5LanInfo>>,
+    /// 信令服务器 IP（C# `SignInClientState.Connection.Address`，`SignInRouteExclusionPolicy` 用）
+    pub signal_ip: Mutex<Option<std::net::IpAddr>>,
+    /// C# `Socks5Decenter.DataVersion`（`/api/socks5/get` 的 HashCode）
+    pub socks5_version: std::sync::atomic::AtomicU64,
+    /// C# `Socks5Decenter.Refresh()` → `PushVersion.Increment()`（`/api/socks5/refresh` 递增，循环据此强制推一次）
+    pub socks5_push_seq: std::sync::atomic::AtomicU64,
     pub token: String,
 }
 
@@ -4255,6 +4261,128 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
 
+    // ---- /api/socks5/*（C# `Socks5ApiController`：get / refresh / run / stop / update）----
+    if method == "GET" && path == "/api/socks5/get" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        // C# `Socks5ApiController.Get`：`DataVersion.Eq(hashCode)` 不等才回 List
+        let ver = state.socks5_version.load(std::sync::atomic::Ordering::SeqCst);
+        let want: u64 = query_param(query, "hash_code")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if want == ver && want != 0 {
+            let resp = serde_json::json!({"ok": true, "HashCode": ver});
+            return respond_json(&mut stream, 200, &resp.to_string()).await;
+        }
+        let list = {
+            let g = state.socks5_infos.lock().unwrap();
+            let mut m = serde_json::Map::new();
+            for (k, v) in g.iter() {
+                m.insert(k.clone(), socks5_info_json(v));
+            }
+            m
+        };
+        let resp =
+            serde_json::json!({"ok": true, "HashCode": ver, "List": serde_json::Value::Object(list)});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/socks5/refresh" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        // C# `Socks5ApiController.Refresh` → `socks5Decenter.Refresh()`（`PushVersion.Increment()`）
+        state
+            .socks5_push_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        return respond_json(&mut stream, 200, r#"{"ok":true}"#).await;
+    }
+    if method == "POST" && path == "/api/socks5/run" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let target = socks5_target_of(&body);
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let ok = if target.is_empty() || target == my_id {
+            // C# `Run` 自己：`HasAccess(Socks5StatusSelf=36)` → `socks5Transfer.Retstart()`
+            if !has_access(&state, 36) {
+                false
+            } else {
+                state.socks5_restart().await
+            }
+        } else if !has_access(&state, 37) {
+            // `Socks5StatusOther=37`
+            false
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.socks5_run_forward(&target).await,
+                None => false,
+            }
+        };
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/socks5/stop" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let target = socks5_target_of(&body);
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let ok = if target.is_empty() || target == my_id {
+            if !has_access(&state, 36) {
+                false
+            } else {
+                state.socks5_stop()
+            }
+        } else if !has_access(&state, 37) {
+            false
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.socks5_stop_forward(&target).await,
+                None => false,
+            }
+        };
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/socks5/update" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let info = socks5_info_from_json(&v);
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let ok = if info.machine_id.is_empty() || info.machine_id == my_id {
+            // C# `Update` 自己：`HasAccess(Socks5ChangeSelf=38)` → `socks5Transfer.UpdateConfig(info)`
+            if !has_access(&state, 38) {
+                false
+            } else {
+                state.socks5_update_config(&info).await;
+                true
+            }
+        } else if !has_access(&state, 39) {
+            // `Socks5ChangeOther=39`
+            false
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.socks5_update_forward(&info).await,
+                None => false,
+            }
+        };
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+
     // ---- /api/access/*（C# `AccessApiController`）----
     if method == "POST" && path == "/api/access/refresh" {
         if !authorized(&headers, query, &state.token) {
@@ -4739,6 +4867,123 @@ fn bits_to_bitarray(v: &serde_json::Value) -> Option<rlinker_core::access_signal
     ))
 }
 
+/// C# `RouteExclusionPolicyTransfer.Query()`（各策略并集）+ `Socks5CidrDecenterManager` 里 Concat 的
+/// `socks5Store.Lans.Select(c => c.IP)`：`ParseIPs` 的 `excludeIps`。
+pub fn route_exclusion_ips(state: &AppState, my_id: &str) -> Vec<u32> {
+    use rlinker_core::forward::ipv4_to_value;
+    use std::net::{IpAddr, Ipv4Addr};
+    let mut out: Vec<u32> = Vec::new();
+    // 1) `SignInRouteExclusionPolicy`：信令连接远端 IP（拿不到按 `IPAddress.Any` → 0）+ `WanAddress`
+    match *state.signal_ip.lock().unwrap() {
+        Some(IpAddr::V4(v4)) => out.push(ipv4_to_value(v4)),
+        _ => out.push(0),
+    }
+    match *state.wan_ip.lock().unwrap() {
+        Some(IpAddr::V4(v4)) => out.push(ipv4_to_value(v4)),
+        _ => out.push(0),
+    }
+    // 2) `Socks5RouteExclusionPolicy`：`socks5Store.Lans.Select(c => c.IP)`
+    for l in state.socks5_lans.lock().unwrap().iter() {
+        if let IpAddr::V4(v4) = l.ip {
+            out.push(ipv4_to_value(v4));
+        }
+    }
+    // 3) `TunnelRouteExclusionPolicy`：本机网卡 IPv4 + `Network.RouteIPs`（后者本项目未配置）
+    for v4 in rlinker_rt::net::local_ipv4s() {
+        out.push(ipv4_to_value(v4));
+    }
+    // 4) `TuntapRouteExclusionPolicy`：`[Info.IP]` + `Info.Lans.Where(!Disabled)`
+    let ti = own_tuntap_info(state, my_id);
+    if let Some(b) = ti.ip {
+        out.push(ipv4_to_value(Ipv4Addr::new(b[0], b[1], b[2], b[3])));
+    }
+    for l in ti.lans.iter().filter(|l| !l.disabled) {
+        if let Some(b) = l.ip {
+            out.push(ipv4_to_value(Ipv4Addr::new(b[0], b[1], b[2], b[3])));
+        }
+    }
+    out
+}
+
+/// `/api/socks5/{run,stop}` 的目标机：body 可以是裸串、带引号串或 `{"machine_id": "..."}`。
+fn socks5_target_of(body: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+        if let Some(s) = v
+            .get("machine_id")
+            .or_else(|| v.get("MachineId"))
+            .and_then(|x| x.as_str())
+        {
+            return s.to_string();
+        }
+        if let Some(s) = v.as_str() {
+            return s.to_string();
+        }
+    }
+    body.trim().trim_matches('"').to_string()
+}
+
+/// `Socks5Info` → JSON（字段名照 C# PascalCase）。
+fn socks5_info_json(i: &rlinker_core::socks5_signal::Socks5Info) -> serde_json::Value {
+    serde_json::json!({
+        "MachineId": i.machine_id,
+        "Status": i.status,
+        "Port": i.port,
+        "Lans": i.lans.iter().map(|l| serde_json::json!({
+            "IP": l.ip.to_string(),
+            "PrefixLength": l.prefix_length,
+            "Disabled": l.disabled,
+            "Exists": l.exists,
+            "Error": l.error,
+            "MapIP": l.map_ip.to_string(),
+            "MapPrefixLength": l.map_prefix_length,
+            "Remark": l.remark,
+        })).collect::<Vec<_>>(),
+        "SetupError": i.setup_error,
+        "Wan": i.wan.to_string(),
+    })
+}
+
+/// JSON → `Socks5Info`（C# PascalCase；缺字段用默认值）。
+fn socks5_info_from_json(v: &serde_json::Value) -> rlinker_core::socks5_signal::Socks5Info {
+    let gs = |x: &serde_json::Value, k: &str| {
+        x.get(k).and_then(|y| y.as_str()).unwrap_or("").to_string()
+    };
+    let ip = |s: String| -> std::net::IpAddr {
+        s.parse()
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+    };
+    let lans = v
+        .get("Lans")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|l| rlinker_core::socks5_signal::Socks5LanInfo {
+                    ip: ip(gs(l, "IP")),
+                    prefix_length: l.get("PrefixLength").and_then(|x| x.as_u64()).unwrap_or(24)
+                        as u8,
+                    disabled: l.get("Disabled").and_then(|x| x.as_bool()).unwrap_or(false),
+                    exists: l.get("Exists").and_then(|x| x.as_bool()).unwrap_or(false),
+                    error: gs(l, "Error"),
+                    map_ip: ip(gs(l, "MapIP")),
+                    map_prefix_length: l
+                        .get("MapPrefixLength")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(24) as u8,
+                    remark: gs(l, "Remark"),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    rlinker_core::socks5_signal::Socks5Info {
+        machine_id: gs(v, "MachineId"),
+        status: v.get("Status").and_then(|x| x.as_u64()).unwrap_or(0) as u8,
+        port: v.get("Port").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+        lans,
+        setup_error: gs(v, "SetupError"),
+        wan: ip(gs(v, "Wan")),
+    }
+}
+
 /// C# `AccessStore.AccessBits`：未显式设置时为 `new BitArray(Accesss.Count, FullAccess)`。
 pub fn access_bits_now(state: &AppState) -> rlinker_core::access_signal::BitArrayWire {
     use std::sync::atomic::Ordering;
@@ -4812,17 +5057,8 @@ pub fn socks5_cidr_rebuild(state: &AppState) {
         let g = state.socks5_infos.lock().unwrap();
         g.values().cloned().collect()
     };
-    // excludeIps = 组里所有上报的 lans（本机 lans 也在其中；C# 同）
-    let mut exclude: Vec<u32> = Vec::new();
-    for info in &infos {
-        for l in &info.lans {
-            if let IpAddr::V4(v4) = l.ip {
-                if !l.disabled && v4 != Ipv4Addr::UNSPECIFIED {
-                    exclude.push(ipv4_to_value(v4));
-                }
-            }
-        }
-    }
+    // C# `routeExclusionPolicyTransfer.Query().Concat(socks5Store.Lans.Select(c => c.IP))`
+    let exclude: Vec<u32> = route_exclusion_ips(state, &my_id);
     // C# `OrderByDescending(Status).OrderByDescending(MachineId)`（LINQ 后者为主序）
     let mut list: Vec<rlinker_core::socks5_signal::Socks5Info> = infos
         .iter()
