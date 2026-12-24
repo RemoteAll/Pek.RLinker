@@ -20,6 +20,7 @@ use rlinker_core::messenger::{
 };
 use rlinker_core::signin_signal::{
     ip_endpoint_to_string, new_object_id, signin_names_payload, signin_user_ids_payload,
+    signin_version_compare,
     SignCacheInfoWire, SignInConfigSetNameInfo, SignInIdsRequestInfo, SignInIdsResponseInfo,
     SignInIdsResponseItemInfo, SignInListRequestInfo, SignInListResponseInfo,
     SignInNamesResponseItemInfo, SignInPushArgInfo, SignInResponseInfo, SignInUserIdsResponseItemInfo,
@@ -1758,6 +1759,69 @@ async fn handle_messenger(
                 } else {
                     info.group_id.clone()
                 };
+                // ---- C# `SignInServerCaching.Sign` → `signInArgsTransfer.Validate(signInfo, cache)` ----
+                // 校验器按 `SignInArgsLevel` 降序执行（Top 999 → Default 0 → Low -99），
+                // 第一个返回非空白串者即拒绝原因；返回非空 → 响应 `Status=false`、`Msg=原因`，
+                // 不写 `signs`、不设 `connection.Id`（连接保持未登录）。
+                let arg_of = |k: &str| -> Option<&str> {
+                    info.args
+                        .iter()
+                        .find(|(k2, _)| k2 == k)
+                        .map(|(_, v)| v.as_str())
+                };
+                // Top：`SignInArgsGroupPasswordServer.Validate`——有非空 `signin-gpwd` 时
+                // 分组改写成 `"{GroupId}->{gpwd}"`（不是拒绝，是换组；之后按新组名判定同组）
+                let group_id = match arg_of("signin-gpwd") {
+                    Some(gpwd) if !gpwd.trim().is_empty() => format!("{group_id}->{gpwd}"),
+                    _ => group_id,
+                };
+                // Default：`SignInArgsVersionServer` → 版本低回 `"need v1.9.8+"`；
+                // Default：`SignInArgsMachineKeyServer` → 已在线且旧 `machineKey` 非空且与新值不同 →
+                //   `"your id 【{MachineId}】 is already online, online machineName {MachineName}"`；
+                // Default：`SignInArgsSuperServer`（C# 默认 `Enabled=true`/`Anonymous=true`，本实现不设开关）；
+                // Default：`SignInArgsUserIdServer` → `userid` 写 `UserId`（下面 `user_id` 取的就是它）；
+                // Low：`SignInArgsLimitServer` → 空实现。
+                let reject: Option<String> = {
+                    if signin_version_compare(&info.version, "v1.9.8", false) < 0 {
+                        Some("need v1.9.8+".to_string())
+                    } else {
+                        let online = state.clients.lock().unwrap().contains_key(&machine_id_new);
+                        match (online, state.signs.get(&machine_id_new)) {
+                            (true, Some(old)) => {
+                                let key_old = old
+                                    .args
+                                    .iter()
+                                    .find(|(k, _)| k == "machineKey")
+                                    .map(|(_, v)| v.clone())
+                                    .unwrap_or_default();
+                                let key_new = arg_of("machineKey").unwrap_or("").to_string();
+                                if !key_old.trim().is_empty() && key_new != key_old {
+                                    Some(format!(
+                                        "your id 【{machine_id_new}】 is already online, online machineName {}",
+                                        old.machine_name
+                                    ))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        }
+                    }
+                };
+                if let Some(msg) = reject {
+                    log::warn!("登录被拒（{machine_id_new}，来自 {peer}）：{msg}");
+                    let resp = SignInResponseInfo {
+                        status: false,
+                        machine_id: machine_id_new.clone(),
+                        ip: Some(IpEndPoint {
+                            addr: peer.ip(),
+                            port: peer.port(),
+                        }),
+                        msg,
+                    };
+                    send_resp(reply, request_id, RESPONSE_CODE_OK, resp.serialize_payload());
+                    continue;
+                }
                 // C# `SignInArgsSuperServer.Validate` + `SignInServerCaching.Sign`：`cache.Super = signInfo.Super`
                 let is_super = {
                     let (sk, sp) = state.super_cred.lock().unwrap().clone();
@@ -5953,6 +6017,161 @@ mod tests {
             let n = &g.nodes[&b_id];
             assert_eq!(n.name, "default", "主控节点表 Update 只改 3 字段");
         }
+    }
+
+    /// 第 72 步：C# `SignInArgsTransfer.Validate` 校验链——`SignInArgsVersionServer`（版本门槛）、
+    /// `SignInArgsGroupPasswordServer`（`signin-gpwd` 改写分组）、`SignInArgsMachineKeyServer`（同机唯一编号）。
+    #[tokio::test]
+    async fn signin_args_validation_matches_csharp() {
+        use tokio::io::AsyncWriteExt;
+
+        let acceptor = rlinker_rt::tls::acceptor().unwrap();
+        let state = SignalState::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let st = state.clone();
+        tokio::spawn(async move {
+            serve(listener, acceptor, st).await;
+        });
+
+        /// 发登录（指定版本 + 额外 args），返回 (连接, 入站流, 响应)
+        #[allow(clippy::type_complexity)]
+        async fn login(
+            port: u16,
+            machine_id: &str,
+            machine_name: &str,
+            group: &str,
+            version: &str,
+            extra: Vec<(String, String)>,
+        ) -> (
+            MessengerConn,
+            tokio::sync::mpsc::Receiver<InboundRequest>,
+            SignInResponseInfo,
+        ) {
+            let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            tcp.write_all(&[RESOLVER_TYPE_MESSENGER]).await.unwrap();
+            let connector = rlinker_rt::tls::connector().unwrap();
+            let tls = connector
+                .connect(rlinker_rt::tls::server_name(), tcp)
+                .await
+                .unwrap();
+            let (conn, inbound) = MessengerConn::start(tls);
+            let info = SignInfo {
+                machine_id: machine_id.to_string(),
+                machine_name: machine_name.to_string(),
+                group_id: group.to_string(),
+                version: version.to_string(),
+                args: extra,
+            };
+            let r = conn
+                .send_reply(SIGNIN_V_1_3_1, info.serialize(), Duration::from_secs(5))
+                .await;
+            assert_eq!(r.code, RESPONSE_CODE_OK, "登录响应码应为 OK");
+            let resp = SignInResponseInfo::deserialize_payload(&r.payload).unwrap();
+            (conn, inbound, resp)
+        }
+
+        // ---- 版本门槛：`v1.9.7` < `v1.9.8` → `Status=false, Msg="need v1.9.8+"`，不写记录、不入在线表 ----
+        let (_c, _c_in, resp) = login(port, "OLD", "OLD-pc", "default", "v1.9.7", Vec::new()).await;
+        assert!(!resp.status, "v1.9.7 应被拒");
+        assert_eq!(resp.msg, "need v1.9.8+");
+        assert_eq!(resp.machine_id, "OLD", "被拒响应仍回 MachineId");
+        assert!(resp.ip.is_some(), "被拒响应也回 IP");
+        assert!(state.signs.get("OLD").is_none(), "被拒不得写登录记录");
+        assert!(
+            !state.clients.lock().unwrap().contains_key("OLD"),
+            "被拒不得入在线表"
+        );
+        // 空版本同样落空（C# 会抛异常，这里当 0.0.0）
+        let (_e, _e_in, resp) = login(port, "E0", "E0-pc", "default", "", Vec::new()).await;
+        assert!(!resp.status);
+        assert_eq!(resp.msg, "need v1.9.8+");
+
+        // ---- 分组密码：非空 `signin-gpwd` → 分组改写 `default->p1`（在线表与 signs 都改）----
+        let (_g, _g_in, resp) = login(
+            port,
+            "G1",
+            "G1-pc",
+            "default",
+            APP_VERSION,
+            vec![("signin-gpwd".to_string(), "p1".to_string())],
+        )
+        .await;
+        assert!(resp.status);
+        assert_eq!(state.signs.get("G1").unwrap().group_id, "default->p1");
+        {
+            let g = state.clients.lock().unwrap();
+            assert_eq!(g["G1"].group_id, "default->p1", "在线表分组也应改写");
+        }
+        // 同组名但无密码 → 仍是 `default`（与 `default->p1` 互不同组）
+        let (_p, _p_in, resp) =
+            login(port, "P0", "P0-pc", "default", APP_VERSION, Vec::new()).await;
+        assert!(resp.status);
+        assert_eq!(state.signs.get("P0").unwrap().group_id, "default");
+        // 空白 gpwd 不改写（C# `string.IsNullOrWhiteSpace`）
+        let (_w, _w_in, resp) = login(
+            port,
+            "W1",
+            "W1-pc",
+            "default",
+            APP_VERSION,
+            vec![("signin-gpwd".to_string(), "  ".to_string())],
+        )
+        .await;
+        assert!(resp.status);
+        assert_eq!(state.signs.get("W1").unwrap().group_id, "default");
+
+        // ---- machineKey：已在线 + 旧值非空 + 新值不同 → 拒绝（C# 文案逐字）----
+        let (_k1, _k1_in, resp) = login(
+            port,
+            "K",
+            "K-pc",
+            "default",
+            APP_VERSION,
+            vec![("machineKey".to_string(), "key-1".to_string())],
+        )
+        .await;
+        assert!(resp.status);
+        let (_k2, _k2_in, resp) = login(
+            port,
+            "K",
+            "K-pc",
+            "default",
+            APP_VERSION,
+            vec![("machineKey".to_string(), "key-2".to_string())],
+        )
+        .await;
+        assert!(!resp.status, "唯一编号不同的重复登录应被拒");
+        assert_eq!(
+            resp.msg,
+            "your id 【K】 is already online, online machineName K-pc"
+        );
+        // 同编号 → 通过（顶掉旧连接，C# `cache.Connection?.Dispose(9)`）
+        let (_k3, _k3_in, resp) = login(
+            port,
+            "K",
+            "K-pc2",
+            "default",
+            APP_VERSION,
+            vec![("machineKey".to_string(), "key-1".to_string())],
+        )
+        .await;
+        assert!(resp.status, "同 machineKey 重登应通过：msg={}", resp.msg);
+        assert_eq!(state.signs.get("K").unwrap().machine_name, "K-pc2");
+        // 旧记录没有 machineKey（空）→ 放行（C# 只在 `keyOld` 非空白时才校验）
+        let (_n1, _n1_in, resp) =
+            login(port, "N", "N-pc", "default", APP_VERSION, Vec::new()).await;
+        assert!(resp.status);
+        let (_n2, _n2_in, resp) = login(
+            port,
+            "N",
+            "N-pc",
+            "default",
+            APP_VERSION,
+            vec![("machineKey".to_string(), "key-x".to_string())],
+        )
+        .await;
+        assert!(resp.status, "旧记录无 machineKey → 放行：msg={}", resp.msg);
     }
 
     /// 第 68 步：`SignInMessengerIds` 其余消息（1 List / 2 Delete / 4 SetNameForward / 8 Ids / 9 Exists /

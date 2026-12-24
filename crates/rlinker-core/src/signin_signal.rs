@@ -730,6 +730,49 @@ pub fn signin_response(request_id: u32, code: u8, resp: &SignInResponseInfo) -> 
     .to_array()
 }
 
+/// 对应 C# `linker.libs.VersionHelper.Compare(string, string, bool)`：
+/// 去掉前导 `v` → 按 `.` 取 major/minor/build（缺省 0）→ major 补到 4 位、minor 补到 4 位、build 补到 3 位
+/// （`while (x < 上限 && x > 0) x *= 10`，0 保持 0）→ 三段相加后相减；`abs` 取绝对值。
+/// 实测（真 C# 2026-12-23）：`v2.0.22` vs `v1.9.8` = 420；`v1.9.7` vs `v1.9.8` = -100；
+/// `v1.10.0` vs `v1.9.8` = -8800（C# 的补位算法把 10 补成 1000、9 补成 9000，所以 1.10.0 < 1.9.8）。
+/// 无法解析的段按 0 处理（C# 会抛 `Version.Parse` 异常，这里回落成 0.0.0，登录时即「need v1.9.8+」）。
+pub fn signin_version_compare(v1: &str, v2: &str, abs: bool) -> i32 {
+    fn part(v: &str, idx: usize) -> i32 {
+        let s = v.strip_prefix('v').unwrap_or(v);
+        s.split('.').nth(idx).and_then(|x| x.parse::<i32>().ok()).unwrap_or(0)
+    }
+    let mut v1_major = part(v1, 0);
+    let mut v1_minor = part(v1, 1);
+    let mut v1_build = part(v1, 2);
+    let mut v2_major = part(v2, 0);
+    let mut v2_minor = part(v2, 1);
+    let mut v2_build = part(v2, 2);
+    while v1_major < 10000 && v1_major > 0 {
+        v1_major *= 10;
+    }
+    while v2_major < 10000 && v2_major > 0 {
+        v2_major *= 10;
+    }
+    while v1_minor < 1000 && v1_minor > 0 {
+        v1_minor *= 10;
+    }
+    while v2_minor < 1000 && v2_minor > 0 {
+        v2_minor *= 10;
+    }
+    while v1_build < 100 && v1_build > 0 {
+        v1_build *= 10;
+    }
+    while v2_build < 100 && v2_build > 0 {
+        v2_build *= 10;
+    }
+    let value = (v1_major + v1_minor + v1_build) - (v2_major + v2_minor + v2_build);
+    if abs {
+        value.abs()
+    } else {
+        value
+    }
+}
+
 /// 新机 ID（对齐 C# `SignInServerStore.NewId()` → MongoDB `ObjectId.NewObjectId().ToString()`）：
 /// 24 位小写十六进制 = 4 字节秒级时间戳 + 5 字节进程随机 + 3 字节计数器（均大端）。
 pub fn new_object_id(now_secs: u32, random5: [u8; 5], counter: u32) -> String {
@@ -747,6 +790,22 @@ mod tests {
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// C# `VersionHelper.Compare` 实测值（artifacts/vcheck 用真 `VersionHelper.cs` 跑出来的）。
+    #[test]
+    fn signin_version_compare_matches_csharp() {
+        assert_eq!(signin_version_compare("v2.0.22", "v1.9.8", false), 420);
+        assert_eq!(signin_version_compare("v1.9.7", "v1.9.8", false), -100);
+        assert_eq!(signin_version_compare("v1.9.8", "v1.9.8", false), 0);
+        assert_eq!(signin_version_compare("v1.10.0", "v1.9.8", false), -8800);
+        assert_eq!(signin_version_compare("v0.1.0", "v1.9.8", false), -18800);
+        assert_eq!(signin_version_compare("1.0.0", "v1.9.8", false), -9800);
+        assert_eq!(signin_version_compare("v3.4.5", "v2.9.99", false), 4510);
+        assert_eq!(signin_version_compare("v1.9.8", "v2.0.22", true), 420);
+        assert_eq!(signin_version_compare("v2.0.22", "v2.0.22", true), 0);
+        // 无法解析 → 0.0.0
+        assert_eq!(signin_version_compare("", "v1.9.8", false), -19800);
     }
 
     #[test]
