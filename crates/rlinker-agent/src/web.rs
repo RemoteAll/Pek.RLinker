@@ -1268,6 +1268,10 @@ pub struct AppState {
     pub socks5_infos: Mutex<std::collections::HashMap<String, rlinker_core::socks5_signal::Socks5Info>>,
     /// C# `Socks5CidrDecenterManager.cidrManager` 的等价表：(网络号, 前缀, 机 ID)
     pub socks5_cidr: Mutex<Vec<(u32, u8, String)>>,
+    /// C# `SignInClientState.WanAddress`（登录响应 `IP` 的 IP 部分）
+    pub wan_ip: Mutex<Option<std::net::IpAddr>>,
+    /// C# `ISocks5Store.Lans`（本机 socks5 的网段映射定义；`Socks5Update`/decenter `GetData` 用）
+    pub socks5_lans: Mutex<Vec<rlinker_core::socks5_signal::Socks5LanInfo>>,
     pub token: String,
 }
 
@@ -1522,6 +1526,83 @@ impl AppState {
 
     /// 起虚拟网卡收包任务：`TuntapProxy` 的 `ip_sink` → 本机 VIP 写设备；其他网段按路由转发（网对网，TTL 递减）。
     /// 对齐 C# `TuntapAdapter`（`Callback.Receive`）。
+    /// C# `Socks5Transfer.Retstart()`：`tunnelProxy.Start(port)` + `SetRunning(Running, Error)`。
+    /// 注意：`socks5_proxy` 的目标机由 CIDR→机 ID 解析器（`set_socks5_resolver`）决定。
+    pub async fn socks5_restart(self: &Arc<Self>) -> bool {
+        use std::sync::atomic::Ordering;
+        let port = *self.socks5_port.lock().unwrap();
+        if !(1..=65535).contains(&port) {
+            log::warn!("Socks5 启动失败：端口 {port} 非法");
+            self.socks5_running.store(false, Ordering::Relaxed);
+            return false;
+        }
+        // C# `Start(port)` 会先停掉旧监听
+        self.socks5_proxy.stop_forward(port as u16);
+        match self.socks5_proxy.start_socks5(port as u16, String::new(), 3) {
+            Ok(actual) => {
+                self.socks5_running.store(true, Ordering::Relaxed);
+                log::info!("Socks5 已启动监听 {actual}（目标由 CIDR→机 ID 解析）");
+                true
+            }
+            Err(e) => {
+                self.socks5_running.store(false, Ordering::Relaxed);
+                log::error!("Socks5 监听 {port} 启动失败: {e}");
+                false
+            }
+        }
+    }
+
+    /// C# `Socks5Transfer.Stop()`：`tunnelProxy.Stop()` + `SetRunning(false, ...)`。
+    pub fn socks5_stop(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let port = *self.socks5_port.lock().unwrap();
+        let ok = if (1..=65535).contains(&port) {
+            self.socks5_proxy.stop_forward(port as u16)
+        } else {
+            false
+        };
+        self.socks5_running.store(false, Ordering::Relaxed);
+        log::info!("Socks5 已停止监听 port={port}（确实在监听={ok}）");
+        ok
+    }
+
+    /// C# `Socks5Transfer.UpdateConfig(info)`：写 `Port`/`Lans`；
+    /// `(端口变了 && running) || (running && 没在听)` → `Retstart()`。
+    pub async fn socks5_update_config(
+        self: &Arc<Self>,
+        info: &rlinker_core::socks5_signal::Socks5Info,
+    ) -> bool {
+        use std::sync::atomic::Ordering;
+        let old_port = *self.socks5_port.lock().unwrap();
+        *self.socks5_port.lock().unwrap() = info.port;
+        *self.socks5_lans.lock().unwrap() = info.lans.clone();
+        let running = self.socks5_running.load(Ordering::Relaxed);
+        let listening = (1..=65535).contains(&info.port)
+            && self
+                .socks5_proxy
+                .listener_ports()
+                .contains(&(info.port as u16));
+        if (old_port != info.port && running) || (running && !listening) {
+            if running && (1..=65535).contains(&old_port) {
+                self.socks5_proxy.stop_forward(old_port as u16);
+            }
+            self.socks5_restart().await
+        } else {
+            false
+        }
+    }
+
+    /// C# `Socks5Proxy.ConnectTunnel(machineId)` 的按需建连（给 `set_socks5_connector` 用）。
+    pub async fn ensure_socks5(self: &Arc<Self>, peer: &str) -> bool {
+        match self.ensure_socks5_channel(peer).await {
+            Ok(()) => true,
+            Err(e) => {
+                log::debug!("SOCKS5 按需建连 {peer} 失败: {e}");
+                false
+            }
+        }
+    }
+
     pub fn spawn_vnet_rx(self: &Arc<Self>) {
         let (ip_tx, mut ip_rx) = tokio::sync::mpsc::channel::<(String, Vec<u8>)>(256);
         self.tuntap.set_ip_sink(ip_tx);
@@ -4658,10 +4739,70 @@ fn bits_to_bitarray(v: &serde_json::Value) -> Option<rlinker_core::access_signal
     ))
 }
 
+/// C# `AccessStore.AccessBits`：未显式设置时为 `new BitArray(Accesss.Count, FullAccess)`。
+pub fn access_bits_now(state: &AppState) -> rlinker_core::access_signal::BitArrayWire {
+    use std::sync::atomic::Ordering;
+    if let Some(b) = state.access_bits.lock().unwrap().clone() {
+        return b;
+    }
+    let n = rlinker_core::access_signal::ACCESS_VALUE_COUNT;
+    if state.access_full.load(Ordering::Relaxed) {
+        let all: Vec<usize> = (0..n).collect();
+        rlinker_core::access_signal::BitArrayWire::from_bits(n as i32, &all)
+    } else {
+        rlinker_core::access_signal::BitArrayWire::from_bits(n as i32, &[])
+    }
+}
+
+/// C# `AccessDecenter.GetData()`：`serialize(AccessBitsInfo{MachineId, Access: accessBits})`。
+pub fn access_own_info(
+    state: &AppState,
+    my_id: &str,
+) -> rlinker_core::access_signal::AccessBitsInfo {
+    rlinker_core::access_signal::AccessBitsInfo {
+        machine_id: my_id.to_string(),
+        access: Some(access_bits_now(state)),
+    }
+}
+
+/// C# `Socks5Decenter.GetData()`：`Socks5Info{Lans(去 0.0.0.0 且 Exists=false), MachineId, Status, Port, SetupError, Wan}`。
+pub fn socks5_own_info(state: &AppState, my_id: &str) -> rlinker_core::socks5_signal::Socks5Info {
+    use rlinker_core::socks5_signal::{Socks5Info, SOCKS5_STATUS_NORMAL, SOCKS5_STATUS_RUNNING};
+    use std::net::{IpAddr, Ipv4Addr};
+    let running = state.socks5_running.load(std::sync::atomic::Ordering::Relaxed);
+    let mut lans: Vec<rlinker_core::socks5_signal::Socks5LanInfo> = state
+        .socks5_lans
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.ip != IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        .cloned()
+        .collect();
+    for c in lans.iter_mut() {
+        c.exists = false;
+    }
+    Socks5Info {
+        machine_id: my_id.to_string(),
+        status: if running {
+            SOCKS5_STATUS_RUNNING
+        } else {
+            SOCKS5_STATUS_NORMAL
+        },
+        port: *state.socks5_port.lock().unwrap(),
+        lans,
+        setup_error: String::new(),
+        wan: state
+            .wan_ip
+            .lock()
+            .unwrap()
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+    }
+}
+
 /// C# `Socks5CidrDecenterManager.ParseIPs` + `AddRoute`：按同组对端上报的 `Socks5Info` 重建 CIDR→机 ID 表。
 ///
-/// 偏差：C# 的 `wan.Equals(c.Wan) && MapIP == Any` 一条依赖本机外网 IP（本项目未上报）→ 关闭；
-/// `routeExclusionPolicyTransfer`（排除策略）未移植 → 只用本机 lans 做排除。
+/// `excludeIps`：本机 `socks5Store.Lans` + `routeExclusionPolicyTransfer`（后者未移植 → 只用前者）。
+/// `wan`：本机 `SignInClientState.WanAddress`（登录响应 `IP` 的 IP），未登录时按 `0.0.0.0`（C# 同）。
 pub fn socks5_cidr_rebuild(state: &AppState) {
     use rlinker_core::forward::ipv4_to_value;
     use rlinker_core::tuntap::to_prefix_value;
@@ -4695,6 +4836,12 @@ pub fn socks5_cidr_rebuild(state: &AppState) {
     });
     let mut hash_set: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut routes: Vec<(u32, u8, String)> = Vec::new();
+    // C# `signInClientState.WanAddress.Address`
+    let own_wan: IpAddr = state
+        .wan_ip
+        .lock()
+        .unwrap()
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     for c in &list {
         for d in &c.lans {
             let IpAddr::V4(ip4) = d.ip else { continue };
@@ -4707,8 +4854,11 @@ pub fn socks5_cidr_rebuild(state: &AppState) {
             let exists = if d.ip == d.map_ip {
                 hash_set.contains(&network)
             } else {
-                // C# 还有一条外网同网段判定（本机无外网 IP → 关闭）
-                exclude.iter().any(|e| (e & mask) == network) || hash_set.contains(&network)
+                // C# `(wan.Equals(c.Wan) && IPAddress.Any.Equals(d.MapIP)) || excludeIps... || hashSet...`
+                let map_any = matches!(d.map_ip, IpAddr::V4(v) if v == Ipv4Addr::UNSPECIFIED);
+                (own_wan == c.wan && map_any)
+                    || exclude.iter().any(|e| (e & mask) == network)
+                    || hash_set.contains(&network)
             };
             hash_set.insert(network);
             if exists {

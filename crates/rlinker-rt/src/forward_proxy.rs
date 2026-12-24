@@ -18,7 +18,9 @@
 //!    SOCKS5 协议解析/组装全部复用 `rlinker_core::socks5`（与 C# `Socks5Parser` 逐字节对齐）。
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -184,6 +186,10 @@ pub struct ForwardProxy {
     read_chunk: std::sync::atomic::AtomicUsize,
     /// SOCKS5 的「目标 IP → 目标机 ID」解析器（C# `Socks5CidrDecenterManager.FindValue`，由宿主注入）
     socks5_resolver: Mutex<Option<std::sync::Arc<dyn Fn(u32) -> Option<String> + Send + Sync>>>,
+    /// SOCKS5 的「按需建连」回调（C# `Socks5Proxy.ConnectTunnel(machineId)`；宿主注入 `ensure_socks5_channel`）
+    socks5_connector: Mutex<
+        Option<std::sync::Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>>,
+    >,
 }
 
 impl ForwardProxy {
@@ -198,6 +204,7 @@ impl ForwardProxy {
             tasks: Mutex::new(HashMap::new()),
             read_chunk: std::sync::atomic::AtomicUsize::new(READ_CHUNK),
             socks5_resolver: Mutex::new(None),
+            socks5_connector: Mutex::new(None),
         })
     }
 
@@ -215,10 +222,19 @@ impl ForwardProxy {
         *self.socks5_resolver.lock().unwrap() = Some(f);
     }
 
+    /// 设 SOCKS5 的「按需建连」回调（C# `Socks5Proxy.ConnectTunnel(machineId)`，宿主提供
+    /// `ensure_socks5_channel`；返回 true = 该机的 `socks5` 隧道已可用）。
+    pub fn set_socks5_connector(
+        &self,
+        f: std::sync::Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>,
+    ) {
+        *self.socks5_connector.lock().unwrap() = Some(f);
+    }
+
     /// SOCKS5/HTTP 入口的目标机：先问 CIDR 解析器（C# `Socks5Proxy.ConnectTunnel(ip)`），
     /// 否则回落监听时指定的固定 peer（本项目 `/api/socks5` 单对端用法）。
-    /// 要求该机**已有** `socks5` 隧道（C# 会按需 `ConnectTunnel(machineId)`，这里不做）。
-    fn socks5_peer_for(&self, cache: &ForwardCache, ip: u32) -> Option<String> {
+    /// 该机还没有 `socks5` 隧道时调 `socks5_connector` 按需建连（C# `ConnectTunnel(machineId)`）。
+    async fn socks5_peer_for(&self, cache: &ForwardCache, ip: u32) -> Option<String> {
         let peer = self
             .socks5_resolver
             .lock()
@@ -233,14 +249,20 @@ impl ForwardProxy {
                 }
             })?;
         if self.has_peer(&peer) {
-            Some(peer)
-        } else {
-            log::debug!(
-                "SOCKS5 目标 {:?} → 机 {peer}，但没有该机的隧道",
-                value_to_ipv4(ip)
-            );
-            None
+            return Some(peer);
         }
+        let conn = self.socks5_connector.lock().unwrap().clone();
+        if let Some(c) = conn {
+            log::debug!("SOCKS5 目标 {:?} → 机 {peer}：没有隧道，按需建连", value_to_ipv4(ip));
+            if c(peer.clone()).await && self.has_peer(&peer) {
+                return Some(peer);
+            }
+        }
+        log::debug!(
+            "SOCKS5 目标 {:?} → 机 {peer}，没有该机的隧道",
+            value_to_ipv4(ip)
+        );
+        None
     }
 
     /// 登记对端的隧道发送端（隧道建好后由宿主调用）。
@@ -497,7 +519,7 @@ impl ForwardProxy {
                     dst_port: d_port,
                 };
                 let peer = if cache.mode == ListenMode::Socks5 {
-                    match proxy.socks5_peer_for(&cache, d_addr) {
+                    match proxy.socks5_peer_for(&cache, d_addr).await {
                         Some(p) => p,
                         None => {
                             log::debug!(
@@ -623,10 +645,17 @@ impl ForwardProxy {
             ),
             ListenMode::Socks5 => {
                 // C# `Socks5Proxy.Tunneling` → `ConnectTunnel(dstAddr)`：按目标 IP 从 CIDR 表解析目标机
-                let resolve = |ip: u32| self.socks5_peer_for(&cache, ip);
+                let this = self.clone();
+                let cc = cache.clone();
+                let resolve =
+                    move |ip: u32| -> Pin<Box<dyn Future<Output = Option<String>> + Send>> {
+                        let this = this.clone();
+                        let cc = cc.clone();
+                        Box::pin(async move { this.socks5_peer_for(&cc, ip).await })
+                    };
                 match socks5_tcp_tunnel(&mut stream, listen_port, &resolve).await {
                     Some((a, p, early)) => {
-                        let Some(peer) = resolve(a) else {
+                        let Some(peer) = resolve(a).await else {
                             log::warn!(
                                 "SOCKS5 目标 {:?}:{p} 解析不到可用的目标机隧道，关闭",
                                 value_to_ipv4(a)
@@ -1030,7 +1059,7 @@ impl ForwardProxy {
 async fn socks5_tcp_tunnel(
     stream: &mut TcpStream,
     listen_port: u16,
-    resolve: &(dyn Fn(u32) -> Option<String> + Send + Sync),
+    resolve: &(dyn Fn(u32) -> Pin<Box<dyn Future<Output = Option<String>> + Send>> + Send + Sync),
 ) -> Option<(u32, u16, Vec<u8>)> {
     let mut buf = vec![0u8; READ_CHUNK];
     // C# `ProcessReceiveTcp` 先收一块再分派；Rust 给 3s（对齐 `ReceiveCommandData` 的 3000ms）
@@ -1051,7 +1080,7 @@ async fn socks5_tcp_tunnel(
 async fn http_tunnel(
     stream: &mut TcpStream,
     first: &[u8],
-    resolve: &(dyn Fn(u32) -> Option<String> + Send + Sync),
+    resolve: &(dyn Fn(u32) -> Pin<Box<dyn Future<Output = Option<String>> + Send>> + Send + Sync),
 ) -> Option<(u32, u16, Vec<u8>)> {
     let text = String::from_utf8_lossy(first);
     let host = text.split("Host: ").nth(1)?.split("\r\n").next()?.trim().to_string();
@@ -1069,7 +1098,7 @@ async fn http_tunnel(
     let IpAddr::V4(v4) = resolved.ip() else { return None };
     // C# `ConnectTunnel(dstAddr)`：解析出目标机（且该机有隧道）才算成功
     let dst_value = ipv4_to_value(v4);
-    let peer_ok = resolve(dst_value).is_some();
+    let peer_ok = resolve(dst_value).await.is_some();
     if is_connect {
         let resp: &[u8] = if peer_ok {
             b"HTTP/1.1 200 Connection Established\r\n\r\n"
@@ -1096,7 +1125,7 @@ async fn socks5_handshake(
     stream: &mut TcpStream,
     first: &[u8],
     listen_port: u16,
-    resolve: &(dyn Fn(u32) -> Option<String> + Send + Sync),
+    resolve: &(dyn Fn(u32) -> Pin<Box<dyn Future<Output = Option<String>> + Send>> + Send + Sync),
 ) -> Option<(u32, u16, Vec<u8>)> {
     let mut acc = first.to_vec();
     // ---- 步骤 1：问候 ----
@@ -1167,7 +1196,7 @@ async fn socks5_handshake(
         let _ = stream.write_all(&resp).await;
         return None;
     };
-    let peer_ok = resolve(dst_addr).is_some();
+    let peer_ok = resolve(dst_addr).await.is_some();
     let rep = if peer_ok {
         s5::REP_SUCCESS
     } else {

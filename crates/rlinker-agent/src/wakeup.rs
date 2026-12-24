@@ -144,6 +144,10 @@ async fn send_com(info: &WakeupSendInfo) -> bool {
             return false;
         }
     };
+    // 串口配置：Windows 设 DCB / Unix 设 termios（9600 8N1、原始模式；C# 走 HidSharp `SerialDevice.Open()`）
+    if let Err(e) = configure_serial(&f) {
+        log::warn!("Wakeup Com：设备 {path:?} 串口配置失败（仍尝试写入）: {e}");
+    }
     let on = [0xA0u8, road, 0x01, 0xA0u8.wrapping_add(road).wrapping_add(1)];
     let off = [0xA0u8, road, 0x00, 0xA0u8.wrapping_add(road)];
     if let Err(e) = f.write_all(&on) {
@@ -210,16 +214,25 @@ async fn send_hid(info: &WakeupSendInfo) -> bool {
 pub fn com_names() -> Vec<String> {
     let mut out = Vec::new();
     if cfg!(windows) {
-        for n in 1..=256u32 {
-            let name = format!("COM{n}");
-            let path = format!("\\\\.\\{name}");
-            if std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .is_ok()
-            {
-                out.push(name);
+        // C# `HidSharp.DeviceList.Local.GetSerialDevices()`：Windows 用 SetupAPI 枚举
+        // `GUID_DEVINTERFACE_COMPORT` 的设备接口路径（`\\?\acpi#pnp0501#..` 这种）
+        #[cfg(windows)]
+        {
+            out = win::device_paths(&win::GUID_DEVINTERFACE_COMPORT);
+        }
+        if out.is_empty() {
+            // 回落：`COM1..COM256` 试探（拿不到 SetupAPI 路径时）
+            for n in 1..=256u32 {
+                let name = format!("COM{n}");
+                let path = format!("\\\\.\\{name}");
+                if std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .is_ok()
+                {
+                    out.push(name);
+                }
             }
         }
     } else {
@@ -243,7 +256,14 @@ pub fn com_names() -> Vec<String> {
 /// C# `HidIds`：HID 设备路径列表（Linux/macOS 扫 `/dev/hidraw*`；Windows 未移植 SetupAPI → 空）。
 pub fn hid_ids() -> Vec<String> {
     let mut out = Vec::new();
-    if !cfg!(windows) {
+    if cfg!(windows) {
+        // C# `HidSharp.DeviceList.Local.GetHidDevices()` → Windows 用 SetupAPI 枚举
+        // `GUID_DEVINTERFACE_HID` 的设备接口路径（`\\?\hid#vid_..#pid_..#..`）
+        #[cfg(windows)]
+        {
+            out = win::device_paths(&win::GUID_DEVINTERFACE_HID);
+        }
+    } else {
         if let Ok(rd) = std::fs::read_dir("/dev") {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
@@ -255,4 +275,224 @@ pub fn hid_ids() -> Vec<String> {
     }
     out.sort();
     out
+}
+
+/// 串口设备配置：Windows 设 DCB、Unix 设 termios（9600 8N1 + 原始模式）。
+/// C# 侧是 `HidSharp.SerialDevice.Open()` 内部做的事（`SendCom` 调 `device.Open()`）。
+fn configure_serial(f: &std::fs::File) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        return win::configure_comm(f.as_raw_handle() as isize);
+    }
+    #[cfg(unix)]
+    {
+        return configure_tty(f);
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = f;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn configure_tty(f: &std::fs::File) -> Result<(), String> {
+    use std::os::unix::io::AsRawFd;
+    unsafe {
+        let fd = f.as_raw_fd();
+        let mut t: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(fd, &mut t) != 0 {
+            return Err("tcgetattr 失败".to_string());
+        }
+        t.c_iflag &= !(libc::IGNBRK
+            | libc::BRKINT
+            | libc::PARMRK
+            | libc::ISTRIP
+            | libc::INLCR
+            | libc::IGNCR
+            | libc::ICRNL
+            | libc::IXON);
+        t.c_oflag &= !libc::OPOST;
+        t.c_lflag &= !(libc::ECHO | libc::ECHONL | libc::ICANON | libc::ISIG | libc::IEXTEN);
+        t.c_cflag &= !(libc::CSIZE | libc::PARENB);
+        t.c_cflag |= libc::CS8 | libc::CREAD | libc::CLOCAL;
+        if libc::cfsetispeed(&mut t, libc::B9600) != 0
+            || libc::cfsetospeed(&mut t, libc::B9600) != 0
+        {
+            return Err("cfsetispeed/cfsetospeed B9600 失败".to_string());
+        }
+        if libc::tcsetattr(fd, libc::TCSANOW, &t) != 0 {
+            return Err("tcsetattr 失败".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Windows SetupAPI 设备枚举 + 串口 DCB（不依赖 HidSharp；`extern "system"` 直接用系统 DLL）。
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+
+    #[link(name = "setupapi")]
+    extern "system" {
+        fn SetupDiGetClassDevsW(
+            class_guid: *const u8,
+            enumerator: *const u16,
+            hwnd_parent: isize,
+            flags: u32,
+        ) -> isize;
+        fn SetupDiEnumDeviceInterfaces(
+            dev_info: isize,
+            dev_info_data: *const c_void,
+            interface_class_guid: *const u8,
+            member_index: u32,
+            dev_interface_data: *mut SpDeviceInterfaceData,
+        ) -> i32;
+        fn SetupDiGetDeviceInterfaceDetailW(
+            dev_info: isize,
+            dev_interface_data: *mut SpDeviceInterfaceData,
+            dev_interface_detail: *mut c_void,
+            detail_size: u32,
+            required_size: *mut u32,
+            device_info_data: *mut c_void,
+        ) -> i32;
+        fn SetupDiDestroyDeviceInfoList(dev_info: isize) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCommState(handle: *mut c_void, dcb: *mut Dcb) -> i32;
+        fn SetCommState(handle: *mut c_void, dcb: *const Dcb) -> i32;
+    }
+
+    #[repr(C)]
+    pub struct SpDeviceInterfaceData {
+        pub cb_size: u32,
+        pub interface_class_guid: [u8; 16],
+        pub flags: u32,
+        pub reserved: usize,
+    }
+
+    #[repr(C)]
+    pub struct Dcb {
+        pub dcb_length: u32,
+        pub baud_rate: u32,
+        pub flags: u32,
+        pub w_reserved: u16,
+        pub xon_lim: u16,
+        pub xoff_lim: u16,
+        pub byte_size: u8,
+        pub parity: u8,
+        pub stop_bits: u8,
+        pub xon_char: u8,
+        pub xoff_char: u8,
+        pub error_char: u8,
+        pub eof_char: u8,
+        pub evt_char: u8,
+        pub w_reserved1: u16,
+    }
+
+    const DIGCF_PRESENT: u32 = 0x02;
+    const DIGCF_DEVICEINTERFACE: u32 = 0x10;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    /// `GUID_DEVINTERFACE_HID` = `{4D1E55B2-F16F-11CF-88CB-001111000030}`（内存字节序）
+    pub const GUID_DEVINTERFACE_HID: [u8; 16] = [
+        0xB2, 0x55, 0x1E, 0x4D, 0x6F, 0xF1, 0xCF, 0x11, 0x88, 0xCB, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30,
+    ];
+    /// `GUID_DEVINTERFACE_COMPORT` = `{86E0D1E0-8089-11D0-9CE4-08003E301F73}`（内存字节序）
+    pub const GUID_DEVINTERFACE_COMPORT: [u8; 16] = [
+        0xE0, 0xD1, 0xE0, 0x86, 0x89, 0x80, 0xD0, 0x11, 0x9C, 0xE4, 0x08, 0x00, 0x3E, 0x30, 0x1F, 0x73,
+    ];
+
+    /// 枚举一类设备接口的 `DevicePath`（`SetupDiGetClassDevsW` + `SetupDiEnumDeviceInterfaces` +
+    /// `SetupDiGetDeviceInterfaceDetailW`）。与 HidSharp `Device.DevicePath` 同源。
+    pub fn device_paths(guid: &[u8; 16]) -> Vec<String> {
+        let mut out = Vec::new();
+        unsafe {
+            let h = SetupDiGetClassDevsW(
+                guid.as_ptr(),
+                std::ptr::null(),
+                0,
+                DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+            );
+            if h == INVALID_HANDLE_VALUE || h == 0 {
+                return out;
+            }
+            for idx in 0..512u32 {
+                let mut did: SpDeviceInterfaceData = std::mem::zeroed();
+                did.cb_size = std::mem::size_of::<SpDeviceInterfaceData>() as u32;
+                if SetupDiEnumDeviceInterfaces(
+                    h,
+                    std::ptr::null(),
+                    guid.as_ptr(),
+                    idx,
+                    &mut did,
+                ) == 0
+                {
+                    break;
+                }
+                let mut req: u32 = 0;
+                SetupDiGetDeviceInterfaceDetailW(
+                    h,
+                    &mut did,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut req,
+                    std::ptr::null_mut(),
+                );
+                if req == 0 {
+                    continue;
+                }
+                let mut buf: Vec<u8> = vec![0u8; req as usize];
+                // `SP_DEVICE_INTERFACE_DETAIL_DATA_W.cbSize`：x64 = 8、x86 = 6
+                let cb: u32 = if std::mem::size_of::<usize>() == 8 { 8 } else { 6 };
+                std::ptr::copy_nonoverlapping(cb.to_le_bytes().as_ptr(), buf.as_mut_ptr(), 4);
+                if SetupDiGetDeviceInterfaceDetailW(
+                    h,
+                    &mut did,
+                    buf.as_mut_ptr() as *mut c_void,
+                    req,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ) == 0
+                {
+                    continue;
+                }
+                // 细节数据 = cbSize(4) + 以 0 结尾的宽字符串
+                let wide: Vec<u16> = buf[4..]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .take_while(|c| *c != 0)
+                    .collect();
+                if !wide.is_empty() {
+                    out.push(String::from_utf16_lossy(&wide));
+                }
+            }
+            SetupDiDestroyDeviceInfoList(h);
+        }
+        out
+    }
+
+    /// 给已打开的串口句柄设 DCB（9600 8N1、二进制模式）。
+    /// 偏差：HidSharp 打开串口时用的具体波特率未从其源码证实，这里按最常见的 9600 8N1。
+    pub fn configure_comm(handle: isize) -> Result<(), String> {
+        unsafe {
+            let mut dcb: Dcb = std::mem::zeroed();
+            dcb.dcb_length = std::mem::size_of::<Dcb>() as u32;
+            if GetCommState(handle as *mut c_void, &mut dcb) == 0 {
+                return Err("GetCommState 失败".to_string());
+            }
+            dcb.baud_rate = 9600;
+            dcb.byte_size = 8;
+            dcb.parity = 0;
+            dcb.stop_bits = 0;
+            dcb.flags = 1; // fBinary
+            if SetCommState(handle as *mut c_void, &dcb) == 0 {
+                return Err("SetCommState 失败".to_string());
+            }
+            Ok(())
+        }
+    }
 }

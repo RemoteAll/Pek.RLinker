@@ -26,6 +26,10 @@ pub const ACCESS_STR_UPDATE: u16 = 3009;
 pub const ACCESS_STR_UPDATE_FORWARD: u16 = 3010;
 pub const ACCESS_MAX: u16 = 3099;
 
+/// C# `AccessValue` 枚举项数（`NetManager=0` … `UpgradeReverseNode=65`）：
+/// `AccessStore.AccessBits` 默认长度 = `Accesss.Count`。
+pub const ACCESS_VALUE_COUNT: usize = 66;
+
 /// .NET `BitArray` 的线格式对应物（`len` + 有效 word；写时按 C# 的 4 倍字数补 0）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BitArrayWire {

@@ -199,9 +199,16 @@ pub struct SignalClient {
     messenger: MessengerConn,
     /// Reverse（内网穿透）客户端侧状态（C# `ReverseClientStore`：`2306/2307/2309/2311/2313/2315/2352`）
     reverse: ReverseClient,
+    /// C# `SignInClientState.WanAddress`（登录响应 `IP`：服务端观测到的本端公网端点取其 IP）
+    local_wan: Option<IpAddr>,
 }
 
 impl SignalClient {
+    /// C# `SignInClientState.WanAddress`（本项目只留 IP，端口不用）。
+    pub fn local_wan_ip(&self) -> Option<IpAddr> {
+        self.local_wan
+    }
+
     /// Reverse 客户端状态（`/api/reverse/*` 与入站消息共用）。
     pub fn reverse(&self) -> ReverseClient {
         self.reverse.clone()
@@ -1637,6 +1644,7 @@ pub async fn connect(
         SignalClient {
             messenger,
             reverse,
+            local_wan: sign_resp.ip.as_ref().map(|e| e.addr),
         },
         ev_rx,
     ))

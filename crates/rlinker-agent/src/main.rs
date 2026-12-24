@@ -273,6 +273,9 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     };
+    // C# `SignInClientTransfer`：`clientSignInState.WanAddress = signResp.IP`
+    let local_wan = signal.local_wan_ip();
+    log::info!("本端公网 IP（`SignInClientState.WanAddress`）：{local_wan:?}");
     log::info!(
         "agent {} connected to signal {} (beacon udp/tcp port {})",
         config.machine_id,
@@ -402,10 +405,10 @@ async fn main() -> anyhow::Result<()> {
         socks5_running: AtomicBool::new(false),
         socks5_infos: Mutex::new(std::collections::HashMap::new()),
         socks5_cidr: Mutex::new(Vec::new()),
+        wan_ip: Mutex::new(local_wan),
+        socks5_lans: Mutex::new(Vec::new()),
         token,
     });
-    // 虚拟网卡收包任务（TuntapProxy 的 ip_sink → 写设备 / 网对网转发）
-    state.spawn_vnet_rx();
     // 虚拟网卡收包任务（TuntapProxy 的 ip_sink → 写设备 / 网对网转发）
     state.spawn_vnet_rx();
     state.set_transfer(transfer.clone());
@@ -426,6 +429,18 @@ async fn main() -> anyhow::Result<()> {
             .socks5_proxy
             .set_socks5_resolver(std::sync::Arc::new(move |ip: u32| {
                 web::socks5_find_machine(&st, ip)
+            }));
+    }
+    // SOCKS5 的「按需建连」（C# `Socks5Proxy.ConnectTunnel(machineId)` → `ensure_socks5_channel`）
+    {
+        let st = state.clone();
+        state
+            .socks5_proxy
+            .set_socks5_connector(std::sync::Arc::new(move |machine_id: String| {
+                let st = st.clone();
+                let fut: std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> =
+                    Box::pin(async move { st.ensure_socks5(&machine_id).await });
+                fut
             }));
     }
     }
@@ -635,6 +650,144 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    // socks5 decenter 同步循环（C# `Socks5Decenter` + `DecenterClientTransfer.SyncTask`，name = "socks5"）
+    {
+        let st = state.clone();
+        let t = transfer.clone();
+        let my_id = config.machine_id.clone();
+        tokio::spawn(async move {
+            use rlinker_core::decenter_signal::DECENTER_NAME_SOCKS5;
+            let mut last_own: Option<Vec<u8>> = None;
+            let mut need_push = true;
+            let mut tick: u32 = 0;
+            loop {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if !st.connected.load(std::sync::atomic::Ordering::Relaxed) {
+                    continue;
+                }
+                let own = web::socks5_own_info(&st, &my_id);
+                let bytes = own.serialize();
+                if last_own.as_deref() != Some(bytes.as_slice()) {
+                    last_own = Some(bytes.clone());
+                    need_push = true;
+                }
+                tick = tick.wrapping_add(1);
+                if tick % 100 == 0
+                    && t.signal.decenter_check(DECENTER_NAME_SOCKS5).await != Some(true)
+                {
+                    need_push = true;
+                }
+                if !need_push {
+                    continue;
+                }
+                need_push = false;
+                if !t.signal.decenter_push(DECENTER_NAME_SOCKS5, bytes).await {
+                    need_push = true;
+                    continue;
+                }
+                match t.signal.decenter_pull(DECENTER_NAME_SOCKS5, false).await {
+                    Some(list) => {
+                        let mut changed = 0usize;
+                        for d in &list {
+                            match rlinker_core::socks5_signal::Socks5Info::deserialize(d) {
+                                Ok(Some(info)) => {
+                                    let mid = info.machine_id.clone();
+                                    let mut g = st.socks5_infos.lock().unwrap();
+                                    let differ = g.get(&mid).map(|o| o != &info).unwrap_or(true);
+                                    if differ {
+                                        g.insert(mid, info);
+                                        changed += 1;
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(e) => log::warn!(
+                                    "decenter Pull(socks5) 收到无法解析的 Socks5Info（{} 字节）: {e}",
+                                    d.len()
+                                ),
+                            }
+                        }
+                        if changed > 0 {
+                            web::socks5_cidr_rebuild(&st);
+                            log::info!("decenter Pull(socks5)：更新 {changed} 个对端 Socks5Info");
+                        }
+                    }
+                    None => log::debug!("decenter Pull(socks5)：服务端暂无对端数据"),
+                }
+            }
+        });
+    }
+
+    // access decenter 同步循环（C# `AccessDecenter`，name = "access"）
+    {
+        let st = state.clone();
+        let t = transfer.clone();
+        let my_id = config.machine_id.clone();
+        tokio::spawn(async move {
+            use rlinker_core::decenter_signal::DECENTER_NAME_ACCESS;
+            let mut last_own: Option<Vec<u8>> = None;
+            let mut need_push = true;
+            let mut tick: u32 = 0;
+            loop {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if !st.connected.load(std::sync::atomic::Ordering::Relaxed) {
+                    continue;
+                }
+                let own = web::access_own_info(&st, &my_id);
+                let bytes = own.serialize();
+                if last_own.as_deref() != Some(bytes.as_slice()) {
+                    last_own = Some(bytes.clone());
+                    need_push = true;
+                }
+                tick = tick.wrapping_add(1);
+                if tick % 100 == 0
+                    && t.signal.decenter_check(DECENTER_NAME_ACCESS).await != Some(true)
+                {
+                    need_push = true;
+                }
+                if !need_push {
+                    continue;
+                }
+                need_push = false;
+                if !t.signal.decenter_push(DECENTER_NAME_ACCESS, bytes).await {
+                    need_push = true;
+                    continue;
+                }
+                match t.signal.decenter_pull(DECENTER_NAME_ACCESS, false).await {
+                    Some(list) => {
+                        let mut changed = 0usize;
+                        for d in &list {
+                            match rlinker_core::access_signal::AccessBitsInfo::deserialize(d) {
+                                Ok(Some(info)) => {
+                                    let mid = info.machine_id.clone();
+                                    let bits = info.access.unwrap_or_else(|| {
+                                        rlinker_core::access_signal::BitArrayWire::from_bits(0, &[])
+                                    });
+                                    let mut g = st.access_nodes.lock().unwrap();
+                                    let differ = g.get(&mid).map(|o| o != &bits).unwrap_or(true);
+                                    if differ {
+                                        g.insert(mid, bits);
+                                        changed += 1;
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(e) => log::warn!(
+                                    "decenter Pull(access) 收到无法解析的 AccessBitsInfo（{} 字节）: {e}",
+                                    d.len()
+                                ),
+                            }
+                        }
+                        if changed > 0 {
+                            st.access_version
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            log::info!("decenter Pull(access)：更新 {changed} 个对端权限位图");
+                        }
+                    }
+                    None => log::debug!("decenter Pull(access)：服务端暂无对端数据"),
+                }
+            }
+        });
+    }
+
     // 租约续期（C# `LeaseClientTreansfer.LeaseExpTask`：每 60s 发一次 `LeaseExp`）
     {
         let st = state.clone();
@@ -822,6 +975,42 @@ async fn main() -> anyhow::Result<()> {
             }
             SignalEvent::DecenterNotify { name, data } => {
                 // C# `DecenterClientMessenger.Notify` → `DecenterClientTransfer.Notify` → `IDecenter.AddData`
+                if name == rlinker_core::decenter_signal::DECENTER_NAME_SOCKS5 {
+                    match rlinker_core::socks5_signal::Socks5Info::deserialize(&data) {
+                        Ok(Some(info)) => {
+                            let mid = info.machine_id.clone();
+                            state.socks5_infos.lock().unwrap().insert(mid.clone(), info);
+                            web::socks5_cidr_rebuild(&state);
+                            log::info!("decenter Notify(socks5)：更新对端 {mid} 的 Socks5Info");
+                        }
+                        Ok(None) => log::warn!("decenter Notify(socks5)：载荷为 null"),
+                        Err(e) => log::warn!(
+                            "decenter Notify(socks5) 解析失败（{} 字节）: {e}",
+                            data.len()
+                        ),
+                    }
+                    continue;
+                }
+                if name == rlinker_core::decenter_signal::DECENTER_NAME_ACCESS {
+                    match rlinker_core::access_signal::AccessBitsInfo::deserialize(&data) {
+                        Ok(Some(info)) => {
+                            let mid = info.machine_id.clone();
+                            state.access_nodes.lock().unwrap().insert(mid.clone(), info.access.clone().unwrap_or_else(|| {
+                                rlinker_core::access_signal::BitArrayWire::from_bits(0, &[])
+                            }));
+                            state
+                                .access_version
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            log::info!("decenter Notify(access)：更新对端 {mid} 的权限位图");
+                        }
+                        Ok(None) => log::warn!("decenter Notify(access)：载荷为 null"),
+                        Err(e) => log::warn!(
+                            "decenter Notify(access) 解析失败（{} 字节）: {e}",
+                            data.len()
+                        ),
+                    }
+                    continue;
+                }
                 if name != rlinker_core::decenter_signal::DECENTER_NAME_TUNTAP {
                     log::debug!("decenter Notify：忽略未知 decenter 名 {name}");
                     continue;
@@ -885,32 +1074,20 @@ async fn main() -> anyhow::Result<()> {
                 state.updater.subscribe_machine(&machine_id);
             }
             SignalEvent::Socks5Run => {
-                // C# `Socks5ClientMessenger.Run` → `Socks5Transfer.Retstart()`（`tunnelProxy.Start(port)`）
-                state.socks5_running.store(true, std::sync::atomic::Ordering::Relaxed);
-                let port = *state.socks5_port.lock().unwrap();
-                log::info!("Socks5 Run：同组节点要求启动监听（port={port}；CIDR→机 ID 映射未移植，见决策记录）");
+                // C# `Socks5ClientMessenger.Run` → `Socks5Transfer.Retstart()`
+                let ok = state.socks5_restart().await;
+                log::info!("Socks5 Run：同组节点要求启动监听，结果={ok}");
             }
             SignalEvent::Socks5Stop => {
                 // C# `Socks5ClientMessenger.Stop` → `Socks5Transfer.Stop()`
-                state.socks5_running.store(false, std::sync::atomic::Ordering::Relaxed);
-                log::info!("Socks5 Stop：同组节点要求停止监听");
+                let ok = state.socks5_stop();
+                log::info!("Socks5 Stop：同组节点要求停止监听，关闭={ok}");
             }
             SignalEvent::Socks5Update { info } => {
-                // C# `Socks5Decenter.AddData`：记入 `Infos` 并重建 CIDR→机 ID 表
-                {
-                    state
-                        .socks5_infos
-                        .lock()
-                        .unwrap()
-                        .insert(info.machine_id.clone(), info.clone());
-                    web::socks5_cidr_rebuild(&state);
-                }
-                // C# `Socks5ClientMessenger.Update` → `Socks5Transfer.UpdateConfig(info)`：
-                // 记 port/lans，端口变了且正在跑（或该跑却没跑）→ 重启
-                let old_port = *state.socks5_port.lock().unwrap();
-                *state.socks5_port.lock().unwrap() = info.port;
+                // C# `Socks5ClientMessenger.Update` → `Socks5Transfer.UpdateConfig(info)`
+                let restarted = state.socks5_update_config(&info).await;
                 log::info!(
-                    "Socks5 Update：来自 {} 的配置 port={}（原 {old_port}）lans={} status={}",
+                    "Socks5 Update：来自 {} 的配置 port={} lans={} status={}（重启={restarted}）",
                     info.machine_id,
                     info.port,
                     info.lans.len(),

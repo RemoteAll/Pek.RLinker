@@ -24,6 +24,10 @@ pub const HELPER_FALSE: [u8; 1] = [0];
 
 /// `tuntap` decenters 的名字（C# `TuntapDecenter.Name`）。
 pub const DECENTER_NAME_TUNTAP: &str = "tuntap";
+/// C# `Socks5Decenter.Name`
+pub const DECENTER_NAME_SOCKS5: &str = "socks5";
+/// C# `AccessDecenter.Name`
+pub const DECENTER_NAME_ACCESS: &str = "access";
 
 /// C# `DecenterSyncInfo`（Push / Notify 的 payload）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
