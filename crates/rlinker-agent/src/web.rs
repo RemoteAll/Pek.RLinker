@@ -1503,12 +1503,12 @@ impl AppState {
         let channel = conn.transaction_id.clone();
         // C# `Channel.OnConnected` → `FlowTunnel.Add(connection)`（**连接计数**：ReceiveBytes += 1）；
         // C# 的 `TuntapProxy.Connected` 又调了一次 → tuntap 通道每次建连 +2（照抄）
-        let ttype: u8 = if conn.transport_name == "TcpRelay" { 1 } else { 0 };
+        let (dir, mode, ttype) = (conn.direction, conn.mode, conn.type_);
         self.flow_tunnel
-            .add_tunnel(&peer, &conn.transaction_id, 0, ttype, 0);
+            .add_tunnel(&peer, &conn.transaction_id, dir, ttype, mode);
         if channel == rlinker_rt::transfer::CHANNEL_TUNTAP || channel.is_empty() {
             self.flow_tunnel
-                .add_tunnel(&peer, &conn.transaction_id, 0, ttype, 0);
+                .add_tunnel(&peer, &conn.transaction_id, dir, ttype, mode);
         }
         if channel == rlinker_rt::transfer::CHANNEL_FORWARD {
             self.attach_forward_channel(peer, conn, rx, false);

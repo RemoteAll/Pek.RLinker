@@ -63,6 +63,7 @@
 | flow 统计 · 上报半 | **第 90 步**：`signal::control::spawn_flow_report_task`（C# `FlowResolver.OnlineTask.Report`）—— 5s 一轮，`args["tunnelNet"]` 分组成 nets + `args["machineStr"]` 分组为 systems，线格式 `[6][online i32][total i32][List<FlowReportNetInfo>]`，内容未变只发前 9 字节；目标由 `RLINKER_FLOW_REPORT` 定（缺省 `linker.snltty.com:1802`，`off` 关闭）；实测 `06…00000000`(13B) → `060000000000000000`(9B) |
 | 登录开关 | **第 91 步**：`SignInArgsSuperServer` 的 `Enabled` / `Anonymous`（照 `SignInArgsSuper.cs` + `Config.cs:62-63` 默认 true）—— `SignalState.{sign_in_enabled,sign_in_anonymous}`（`Arc<AtomicBool>`）+ `set_sign_in_flags`；校验链把 super 检查提到 version/machineKey 之前，文案逐字 `"sign in disabled"` / `"need sign key and password"`；开关用环境变量 `RLINKER_SIGNIN_ENABLED` / `RLINKER_SIGNIN_ANONYMOUS`（C# 是配置文件）；`signin_args_validation_matches_csharp` 加 3 条断言 |
 | 审计台账重写 | **第 92 步**：`docs/C#一致性审计.md` 按第 1~91 步现状重写（旧版 2026-12-22 只到第 28 步，备份 `artifacts/audit_old_20261222.md`）—— §一 已对齐（数据面算法 / 信令模块 18 组 id / agent 配置面 / 向量与冒烟清单）、§二 仍偏差 9 条、§三 待做 7 项（含 Zig 后置）、§四 处理原则 |
+| flow 隧道属性 | **第 93 步**：`TunnelConn` 加 `direction`/`mode`/`type_`（C# `ITunnelConnection.Direction/Mode/Type`），`Transfer` 四个建连出口回填（发起方 P2P 0/0/0、发起方中继 0/0/1、应答方 P2P 1/1/0、应答方中继 1/1/1），`FlowTunnel.add_tunnel` 改用真值（原来恒 0 / 靠 transport_name 猜）|
 | Web 配置 | `rlinker-agent` 内嵌 HTTP 配置面 + `/api/*` 令牌鉴权；前端禁止原生 `alert/confirm/prompt` |
 | 依赖镜像 | `.cargo/config.toml` 已配 rsproxy-sparse |
 

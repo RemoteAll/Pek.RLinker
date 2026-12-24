@@ -264,9 +264,14 @@ impl Transfer {
                 _ => udp_p2p_nat(&info, password).await,
             };
             match result {
-                Some(conn) => {
+                Some((mut conn, rx)) => {
+                    // C# `TransportTcpP2NAT` / `TransportUdp` 发起方：`Direction=Forward(0)`、`Mode=Client(0)`、
+                    // `Type=P2P(0)`
+                    conn.direction = 0;
+                    conn.mode = 0;
+                    conn.type_ = 0;
                     self.signal.send_success(&info).await;
-                    return Some(conn);
+                    return Some((conn, rx));
                 }
                 None => {
                     self.signal.send_fail(&info).await;
@@ -365,7 +370,7 @@ impl Transfer {
             .await
             {
                 Ok(tls) => {
-                    let (conn, rx) = start_stream(
+                    let (mut conn, rx) = start_stream(
                         tls,
                         addr,
                         remote_machine_id.to_string(),
@@ -375,6 +380,10 @@ impl Transfer {
                         None,
                     )
                     .await;
+                    // C# `TransportRelay.cs:110-120`：发起方 `Direction=Forward(0)`、`Mode=Client(0)`、`Type=Relay(1)`
+                    conn.direction = 0;
+                    conn.mode = 0;
+                    conn.type_ = 1;
                     self.signal.send_success(&info).await;
                     log::info!(
                         "中继隧道已建立（发起方）：节点={addr} 对端={remote_machine_id} 通道={channel} flow={flow_id}"
@@ -413,9 +422,13 @@ impl Transfer {
             TunnelProtocolType::Udp => udp_p2p_nat(&info, password).await,
         };
         match result {
-            Some(conn) => {
+            Some((mut conn, rx)) => {
+                // C# `TransportTcpP2NAT` / `TransportUdp` 应答方：`Direction=Reverse(1)`、`Mode=Server(1)`、`Type=P2P(0)`
+                conn.direction = 1;
+                conn.mode = 1;
+                conn.type_ = 0;
                 self.signal.send_success(&info).await;
-                Some(conn)
+                Some((conn, rx))
             }
             None => {
                 self.signal.send_fail(&info).await;
@@ -458,7 +471,7 @@ impl Transfer {
         let flow_id = info.flow_id as u64;
         match relay_connect_answerer(addr, flow_id, &local_id, &remote_id, &ri.master_id).await {
             Ok(tls) => {
-                let (conn, rx) = start_stream(
+                let (mut conn, rx) = start_stream(
                     tls,
                     addr,
                     remote_id.clone(),
@@ -468,6 +481,10 @@ impl Transfer {
                     None,
                 )
                 .await;
+                // C# `TransportRelay.cs:343-353`：应答方 `Direction=Reverse(1)`、`Mode=Server(1)`、`Type=Relay(1)`
+                conn.direction = 1;
+                conn.mode = 1;
+                conn.type_ = 1;
                 self.signal.send_success(&info).await;
                 log::info!(
                     "中继隧道已建立（应答方）：节点={addr} 对端={remote_id} 通道={} flow={flow_id}",

@@ -78,7 +78,8 @@
 2. **存储后端**：C# 用 LiteDB（`configs/db.db`）；本实现用 SQLite（`signal.db`，走公共库 `pek-rcode`）
    → **文件格式不互通**（`whiteList` 表 / `signs` 表）。
 3. **flow 统计残留偏差**：
-   - `TunnelFlowItemInfo.Direction/Mode` 恒 0（Rust `TunnelConn` 无这两个字段）、`Type` 按 `transport_name == "TcpRelay"` 推；
+   - ~~`TunnelFlowItemInfo.Direction/Mode` 恒 0~~ ✅ 第 93 步已修（`TunnelConn` 加 `direction/mode/type_` 并在 `Transfer` 四个建连出口回填）；
+     `Mesh`（Type=2）本项目无对应传输；
    - agent 侧 `Reverse` 恒 0（客户端没有 `ReverseProxy` 实例）；
    - C# 的 `RelayReportFlow` / `FlowExternal` 两个 `IFlow` 在本项目 signal 没有对应 resolver（`RelayServerReportResolver` / `TunnelServerWanResolver` 未移植）→ `List` 里不出现这两项；
    - `FlowReverse` 的 `flow_key` = 端口串（HTTP 用域名）、`group_id` 取 `ReverseAddInfo.group_id`。
@@ -102,7 +103,7 @@
 | 3 | `Refresh()`（路由/传输项变更后刷新） | `TunnelClientStore.Refresh()` | 第 76 步留的 |
 | 4 | `Network.Routes`（`TunnelLocalNetworkInfo.Routes`） | `TunnelNetworkTransfer` | 本项目无 `Network.RouteIPs` 配置 → 现在回空 |
 | 5 | relay 余项 | `NodeReportTransfer` / `RelayMessenger` | `2128 NodeReport` 等未做项 |
-| 6 | flow `Tunnel` 的 `Direction/Mode` | `ITunnelConnection.Direction/Mode` | 需给 `TunnelConn` 加字段并回填 |
+| 6 | ~~flow `Tunnel` 的 `Direction/Mode`~~ ✅ 第 93 步完成 | `ITunnelConnection.Direction/Mode` | `TunnelConn` 加 `direction/mode/type_` 并在 `Transfer` 回填 |
 | 7 | **Zig 端** | `zig/` | 用户 2026-12-23 口径：**后置**，先把 Rust↔C# 对齐与互通做好 |
 
 ## 四、处理原则（长期有效）

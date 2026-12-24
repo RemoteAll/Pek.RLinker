@@ -29,6 +29,12 @@ pub struct TunnelConn {
     pub kcp: bool,
     /// UDP 是否走块级 FEC（对齐 linker `TunnelConnectionUdp` tuntap 的 FEC 模式）
     pub fec: bool,
+    /// C# `ITunnelConnection.Direction`（`TunnelDirection`：0=Forward 发起方 / 1=Reverse 应答方）
+    pub direction: u8,
+    /// C# `ITunnelConnection.Mode`（`TunnelMode`：0=Client / 1=Server）
+    pub mode: u8,
+    /// C# `ITunnelConnection.Type`（`TunnelType`：0=P2P / 1=Relay / 2=Mesh）
+    pub type_: u8,
     tx: mpsc::Sender<Wire>,
     closed: Arc<AtomicBool>,
 }
@@ -718,6 +724,9 @@ pub async fn start_udp(
         ssl,
         kcp: mode == UdpMode::Kcp,
         fec: matches!(mode, UdpMode::Fec(_)),
+        direction: 0,
+        mode: 0,
+        type_: 0,
         tx,
         closed,
     };
@@ -871,6 +880,9 @@ where
         ssl,
         kcp: false,
         fec: false,
+        direction: 0,
+        mode: 0,
+        type_: 0,
         tx,
         closed,
     };
