@@ -311,6 +311,172 @@ pub fn from_core_mappings(list: &[rlinker_core::portmap::PortMapping]) -> Vec<Po
         .collect()
 }
 
+// ---- `/api/tunnel/*` 的 JSON 帮手（字段名照 C# PascalCase，便于与 C# 面板/脚本对齐）----
+
+/// `PortMappingInfo` → JSON。
+pub fn port_mapping_json(m: &PortMappingInfo) -> serde_json::Value {
+    serde_json::json!({
+        "ClientIp": m.client_ip.to_string(),
+        "PublicPort": m.public_port,
+        "PrivatePort": m.private_port,
+        "ProtocolType": m.protocol_type,
+        "Enabled": m.enabled,
+        "Description": m.description,
+        "LeaseDuration": m.lease_duration,
+        "DeviceType": m.device_type,
+        "Deletable": m.deletable,
+    })
+}
+
+/// JSON → `PortMappingInfo`（缺字段取默认值；`ClientIp` 解析失败 → `0.0.0.0`）。
+pub fn port_mapping_from_json(v: &serde_json::Value) -> PortMappingInfo {
+    let gi = |k: &str| v.get(k).and_then(|x| x.as_i64()).map(|x| x as i32);
+    PortMappingInfo {
+        client_ip: v
+            .get("ClientIp")
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.parse::<IpAddr>().ok())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        public_port: gi("PublicPort").unwrap_or(0),
+        private_port: gi("PrivatePort").unwrap_or(0),
+        protocol_type: gi("ProtocolType").unwrap_or(0),
+        enabled: v.get("Enabled").and_then(|x| x.as_bool()).unwrap_or(false),
+        description: v
+            .get("Description")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        lease_duration: gi("LeaseDuration").unwrap_or(0),
+        device_type: v.get("DeviceType").and_then(|x| x.as_u64()).unwrap_or(0) as u8,
+        deletable: v.get("Deletable").and_then(|x| x.as_bool()).unwrap_or(false),
+    }
+}
+
+/// `TunnelTransportItemInfo` → JSON（11 字段，含 `Addrs`/`TunnelType` 的数值）。
+pub fn transport_item_json(i: &TunnelTransportItemInfo) -> serde_json::Value {
+    serde_json::json!({
+        "Name": i.name,
+        "Label": i.label,
+        "ProtocolType": i.protocol_type,
+        "Disabled": i.disabled,
+        "Reverse": i.reverse,
+        "SSL": i.ssl,
+        "BufferSize": i.buffer_size,
+        "Order": i.order,
+        "Addr": i.addr,
+        "TunnelType": i.tunnel_type,
+        "EnableAddr": i.enable_addr,
+    })
+}
+
+/// JSON → `TunnelTransportItemInfo`（缺字段用 C# 默认值：Reverse/SSL=true、BufferSize=4、Addr=7）。
+pub fn transport_item_from_json(v: &serde_json::Value) -> TunnelTransportItemInfo {
+    let d = TunnelTransportItemInfo::default();
+    TunnelTransportItemInfo {
+        name: v.get("Name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        label: v.get("Label").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        protocol_type: v
+            .get("ProtocolType")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        disabled: v.get("Disabled").and_then(|x| x.as_bool()).unwrap_or(false),
+        reverse: v.get("Reverse").and_then(|x| x.as_bool()).unwrap_or(d.reverse),
+        ssl: v.get("SSL").and_then(|x| x.as_bool()).unwrap_or(d.ssl),
+        buffer_size: v
+            .get("BufferSize")
+            .and_then(|x| x.as_u64())
+            .map(|x| x as u8)
+            .unwrap_or(d.buffer_size),
+        order: v.get("Order").and_then(|x| x.as_u64()).map(|x| x as u8).unwrap_or(0),
+        addr: v.get("Addr").and_then(|x| x.as_u64()).map(|x| x as u8).unwrap_or(d.addr),
+        tunnel_type: v
+            .get("TunnelType")
+            .and_then(|x| x.as_u64())
+            .map(|x| x as u8)
+            .unwrap_or(0),
+        enable_addr: v.get("EnableAddr").and_then(|x| x.as_bool()).unwrap_or(false),
+    }
+}
+
+/// JSON → `TunnelSetRouteLevelInfo`（`InIp` 字符串 → IP；`Mesh` 嵌套对象）。
+pub fn set_route_level_from_json(v: &serde_json::Value) -> TunnelSetRouteLevelInfo {
+    let gi = |k: &str| v.get(k).and_then(|x| x.as_i64()).map(|x| x as i32);
+    let mesh = v.get("Mesh").map(|m| {
+        Box::new(TunnelMeshInfo {
+            enabled: m.get("Enabled").and_then(|x| x.as_bool()).unwrap_or(false),
+            bandwidth: m.get("Bandwidth").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+            machine_name: m
+                .get("MachineName")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+        })
+    });
+    TunnelSetRouteLevelInfo {
+        machine_id: v
+            .get("MachineId")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        route_level_plus: gi("RouteLevelPlus").unwrap_or(0),
+        port_map_wan: gi("PortMapWan").unwrap_or(0),
+        port_map_lan: gi("PortMapLan").unwrap_or(0),
+        in_ip: v
+            .get("InIp")
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.parse::<IpAddr>().ok())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        mesh,
+    }
+}
+
+/// JSON → `TunnelTransportItemSetInfo`（`{"MachineId":"B","Data":[…]}`）。
+pub fn transport_item_set_from_json(v: &serde_json::Value) -> TunnelTransportItemSetInfo {
+    TunnelTransportItemSetInfo {
+        machine_id: v
+            .get("MachineId")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        data: v
+            .get("Data")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().map(transport_item_from_json).collect())
+            .unwrap_or_default(),
+    }
+}
+
+/// `TunnelLocalNetworkInfo` → JSON。
+pub fn network_json(n: &TunnelLocalNetworkInfo) -> serde_json::Value {
+    serde_json::json!({
+        "MachineId": n.machine_id,
+        "HostName": n.host_name,
+        "Lans": n.lans.iter().map(|i| serde_json::json!({
+            "Name": i.name,
+            "Desc": i.desc,
+            "Mac": i.mac,
+            "Ips": i.ips.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "Routes": n.routes.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+    })
+}
+
+/// 解析 `List<PortMappingInfo>`（本机分支：`TunnelDirectState::request` 的输出再解回来）。
+pub fn parse_port_mappings_payload(data: &[u8]) -> Vec<PortMappingInfo> {
+    let mut r = MpReader::new(data);
+    let mut out = Vec::new();
+    if let Ok(Some(n)) = r.collection_header() {
+        for _ in 0..n {
+            match PortMappingInfo::deserialize_from(&mut r) {
+                Ok(Some(v)) => out.push(v),
+                _ => break,
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,6 +493,88 @@ mod tests {
             order,
             ..Default::default()
         }
+    }
+
+    /// `/api/tunnel/*` 的 JSON 帮手：字段名 PascalCase、往返相等、缺字段用 C# 默认值。
+    #[test]
+    fn json_helpers_match_csharp_field_names() {
+        let pm = PortMappingInfo {
+            client_ip: "192.168.1.20".parse().unwrap(),
+            public_port: 8080,
+            private_port: 80,
+            protocol_type: PROTOCOL_TYPE_TCP,
+            enabled: true,
+            description: "d".to_string(),
+            lease_duration: 3600,
+            device_type: rlinker_core::tunnel_signal::DEVICE_TYPE_UPNP,
+            deletable: true,
+        };
+        let j = port_mapping_json(&pm);
+        assert_eq!(j["ClientIp"], "192.168.1.20");
+        assert_eq!(j["PublicPort"], 8080);
+        assert_eq!(j["ProtocolType"], 6);
+        assert_eq!(j["DeviceType"], 1);
+        assert_eq!(port_mapping_from_json(&j), pm);
+        // 空 JSON → 默认值（ClientIp=0.0.0.0）
+        let d = port_mapping_from_json(&serde_json::json!({}));
+        assert_eq!(d.client_ip.to_string(), "0.0.0.0");
+        assert_eq!(d.public_port, 0);
+
+        let item = TunnelTransportItemInfo {
+            name: "udp".to_string(),
+            label: "UDP".to_string(),
+            protocol_type: "udp".to_string(),
+            order: 1,
+            enable_addr: true,
+            ..Default::default()
+        };
+        let ij = transport_item_json(&item);
+        assert_eq!(ij["Name"], "udp");
+        assert_eq!(ij["BufferSize"], 4);
+        assert_eq!(ij["Addr"], ADDRS_DEFAULT);
+        assert_eq!(ij["EnableAddr"], true);
+        assert_eq!(transport_item_from_json(&ij), item);
+        // 缺字段 → C# 默认（Reverse/SSL=true、BufferSize=4、Addr=7）
+        let di = transport_item_from_json(&serde_json::json!({}));
+        assert!(di.reverse && di.ssl && di.buffer_size == 4 && di.addr == ADDRS_DEFAULT);
+
+        let set = transport_item_set_from_json(&serde_json::json!({
+            "MachineId": "B",
+            "Data": [ij.clone()],
+        }));
+        assert_eq!(set.machine_id, "B");
+        assert_eq!(set.data.len(), 1);
+        assert_eq!(set.data[0], item);
+
+        let rl = set_route_level_from_json(&serde_json::json!({
+            "MachineId": "B",
+            "RouteLevelPlus": 2,
+            "PortMapWan": 1,
+            "PortMapLan": 3,
+            "InIp": "192.168.1.10",
+            "Mesh": {"Enabled": true, "Bandwidth": 10, "MachineName": "B"},
+        }));
+        assert_eq!(rl.machine_id, "B");
+        assert_eq!(rl.route_level_plus, 2);
+        assert_eq!(rl.in_ip.to_string(), "192.168.1.10");
+        let mesh = rl.mesh.clone().unwrap();
+        assert!(mesh.enabled && mesh.bandwidth == 10 && mesh.machine_name == "B");
+
+        let net = network_json(&TunnelLocalNetworkInfo {
+            machine_id: "B".to_string(),
+            host_name: "B-pc".to_string(),
+            lans: vec![TunnelInterfaceInfo {
+                name: "eth0".to_string(),
+                desc: String::new(),
+                mac: String::new(),
+                ips: vec!["192.168.1.10".parse().unwrap()],
+            }],
+            routes: vec![],
+        });
+        assert_eq!(net["MachineId"], "B");
+        assert_eq!(net["HostName"], "B-pc");
+        assert_eq!(net["Lans"][0]["Ips"][0], "192.168.1.10");
+        assert_eq!(net["Routes"].as_array().unwrap().len(), 0);
     }
 
     #[test]

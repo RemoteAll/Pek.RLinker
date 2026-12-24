@@ -3475,6 +3475,311 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Re
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
 
+    // ---- /api/tunnel/*（C# `TunnelApiController`：9 条 `*Forward` 的发起侧 + 对端机 ID 为空/自己时走本机）----
+    if method == "GET" && path == "/api/tunnel/mapping" {
+        // C# `TunnelApiController.GetMapping`（`2020 UpnpGetForward` / 本机 `PortMappingUtility.GetRemote()`）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let target = query_param(query, "machine_id").unwrap_or_default();
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let list = if target.is_empty() || target == my_id {
+            let dev = crate::tunnel_direct::from_core_mappings(&state.portmap.lock().unwrap().mappings);
+            let raw = state.tunnel_direct.lock().unwrap().request(
+                rlinker_core::messenger::tunnel_messenger_ids::UPNP_GET,
+                &[],
+                &my_id,
+                &dev,
+            );
+            raw.map(|p| crate::tunnel_direct::parse_port_mappings_payload(&p))
+                .unwrap_or_default()
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.tunnel_upnp_get_forward(&target).await,
+                None => {
+                    return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#)
+                        .await
+                }
+            }
+        };
+        let items: Vec<serde_json::Value> = list
+            .iter()
+            .map(crate::tunnel_direct::port_mapping_json)
+            .collect();
+        let resp = serde_json::json!({"ok": true, "list": items});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "GET" && path == "/api/tunnel/mappinglocal" {
+        // C# `TunnelApiController.GetMappingLocal`（`2022 UpnpGetLocalForward` / 本机 `GetMappingLocal()`）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let target = query_param(query, "machine_id").unwrap_or_default();
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let list = if target.is_empty() || target == my_id {
+            let raw = state.tunnel_direct.lock().unwrap().request(
+                rlinker_core::messenger::tunnel_messenger_ids::UPNP_GET_LOCAL,
+                &[],
+                &my_id,
+                &[],
+            );
+            raw.map(|p| crate::tunnel_direct::parse_port_mappings_payload(&p))
+                .unwrap_or_default()
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.tunnel_upnp_get_local_forward(&target).await,
+                None => {
+                    return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#)
+                        .await
+                }
+            }
+        };
+        let items: Vec<serde_json::Value> = list
+            .iter()
+            .map(crate::tunnel_direct::port_mapping_json)
+            .collect();
+        let resp = serde_json::json!({"ok": true, "list": items});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/tunnel/addmapping" {
+        // C# `TunnelApiController.AddMapping`（`2024 UpnpAddForward` / 本机 `AddMapping`）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let target = v
+            .get("machine_id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let pm = crate::tunnel_direct::port_mapping_from_json(&v);
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let ok = if target.is_empty() || target == my_id {
+            let payload = rlinker_core::tunnel_signal::kvp_port_mapping_payload(&my_id, &pm);
+            let msg = state
+                .tunnel_direct
+                .lock()
+                .unwrap()
+                .notify(rlinker_core::messenger::tunnel_messenger_ids::UPNP_ADD, &payload);
+            log::info!("Tunnel UpnpAdd（本机）：{msg}");
+            true
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.tunnel_upnp_add_forward(&target, &pm).await,
+                None => false,
+            }
+        };
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/tunnel/delmapping" {
+        // C# `TunnelApiController.DelMapping`（`2026 UpnpDelForward` / 本机 `DelMapping`）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let target = v
+            .get("machine_id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let port = v.get("public_port").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+        let proto = v.get("protocol_type").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let ok = if target.is_empty() || target == my_id {
+            let payload = rlinker_core::tunnel_signal::kvp_port_del_payload(&my_id, port, proto);
+            let msg = state
+                .tunnel_direct
+                .lock()
+                .unwrap()
+                .notify(rlinker_core::messenger::tunnel_messenger_ids::UPNP_DEL, &payload);
+            log::info!("Tunnel UpnpDel（本机）：{msg}");
+            true
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.tunnel_upnp_del_forward(&target, port, proto).await,
+                None => false,
+            }
+        };
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/tunnel/setroutelevel" {
+        // C# `TunnelApiController.SetRouteLevel`（`2012 RouteLevelForward`，SendOnly；目标是自己时本地应用）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let info = crate::tunnel_direct::set_route_level_from_json(&v);
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        if info.machine_id == my_id {
+            let msg = state.tunnel_direct.lock().unwrap().notify(
+                rlinker_core::messenger::tunnel_messenger_ids::ROUTE_LEVEL,
+                &info.serialize(),
+            );
+            log::info!("Tunnel RouteLevel（本机）：{msg}");
+        } else {
+            match state.get_transfer() {
+                Some(t) => {
+                    t.signal.send_route_level_forward(&info).await;
+                }
+                None => {
+                    return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#)
+                        .await
+                }
+            }
+        }
+        return respond_json(&mut stream, 200, r#"{"ok":true}"#).await;
+    }
+    if method == "GET" && path == "/api/tunnel/transports" {
+        // C# `TunnelApiController.GetTransports`（`2016 TransportGetForward`；本机取 `snltty` 表）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let target = query_param(query, "machine_id").unwrap_or_default();
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let items = if target.is_empty() || target == my_id {
+            state
+                .tunnel_direct
+                .lock()
+                .unwrap()
+                .get_tunnel_transports(crate::tunnel_direct::GLOBAL_STRING)
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.tunnel_transport_get_forward(&target).await,
+                None => {
+                    return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#)
+                        .await
+                }
+            }
+        };
+        let list: Vec<serde_json::Value> = items
+            .iter()
+            .map(crate::tunnel_direct::transport_item_json)
+            .collect();
+        let resp = serde_json::json!({"ok": true, "list": list});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/tunnel/settransports" {
+        // C# `TunnelApiController.SetTransports`（`2018 TransportSetForward`；目标是自己/空 → 写本机 `snltty` 表）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let info = crate::tunnel_direct::transport_item_set_from_json(&v);
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let ok = if info.machine_id.is_empty() || info.machine_id == my_id {
+            if !info.data.is_empty() {
+                state.tunnel_direct.lock().unwrap().transports.insert(
+                    crate::tunnel_direct::GLOBAL_STRING.to_string(),
+                    info.data.clone(),
+                );
+            }
+            true
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.tunnel_transport_set_forward(&info).await,
+                None => false,
+            }
+        };
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "GET" && path == "/api/tunnel/network" {
+        // C# `TunnelApiController.GetNetwork`（`2014 NetworkForward`；目标是自己时本机算）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let target = query_param(query, "machine_id").unwrap_or_default();
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let net = if target == my_id {
+            let raw = state.tunnel_direct.lock().unwrap().request(
+                rlinker_core::messenger::tunnel_messenger_ids::NETWORK,
+                &[],
+                &my_id,
+                &[],
+            );
+            raw.and_then(|p| rlinker_core::tunnel_signal::TunnelLocalNetworkInfo::deserialize(&p).ok().flatten())
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.tunnel_network_forward(&target).await,
+                None => {
+                    return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#)
+                        .await
+                }
+            }
+        };
+        let resp = match &net {
+            Some(n) => serde_json::json!({"ok": true, "network": crate::tunnel_direct::network_json(n)}),
+            None => serde_json::json!({"ok": false, "error": "对端未返回网络信息"}),
+        };
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "GET" && path == "/api/tunnel/bindips" {
+        // C# `TunnelApiController.BindIPs`（`2027 BindIpsForward`；目标是自己/空 → 本机 IPv4）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let target = query_param(query, "machine_id").unwrap_or_default();
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let ips: Vec<String> = if target.is_empty() || target == my_id {
+            rlinker_rt::net::local_ipv4s()
+                .into_iter()
+                .map(|i| i.to_string())
+                .collect()
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.tunnel_bind_ips_forward(&target).await,
+                None => {
+                    return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#)
+                        .await
+                }
+            }
+        };
+        let resp = serde_json::json!({"ok": true, "list": ips});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+
     respond_json(&mut stream, 404, r#"{"ok":false,"error":"not found"}"#).await
 }
 

@@ -47,7 +47,9 @@ use rlinker_core::tuntap_signal::{
     TT_SUBSCRIBE_FORWARD_TEST_FORWARD, TT_UPDATE, TT_UPDATE_FORWARD,
 };
 use rlinker_core::tunnel_signal::{
-    TunnelTransportInfo as WireTunnelTransportInfo, TunnelTransportWanPortInfo,
+    kvp_port_del_payload, kvp_port_mapping_payload, parse_ip_strings, PortMappingInfo,
+    TunnelLocalNetworkInfo, TunnelSetRouteLevelInfo, TunnelTransportInfo as WireTunnelTransportInfo,
+    TunnelTransportItemInfo, TunnelTransportItemSetInfo, TunnelTransportWanPortInfo,
     TunnelWanPortProtocolInfo, HELPER_TRUE,
 };
 use tokio::net::TcpStream;
@@ -206,6 +208,195 @@ impl SignalClient {
                 WireTunnelTransportInfo::from(info).serialize(),
             )
             .await
+    }
+
+    // ---- TunnelMessenger 发起侧（9 条 `*Forward`，C# `TunnelApiController`）----
+
+    /// `RouteLevelForward`（2012，`SendOnly`）：把 `TunnelSetRouteLevelInfo` 转给对端（C# `SetRouteLevel` 的 else 分支）。
+    pub async fn send_route_level_forward(&self, info: &TunnelSetRouteLevelInfo) -> bool {
+        self.messenger
+            .send_only(
+                tunnel_messenger_ids::ROUTE_LEVEL_FORWARD,
+                info.serialize(),
+            )
+            .await
+    }
+
+    /// `NetworkForward`（2014，`SendReply`）：载荷 = `string(目标机 ID)`；对端回 `TunnelLocalNetworkInfo`。
+    pub async fn tunnel_network_forward(&self, to: &str) -> Option<TunnelLocalNetworkInfo> {
+        let resp = self
+            .messenger
+            .send_reply(
+                tunnel_messenger_ids::NETWORK_FORWARD,
+                string_payload(to),
+                SIGNAL_TIMEOUT,
+            )
+            .await;
+        if resp.code != RESPONSE_CODE_OK || resp.payload.is_empty() {
+            log::debug!(
+                "NetworkForward 失败：对端={to} 响应码={} 载荷={} 字节",
+                resp.code,
+                resp.payload.len()
+            );
+            return None;
+        }
+        match TunnelLocalNetworkInfo::deserialize(&resp.payload) {
+            Ok(Some(v)) => Some(v),
+            Ok(None) => None,
+            Err(e) => {
+                log::warn!(
+                    "NetworkForward 响应解析失败（对端={to}，{} 字节）: {e}",
+                    resp.payload.len()
+                );
+                None
+            }
+        }
+    }
+
+    /// `TransportGetForward`（2016）：载荷 = `string(目标机 ID)` → 对端回 `List<TunnelTransportItemInfo>`。
+    pub async fn tunnel_transport_get_forward(&self, to: &str) -> Vec<TunnelTransportItemInfo> {
+        let resp = self
+            .messenger
+            .send_reply(
+                tunnel_messenger_ids::TRANSPORT_GET_FORWARD,
+                string_payload(to),
+                SIGNAL_TIMEOUT,
+            )
+            .await;
+        if resp.code != RESPONSE_CODE_OK || resp.payload.is_empty() {
+            log::debug!(
+                "TransportGetForward 无数据：对端={to} 响应码={} 载荷={} 字节",
+                resp.code,
+                resp.payload.len()
+            );
+            return Vec::new();
+        }
+        match parse_transport_items_payload(&resp.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!(
+                    "TransportGetForward 响应解析失败（对端={to}，{} 字节）: {e}",
+                    resp.payload.len()
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    /// `TransportSetForward`（2018，`SendReply`）：载荷 = `TunnelTransportItemSetInfo`
+    /// （服务端会把 `MachineId` 改写成请求方）→ 对端回 `[1]`。
+    pub async fn tunnel_transport_set_forward(&self, info: &TunnelTransportItemSetInfo) -> bool {
+        let resp = self
+            .messenger
+            .send_reply(
+                tunnel_messenger_ids::TRANSPORT_SET_FORWARD,
+                info.serialize(),
+                SIGNAL_TIMEOUT,
+            )
+            .await;
+        resp.code == RESPONSE_CODE_OK && resp.payload.as_slice() == HELPER_TRUE
+    }
+
+    /// `UpnpGetForward`（2020）→ `List<PortMappingInfo>`（对端「设备上报」的映射）。
+    pub async fn tunnel_upnp_get_forward(&self, to: &str) -> Vec<PortMappingInfo> {
+        self.tunnel_upnp_get_by(tunnel_messenger_ids::UPNP_GET_FORWARD, "UpnpGetForward", to)
+            .await
+    }
+
+    /// `UpnpGetLocalForward`（2022）→ `List<PortMappingInfo>`（对端「本地添加」的映射）。
+    pub async fn tunnel_upnp_get_local_forward(&self, to: &str) -> Vec<PortMappingInfo> {
+        self.tunnel_upnp_get_by(
+            tunnel_messenger_ids::UPNP_GET_LOCAL_FORWARD,
+            "UpnpGetLocalForward",
+            to,
+        )
+        .await
+    }
+
+    async fn tunnel_upnp_get_by(&self, id: u16, name: &str, to: &str) -> Vec<PortMappingInfo> {
+        let resp = self
+            .messenger
+            .send_reply(id, string_payload(to), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK || resp.payload.is_empty() {
+            log::debug!(
+                "{name} 无数据：对端={to} 响应码={} 载荷={} 字节",
+                resp.code,
+                resp.payload.len()
+            );
+            return Vec::new();
+        }
+        match parse_port_mappings_payload(&resp.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!(
+                    "{name} 响应解析失败（对端={to}，{} 字节）: {e}",
+                    resp.payload.len()
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    /// `UpnpAddForward`（2024）：载荷 = `KeyValuePair<string, PortMappingInfo>`（首串 = 目标机 ID）→ 服务端恒回 `[1]`。
+    pub async fn tunnel_upnp_add_forward(&self, to: &str, info: &PortMappingInfo) -> bool {
+        let resp = self
+            .messenger
+            .send_reply(
+                tunnel_messenger_ids::UPNP_ADD_FORWARD,
+                kvp_port_mapping_payload(to, info),
+                SIGNAL_TIMEOUT,
+            )
+            .await;
+        resp.code == RESPONSE_CODE_OK && resp.payload.as_slice() == HELPER_TRUE
+    }
+
+    /// `UpnpDelForward`（2026）：载荷 = `KeyValuePair<string, KeyValuePair<int, ProtocolType>>` → 服务端恒回 `[1]`。
+    pub async fn tunnel_upnp_del_forward(
+        &self,
+        to: &str,
+        public_port: i32,
+        protocol_type: i32,
+    ) -> bool {
+        let resp = self
+            .messenger
+            .send_reply(
+                tunnel_messenger_ids::UPNP_DEL_FORWARD,
+                kvp_port_del_payload(to, public_port, protocol_type),
+                SIGNAL_TIMEOUT,
+            )
+            .await;
+        resp.code == RESPONSE_CODE_OK && resp.payload.as_slice() == HELPER_TRUE
+    }
+
+    /// `BindIpsForward`（2027）→ 对端回本机 IPv4 的 `List<string>`。
+    pub async fn tunnel_bind_ips_forward(&self, to: &str) -> Vec<String> {
+        let resp = self
+            .messenger
+            .send_reply(
+                tunnel_messenger_ids::BIND_IPS_FORWARD,
+                string_payload(to),
+                SIGNAL_TIMEOUT,
+            )
+            .await;
+        if resp.code != RESPONSE_CODE_OK || resp.payload.is_empty() {
+            log::debug!(
+                "BindIpsForward 无数据：对端={to} 响应码={} 载荷={} 字节",
+                resp.code,
+                resp.payload.len()
+            );
+            return Vec::new();
+        }
+        match parse_ip_strings(&resp.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!(
+                    "BindIpsForward 响应解析失败（对端={to}，{} 字节）: {e}",
+                    resp.payload.len()
+                );
+                Vec::new()
+            }
+        }
     }
 
     /// TuntapMessenger `RunForward`（2201，`SendOnly`）：让 `target` 重启虚拟网卡（C# `TuntapApiController.Run` → `RunForward`）。
@@ -1500,3 +1691,34 @@ async fn handle_inbound(
             }
         }    }
 }
+
+/// 解析 `List<TunnelTransportItemInfo>`（`2015/2016` 的载荷）。
+fn parse_transport_items_payload(data: &[u8]) -> Result<Vec<TunnelTransportItemInfo>, String> {
+    let mut r = rlinker_core::memorypack::MpReader::new(data);
+    let mut out = Vec::new();
+    if let Some(n) = r.collection_header()? {
+        out.reserve(n);
+        for _ in 0..n {
+            if let Some(i) = TunnelTransportItemInfo::deserialize_from(&mut r)? {
+                out.push(i);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 解析 `List<PortMappingInfo>`（`2019/2021/2022` 的载荷）。
+fn parse_port_mappings_payload(data: &[u8]) -> Result<Vec<PortMappingInfo>, String> {
+    let mut r = rlinker_core::memorypack::MpReader::new(data);
+    let mut out = Vec::new();
+    if let Some(n) = r.collection_header()? {
+        out.reserve(n);
+        for _ in 0..n {
+            if let Some(i) = PortMappingInfo::deserialize_from(&mut r)? {
+                out.push(i);
+            }
+        }
+    }
+    Ok(out)
+}
+
