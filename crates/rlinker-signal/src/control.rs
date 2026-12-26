@@ -1262,6 +1262,11 @@ impl SignalState {
         self.clients.lock().unwrap().contains_key(id)
     }
 
+    /// 管理面板用：登录记录快照（C# `ISignInServerStore` 全量查询）。
+    pub fn sign_records(&self) -> Vec<crate::sign_store::SignRecord> {
+        self.signs.all()
+    }
+
     /// C# `signCaching.GetUserIds(ids)`：在线机里 `MachineId` 命中 `ids` 的 → 取 `UserId` 去重（按 `ids` 顺序）。
     pub fn user_ids_of(&self, ids: &[String]) -> Vec<String> {
         let map = self.clients.lock().unwrap();

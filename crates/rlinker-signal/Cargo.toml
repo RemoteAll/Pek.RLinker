@@ -21,8 +21,10 @@ serde_json = { workspace = true }
 log = { workspace = true }
 # 项目自己的通用日志（`dhrust::logs`：控制台 + `Log/` 按天文件 + `log` 门面桥接；
 # 与其它项目同一套，见 2026-12-04 规范）
-dhrust = { path = "../../../DH.RustBase", features = ["log-bridge"] }
+dhrust = { path = "../../../DH.RustBase", features = ["log-bridge", "net-tls"] }
 anyhow = { workspace = true }
+bytes = { workspace = true }
+rand = { workspace = true }
 # 白名单订单（C# `OrderIfdian`：POST JSON + MD5 签名）
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 md-5 = "0.10"

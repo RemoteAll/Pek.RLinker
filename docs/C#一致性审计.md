@@ -88,8 +88,10 @@
    - ~~C# 的 `RelayReportFlow` / `FlowExternal` 两个 `IFlow` 在本项目 signal 没有对应 resolver~~ ✅ 第 106 步补上（`ResolverType.Wan`(0) TCP+UDP、`ResolverType.RelayReport`(7) → 转 messenger；`2701 List` 增两项）；
    - `FlowReverse` 的 `flow_key` = 端口串（HTTP 用域名）、`group_id` 取 `ReverseAddInfo.group_id`。
 4. **时间**：`FlowInfo.Start/Now` 已按 C# 用 **Local kind**（`rt::tz::local_tz_offset_seconds`）；其它个别处仍用 UTC（例如月度流量重置按 UTC 月）。
-5. **开关走环境变量而非配置文件**（C# 是 `server.json` / `client.json`）：
-   `RLINKER_SIGNIN_ENABLED` / `RLINKER_SIGNIN_ANONYMOUS`（第 91 步）、`RLINKER_FLOW_REPORT`（第 90 步，缺省 `linker.snltty.com:1802`）。
+5. ~~**开关走环境变量而非配置文件**（C# 是 `server.json` / `client.json`）~~ ✅ 第 117 步：服务端新增 `{exe}\rlinker-signal.config.json`
+   （自生成/自愈，命令行 > 文件 > 默认），`sign_in_enabled/sign_in_anonymous/flow_report` 等全部可配且服务端面板可视化修改；
+   旧环变量 `RLINKER_SIGNIN_ENABLED` / `RLINKER_SIGNIN_ANONYMOUS` / `RLINKER_FLOW_REPORT` 仍兼容覆盖。
+   （仍偏差：文件名/结构不叫 `server.json`，是 Rust 项目统一的 `rlinker-*.config.json` 约定；panel 端口 61805 对应 C# `ApiPort` 1803）
 6. **`2716 TuntapForward` / `2717 Tuntap`**：C# 源码里**只有枚举定义、没有任何 handler 与发送方**（全仓 grep 只命中 `FlowMessengerIds.cs:28-29`）→ 本实现同样不处理，**不是缺口**。
 7. **中继主控与节点同进程**（本机 `--control-port` 兼节点角色）；C# 是节点经 `2112 GetCache` 向主控拉许可 —— 这里两者都实现了，同进程时走进程内 `add_cache`。
 8. **客户端不带证书**：Rust 客户端不携带客户端证书（C# 客户端会带；C# 服务端仅 Android 要求）。
@@ -105,6 +107,9 @@
 12. **面板账号登录是生态增强**：C# 面板只有共享口令 `ApiPassword`（无用户表）；本实现第 110 步用
     `dhrust::net::panel::PanelSession` 做「账号+口令→会话令牌」（单账号）；`--token` 保留为程序令牌；
     多用户 / 权限 / 审计（`pek_radmin::panel::PanelAuth`）**未做**。
+13. **服务端管理面板**（第 117 步）：C# 服务端有 `ApiPort` 1803 的 HTTP API（`SignInApiController` 等）；
+    本实现补上 **61805 服务端面板**（概览/登录节点/配置/TLS 证书卡 + `/api/status`、`/api/config` GET/POST、`/api/tls*`），
+    但 C# 服务端其余 HTTP 控制器（relay/白名单/access 等）的 HTTP 入口**未做**（对应信令消息接口已有）。
 
 ## 三、待做（批 D 余项，按优先级）
 

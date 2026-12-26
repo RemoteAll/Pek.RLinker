@@ -204,7 +204,27 @@ function Get-Config {
     }
     return $cfg
 }
+# ——————————————————— 服务端配置（rlinker-signal.config.json） ———————————————————
+# 服务端自己读写 exe 同目录的 `rlinker-signal.config.json`（自生成/自愈；服务端面板「配置」页改它）。
+# 脚本只**读**它取端口 / 服务端面板信息；同机全启时把服务端端口同步给 agent 配置（单一来源）。
+$SignalConfigFile = Join-Path $BinDir 'rlinker-signal.config.json'
 
+function Get-SignalConfig {
+    $s = [ordered]@{
+        host = '0.0.0.0'; control_port = 61802; beacon_port = 61803; relay_port = 0
+        reverse_web_port = 0; web_port = 61805; web_tls = $true; web_user = 'admin'; web_password = ''
+    }
+    if (-not (Test-Path $SignalConfigFile)) { return [pscustomobject]$s }
+    try {
+        $j = Get-Content $SignalConfigFile -Encoding UTF8 -Raw | ConvertFrom-Json
+        foreach ($k in @($s.Keys)) {
+            if ($null -ne $j.PSObject.Properties[$k]) { $s[$k] = $j.$k }
+        }
+    } catch {
+        Write-Warn "服务端配置解析失败（$SignalConfigFile），按默认值显示：$($_.Exception.Message)"
+    }
+    return [pscustomobject]$s
+}
 # ———————————————————————— 启停 ————————————————————————
 function Start-One([string]$Name, [string]$ExeName, [string[]]$ArgList, [int]$Port) {
     $exe = Join-Path $BinDir $ExeName
@@ -271,23 +291,35 @@ function Stop-One([string]$Name, [string]$ExeName) {
 }
 
 function Show-Summary($Cfg) {
-    $cp = $Cfg.control_port
-    $bp = $Cfg.beacon_port
+    $sc = Get-SignalConfig
+    $cp = $sc.control_port
+    $bp = $sc.beacon_port
+    $swp = $sc.web_port
     $wp = $Cfg.web_port
     $hasAgent = Test-Path (Join-Path $BinDir 'rlinker-agent.exe')
+    $hasSignal = Test-Path (Join-Path $BinDir 'rlinker-signal.exe')
     $scheme = if ($Cfg.web_tls) { 'https' } else { 'http' }
+    $sscheme = if ($sc.web_tls) { 'https' } else { 'http' }
     Write-Host ''
     Write-Host '========== Pek.RLinker 已就绪 ==========' -ForegroundColor Green
     Write-Host ("  目录      : {0}" -f $BinDir)
     Write-Host ("  信令      : 控制 TCP/UDP {0}  信标 UDP/TCP {1}" -f $cp, $bp)
+    if ($hasSignal) {
+        Write-Host ("  服务端面板: {0}://127.0.0.1:{1}/  （同端口也接受 {2}://）" -f $sscheme, $swp, $(if ($sc.web_tls) { 'http' } else { 'https' }))
+        if ($sc.web_password) {
+            Write-Host ("  服务端账号: {0} / {1}" -f $sc.web_user, $sc.web_password)
+        } else {
+            Write-Host ("  服务端账号: {0} /（首次启动随机生成，见 rlinker-signal.config.json）" -f $sc.web_user)
+        }
+    }
     if ($hasAgent) {
-        Write-Host ("  面板      : {0}://127.0.0.1:{1}/  （同端口也接受 {2}://）" -f $scheme, $wp, $(if ($Cfg.web_tls) { 'http' } else { 'https' }))
-        Write-Host ("  面板账号  : {0} / {1}" -f $Cfg.web_user, $Cfg.web_password)
+        Write-Host ("  客户端面板: {0}://127.0.0.1:{1}/  （同端口也接受 {2}://）" -f $scheme, $wp, $(if ($Cfg.web_tls) { 'http' } else { 'https' }))
+        Write-Host ("  客户端账号: {0} / {1}" -f $Cfg.web_user, $Cfg.web_password)
         Write-Host ("  机 ID     : {0}    分组: {1}    服务端: {2}:{3}" -f $Cfg.machine_id, $Cfg.group_id, $Cfg.server_host, $cp)
     } else {
-        Write-Host '  角色      : 服务端 only（本包未含 rlinker-agent.exe）'
+        Write-Host '  角色      : 服务端 only（本目录未含 rlinker-agent.exe）'
     }
-    Write-Host  '  防火墙    : 服务端要开 TCP 61802 / UDP+TCP 61803；客户端打洞 UDP+TCP 18180+ip[3]（详见 部署文档.md）'
+    Write-Host '  防火墙    : 服务端要开 TCP 61802 / UDP+TCP 61803；服务端面板 TCP 61805；客户端打洞 UDP+TCP 18180+ip[3]（详见 部署文档.md）'
     Write-Host  '  停止/查看 : 双击 停止.bat / 状态.bat（或 tools\rlinker.ps1 stop|status）'
     Write-Host ("  日志      : {0}\signal.out.log、{0}\agent.out.log" -f $LogDir)
     Write-Host '=========================================' -ForegroundColor Green
@@ -297,15 +329,32 @@ function Show-Summary($Cfg) {
 function Invoke-Start {
     Write-Step "程序目录：$BinDir"
     $cfg = Get-Config
-    $cp = [int]$cfg.control_port
-    $bp = [int]$cfg.beacon_port
     $wp = [int]$cfg.web_port
     $hasSignal = Test-Path (Join-Path $BinDir 'rlinker-signal.exe')
     $hasAgent = Test-Path (Join-Path $BinDir 'rlinker-agent.exe')
+    $sc = Get-SignalConfig
+    $scp = [int]$sc.control_port
+    $sbp = [int]$sc.beacon_port
     if (-not $NoSignal -and $hasSignal) {
-        Start-One 'signal' 'rlinker-signal.exe' @('--host', '0.0.0.0', '--control-port', "$cp", '--beacon-port', "$bp") $cp
+        # 服务端端口由 `rlinker-signal.config.json`（服务端面板）管理：默认不传 CLI（否则会覆盖面板保存的值）；
+        # 只有显式传了 -ControlPort / -BeaconPort 才作为本次启动的临时覆盖。
+        $sigArgs = @()
+        if ($ControlPort -gt 0) { $sigArgs += @('--control-port', "$ControlPort"); $scp = $ControlPort }
+        if ($BeaconPort -gt 0) { $sigArgs += @('--beacon-port', "$BeaconPort"); $sbp = $BeaconPort }
+        Start-One 'signal' 'rlinker-signal.exe' $sigArgs $scp
     }
     if (-not $NoAgent -and $hasAgent) {
+        # 同机全启（agent 的服务端地址是回环）：以服务端配置端口为准，写回 agent 配置，
+        # 避免服务端面板改了控制/信标端口后 agent 还按旧端口连。
+        if ($hasSignal -and ($cfg.server_host -in @('127.0.0.1', 'localhost', '::1'))) {
+            $changed = $false
+            if ([int]$cfg.control_port -ne $scp) { $cfg.control_port = $scp; $changed = $true }
+            if ([int]$cfg.beacon_port -ne $sbp) { $cfg.beacon_port = $sbp; $changed = $true }
+            if ($changed) {
+                Write-Utf8NoBom $ConfigFile ($cfg | ConvertTo-Json -Depth 5)
+                Write-Ok ("已按服务端配置同步客户端端口：控制 {0} / 信标 {1}" -f $cfg.control_port, $cfg.beacon_port)
+            }
+        }
         # agent 读同目录 rlinker-agent.config.json（端口/口令/HTTPS 都在里面），无需命令行参数
         Start-One 'agent' 'rlinker-agent.exe' @() $wp
     }
@@ -328,8 +377,10 @@ function Invoke-Status {
     if (Test-Path $ConfigFile) {
         try { $cfg = Get-Content $ConfigFile -Encoding UTF8 -Raw | ConvertFrom-Json } catch { }
     }
-    $cp = if ($cfg) { [int]$cfg.control_port } else { 61802 }
-    $bp = if ($cfg) { [int]$cfg.beacon_port } else { 61803 }
+    $sc = Get-SignalConfig
+    $cp = [int]$sc.control_port
+    $bp = [int]$sc.beacon_port
+    $swp = [int]$sc.web_port
     $wp = if ($cfg) { [int]$cfg.web_port } else { 61804 }
     Write-Host ''
     Write-Host 'Pek.RLinker 服务状态' -ForegroundColor Cyan
@@ -339,6 +390,7 @@ function Invoke-Status {
         @{ Name = 'agent';  Exe = 'rlinker-agent.exe';  Port = $wp; Ports = @($wp) }
     )
     $hasAgent = Test-Path (Join-Path $BinDir 'rlinker-agent.exe')
+    $hasSignal = Test-Path (Join-Path $BinDir 'rlinker-signal.exe')
     foreach ($r in $rows) {
         if (-not (Test-Path (Join-Path $BinDir $r.Exe))) {
             Write-Host ('  {0,-8} {1,-8} {2,-8} {3}' -f $r.Name, '-', $r.Port, '未包含')
@@ -354,11 +406,15 @@ function Invoke-Status {
         }
         Write-Host ('  {0,-8} {1,-8} {2,-8} {3}' -f $r.Name, $(if ($svcPid -gt 0) { $svcPid } else { '-' }), $r.Port, $state)
     }
+    $sscheme = if ($sc.web_tls) { 'https' } else { 'http' }
+    Write-Host ''
+    if ($hasSignal) { Write-Host ("  服务端面板 : {0}://127.0.0.1:{1}/  账号 {2}" -f $sscheme, $swp, $sc.web_user) }
     if ($cfg) {
         $scheme = if ($cfg.web_tls) { 'https' } else { 'http' }
-        Write-Host ''
-        if ($hasAgent) { Write-Host ("  面板 : {0}://127.0.0.1:{1}/  账号 {2}" -f $scheme, $wp, $cfg.web_user) }
-        Write-Host ("  机 ID: {0}  服务端 {1}:{2}" -f $cfg.machine_id, $cfg.server_host, $cp)
+        if ($hasAgent) {
+            Write-Host ("  客户端面板 : {0}://127.0.0.1:{1}/  账号 {2}" -f $scheme, $wp, $cfg.web_user)
+            Write-Host ("  机 ID: {0}  服务端 {1}:{2}" -f $cfg.machine_id, $cfg.server_host, $cp)
+        }
     }
     Write-Host ''
 }
