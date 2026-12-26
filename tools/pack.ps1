@@ -20,14 +20,27 @@ Write-Output ("PACK version=$ver profile=$Profile")
 cargo build --workspace --profile $Profile --bins 2>&1 | Select-Object -Last 2 | Out-String
 if ($LASTEXITCODE -ne 0) { Write-Output 'BUILD-WIN-FAIL'; exit 1 }
 
+# 清空/重建 dist 子目录：目录本身被占用（如某个终端的当前目录在里面，Windows 会锁目录）时只清内容，不报死
+function Reset-Stage([string]$Dir) {
+    Remove-Item $Dir -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path $Dir) {
+        Get-ChildItem -LiteralPath $Dir -Force -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path $Dir) {
+        $left = @(Get-ChildItem -LiteralPath $Dir -Force -ErrorAction SilentlyContinue)
+        if ($left.Count -gt 0) {
+            Write-Output ('STAGE-LOCKED: ' + $Dir + ' 仍有 ' + $left.Count + ' 项删不掉（先停运行中的 rlinker-* / 关闭占用该目录的终端再打包）')
+            exit 1
+        }
+    } else {
+        New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+    }
+}
+
 $winSrc = Join-Path $root ("target\" + $Profile)
 $winStage = Join-Path $root 'dist\win-x64'
-Remove-Item $winStage -Recurse -Force -ErrorAction SilentlyContinue
-if (Test-Path $winStage) {
-    Write-Output ('STAGE-LOCKED: ' + $winStage + ' 没删干净（有 rlinker-agent/rlinker-signal 进程在跑占用？先停掉再打包）')
-    exit 1
-}
-New-Item -ItemType Directory -Force -Path $winStage | Out-Null
+Reset-Stage $winStage
 foreach ($f in @('rlinker-signal.exe', 'rlinker-agent.exe')) {
     $p = Join-Path $winSrc $f
     if (-not (Test-Path $p)) { Write-Output ("MISSING " + $p); exit 1 }
@@ -47,12 +60,7 @@ Write-Output 'WIN-STAGE-OK'
 
 # 1b) 纯 Server 包（只含 rlinker-signal.exe + 启停脚本）
 $srvStage = Join-Path $root 'dist\win-x64-server'
-Remove-Item $srvStage -Recurse -Force -ErrorAction SilentlyContinue
-if (Test-Path $srvStage) {
-    Write-Output ('STAGE-LOCKED: ' + $srvStage + ' 没删干净（先停掉运行中的 rlinker-* 再打包）')
-    exit 1
-}
-New-Item -ItemType Directory -Force -Path $srvStage | Out-Null
+Reset-Stage $srvStage
 Copy-Item (Join-Path $winSrc 'rlinker-signal.exe') $srvStage -Force
 Copy-Item (Join-Path $root 'docs\部署文档.md') (Join-Path $srvStage '部署文档.md') -Force
 foreach ($b in @('启动.bat', '启动服务端.bat', '停止.bat', '状态.bat', '重启.bat')) {
@@ -65,12 +73,7 @@ Write-Output 'SERVER-STAGE-OK'
 
 # 1c) 纯 Client 包（只含 rlinker-agent.exe + 启停脚本）
 $cliStage = Join-Path $root 'dist\win-x64-client'
-Remove-Item $cliStage -Recurse -Force -ErrorAction SilentlyContinue
-if (Test-Path $cliStage) {
-    Write-Output ('STAGE-LOCKED: ' + $cliStage + ' 没删干净（先停掉运行中的 rlinker-* 再打包）')
-    exit 1
-}
-New-Item -ItemType Directory -Force -Path $cliStage | Out-Null
+Reset-Stage $cliStage
 Copy-Item (Join-Path $winSrc 'rlinker-agent.exe') $cliStage -Force
 Copy-Item (Join-Path $root 'docs\部署文档.md') (Join-Path $cliStage '部署文档.md') -Force
 foreach ($b in @('启动.bat', '启动客户端.bat', '停止.bat', '状态.bat', '重启.bat')) {
