@@ -323,6 +323,12 @@ async fn main() -> anyhow::Result<()> {
             cfg.beacon_port,
             cfg.web_port
         );
+        if cfg.super_key == "snltty" && cfg.super_password == "snltty" {
+            log::warn!("安全提示：super_key/super_password 仍是默认 snltty/snltty，公网部署请到服务端面板「配置」页修改");
+        }
+        if cfg.sign_in_anonymous {
+            log::warn!("安全提示：当前允许匿名登录（sign_in_anonymous=true），任何人都可登录本服务端；可在面板「配置」页关闭");
+        }
         let web_state = std::sync::Arc::new(web::WebState {
             cfg: std::sync::Mutex::new(cfg.clone()),
             state: state.clone(),
@@ -341,7 +347,7 @@ async fn main() -> anyhow::Result<()> {
     // flow 统计（C# `FlowRelay`/`FlowReverse` 的 Diff 定时器 + `FlowResolver` 5s 汇总）+ 控制端口 UDP 的 FlowReport 接收
     control::spawn_flow_task(state.clone());
     control::spawn_flow_report_listener(state.clone(), host.clone(), control_port);
-    // C# `FlowResolver.OnlineTask` 的上报半（配置 `flow_report`，默认 `linker.snltty.com:1802`；`off`/空 关）
+    // C# `FlowResolver.OnlineTask` 的上报半（配置 `flow_report`，**默认 `off` 关**；填 `ip:port` 自行开启）
     let flow_report_target = cfg.flow_report.clone();
     if !flow_report_target.is_empty() && flow_report_target != "off" {
         control::spawn_flow_report_task(state.clone(), flow_report_target.clone());

@@ -63,16 +63,21 @@ impl Default for SignalConfig {
             reverse_web_port: 0,
             db: "signal.db".to_string(),
             sign_clean_days: crate::sign_store::DEFAULT_CLEAN_DAYS,
-            super_key: "snltty".to_string(),
-            super_password: "snltty".to_string(),
+            // 对齐 C# Release（`SignInConfigServerInfo` 的 `#else` 分支）：默认不写死弱口令，首次启动随机生成
+            // （C# DEBUG 才是 snltty）；空串由 `load_or_init` 补随机值并写盘。
+            super_key: String::new(),
+            super_password: String::new(),
             wlist_type: "ifdian".to_string(),
             wlist_value: String::new(),
+            // 偏差（有意）：C# 默认指向作者服务器（static.snltty.com / linker.snltty.com）；
+            // 本项目不自带第三方外连：默认不检查更新（update_url 空 + update_check=false）、flow 上报关（off），
+            // 需要时在面板/配置里填自己的地址。
             update_url: rlinker_rt::updater::DEFAULT_UPDATE_URL.to_string(),
             update_interval: rlinker_rt::updater::DEFAULT_UPDATE_INTERVAL_SECONDS,
-            update_check: true,
+            update_check: false,
             sign_in_enabled: true,
             sign_in_anonymous: true,
-            flow_report: "linker.snltty.com:1802".to_string(),
+            flow_report: "off".to_string(),
             web_port: 61805,
             web_tls: true,
             web_tls_sans: Vec::new(),
@@ -136,6 +141,16 @@ pub fn load_or_init() -> SignalConfig {
     if cfg.db.trim().is_empty() {
         cfg.db = "signal.db".to_string();
     }
+    if cfg.super_key.trim().is_empty() || cfg.super_password.trim().is_empty() {
+        cfg.super_key = format!("{:016X}{:016X}", rand::random::<u64>(), rand::random::<u64>());
+        cfg.super_password = format!("{:016X}{:016X}", rand::random::<u64>(), rand::random::<u64>());
+        log::warn!(
+            "已随机生成超级管理口令（写入 {}）：super_key={} super_password={}",
+            path.display(),
+            cfg.super_key,
+            cfg.super_password
+        );
+    }
     if let Err(e) = save(&cfg) {
         log::warn!("写配置文件失败（{e}）");
     }
@@ -167,7 +182,13 @@ mod tests {
         assert!(c.web_tls);
         assert_eq!(c.web_user, "admin");
         assert!(c.sign_in_enabled && c.sign_in_anonymous);
-        assert_eq!(c.flow_report, "linker.snltty.com:1802");
+        // 默认不向第三方外连：更新源空、不自动检查、flow 上报 off
+        assert_eq!(c.update_url, "");
+        assert!(!c.update_check);
+        assert_eq!(c.flow_report, "off");
+        // 对齐 C# Release：默认不写死超管口令（由 load_or_init 随机生成）
+        assert_eq!(c.super_key, "");
+        assert_eq!(c.super_password, "");
     }
 
     #[test]
@@ -179,7 +200,7 @@ mod tests {
         assert_eq!(c.beacon_port, 61803);
         assert_eq!(c.web_port, 61805);
         assert_eq!(c.db, "signal.db");
-        assert_eq!(c.super_key, "snltty");
+        assert_eq!(c.super_key, "");
     }
 
     #[test]

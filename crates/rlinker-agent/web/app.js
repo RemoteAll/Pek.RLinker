@@ -693,6 +693,12 @@ async function loadConfig() {
   $('cfg-host').value = j.server_host || '';
   $('cfg-cport').value = j.control_port || '';
   $('cfg-bport').value = j.beacon_port || '';
+  $('cfg-mid').value = j.machine_id || '';
+  $('cfg-mname').value = j.machine_name || '';
+  $('cfg-group').value = j.group_id || '';
+  $('cfg-gpwd').value = j.group_password || '';
+  $('cfg-superkey').value = j.super_key || '';
+  $('cfg-superpwd').value = j.super_password || '';
   $('cfg-kcp').checked = !!j.kcp;
   $('cfg-fec').checked = !!j.fec;
   $('cfg-relay').checked = !!j.relay;
@@ -709,9 +715,17 @@ function renderConfig() {
     <div class="section-title">运行配置（/api/config）</div>
     <div class="muted mb-16" id="cfg-meta"></div>
     <div class="row-2">
-      <div class="form-group"><label>信令服务器地址</label><input id="cfg-host" type="text" placeholder="1.2.3.4"></div>
-      <div class="form-group"><label>控制端口</label><input id="cfg-cport" type="number" placeholder="1802"></div>
-      <div class="form-group"><label>信标端口</label><input id="cfg-bport" type="number" placeholder="1802"></div>
+      <div class="form-group"><label>信令服务器地址（IP 或域名）</label><input id="cfg-host" type="text" placeholder="如 1.2.3.4"></div>
+      <div class="form-group"><label>控制端口（默认 61802）</label><input id="cfg-cport" type="number" placeholder="61802"></div>
+      <div class="form-group"><label>信标端口（默认 61803）</label><input id="cfg-bport" type="number" placeholder="61803"></div>
+    </div>
+    <div class="row-2">
+      <div class="form-group"><label>本机 ID（machine_id）</label><input id="cfg-mid" type="text" placeholder="默认=计算机名"></div>
+      <div class="form-group"><label>本机名称（machine_name，可空）</label><input id="cfg-mname" type="text"></div>
+      <div class="form-group"><label>分组（group_id；同组才能互打洞）</label><input id="cfg-group" type="text" placeholder="default"></div>
+      <div class="form-group"><label>分组密码（group_password，可空）</label><input id="cfg-gpwd" type="text"></div>
+      <div class="form-group"><label>超级口令 key（super_key）</label><input id="cfg-superkey" type="text"></div>
+      <div class="form-group"><label>超级口令 password（super_password）</label><input id="cfg-superpwd" type="text"></div>
     </div>
     <div class="form-group"><label><input id="cfg-kcp" type="checkbox"> UDP 隧道启用 KCP 可靠层</label></div>
     <div class="form-group"><label><input id="cfg-fec" type="checkbox"> UDP 隧道启用块级 FEC（优先于 KCP）</label></div>
@@ -744,6 +758,12 @@ async function saveConfig() {
     server_host: ($('cfg-host').value || '').trim(),
     control_port: Number(($('cfg-cport').value || '0')),
     beacon_port: Number(($('cfg-bport').value || '0')),
+    machine_id: ($('cfg-mid').value || '').trim(),
+    machine_name: ($('cfg-mname').value || '').trim(),
+    group_id: ($('cfg-group').value || '').trim(),
+    group_password: ($('cfg-gpwd').value || '').trim(),
+    super_key: $('cfg-superkey').value,
+    super_password: $('cfg-superpwd').value,
     kcp: $('cfg-kcp').checked, fec: $('cfg-fec').checked,
     relay: $('cfg-relay').checked, relay_only: $('cfg-relayonly').checked,
     web_tls: $('cfg-tls').checked,

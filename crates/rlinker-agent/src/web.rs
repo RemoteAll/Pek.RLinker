@@ -2389,13 +2389,44 @@ where
                 let saved = {
                     let mut cfg = state.config.lock().unwrap();
                     if let Some(s) = v.get("server_host").and_then(|x| x.as_str()) {
-                        cfg.server_host = s.to_string();
+                        let s = s.trim();
+                        if !s.is_empty() {
+                            cfg.server_host = s.to_string();
+                        }
+                    }
+                    if let Some(s) = v.get("machine_id").and_then(|x| x.as_str()) {
+                        let s = s.trim();
+                        if !s.is_empty() {
+                            cfg.machine_id = s.to_string();
+                        }
+                    }
+                    if let Some(s) = v.get("machine_name").and_then(|x| x.as_str()) {
+                        cfg.machine_name = s.trim().to_string();
+                    }
+                    if let Some(s) = v.get("group_id").and_then(|x| x.as_str()) {
+                        let s = s.trim();
+                        if !s.is_empty() {
+                            cfg.group_id = s.to_string();
+                        }
+                    }
+                    if let Some(s) = v.get("group_password").and_then(|x| x.as_str()) {
+                        cfg.group_password = s.trim().to_string();
+                    }
+                    if let Some(s) = v.get("super_key").and_then(|x| x.as_str()) {
+                        cfg.super_key = s.to_string();
+                    }
+                    if let Some(s) = v.get("super_password").and_then(|x| x.as_str()) {
+                        cfg.super_password = s.to_string();
                     }
                     if let Some(p) = v.get("control_port").and_then(|x| x.as_u64()) {
-                        cfg.control_port = p as u16;
+                        if (1..=65535).contains(&p) {
+                            cfg.control_port = p as u16;
+                        }
                     }
                     if let Some(p) = v.get("beacon_port").and_then(|x| x.as_u64()) {
-                        cfg.beacon_port = p as u16;
+                        if (1..=65535).contains(&p) {
+                            cfg.beacon_port = p as u16;
+                        }
                     }
                     if let Some(b) = v.get("web_tls").and_then(|x| x.as_bool()) {
                         cfg.web_tls = b;

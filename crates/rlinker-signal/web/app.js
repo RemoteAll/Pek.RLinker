@@ -256,7 +256,19 @@ function renderOverview() {
       <tr><td class="svc-name">面板 HTTPS</td><td>${s.web_tls_active ? '<span class="badge badge-green">已启用</span>' : '<span class="badge badge-gray">纯 HTTP</span>'}</td></tr>
       <tr><td class="svc-name">配置文件</td><td class="mono">${esc(s.config_path || '')}</td></tr>
     </table>
-  </div>
+  </div>`;
+  let warn = '';
+  if (s.super_is_default || s.sign_in_anonymous) {
+    const items = [];
+    if (s.super_is_default) items.push('超级口令仍是默认 snltty/snltty');
+    if (s.sign_in_anonymous) items.push('允许匿名登录（谁都能登录到本服务端）');
+    warn = `<div class="card mb-16" style="border-color:#f59e0b">
+      <div class="section-title" style="color:#f59e0b">⚠ 安全提示（公网部署请处理）</div>
+      <div class="muted">${items.join('；')}。到「配置」页把 super_key / super_password 改掉，并按需取消勾选「允许匿名登录」（取消后客户端需填相同 key+password 才能登录）。</div>
+    </div>`;
+  }
+  html += warn;
+  html += `
   <div class="card mb-16">
     <div class="section-title">防火墙 / 端口提示</div>
     <table class="svc-table">
@@ -360,9 +372,9 @@ function renderConfig() {
   <div class="card">
     <div class="section-title">更新与统计上报</div>
     <div class="row-2">
-      <div class="form-group"><label>更新源（update_url）</label><input id="cfg-updateurl" type="text"></div>
+      <div class="form-group"><label>更新源（update_url；留空=不检查更新，默认关）</label><input id="cfg-updateurl" type="text" placeholder="如 https://你的域名/downloads/linker"></div>
       <div class="form-group"><label>检查间隔秒（update_interval）</label><input id="cfg-updateinterval" type="number"></div>
-      <div class="form-group"><label>flow 上报地址（flow_report；off/空=关闭）</label><input id="cfg-flowreport" type="text"></div>
+      <div class="form-group"><label>flow 上报地址（flow_report；off/空=关闭，默认关）</label><input id="cfg-flowreport" type="text" placeholder="off"></div>
     </div>
     <div class="form-group"><label><input id="cfg-updatecheck" type="checkbox"> 自动检查更新（update_check）</label></div>
   </div>

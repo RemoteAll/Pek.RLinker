@@ -33,6 +33,8 @@ param(
     [int]$ControlPort = 0,
     [int]$BeaconPort = 0,
     [int]$WebPort = 0,
+    [string]$Group = '',
+    [string]$GroupPassword = '',
     [string]$WebUser = '',
     [string]$WebPassword = '',
     [switch]$NoTls,
@@ -156,7 +158,7 @@ function New-Config {
     $cfg = [ordered]@{
         machine_id     = $(if ($MachineId) { $MachineId } else { $env:COMPUTERNAME })
         machine_name   = ''
-        group_id       = 'default'
+        group_id       = $(if ($Group) { $Group } else { 'default' })
         server_host    = $(if ($Server) { $Server } else { '127.0.0.1' })
         control_port   = $(if ($ControlPort -gt 0) { $ControlPort } else { 61802 })
         beacon_port    = $(if ($BeaconPort -gt 0) { $BeaconPort } else { 61803 })
@@ -171,7 +173,7 @@ function New-Config {
         relay_only     = $false
         super_key      = 'snltty'
         super_password = 'snltty'
-        group_password = ''
+        group_password = $(if ($GroupPassword) { $GroupPassword } else { '' })
         userid         = ''
         avatar         = ''
     }
@@ -193,6 +195,8 @@ function Get-Config {
     $changed = $false
     if ($MachineId -and ($cfg.machine_id -ne $MachineId)) { $cfg.machine_id = $MachineId; $changed = $true }
     if ($Server -and ($cfg.server_host -ne $Server)) { $cfg.server_host = $Server; $changed = $true }
+    if ($Group -and ($cfg.group_id -ne $Group)) { $cfg.group_id = $Group; $changed = $true }
+    if ($GroupPassword -and ($cfg.group_password -ne $GroupPassword)) { $cfg.group_password = $GroupPassword; $changed = $true }
     if ($ControlPort -gt 0 -and ($cfg.control_port -ne $ControlPort)) { $cfg.control_port = $ControlPort; $changed = $true }
     if ($BeaconPort -gt 0 -and ($cfg.beacon_port -ne $BeaconPort)) { $cfg.beacon_port = $BeaconPort; $changed = $true }
     if ($WebPort -gt 0 -and ($cfg.web_port -ne $WebPort)) { $cfg.web_port = $WebPort; $changed = $true }
@@ -321,6 +325,7 @@ function Show-Summary($Cfg) {
         Write-Host '  角色      : 服务端 only（本目录未含 rlinker-agent.exe）'
     }
     Write-Host '  防火墙    : 服务端对外必开 TCP 61802、UDP+TCP 61803；面板（服务端 61805 / 客户端 61804）仅远程访问时才开（本机 127.0.0.1 不用）；客户端无需手开端口（详见 部署文档.md）'
+    Write-Host  '  全部配置  : 面板「配置」页（服务端 22 项 / 客户端含地址端口、机ID、分组与分组密码、超级口令、kcp/fec/relay、TLS）'
     Write-Host  '  停止/查看 : 双击 停止.bat / 状态.bat（或 tools\rlinker.ps1 stop|status）'
     Write-Host ("  日志      : {0}\signal.out.log、{0}\agent.out.log" -f $LogDir)
     Write-Host '=========================================' -ForegroundColor Green
@@ -333,11 +338,17 @@ function Invoke-Start {
     # 小白引导：客户端首次启动（无配置文件且没传 -Server）→ 在控制台问一下服务端 IP，直接回车 = 本机 127.0.0.1
     if ($hasAgent -and (-not $NoAgent) -and (-not (Test-Path $ConfigFile)) -and (-not $Server)) {
         Write-Host ''
-        Write-Host '首次启动：请输入服务端 IP（直接回车 = 127.0.0.1 本机自己）' -ForegroundColor Yellow
+        Write-Host '首次启动：请输入服务端地址（IP 或 IP:端口，如 1.2.3.4 或 1.2.3.4:61802；直接回车 = 127.0.0.1 本机）' -ForegroundColor Yellow
+        Write-Host '（其余项——分组、分组密码、超级口令、端口、kcp/fec/relay、面板 HTTPS 等——启动后在面板「配置」页设）' -ForegroundColor DarkGray
         try {
-            $ans = Read-Host '服务端 IP'
+            $ans = Read-Host '服务端地址'
             if ($ans -and $ans.Trim()) { $Server = $ans.Trim() }
         } catch { }
+    }
+    # 允许像 C# 一样直接填 `ip:port`（C# `Servers[0].Host`）：拆成 server_host + control_port
+    if ($Server -and ($Server -match '^(?:https?://)?([^:/]+):(\d+)/?$')) {
+        $Server = $Matches[1]
+        if ($ControlPort -le 0) { $ControlPort = [int]$Matches[2] }
     }
     $cfg = Get-Config
     $wp = [int]$cfg.web_port

@@ -22,8 +22,11 @@ use rlinker_core::updater_signal::{
     UPDATER_STATUS_EXTRACTING,
 };
 
-/// C# `ConfigCommonInfo.UpdateUrl` 默认值。
-pub const DEFAULT_UPDATE_URL: &str = "https://static.snltty.com/downloads/linker";
+/// 更新源默认值：**空 = 不检查更新**。
+///
+/// 偏差（有意）：C# 默认写作者的服务器 `https://static.snltty.com/downloads/linker`；
+/// 本项目不自带第三方外连，需要更新时由部署方在配置/面板里填自己的更新源（与 C# 的 `UpdateUrl` 语义一致）。
+pub const DEFAULT_UPDATE_URL: &str = "";
 /// C# `ConfigCommonInfo.UpdateIntervalSeconds` 默认值。
 pub const DEFAULT_UPDATE_INTERVAL_SECONDS: u64 = 60;
 
@@ -119,7 +122,8 @@ impl Default for UpdaterConfig {
         Self {
             update_url: DEFAULT_UPDATE_URL.to_string(),
             interval_seconds: DEFAULT_UPDATE_INTERVAL_SECONDS,
-            check_update: true,
+            // 默认不自动检查（更新源为空）；部署方填好 update_url 后在面板/参数里打开
+            check_update: false,
         }
     }
 }
@@ -201,7 +205,13 @@ impl UpdaterHelper {
     /// C# `UpdaterInstaller.Check()`：`GET {UpdateUrl}/version.txt`（15s 超时、忽略证书校验）→
     /// `(datetime, msg, version)`；任何失败 → `("", [], "")`。
     pub async fn check(&self) -> (String, Vec<String>, String) {
-        let url = format!("{}/version.txt", self.cfg.lock().unwrap().update_url);
+        let base = self.cfg.lock().unwrap().update_url.trim().to_string();
+        if base.is_empty() {
+            // 空更新源 = 不检查（默认关闭，不向第三方外连）
+            log::debug!("未配置 update_url，跳过检查更新");
+            return (String::new(), Vec::new(), String::new());
+        }
+        let url = format!("{}/version.txt", base);
         match self.check_inner(&url).await {
             Ok(v) => v,
             Err(e) => {
@@ -508,7 +518,10 @@ impl UpdaterHelper {
             loop {
                 let (interval, enabled) = {
                     let c = me.cfg.lock().unwrap();
-                    (c.interval_seconds.max(1), c.check_update)
+                    (
+                        c.interval_seconds.max(1),
+                        c.check_update && !c.update_url.trim().is_empty(),
+                    )
                 };
                 if enabled {
                     me.get_update_info().await;

@@ -281,6 +281,9 @@ where
             "online": online,
             "total": records.len(),
             "nodes": nodes,
+            "sign_in_enabled": cfg.sign_in_enabled,
+            "sign_in_anonymous": cfg.sign_in_anonymous,
+            "super_is_default": cfg.super_key == "snltty" && cfg.super_password == "snltty",
         });
         return respond_json(&mut stream, 200, &body.to_string()).await;
     }

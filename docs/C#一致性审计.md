@@ -110,6 +110,8 @@
 13. **服务端管理面板**（第 117 步）：C# 服务端有 `ApiPort` 1803 的 HTTP API（`SignInApiController` 等）；
     本实现补上 **61805 服务端面板**（概览/登录节点/配置/TLS 证书卡 + `/api/status`、`/api/config` GET/POST、`/api/tls*`），
     但 C# 服务端其余 HTTP 控制器（relay/白名单/access 等）的 HTTP 入口**未做**（对应信令消息接口已有）。
+14. **默认外连（故意偏差，第 123 步）**：C# 默认 `UpdateUrl=static.snltty.com`、flow 上报 `linker.snltty.com:1802`
+    （原作者服务器）；本项目默认**全部关闭**（`update_url=""`、`update_check=false`、`flow_report="off"`），由部署方填自己的地址。
 
 ## 三、待做（批 D 余项，按优先级）
 
