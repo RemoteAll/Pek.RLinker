@@ -321,6 +321,9 @@ function Show-Summary($Cfg) {
         Write-Host ("  客户端面板: {0}://127.0.0.1:{1}/  （同端口也接受 {2}://）" -f $scheme, $wp, $(if ($Cfg.web_tls) { 'http' } else { 'https' }))
         Write-Host ("  客户端账号: {0} / {1}" -f $Cfg.web_user, $Cfg.web_password)
         Write-Host ("  机 ID     : {0}    分组: {1}    服务端: {2}:{3}" -f $Cfg.machine_id, $Cfg.group_id, $Cfg.server_host, $cp)
+        if ($Cfg.server_host -in @('127.0.0.1', 'localhost', '::1') -and -not $hasSignal) {
+            Write-Host '  改服务端  : 本机包内没有 rlinker-signal；若服务端在其它机器，打开上面客户端面板 → 「配置」→ 填服务器地址/端口 → 保存 → 重启' -ForegroundColor Yellow
+        }
     } else {
         Write-Host '  角色      : 服务端 only（本目录未含 rlinker-agent.exe）'
     }
@@ -335,16 +338,7 @@ function Show-Summary($Cfg) {
 function Invoke-Start {
     Write-Step "程序目录：$BinDir"
     $hasAgent = Test-Path (Join-Path $BinDir 'rlinker-agent.exe')
-    # 小白引导：客户端首次启动（无配置文件且没传 -Server）→ 在控制台问一下服务端 IP，直接回车 = 本机 127.0.0.1
-    if ($hasAgent -and (-not $NoAgent) -and (-not (Test-Path $ConfigFile)) -and (-not $Server)) {
-        Write-Host ''
-        Write-Host '首次启动：请输入服务端地址（IP 或 IP:端口，如 1.2.3.4 或 1.2.3.4:61802；直接回车 = 127.0.0.1 本机）' -ForegroundColor Yellow
-        Write-Host '（其余项——分组、分组密码、超级口令、端口、kcp/fec/relay、面板 HTTPS 等——启动后在面板「配置」页设）' -ForegroundColor DarkGray
-        try {
-            $ans = Read-Host '服务端地址'
-            if ($ans -and $ans.Trim()) { $Server = $ans.Trim() }
-        } catch { }
-    }
+    # 服务端地址等全部在 Web 面板「配置」页改（首次启动自动打开面板）；命令行只作为可选覆盖。
     # 允许像 C# 一样直接填 `ip:port`（C# `Servers[0].Host`）：拆成 server_host + control_port
     if ($Server -and ($Server -match '^(?:https?://)?([^:/]+):(\d+)/?$')) {
         $Server = $Matches[1]

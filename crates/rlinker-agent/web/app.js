@@ -271,7 +271,14 @@ function renderOverview() {
   const fwd = s.forward || {};
   const socks = s.socks5 || {};
   const online = names.filter(n => n.online).length;
-  let html = `
+  let html = '';
+  if (!s.connected) {
+    html += `<div class="card mb-16" style="border-color:#f59e0b">
+      <div class="section-title" style="color:#f59e0b">⚠ 尚未连接信令服务（当前尝试 ${esc(s.server || '')}）</div>
+      <div class="muted">若服务端在其它机器（或改了端口）：到「⚙ 配置」页把「信令服务器地址」和「控制端口」填对 → 点「保存配置」→ 双击包里的「重启.bat」生效（面板每 10s 会自动重试登录，服务端起来后也可自动连上）。</div>
+    </div>`;
+  }
+  html += `
   <div class="stats-grid mb-16">
     <div class="stat"><div class="stat-val ${s.connected ? 'ok-txt' : 'bad-txt'}">${s.connected ? '已连接' : '未连接'}</div><div class="stat-lbl">信令服务</div></div>
     <div class="stat"><div class="stat-val">${conns.length}</div><div class="stat-lbl">隧道连接</div></div>
