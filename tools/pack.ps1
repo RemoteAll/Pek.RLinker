@@ -30,8 +30,8 @@ foreach ($f in @('rlinker-signal.exe', 'rlinker-agent.exe')) {
     Copy-Item $p $winStage -Force
 }
 Copy-Item (Join-Path $root 'docs\部署文档.md') (Join-Path $winStage '部署文档.md') -Force
-# 双击启停脚本（照 DH.IOT deploy\single 范式）：包根 4 个 .bat + tools\rlinker.ps1
-foreach ($b in @('启动.bat', '停止.bat', '状态.bat', '重启.bat')) {
+# 双击启停脚本（照 DH.IOT deploy\single 范式）：包根 .bat + tools\rlinker.ps1
+foreach ($b in @('启动.bat', '启动服务端.bat', '启动客户端.bat', '停止.bat', '状态.bat', '重启.bat')) {
     $src = Join-Path $root $b
     if (-not (Test-Path $src)) { Write-Output ("MISSING " + $src); exit 1 }
     Copy-Item $src $winStage -Force
@@ -40,6 +40,20 @@ $winTools = Join-Path $winStage 'tools'
 New-Item -ItemType Directory -Force -Path $winTools | Out-Null
 Copy-Item (Join-Path $root 'tools\rlinker.ps1') $winTools -Force
 Write-Output 'WIN-STAGE-OK'
+
+# 1b) 纯 Server 包（只含 rlinker-signal.exe + 启停脚本）
+$srvStage = Join-Path $root 'dist\win-x64-server'
+Remove-Item $srvStage -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path $srvStage | Out-Null
+Copy-Item (Join-Path $winSrc 'rlinker-signal.exe') $srvStage -Force
+Copy-Item (Join-Path $root 'docs\部署文档.md') (Join-Path $srvStage '部署文档.md') -Force
+foreach ($b in @('启动.bat', '启动服务端.bat', '停止.bat', '状态.bat', '重启.bat')) {
+    Copy-Item (Join-Path $root $b) $srvStage -Force
+}
+$srvTools = Join-Path $srvStage 'tools'
+New-Item -ItemType Directory -Force -Path $srvTools | Out-Null
+Copy-Item (Join-Path $root 'tools\rlinker.ps1') $srvTools -Force
+Write-Output 'SERVER-STAGE-OK'
 
 # 2) Linux 交叉构建（zig cc；见 docs\部署文档.md §6）
 if (-not $SkipLinux) {
@@ -83,6 +97,11 @@ $zipWin = Join-Path $root ("dist\rlinker-" + $ver + "-win-x64.zip")
 Remove-Item $zipWin -Force -ErrorAction SilentlyContinue
 Compress-Archive -Path (Join-Path $winStage '*') -DestinationPath $zipWin -Force
 $outFiles += $zipWin
+
+$zipSrv = Join-Path $root ("dist\rlinker-" + $ver + "-win-x64-server.zip")
+Remove-Item $zipSrv -Force -ErrorAction SilentlyContinue
+Compress-Archive -Path (Join-Path $srvStage '*') -DestinationPath $zipSrv -Force
+$outFiles += $zipSrv
 
 if (-not $SkipLinux) {
     $zipLin = Join-Path $root ("dist\rlinker-" + $ver + "-linux-x64.zip")

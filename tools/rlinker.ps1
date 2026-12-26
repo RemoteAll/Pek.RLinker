@@ -60,7 +60,7 @@ function Find-BinDir {
         (Join-Path $PackageRoot 'dist\win-x64')
     )
     foreach ($d in $cands) {
-        if ((Test-Path (Join-Path $d 'rlinker-signal.exe')) -and (Test-Path (Join-Path $d 'rlinker-agent.exe'))) {
+        if ((Test-Path (Join-Path $d 'rlinker-signal.exe')) -or (Test-Path (Join-Path $d 'rlinker-agent.exe'))) {
             return (Resolve-Path $d).Path
         }
     }
@@ -176,7 +176,9 @@ function New-Config {
     }
     Write-Utf8NoBom $ConfigFile ($cfg | ConvertTo-Json -Depth 5)
     Write-Ok "已生成配置文件：$ConfigFile"
-    Write-Ok ("面板账号：{0} / 密码：{1}" -f $cfg.web_user, $cfg.web_password)
+    if (Test-Path (Join-Path $BinDir 'rlinker-agent.exe')) {
+        Write-Ok ("面板账号：{0} / 密码：{1}" -f $cfg.web_user, $cfg.web_password)
+    }
     return (Get-Content $ConfigFile -Encoding UTF8 -Raw | ConvertFrom-Json)
 }
 
@@ -272,14 +274,19 @@ function Show-Summary($Cfg) {
     $cp = $Cfg.control_port
     $bp = $Cfg.beacon_port
     $wp = $Cfg.web_port
+    $hasAgent = Test-Path (Join-Path $BinDir 'rlinker-agent.exe')
     $scheme = if ($Cfg.web_tls) { 'https' } else { 'http' }
     Write-Host ''
     Write-Host '========== Pek.RLinker 已就绪 ==========' -ForegroundColor Green
     Write-Host ("  目录      : {0}" -f $BinDir)
     Write-Host ("  信令      : 控制 TCP/UDP {0}  信标 UDP/TCP {1}" -f $cp, $bp)
-    Write-Host ("  面板      : {0}://127.0.0.1:{1}/  （同端口也接受 {2}://）" -f $scheme, $wp, $(if ($Cfg.web_tls) { 'http' } else { 'https' }))
-    Write-Host ("  面板账号  : {0} / {1}" -f $Cfg.web_user, $Cfg.web_password)
-    Write-Host ("  机 ID     : {0}    分组: {1}    服务端: {2}:{3}" -f $Cfg.machine_id, $Cfg.group_id, $Cfg.server_host, $cp)
+    if ($hasAgent) {
+        Write-Host ("  面板      : {0}://127.0.0.1:{1}/  （同端口也接受 {2}://）" -f $scheme, $wp, $(if ($Cfg.web_tls) { 'http' } else { 'https' }))
+        Write-Host ("  面板账号  : {0} / {1}" -f $Cfg.web_user, $Cfg.web_password)
+        Write-Host ("  机 ID     : {0}    分组: {1}    服务端: {2}:{3}" -f $Cfg.machine_id, $Cfg.group_id, $Cfg.server_host, $cp)
+    } else {
+        Write-Host '  角色      : 服务端 only（本包未含 rlinker-agent.exe）'
+    }
     Write-Host  '  防火墙    : 服务端要开 TCP 61802 / UDP+TCP 61803；客户端打洞 UDP+TCP 18180+ip[3]（详见 部署文档.md）'
     Write-Host  '  停止/查看 : 双击 停止.bat / 状态.bat（或 tools\rlinker.ps1 stop|status）'
     Write-Host ("  日志      : {0}\signal.out.log、{0}\agent.out.log" -f $LogDir)
@@ -293,13 +300,17 @@ function Invoke-Start {
     $cp = [int]$cfg.control_port
     $bp = [int]$cfg.beacon_port
     $wp = [int]$cfg.web_port
-    if (-not $NoSignal) {
+    $hasSignal = Test-Path (Join-Path $BinDir 'rlinker-signal.exe')
+    $hasAgent = Test-Path (Join-Path $BinDir 'rlinker-agent.exe')
+    if (-not $NoSignal -and $hasSignal) {
         Start-One 'signal' 'rlinker-signal.exe' @('--host', '0.0.0.0', '--control-port', "$cp", '--beacon-port', "$bp") $cp
     }
-    if (-not $NoAgent) {
+    if (-not $NoAgent -and $hasAgent) {
         # agent 读同目录 rlinker-agent.config.json（端口/口令/HTTPS 都在里面），无需命令行参数
         Start-One 'agent' 'rlinker-agent.exe' @() $wp
     }
+    if ($NoAgent -and -not $NoSignal -and -not $hasSignal) { Write-Err '本包无 rlinker-signal.exe，无法启动服务端'; throw '缺少服务端程序' }
+    if ($NoSignal -and -not $NoAgent -and -not $hasAgent) { Write-Err '本包无 rlinker-agent.exe，无法启动客户端'; throw '缺少客户端程序' }
     Show-Summary $cfg
 }
 
@@ -327,7 +338,12 @@ function Invoke-Status {
         @{ Name = 'signal'; Exe = 'rlinker-signal.exe'; Port = $cp; Ports = @($cp, $bp) },
         @{ Name = 'agent';  Exe = 'rlinker-agent.exe';  Port = $wp; Ports = @($wp) }
     )
+    $hasAgent = Test-Path (Join-Path $BinDir 'rlinker-agent.exe')
     foreach ($r in $rows) {
+        if (-not (Test-Path (Join-Path $BinDir $r.Exe))) {
+            Write-Host ('  {0,-8} {1,-8} {2,-8} {3}' -f $r.Name, '-', $r.Port, '未包含')
+            continue
+        }
         $svcPid = 0
         if ($script:Pids.ContainsKey($r.Name)) { $svcPid = [int]$script:Pids[$r.Name] }
         $alive = Test-ProcessAlive $svcPid
@@ -341,7 +357,7 @@ function Invoke-Status {
     if ($cfg) {
         $scheme = if ($cfg.web_tls) { 'https' } else { 'http' }
         Write-Host ''
-        Write-Host ("  面板 : {0}://127.0.0.1:{1}/  账号 {2}" -f $scheme, $wp, $cfg.web_user)
+        if ($hasAgent) { Write-Host ("  面板 : {0}://127.0.0.1:{1}/  账号 {2}" -f $scheme, $wp, $cfg.web_user) }
         Write-Host ("  机 ID: {0}  服务端 {1}:{2}" -f $cfg.machine_id, $cfg.server_host, $cp)
     }
     Write-Host ''
