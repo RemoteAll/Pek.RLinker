@@ -59,6 +59,11 @@ fn parse_args() -> AgentConfig {
         only_node: false,
         relay_default_node_id: String::new(),
         relay_default_protocol: 0,
+        // 虚拟网卡默认启用（第 132 步）：启动即建虚拟网卡，免手动点「启动」
+        vnet_auto: true,
+        vnet_vip: String::new(),
+        vnet_prefix: 24,
+        vnet_name: String::new(),
     };
     // 运行期配置（面板「保存配置」写的 `rlinker-agent.config.json`，exe 同目录）：
     // 先读文件作默认，下面的命令行参数再覆盖（对齐 C# 启动时读配置 + 命令行优先）。
@@ -582,6 +587,52 @@ async fn main() -> anyhow::Result<()> {
     });
     // 虚拟网卡收包任务（TuntapProxy 的 ip_sink → 写设备 / 网对网转发）
     state.spawn_vnet_rx();
+    // 虚拟网卡默认启用（用户口径「虚拟网卡是要默认就启用吧」）：启动即建虚拟网卡并套用配置里的
+    // `vnet_vip` / `vnet_prefix` / `vnet_name`（`rlinker-agent.config.json`），免每次手动点「启动」；
+    // `vnet_auto=false` 或环境变量 `RLINKER_VNET_AUTO=0` 可关。
+    {
+        let env_off = matches!(
+            std::env::var("RLINKER_VNET_AUTO").ok().as_deref(),
+            Some("0") | Some("false") | Some("off")
+        );
+        if config.vnet_auto && !env_off {
+            let st = state.clone();
+            let name = {
+                let n = config.vnet_name.trim();
+                if n.is_empty() {
+                    "rlinker".to_string()
+                } else {
+                    n.to_string()
+                }
+            };
+            {
+                let mut vn = st.vnet.lock().unwrap();
+                if vn.device_kind.is_none() {
+                    vn.device_kind = Some("os".to_string());
+                }
+                vn.device_name = Some(name.clone());
+                let mut body = serde_json::json!({});
+                let vip = config.vnet_vip.trim().to_string();
+                if !vip.is_empty() {
+                    body["vip"] = serde_json::json!(vip);
+                }
+                if config.vnet_prefix > 0 {
+                    body["prefix"] = serde_json::json!(config.vnet_prefix);
+                }
+                if let Err(e) = web::apply_vnet_body(&mut vn, &body) {
+                    log::warn!("虚拟网卡默认启用：套用 vnet_vip={vip:?} 失败：{e}");
+                }
+            }
+            tokio::spawn(async move {
+                match web::start_vnet_device(&st, "os", &name, true).await {
+                    Ok(i) => log::info!("虚拟网卡默认启用：已建 {}（kind={}）", i.name, i.kind),
+                    Err(e) => log::warn!(
+                        "虚拟网卡默认启用失败（name={name}）：{e}；可到设备弹窗「虚拟网卡」手动启动"
+                    ),
+                }
+            });
+        }
+    }
     state.set_transfer(transfer.clone());
     // C# `SignInClientState.Connection.Address`（`SignInRouteExclusionPolicy` 用）
     *state.signal_ip.lock().unwrap() = Some(server_ip);

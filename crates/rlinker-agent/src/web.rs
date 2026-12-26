@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -83,6 +83,26 @@ pub struct AgentConfig {
     /// C# `RunningConfigInfo.Relay.DefaultProtocol`（`TunnelProtocolType`，`None = 0`）
     #[serde(default)]
     pub relay_default_protocol: u8,
+    /// 虚拟网卡默认启用（用户口径「虚拟网卡是要默认就启用吧」：默认 true —— 启动即建虚拟网卡，
+    /// 免每次手动点「启动」；置 false 关掉）
+    #[serde(default = "default_true")]
+    pub vnet_auto: bool,
+    /// 本机虚拟网卡 IP（C# `TuntapConfigInfo.IP`；空 = 等租约/上报）
+    #[serde(default)]
+    pub vnet_vip: String,
+    /// 虚拟网卡前缀（C# `TuntapConfigInfo.PrefixLength`，默认 24）
+    #[serde(default = "default_vnet_prefix")]
+    pub vnet_prefix: u8,
+    /// 虚拟网卡名（C# `TuntapConfigInfo.Name`，默认 `rlinker`）
+    #[serde(default)]
+    pub vnet_name: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_vnet_prefix() -> u8 {
+    24
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -93,6 +113,21 @@ pub struct ConnInfo {
     pub transport: String,
     pub kcp: bool,
     pub fec: bool,
+    /// 事务（通道名）：`tuntap` / `forward` / `socks5` / `default`（C# `ITunnelConnection.TransactionId`）
+    pub transaction_id: String,
+    /// C# `ITunnelConnection.SSL`（是否加密）
+    pub ssl: bool,
+    /// C# `TunnelType`：0=P2P 打洞 / 1=中继 / 2=节点
+    #[serde(rename = "type")]
+    pub type_: u8,
+    /// 连接是否已关闭（`/api/status` 过滤已断开的连接）
+    #[serde(skip)]
+    pub closed: Option<Arc<AtomicBool>>,
+    /// 发送/接收字节累计（「与[x]的链接」窗口按两次采样算 B/s）
+    #[serde(skip)]
+    pub tx_bytes: Arc<AtomicU64>,
+    #[serde(skip)]
+    pub rx_bytes: Arc<AtomicU64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1826,6 +1861,8 @@ impl AppState {
         conn: rlinker_rt::connection::TunnelConn,
         rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     ) -> ConnInfo {
+        let tx_bytes = Arc::new(AtomicU64::new(0));
+        let rx_bytes = Arc::new(AtomicU64::new(0));
         let info = ConnInfo {
             peer: peer.clone(),
             protocol: format!("{:?}", conn.protocol),
@@ -1833,6 +1870,12 @@ impl AppState {
             transport: conn.transport_name.clone(),
             kcp: conn.kcp,
             fec: conn.fec,
+            transaction_id: conn.transaction_id.clone(),
+            ssl: conn.ssl,
+            type_: conn.type_,
+            closed: Some(conn.closed_flag()),
+            tx_bytes: tx_bytes.clone(),
+            rx_bytes: rx_bytes.clone(),
         };
         self.connections.lock().unwrap().push(info.clone());
         // C# `MeshNodeTransfer.OnConnected`：把连上的对端机 ID 记进 mesh 历史
@@ -1855,14 +1898,14 @@ impl AppState {
                 .add_tunnel(&peer, &conn.transaction_id, dir, ttype, mode);
         }
         if channel == rlinker_rt::transfer::CHANNEL_FORWARD {
-            self.attach_forward_channel(peer, conn, rx, false);
+            self.attach_forward_channel(peer, conn, rx, false, tx_bytes, rx_bytes);
             return info;
         }
         if channel == rlinker_rt::transfer::CHANNEL_SOCKS5 {
-            self.attach_forward_channel(peer, conn, rx, true);
+            self.attach_forward_channel(peer, conn, rx, true, tx_bytes, rx_bytes);
             return info;
         }
-        self.attach_tuntap_channel(peer, conn, rx);
+        self.attach_tuntap_channel(peer, conn, rx, tx_bytes, rx_bytes);
         info
     }
 
@@ -1872,6 +1915,8 @@ impl AppState {
         peer: String,
         conn: rlinker_rt::connection::TunnelConn,
         rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        tx_bytes: Arc<AtomicU64>,
+        rx_bytes: Arc<AtomicU64>,
     ) {
         let transport = conn.transport_name.clone();
         let (tx, mut tx_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
@@ -1880,9 +1925,11 @@ impl AppState {
             let conn = conn.clone();
             tokio::spawn(async move {
                 while let Some(pkt) = tx_rx.recv().await {
+                    let n = pkt.len() as u64;
                     if !conn.send(pkt).await {
                         break;
                     }
+                    tx_bytes.fetch_add(n, Ordering::Relaxed);
                 }
             });
         }
@@ -1892,6 +1939,7 @@ impl AppState {
             let mut rx = rx;
             tokio::spawn(async move {
                 while let Some(pkt) = rx.recv().await {
+                    rx_bytes.fetch_add(pkt.len() as u64, Ordering::Relaxed);
                     st.tuntap.handle_incoming(&peer, pkt).await;
                 }
                 st.tuntap.remove_peer(&peer);
@@ -2074,6 +2122,8 @@ impl AppState {
         conn: rlinker_rt::connection::TunnelConn,
         rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
         socks5: bool,
+        tx_bytes: Arc<AtomicU64>,
+        rx_bytes: Arc<AtomicU64>,
     ) {
         let transport = conn.transport_name.clone();
         let proxy = if socks5 {
@@ -2087,9 +2137,11 @@ impl AppState {
             let conn = conn.clone();
             tokio::spawn(async move {
                 while let Some(pkt) = tx_rx.recv().await {
+                    let n = pkt.len() as u64;
                     if !conn.send(pkt).await {
                         break;
                     }
+                    tx_bytes.fetch_add(n, Ordering::Relaxed);
                 }
             });
         }
@@ -2100,6 +2152,7 @@ impl AppState {
             let proxy = proxy.clone();
             tokio::spawn(async move {
                 while let Some(pkt) = rx.recv().await {
+                    rx_bytes.fetch_add(pkt.len() as u64, Ordering::Relaxed);
                     proxy.input(&peer, pkt).await;
                 }
                 proxy.remove_peer(&peer);
@@ -2753,7 +2806,33 @@ where
             return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
         }
         let cfg = state.config.lock().unwrap().clone();
-        let conns = state.connections.lock().unwrap().clone();
+        // 连接列表：先剔掉已关闭的（TunnelConn 的 closed 标志），再带收发字节（「与[x]的链接」窗口算 B/s）
+        let conns: Vec<serde_json::Value> = {
+            let mut g = state.connections.lock().unwrap();
+            g.retain(|c| {
+                c.closed
+                    .as_ref()
+                    .map(|f| !f.load(Ordering::Relaxed))
+                    .unwrap_or(true)
+            });
+            g.iter()
+                .map(|c| {
+                    serde_json::json!({
+                        "peer": c.peer,
+                        "protocol": c.protocol,
+                        "remote_addr": c.remote_addr,
+                        "transport": c.transport,
+                        "kcp": c.kcp,
+                        "fec": c.fec,
+                        "transaction_id": c.transaction_id,
+                        "ssl": c.ssl,
+                        "type": c.type_,
+                        "tx_bytes": c.tx_bytes.load(Ordering::Relaxed),
+                        "rx_bytes": c.rx_bytes.load(Ordering::Relaxed),
+                    })
+                })
+                .collect()
+        };
         let sessions_info = state
             .tuntap
             .peers()
@@ -3052,6 +3131,32 @@ where
             let my_id = state.config.lock().unwrap().machine_id.clone();
             let mut vn = state.vnet.lock().unwrap();
             derive_lan_routes(&mut vn, &my_id);
+        }
+        // 持久化虚拟网卡 vip / prefix 到 `rlinker-agent.config.json`：下次启动（默认启用虚拟网卡）
+        // 直接套用，不丢地址（C# `TuntapConfigInfo.IP/PrefixLength` 同语义）。
+        {
+            let (vip, prefix) = {
+                let vn = state.vnet.lock().unwrap();
+                (vn.my_vip, vn.my_prefix)
+            };
+            if let Some(IpAddr::V4(v4)) = vip {
+                let snap = {
+                    let mut cfg = state.config.lock().unwrap();
+                    let s = v4.to_string();
+                    if cfg.vnet_vip != s || cfg.vnet_prefix != prefix {
+                        cfg.vnet_vip = s;
+                        cfg.vnet_prefix = prefix;
+                        Some(cfg.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(c) = snap {
+                    if let Err(e) = save_agent_config(&c) {
+                        log::warn!("保存虚拟网卡地址到配置失败（{}）：{e}", agent_config_path().display());
+                    }
+                }
+            }
         }
         // 系统虚拟网卡运行中：按 C# `AddRoute` 的差异语义同步系统路由（尽力而为）
         let route_errors = sync_os_routes(&state).await;
@@ -5033,6 +5138,62 @@ where
             }
         };
         let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    // 断开一条隧道（C# 「与[x]的链接」窗口的删除按钮：关掉连接 → 列表消失）
+    if method == "POST" && path == "/api/tunnel/remove" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = serde_json::from_str(body.as_str()).unwrap_or(serde_json::Value::Null);
+        let peer = v
+            .get("peer")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let txn = v
+            .get("transaction_id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if peer.is_empty() {
+            return respond_json(
+                &mut stream,
+                400,
+                r#"{"ok":false,"error":"peer 为空（要断开的对端机 ID）"}"#,
+            )
+            .await;
+        }
+        let mut closed = 0usize;
+        // 1) 置 TunnelConn.closed 标志（收发任务会自行退出）+ 从三张通道表里摘掉
+        for m in [
+            &state.tuntap_tunnels,
+            &state.forward_tunnels,
+            &state.socks5_tunnels,
+        ] {
+            let mut g = m.lock().unwrap();
+            if let Some(c) = g.get(&peer) {
+                c.close();
+                closed += 1;
+            }
+            g.remove(&peer);
+        }
+        // 2) connections 列表里对应条目标记关闭（`/api/status` 下次自动过滤）
+        {
+            let g = state.connections.lock().unwrap();
+            for c in g.iter() {
+                if c.peer == peer && (txn.is_empty() || c.transaction_id == txn) {
+                    if let Some(f) = &c.closed {
+                        f.store(true, Ordering::Relaxed);
+                        closed += 1;
+                    }
+                }
+            }
+        }
+        log::info!("断开隧道：对端 {peer}（事务 {}），关闭 {closed} 条", if txn.is_empty() { "全部" } else { &txn });
+        let resp = serde_json::json!({"ok": true, "closed": closed});
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
     if method == "POST" && path == "/api/tunnel/refresh" {

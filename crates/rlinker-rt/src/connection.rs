@@ -61,6 +61,10 @@ impl TunnelConn {
     pub fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
     }
+    /// 连接关闭标志（共享句柄）：上层拿它过滤已断开的连接（`/api/status` 连接列表）。
+    pub fn closed_flag(&self) -> Arc<AtomicBool> {
+        self.closed.clone()
+    }
 }
 
 fn new_nonce() -> [u8; NONCE_SIZE] {

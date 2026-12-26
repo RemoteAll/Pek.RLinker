@@ -356,10 +356,14 @@ function renderOverview() {
       } else if (vn.peers) {
         for (const k of Object.keys(vn.peers)) { if (vn.peers[k] === n.machine_id) { ip = k; break; } }
       }
-      const ipCell = `<div class="csl-cell" title="点击配置本组的网络" onclick="openNetDialog()">`
-        + (ip ? `<span class="csl-dot"></span><span class="csl-ip">${esc(ip)}</span>` : '<span class="csl-sub">点击配置网络</span>')
-        + ((delay !== undefined && delay !== null) ? `<div class="csl-ms${delay < 0 ? ' bad' : ''}">${delay < 0 ? '不通' : delay + 'ms'}</div>` : '')
-        + '</div>';
+      // 网卡IP（照 C#：绿点 = 已与该对端建立 P2P 打洞隧道；点绿点 → 「与[x]的链接」窗口；点 IP → 配置本组的网络）
+      const p2p = !!(conn && (conn.type === 0 || conn.type === undefined));
+      const ipCell = `<div style="display:flex;align-items:center;gap:4px">`
+        + `<span class="csl-dot csl-dot-btn${p2p ? '' : ' off'}" title="${p2p ? 'P2P 打洞成功：点击查看与 ' + esc(name) + ' 的链接' : '暂无隧道连接（点击查看链接）'}" onclick="openConnDialog('${idq}')"></span>`
+        + (ip ? `<span class="csl-ip csl-ipclick" title="点击配置本组的网络" onclick="openNetDialog()">${esc(ip)}</span>`
+              : '<span class="csl-sub csl-ipclick" title="点击配置本组的网络" onclick="openNetDialog()">点击配置网络</span>')
+        + '</div>'
+        + ((delay !== undefined && delay !== null) ? `<div class="csl-ms${delay < 0 ? ' bad' : ''}">${delay < 0 ? '不通' : delay + 'ms'}</div>` : '');
       // 代理转发（点击 → SOCKS5 弹窗）
       const skOn = !!(sk && sk.Status === 2);
       let skInner = '';
@@ -372,7 +376,7 @@ function renderOverview() {
       const fcount = me ? myFwd : (pi ? (pi.forwards || 0) : 0);
       const fwdCell = `<div class="csl-cell" title="点击进入端口转发" onclick="openDevice('${idq}','forward')">`
         + `<div class="csl-sub">端口转发(${fcount})</div><div class="csl-sub">内网穿透(—)</div></div>`;
-      const ops = `<button class="csl-op" onclick="openDevice('${idq}')">操作 ▾</button>`;
+      const ops = `<button class="csl-op" onclick="toggleOpMenu(event,'${idq}')">操作 ▾</button>`;
       html += `<tr><td>${devCell}</td><td>${verCell}</td><td>${netCell}</td><td>${ipCell}</td><td>${skCell}</td><td>${fwdCell}</td><td style="text-align:right">${ops}</td></tr>`;
     }
     html += '</table>';
@@ -406,6 +410,141 @@ async function setDefaultRelay(id) {
   const j = await api('/api/relay/syncdefault', { method: 'POST', body: JSON.stringify({ Ids: [], Data: { Key: id, Value: 1 } }) });
   if (j && j.ok) { toast('已设为默认中继节点', 'success'); loadRelay(); }
   else { toast('设置失败：' + ((j && j.error) || '未知原因'), 'error'); }
+}
+
+/* ── 操作 ▾ 下拉菜单（照 C# 管理端：点「操作 ▾」弹菜单，不再直接开大面板）────────── */
+let opMenuEl = null;
+function closeOpMenu() { if (opMenuEl) { opMenuEl.remove(); opMenuEl = null; } }
+function toggleOpMenu(ev, id) {
+  if (ev && ev.stopPropagation) ev.stopPropagation();
+  const same = opMenuEl && opMenuEl.dataset.for === id;
+  closeOpMenu();
+  if (same) return;
+  const dev = ((statusData && statusData._list) || []).find(n => n.machine_id === id) || {};
+  const me = id === ((statusData || {}).machine_id || '');
+  const q = s => String(s == null ? '' : s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const iq = q(id);
+  const items = [
+    { t: '🔗 打洞连接', f: `openDevice('${iq}','connect')` },
+    { t: '🔀 端口转发', f: `openDevice('${iq}','forward')` },
+    { t: '🧦 SOCKS5', f: `openDevice('${iq}','socks5')` },
+    { t: '🕸 虚拟网卡', f: `openDevice('${iq}','vnet')` },
+    { t: '🚪 端口映射', f: `openDevice('${iq}','portmap')` },
+    { t: '🛰 中继节点', f: `openDevice('${iq}','relay')` },
+    { t: '📈 流量统计', f: `openDevice('${iq}','flow')` },
+    { sep: true },
+    { t: '🖧 与它的链接', f: `openConnDialog('${iq}')` },
+    { t: '✏ 改名', f: `renameDevice('${iq}')` }
+  ];
+  if (!me) items.push({ t: '🗑 删除（移出名单）', danger: true, f: `delDevice('${iq}','${q(((dev.machine_name || '').trim()) || id)}')` });
+  const el = document.createElement('div');
+  el.className = 'op-menu';
+  el.dataset.for = id;
+  el.innerHTML = items.map(it => it.sep ? '<div class="op-sep"></div>'
+    : `<div class="op-item${it.danger ? ' danger' : ''}">${it.t}</div>`).join('');
+  const nodes = el.querySelectorAll('.op-item');
+  let k = 0;
+  for (const it of items) {
+    if (it.sep) continue;
+    const node = nodes[k++];
+    if (node) node.addEventListener('click', () => { closeOpMenu(); try { (new Function(it.f))(); } catch (e) { toast('操作失败：' + e.message, 'error'); } });
+  }
+  document.body.appendChild(el);
+  const r = (ev && ev.currentTarget && ev.currentTarget.getBoundingClientRect) ? ev.currentTarget.getBoundingClientRect() : { right: 240, bottom: 120, top: 100 };
+  const w = el.offsetWidth, h = el.offsetHeight;
+  let left = Math.min(r.right - w, window.innerWidth - w - 8); if (left < 8) left = 8;
+  let top = r.bottom + 4; if (top + h > window.innerHeight - 8) top = Math.max(8, r.top - h - 4);
+  el.style.left = left + 'px';
+  el.style.top = top + 'px';
+  opMenuEl = el;
+}
+async function delDevice(id, name) {
+  const ok = await dlgConfirm('删除设备', '确定把「' + name + '」从登录名单里删除？（服务端 2 Delete：删记录与在线表）', '删除', true);
+  if (!ok) return;
+  const j = await api('/api/signin/delete', { method: 'POST', body: JSON.stringify({ machine_id: id }) });
+  if (j && j.ok) { toast('已发送删除请求', 'success'); }
+  else { toast('删除失败：' + ((j && j.error) || '未知原因'), 'error'); }
+}
+
+/* ── 与[x]的链接（照 C# 管理端：点网卡IP 左侧绿点打开；列：目标/服务器·事务·协议·延迟·通信·中继节点·操作）── */
+const connCtx = { open: false, peer: '', prev: {}, timer: null };
+const CONN_TXN = { tuntap: '虚拟网卡', forward: '端口转发', socks5: '代理转发', '': '打洞连接', default: '打洞连接' };
+const CONN_TYPES = { 0: '打洞', 1: '中继', 2: '节点' };
+function fmtRate(bps) {
+  if (!isFinite(bps) || bps < 0) bps = 0;
+  if (bps < 1024) return bps.toFixed(2) + 'B/s';
+  if (bps < 1024 * 1024) return (bps / 1024).toFixed(2) + 'KB/s';
+  return (bps / 1024 / 1024).toFixed(2) + 'MB/s';
+}
+function connKeyOf(c) { return [c.peer, c.transaction_id || '', c.transport || '', c.remote_addr || ''].join('|'); }
+function connRates(c, now) {
+  const k = connKeyOf(c);
+  const cur = { t: now, tx: Number(c.tx_bytes || 0), rx: Number(c.rx_bytes || 0) };
+  const old = connCtx.prev[k];
+  connCtx.prev[k] = cur;
+  if (!old) return { up: 0, down: 0 };
+  const dt = Math.max(0.2, (now - old.t) / 1000);
+  return { up: Math.max(0, (cur.tx - old.tx) / dt), down: Math.max(0, (cur.rx - old.rx) / dt) };
+}
+function openConnDialog(peer) {
+  closeOpMenu();
+  connCtx.open = true; connCtx.peer = peer; connCtx.prev = {};
+  const dev = ((statusData && statusData._list) || []).find(n => n.machine_id === peer) || {};
+  const name = ((dev.machine_name || '').trim()) || peer;
+  $('conn-title').textContent = '与[' + name + ']的链接';
+  renderConnDialog();
+  $('conn-overlay').classList.remove('hidden');
+  if (!connCtx.timer) {
+    connCtx.timer = setInterval(async () => {
+      if (!connCtx.open || document.hidden) return;
+      try { const st = await api('/api/status'); if (st && typeof st === 'object') statusData = Object.assign({}, statusData || {}, st); } catch (e) { }
+      if (connCtx.open) renderConnDialog();
+    }, 1000);
+  }
+}
+function closeConnDialog() {
+  connCtx.open = false; connCtx.peer = ''; connCtx.prev = {};
+  if (connCtx.timer) { clearInterval(connCtx.timer); connCtx.timer = null; }
+  const el = $('conn-overlay');
+  if (el) el.classList.add('hidden');
+}
+function renderConnDialog() {
+  const body = $('conn-body');
+  if (!body) return;
+  const s = statusData || {};
+  const conns = (s.connections || []).filter(c => c.peer === connCtx.peer);
+  const delay = (((s._vnet || {}).delays) || {})[connCtx.peer];
+  if (!conns.length) {
+    body.innerHTML = '<tr><td colspan="7" class="conn-empty">暂无隧道连接（P2P 打洞成功后这里会出现）</td></tr>';
+    return;
+  }
+  const now = Date.now();
+  const pq = s => String(s == null ? '' : s).replace(/'/g, "\\'");
+  let html = '';
+  for (const c of conns) {
+    const r = connRates(c, now);
+    const txnKey = (c.transaction_id || '').trim();
+    const txn = CONN_TXN[txnKey] || txnKey || '打洞连接';
+    const typeName = CONN_TYPES[c.type] || CONN_TYPES[0] || '打洞';
+    const d = (delay !== undefined && delay !== null && delay >= 0) ? (delay + 'ms') : '—';
+    html += `<tr>`
+      + `<td><div class="${c.type === 0 ? 'conn-ok' : ''}"><p class="mono">${esc(c.remote_addr || '')}</p><p class="conn-dim">ssl : ${c.ssl ? 'true' : 'false'}</p></div></td>`
+      + `<td>${esc(txn)}</td>`
+      + `<td><p class="mono">${esc(c.transport || '')}(${esc(String(c.protocol || '').toLowerCase())})</p><p class="conn-dim">${esc(typeName)}</p></td>`
+      + `<td>${esc(d)}</td>`
+      + `<td><p>up : ${fmtRate(r.up)}</p><p>down : ${fmtRate(r.down)}</p></td>`
+      + `<td><p>中继 : 选择节点</p><p>打洞 : <span class="conn-link" onclick="doConnect('${esc(connCtx.peer)}')">尝试打洞</span></p></td>`
+      + `<td><button class="conn-del" title="确定关闭此连接?" onclick="removeTunnel('${esc(connCtx.peer)}','${pq(txnKey)}')">🗑</button></td>`
+      + `</tr>`;
+  }
+  body.innerHTML = html;
+}
+async function removeTunnel(peer, txn) {
+  const ok = await dlgConfirm('关闭连接', '确定关闭此连接?', '确认', true);
+  if (!ok) return;
+  const j = await api('/api/tunnel/remove', { method: 'POST', body: JSON.stringify({ peer: peer, transaction_id: txn || '' }) });
+  if (j && j.ok) { toast('已关闭连接', 'success'); renderConnDialog(); }
+  else { toast('关闭失败：' + ((j && j.error) || '未知原因'), 'error'); }
 }
 
 /* ── 设备操作弹窗（参考 C# 管理端行内「操作」弹窗：子页签在弹窗内切换，不占导航） ── */
@@ -519,11 +658,17 @@ function devQuickHtml() {
 document.addEventListener('keydown', function (e) {
   const dv = $('dev-overlay');
   const nv = $('net-overlay');
+  const cv = $('conn-overlay');
   const dlg = $('dlg-overlay');
   if (dlg && !dlg.classList.contains('hidden')) return;
   if (e.key !== 'Escape') return;
+  if (opMenuEl) { closeOpMenu(); return; }
+  if (cv && !cv.classList.contains('hidden')) { closeConnDialog(); return; }
   if (nv && !nv.classList.contains('hidden')) { closeNetDialog(); return; }
   if (dv && !dv.classList.contains('hidden')) closeDevice();
+});
+document.addEventListener('click', function (e) {
+  if (opMenuEl && !opMenuEl.contains(e.target)) closeOpMenu();
 });
 
 function switchDevTab(tab) {

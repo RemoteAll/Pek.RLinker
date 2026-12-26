@@ -288,10 +288,13 @@ function renderOverview() {
   if (!online.length) {
     html += '<div class="empty-state"><div class="empty-icon">👥</div>暂无在线设备：等到客户端登录本服务端后出现</div>';
   } else {
-    html += '<table class="svc-table"><tr><th>机 ID</th><th>名称</th><th>分组</th><th>版本（协议 v2.0.22）</th><th>登录时间</th></tr>';
+    html += '<table class="svc-table"><tr><th>机 ID</th><th>名称</th><th>分组</th><th>版本（协议 v2.0.22）</th><th>客户端地址（IP:端口）</th><th>登录时间</th></tr>';
     for (const n of online.slice(0, 20)) {
+      const addr = n.addr || (n.ip ? (n.ip + (n.port ? ':' + n.port : '')) : '');
       html += `<tr><td class="svc-name mono">${esc(n.machine_id)}</td><td>${esc(n.machine_name || '')}</td>`
-        + `<td>${esc(n.group_id || '')}</td><td>${esc(n.version || '')}</td><td class="mono">${fmtTicks(n.last_sign_in)}</td></tr>`;
+        + `<td>${esc(n.group_id || '')}</td><td>${esc(n.version || '')}</td>`
+        + `<td class="mono">${addr ? esc(addr) : '—'}</td>`
+        + `<td class="mono">${fmtTicks(n.last_sign_in)}</td></tr>`;
     }
     html += '</table>';
   }
@@ -305,12 +308,15 @@ function renderNodes() {
   if (!nodes.length) {
     html += '<div class="empty-state"><div class="empty-icon">👥</div>暂无登录记录</div>';
   } else {
-    html += '<table class="svc-table"><tr><th>机 ID</th><th>名称</th><th>分组</th><th>版本（协议）</th><th>用户</th><th>状态</th><th>最后登录</th></tr>';
+    html += '<table class="svc-table"><tr><th>机 ID</th><th>名称</th><th>分组</th><th>版本（协议）</th><th>用户</th><th>状态</th><th>客户端地址（IP:端口）</th><th>系统</th><th>最后登录</th></tr>';
     for (const n of nodes) {
+      const addr = n.addr || (n.ip ? (n.ip + (n.port ? ':' + n.port : '')) : '');
       html += `<tr><td class="svc-name mono">${esc(n.machine_id)}</td><td>${esc(n.machine_name || '')}</td>`
         + `<td>${esc(n.group_id || '')}</td><td>${esc(n.version || '')}</td><td class="mono">${esc(n.user_id || '')}</td>`
         + `<td>${n.connected ? '<span class="badge badge-green">在线</span>' : '<span class="badge badge-gray">离线</span>'}`
         + `${n.super ? ' <span class="badge badge-gray">super</span>' : ''}</td>`
+        + `<td class="mono">${addr ? esc(addr) : '<span class="muted">—（离线，重登后显示）</span>'}</td>`
+        + `<td class="mono">${esc(n.os || '—')}</td>`
         + `<td class="mono">${fmtTicks(n.last_sign_in)}</td></tr>`;
     }
     html += '</table>';

@@ -364,7 +364,7 @@ html.light .ai-msg pre{background:rgba(0,0,0,0.05)}
 .modal-mask.dev-mask{z-index:9990;backdrop-filter:none;background:rgba(0,0,0,0.55)}
 .modal-mask .modal-box.dev-box{max-width:min(1180px,95vw);width:min(1180px,95vw);max-height:90vh;display:flex;flex-direction:column}
 .dev-tabs{display:flex;gap:6px;flex-wrap:wrap;margin:4px 0 12px}
-.dev-tabs .btn.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+.dev-tabs .btn.active{background:var(--accent-500);color:#fff;border-color:var(--accent-500)}
 .dev-body{flex:1;min-height:0;overflow:auto}
 .dev-quick{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px;font-size:12px}
 #dlg-ok.danger{background:var(--red);border-color:var(--red)}
@@ -417,3 +417,27 @@ html.light .ai-msg pre{background:rgba(0,0,0,0.05)}
 .net-info td{padding:5px 0;text-align:center;font-size:13px}
 .net-info td:first-child{color:#666;text-align:right;width:96px}
 .net-info td:last-child{color:#222;text-align:left;padding-left:44px}
+/* ── 与[x]的链接（C# 管理端弹窗）── */
+.csl-dot-btn{cursor:pointer}
+.csl-dot-btn:hover{box-shadow:0 0 0 3px rgba(46,204,64,.25)}
+.csl-ipclick{cursor:pointer}
+.conn-box{max-width:820px !important;width:820px !important;background:#fff;color:#222}
+.conn-box .modal-head h3{font-size:18px;margin:2px 0 12px;color:#222}
+.conn-body{color:#333;max-height:60vh;overflow:auto}
+.conn-table{width:100%;border-collapse:collapse;font-size:13px}
+.conn-table th{background:#f3f4f6;color:#444;font-weight:600;text-align:left;padding:6px 8px;border:1px solid #e3e6ea;white-space:nowrap}
+.conn-table td{padding:6px 8px;border:1px solid #e3e6ea;vertical-align:top}
+.conn-table td p{margin:0;line-height:1.5}
+.conn-ok{color:#2e9e3e}
+.conn-dim{color:#5b6472}
+.conn-link{color:#2b6fd6;cursor:pointer;text-decoration:underline}
+.conn-del{background:#f56c6c;color:#fff;border:none;border-radius:4px;padding:3px 8px;cursor:pointer}
+.conn-del:hover{background:#e05050}
+.conn-empty{color:#666;text-align:center;padding:18px 0}
+/* 操作下拉菜单（C# 管理端「操作 ▾」下拉） */
+.op-menu{position:fixed;z-index:9995;min-width:150px;background:#fff;color:#222;border:1px solid #d6dae0;border-radius:6px;box-shadow:0 6px 20px rgba(0,0,0,.22);padding:4px 0;font-size:13px}
+.op-menu.hidden{display:none}
+.op-menu .op-item{padding:6px 14px;cursor:pointer;white-space:nowrap}
+.op-menu .op-item:hover{background:#eef4ff}
+.op-menu .op-item.danger{color:#d14343}
+.op-menu .op-sep{height:1px;background:#e6e9ee;margin:4px 0}

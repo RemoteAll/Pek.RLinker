@@ -253,6 +253,18 @@ where
         let nodes = records
             .iter()
             .map(|r| {
+                // 运维信息（第 133 步）：客户端连接上来的 IP + 源端口（`SignCacheInfo.IP` =
+                // 登录连接的 remote addr，内存态，服务端重启后重登才会有）+ 系统标识（登录 args `machineStr`）。
+                let (ip, port) = match &r.ip {
+                    Some(ep) => (ep.addr.to_string(), ep.port),
+                    None => (String::new(), 0u16),
+                };
+                let os = r
+                    .args
+                    .iter()
+                    .find(|(k, _)| k == "machineStr")
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
                 serde_json::json!({
                     "machine_id": r.machine_id,
                     "machine_name": r.machine_name,
@@ -261,6 +273,10 @@ where
                     "connected": r.connected,
                     "super": r.super_,
                     "user_id": r.user_id,
+                    "ip": ip,
+                    "port": port,
+                    "addr": if ip.is_empty() { String::new() } else { format!("{ip}:{port}") },
+                    "os": os,
                     "last_sign_in": r.last_sign_in.ticks,
                 })
             })
