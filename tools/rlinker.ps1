@@ -319,7 +319,7 @@ function Show-Summary($Cfg) {
     } else {
         Write-Host '  角色      : 服务端 only（本目录未含 rlinker-agent.exe）'
     }
-    Write-Host '  防火墙    : 服务端要开 TCP 61802 / UDP+TCP 61803；服务端面板 TCP 61805；客户端打洞 UDP+TCP 18180+ip[3]（详见 部署文档.md）'
+    Write-Host '  防火墙    : 服务端对外必开 TCP 61802、UDP+TCP 61803；面板（服务端 61805 / 客户端 61804）仅远程访问时才开（本机 127.0.0.1 不用）；客户端无需手开端口（详见 部署文档.md）'
     Write-Host  '  停止/查看 : 双击 停止.bat / 状态.bat（或 tools\rlinker.ps1 stop|status）'
     Write-Host ("  日志      : {0}\signal.out.log、{0}\agent.out.log" -f $LogDir)
     Write-Host '=========================================' -ForegroundColor Green

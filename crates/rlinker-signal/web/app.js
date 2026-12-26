@@ -257,6 +257,14 @@ function renderOverview() {
       <tr><td class="svc-name">配置文件</td><td class="mono">${esc(s.config_path || '')}</td></tr>
     </table>
   </div>
+  <div class="card mb-16">
+    <div class="section-title">防火墙 / 端口提示</div>
+    <table class="svc-table">
+      <tr><td class="svc-name">服务端对外必开</td><td><span class="mono">TCP ${s.control_port || 61802}</span>（控制） · <span class="mono">UDP+TCP ${s.beacon_port || 61803}</span>（信标/STUN）</td></tr>
+      <tr><td class="svc-name">仅远程访问面板时开</td><td><span class="mono">TCP ${s.web_port || 61805}</span>（服务端面板；本机 127.0.0.1 访问不用开）</td></tr>
+      <tr><td class="svc-name">客户端</td><td>无需手开端口（出站 + 程序自动 UPnP/NAT-PMP 映射；打洞端口 18180+ip[3] 仅需对端主动入站直连时可选放行）</td></tr>
+    </table>
+  </div>
   <div class="card">
     <div class="section-title">在线设备（最近登录）</div>`;
   if (!online.length) {

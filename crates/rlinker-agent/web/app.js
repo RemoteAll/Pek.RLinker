@@ -724,6 +724,7 @@ function renderConfig() {
       <button class="btn btn-ghost" onclick="loadConfig()">重新读取</button>
     </div>
     <div class="muted">保存会写 rlinker-agent.config.json 并热更新 kcp/fec/relay 开关；地址/端口/HTTPS 需重启生效。</div>
+    <div class="muted">端口提示：客户端无需手开端口（出站 + 程序自动 UPnP/NAT-PMP 映射）；本面板端口 61804 仅远程访问时才需开放（本机 127.0.0.1 不用）；服务端对外必开 TCP 61802、UDP+TCP 61803。</div>
   </div>
   <div class="card">
     <div class="section-title">面板 TLS 证书（自签 · /api/tls）</div>

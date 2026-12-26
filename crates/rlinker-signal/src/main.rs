@@ -317,6 +317,12 @@ async fn main() -> anyhow::Result<()> {
             config::config_path().display(),
             token
         );
+        log::info!(
+            "端口提示：服务端对外必开 TCP {} / UDP+TCP {}；面板 {} 仅远程访问时才需开放（本机 127.0.0.1 不用）；客户端无需手开端口",
+            cfg.control_port,
+            cfg.beacon_port,
+            cfg.web_port
+        );
         let web_state = std::sync::Arc::new(web::WebState {
             cfg: std::sync::Mutex::new(cfg.clone()),
             state: state.clone(),
