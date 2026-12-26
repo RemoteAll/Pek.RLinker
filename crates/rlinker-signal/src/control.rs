@@ -287,6 +287,8 @@ pub struct RelayMaster {
 struct RelayMasterInner {
     /// C# `relayServerNodeReportTransfer.Config.NodeId`
     node_id: String,
+    /// C# `RelayServerConfigInfo.Name`（默认 `default`）
+    name: String,
     /// 中继节点对外 `host:port`（C# `RelayServerNodeStoreInfo.Host`；未知时为空串）
     host: String,
     /// 与中继节点监听共享的许可表
@@ -349,6 +351,7 @@ impl RelayMaster {
         Self {
             inner: Arc::new(Mutex::new(RelayMasterInner {
                 node_id,
+                name: "default".to_string(),
                 host: String::new(),
                 node,
                 caches: HashMap::new(),
@@ -436,8 +439,52 @@ impl RelayMaster {
     /// 设置节点对外地址（`rlinker-signal --host/--relay-port` 决定），并按 C# `BuildShareKey` 构建 shareKey
     /// 与「本机节点」节点表条目。
     pub fn set_host(&self, host: &str) {
+        self.inner.lock().unwrap().host = host.to_string();
+        self.apply_host();
+    }
+
+    /// 应用配置的节点身份（`rlinker-signal.config.json` 的 `relay_node_id` / `relay_name` / `relay_master_key`）：
+    /// 空值不覆盖；已设过 host 时立即重建 shareKey（换密钥后旧 shareKey 失效，需重新导入）。
+    pub fn set_identity(&self, node_id: &str, name: &str, master_key: &str) {
+        let had_host;
+        {
+            let mut g = self.inner.lock().unwrap();
+            if !node_id.trim().is_empty() {
+                g.node_id = node_id.trim().to_string();
+            }
+            if !name.trim().is_empty() {
+                g.name = name.trim().to_string();
+            }
+            if !master_key.trim().is_empty() {
+                g.master_key = master_key.trim().to_string();
+            }
+            had_host = !g.host.is_empty();
+        }
+        if had_host {
+            self.apply_host();
+        }
+    }
+
+    pub fn name(&self) -> String {
+        self.inner.lock().unwrap().name.clone()
+    }
+
+    pub fn master_key(&self) -> String {
+        self.inner.lock().unwrap().master_key.clone()
+    }
+
+    pub fn share_key(&self) -> String {
+        self.inner.lock().unwrap().share_key.clone()
+    }
+
+    pub fn share_key_manager(&self) -> String {
+        self.inner.lock().unwrap().share_key_manager.clone()
+    }
+
+    /// 用当前 `host` + `node_id`/`name`/`master_key` 重算 shareKey / shareKeyManager 并更新本机节点表项。
+    fn apply_host(&self) {
         let mut g = self.inner.lock().unwrap();
-        g.host = host.to_string();
+        let host = g.host.clone();
         let Some((ip, port_s)) = host.rsplit_once(':') else {
             log::warn!("中继节点 host={host:?} 不是 ip:port，跳过 shareKey 构建（C# BuildShareKey）");
             return;
@@ -449,7 +496,7 @@ impl RelayMaster {
         // C#：NodeShareInfo{ NodeId = Config.NodeId, Host = $"{Config.Host}:{ServicePort}", Name = Config.Name }
         let mut info = NodeShareInfo {
             node_id: g.node_id.clone(),
-            name: "default".to_string(),
+            name: g.name.clone(),
             host: format!("{ip}:{port}"),
             master_key: String::new(),
         };
@@ -462,7 +509,7 @@ impl RelayMaster {
         let node_id = g.node_id.clone();
         let self_node = RelayServerNodeStoreInfo {
             node_id: node_id.clone(),
-            name: "default".to_string(),
+            name: g.name.clone(),
             host: format!("127.0.0.1:{port}"),
             share_key: share_key_manager,
             master_key: g.master_key.clone(),
@@ -1358,6 +1405,22 @@ impl SignalState {
     /// 设置中继节点对外地址（`host:port`）。
     pub fn set_relay_host(&self, host: &str) {
         self.relay_master.set_host(host);
+    }
+
+    /// 应用配置的中继节点身份（`relay_node_id` / `relay_name` / `relay_master_key`）。
+    pub fn set_relay_identity(&self, node_id: &str, name: &str, master_key: &str) {
+        self.relay_master.set_identity(node_id, name, master_key);
+    }
+
+    /// 中继节点身份与密钥（服务端面板展示/下发用）：`(node_id, name, master_key, share_key, share_key_manager)`。
+    pub fn relay_identity(&self) -> (String, String, String, String, String) {
+        (
+            self.relay_master.node_id(),
+            self.relay_master.name(),
+            self.relay_master.master_key(),
+            self.relay_master.share_key(),
+            self.relay_master.share_key_manager(),
+        )
     }
 
     /// Reverse UDP 过期清理任务（C# `UdpTask`，60s 一轮）。

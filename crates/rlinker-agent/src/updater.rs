@@ -37,8 +37,8 @@ pub struct UpdaterClient {
     /// 与 `UpdaterHelper` 共享的 `UpdaterInfo`（C# 同一个对象）
     state: Arc<Mutex<UpdaterState>>,
     helper: UpdaterHelper,
-    /// C# `ISignInClientStore.Id`（本机机 ID）
-    my_id: String,
+    /// C# `ISignInClientStore.Id`（本机机 ID；配置留空时服务端首次登录分配 → `set_machine_id` 热更新）
+    my_id: Arc<Mutex<String>>,
 }
 
 struct Inner {
@@ -67,12 +67,19 @@ impl UpdaterClient {
             })),
             state,
             helper,
-            my_id,
+            my_id: Arc::new(Mutex::new(my_id)),
         }
     }
 
-    pub fn my_id(&self) -> &str {
-        &self.my_id
+    pub fn my_id(&self) -> String {
+        self.my_id.lock().unwrap().clone()
+    }
+
+    /// 更新本机机 ID（C# `signInClientStore.SetId`：服务端首次分配后写回）。
+    pub fn set_machine_id(&self, id: &str) {
+        if !id.is_empty() {
+            *self.my_id.lock().unwrap() = id.to_string();
+        }
     }
 
     /// C# `Get()`：所有客户端的更新状态（拷贝）。
@@ -86,7 +93,7 @@ impl UpdaterClient {
             .lock()
             .unwrap()
             .update_infos
-            .get(&self.my_id)
+            .get(&self.my_id())
             .cloned()
     }
 
@@ -186,7 +193,7 @@ impl UpdaterClient {
         let info = {
             let mut s = self.state.lock().unwrap();
             if s.status == UPDATER_STATUS_DOWNLOADING || s.status == UPDATER_STATUS_EXTRACTING {
-                s.machine_id = Some(self.my_id.clone());
+                s.machine_id = Some(self.my_id());
                 Some(s.to_info())
             } else {
                 None
@@ -272,7 +279,7 @@ impl UpdaterClient {
         }
         let info = {
             let mut s = self.state.lock().unwrap();
-            s.machine_id = Some(self.my_id.clone());
+            s.machine_id = Some(self.my_id());
             s.to_info()
         };
         let targets: Vec<String> = {

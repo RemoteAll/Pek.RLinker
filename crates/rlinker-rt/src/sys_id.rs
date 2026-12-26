@@ -75,6 +75,28 @@ fn os_description() -> String {
     }
 }
 
+/// C# `Dns.GetHostName().SubStr(0, 32)`：本机计算机名（`SignInClientStore.Name` 默认值）。
+pub fn hostname() -> String {
+    let h = std::env::var("COMPUTERNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            Command::new("hostname")
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+    h.chars().take(32).collect()
+}
+
 /// C# `SystemIdHelper.GetSystemId()`：`{machine-id.txt 内容}↓{whoami}↓{OSDescription}`。
 ///
 /// - Windows：`%LOCALAPPDATA%\snltty\machine-id.txt`（无则写入一个新 guid）；

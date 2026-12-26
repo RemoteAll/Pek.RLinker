@@ -1,7 +1,7 @@
 //! 内嵌 Web 配置面板 + JSON API（多端共用同一配置入口：Tauri/手机/浏览器/嵌入式）。
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1322,6 +1322,9 @@ pub struct AppState {
     pub resign_retrying: AtomicBool,
     /// C# `SignInClientState.Super`（登录后 `19 CheckSuper` 的结果）
     pub super_: AtomicBool,
+    /// 本进程是否已经成功登录过信令（含已断线待重连）：首次登录循环还在跑时改信令地址
+    /// 不必再叠一条 `resign_in`（由登录循环读取新地址重试）；登录过则立即热重连。
+    pub ever_signed_in: AtomicBool,
     pub transfer: Mutex<Option<Transfer>>,
     pub connections: Mutex<Vec<ConnInfo>>,
     /// 虚拟网卡数据面代理（对齐 C# `linker.messenger.tuntap.client.TuntapProxy`，`tuntap` 通道，跑原始 IP 包）
@@ -1468,8 +1471,8 @@ impl AppState {
             return Err("缺少登录上下文（ReSignIn 不可用）".to_string());
         };
         let cfg = self.config.lock().unwrap().clone();
-        let name = if cfg.machine_name.is_empty() {
-            cfg.machine_id.clone()
+        let name = if cfg.machine_name.trim().is_empty() {
+            rlinker_rt::sys_id::hostname()
         } else {
             cfg.machine_name.clone()
         };
@@ -1495,6 +1498,7 @@ impl AppState {
             Ok(resp) => {
                 log::info!("ReSignIn 成功：machine_id={}", resp.machine_id);
                 self.connected.store(true, Ordering::SeqCst);
+                self.ever_signed_in.store(true, Ordering::SeqCst);
                 self.after_sign_in(&t, &cfg, &name, &resp).await;
                 Ok(resp.machine_id)
             }
@@ -1513,8 +1517,8 @@ impl AppState {
                     loop {
                         tokio::time::sleep(RESIGN_RETRY_INTERVAL).await;
                         let cfg = st.config.lock().unwrap().clone();
-                        let name = if cfg.machine_name.is_empty() {
-                            cfg.machine_id.clone()
+                        let name = if cfg.machine_name.trim().is_empty() {
+                            rlinker_rt::sys_id::hostname()
                         } else {
                             cfg.machine_name.clone()
                         };
@@ -1550,6 +1554,7 @@ impl AppState {
                             Ok(resp) => {
                                 log::info!("ReSignIn 重试成功：machine_id={}", resp.machine_id);
                                 st.connected.store(true, Ordering::SeqCst);
+                                st.ever_signed_in.store(true, Ordering::SeqCst);
                                 st.resign_retrying.store(false, Ordering::SeqCst);
                                 st.after_sign_in(&t2, &cfg, &name, &resp).await;
                                 break;
@@ -1580,7 +1585,27 @@ impl AppState {
     ) {
         // C# `SignIn2Server`：`signInClientStore.SetId(signResp.MachineId)` / `WanAddress = signResp.IP`
         if !resp.machine_id.is_empty() {
-            self.config.lock().unwrap().machine_id = resp.machine_id.clone();
+            t.set_machine_id(&resp.machine_id);
+            let snapshot = {
+                let mut c = self.config.lock().unwrap();
+                if c.machine_id == resp.machine_id {
+                    None
+                } else {
+                    c.machine_id = resp.machine_id.clone();
+                    Some(c.clone())
+                }
+            };
+            if let Some(c) = snapshot {
+                // 配置留空时服务端首次分配的机 ID：写回配置文件，重启后不变（C# 持久化到 client.json）
+                match save_agent_config(&c) {
+                    Ok(p) => log::info!(
+                        "本机唯一 ID 已写入配置：{}（{}）",
+                        c.machine_id,
+                        p.display()
+                    ),
+                    Err(e) => log::warn!("写回服务端分配的机 ID 失败：{e}"),
+                }
+            }
         }
         *self.wan_ip.lock().unwrap() = resp.ip.as_ref().map(|e| e.addr);
         // 登录名（C# 各处从 `SignInClientStore` 现读）→ 存共享 share，所有 `Transfer` clone 一起变
@@ -2386,7 +2411,12 @@ where
         }
         match serde_json::from_str::<serde_json::Value>(body.as_str()) {
             Ok(v) => {
-                let saved = {
+                // 热切换判断用：保存前的信令地址/端口
+                let (old_host, old_cport, old_bport) = {
+                    let c = state.config.lock().unwrap();
+                    (c.server_host.clone(), c.control_port, c.beacon_port)
+                };
+                {
                     let mut cfg = state.config.lock().unwrap();
                     if let Some(s) = v.get("server_host").and_then(|x| x.as_str()) {
                         let s = s.trim();
@@ -2394,11 +2424,9 @@ where
                             cfg.server_host = s.to_string();
                         }
                     }
+                    // 清空 machine_id = 下次登录由服务端重新分配唯一 ID（C# `ConfigClientInfo.Id` 空串语义）
                     if let Some(s) = v.get("machine_id").and_then(|x| x.as_str()) {
-                        let s = s.trim();
-                        if !s.is_empty() {
-                            cfg.machine_id = s.to_string();
-                        }
+                        cfg.machine_id = s.trim().to_string();
                     }
                     if let Some(s) = v.get("machine_name").and_then(|x| x.as_str()) {
                         cfg.machine_name = s.trim().to_string();
@@ -2417,6 +2445,12 @@ where
                     }
                     if let Some(s) = v.get("super_password").and_then(|x| x.as_str()) {
                         cfg.super_password = s.to_string();
+                    }
+                    if let Some(s) = v.get("userid").and_then(|x| x.as_str()) {
+                        cfg.userid = s.trim().to_string();
+                    }
+                    if let Some(s) = v.get("avatar").and_then(|x| x.as_str()) {
+                        cfg.avatar = s.trim().to_string();
                     }
                     if let Some(p) = v.get("control_port").and_then(|x| x.as_u64()) {
                         if (1..=65535).contains(&p) {
@@ -2475,18 +2509,12 @@ where
                             t.relay_only = b;
                         }
                     }
-                    serde_json::to_string_pretty(&*cfg).unwrap_or_default()
                 };
                 let cfg_path = agent_config_path();
-                if let Err(e) = std::fs::write(&cfg_path, saved) {
-                    log::warn!(
-                        "保存配置失败（写 {}）：{e}",
-                        cfg_path.display()
-                    );
-                    let msg = serde_json::json!({
-                        "ok": false,
-                        "error": format!("写配置文件失败（{}）：{e}", cfg_path.display())
-                    });
+                let cfg_snapshot = state.config.lock().unwrap().clone();
+                if let Err(e) = save_agent_config(&cfg_snapshot) {
+                    log::warn!("保存配置失败：{e}");
+                    let msg = serde_json::json!({"ok": false, "error": e});
                     return respond_json(&mut stream, 200, &msg.to_string()).await;
                 }
                 log::info!("配置已保存：{}", cfg_path.display());
@@ -2507,10 +2535,70 @@ where
                         log::info!("面板账号已热更新：user={user}");
                     }
                 }
-                let note = format!(
-                    "已保存到 {}（地址/端口需重启生效，kcp/fec/relay 已热更新）",
-                    cfg_path.display()
-                );
+                let note = {
+                    let cur = state.config.lock().unwrap().clone();
+                    let addr_changed = cur.server_host != old_host || cur.control_port != old_cport;
+                    let beacon_changed = cur.beacon_port != old_bport;
+                    let mut note = format!(
+                        "已保存到 {}（kcp/fec/relay 已热更新）",
+                        cfg_path.display()
+                    );
+                    if addr_changed || beacon_changed {
+                        match tokio::net::lookup_host((cur.server_host.as_str(), cur.control_port)).await {
+                            Ok(mut it) => match it.next() {
+                                Some(sa) => {
+                                    let new_addr = SocketAddr::new(sa.ip(), cur.control_port);
+                                    if let Some(ctx) = state.signin_ctx.lock().unwrap().as_mut() {
+                                        ctx.control_addr = new_addr;
+                                    }
+                                    *state.signal_ip.lock().unwrap() = Some(sa.ip());
+                                    if let Some(t) = state.transfer.lock().unwrap().as_ref() {
+                                        t.set_server(sa.ip(), cur.beacon_port);
+                                    }
+                                    if addr_changed {
+                                        log::info!(
+                                            "信令服务器地址变更：{old_host}:{old_cport} → {}:{}，开始热重连（不需重启进程）",
+                                            cur.server_host, cur.control_port
+                                        );
+                                        let st = state.clone();
+                                        tokio::spawn(async move {
+                                            if !st.ever_signed_in.load(Ordering::SeqCst) {
+                                                // 首次登录还没成功过：初始登录循环会读 signin_ctx 的新地址重试
+                                                return;
+                                            }
+                                            match st.resign_in().await {
+                                                Ok(id) => log::info!("切换信令服务器后重新登录成功：machine_id={id}"),
+                                                Err(e) => log::warn!("切换信令服务器后重新登录失败（后台每 10s 自动重试）：{e}"),
+                                            }
+                                        });
+                                        note = format!(
+                                            "已保存到 {}；信令服务器改为 {}:{}，已自动重连（无需重启；面板端口/HTTPS 仍需重启）",
+                                            cfg_path.display(), cur.server_host, cur.control_port
+                                        );
+                                    } else {
+                                        note = format!(
+                                            "已保存到 {}；信标端口改为 {}（已热更新，无需重启）",
+                                            cfg_path.display(), cur.beacon_port
+                                        );
+                                    }
+                                }
+                                None => {
+                                    note = format!(
+                                        "已保存到 {}；但无法解析新信令地址 {}（请检查域名/网络后重试）",
+                                        cfg_path.display(), cur.server_host
+                                    );
+                                }
+                            },
+                            Err(e) => {
+                                note = format!(
+                                    "已保存到 {}；但解析新信令地址 {} 失败：{e}",
+                                    cfg_path.display(), cur.server_host
+                                );
+                            }
+                        }
+                    }
+                    note
+                };
                 let msg = serde_json::json!({ "ok": true, "note": note, "path": cfg_path.display().to_string() });
                 return respond_json(&mut stream, 200, &msg.to_string()).await;
             }
@@ -4236,7 +4324,7 @@ where
             }
         };
         let confirm = updater_confirm_from_json(&v);
-        let my_id = state.updater.my_id().to_string();
+        let my_id = state.updater.my_id();
         let is_me = confirm.machine_id.as_deref() == Some(my_id.as_str());
         if confirm.all || confirm.group_all || !is_me {
             let Some(t) = state.get_transfer() else {
@@ -4267,7 +4355,7 @@ where
             }
         };
         let mid = updater_content_from_json(&v).trim().to_string();
-        let my_id = state.updater.my_id().to_string();
+        let my_id = state.updater.my_id();
         if mid.is_empty() || mid == my_id {
             log::warn!("updater Exit：本机重启（C# `Helper.AppExit(1)`）");
             // 先把响应发出去（C# 是 `Environment.Exit` 直接退），再退出进程
@@ -4312,7 +4400,7 @@ where
             }
         };
         let mid = updater_content_from_json(&v).trim().to_string();
-        let my_id = state.updater.my_id().to_string();
+        let my_id = state.updater.my_id();
         let Some(t) = state.get_transfer() else {
             return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
         };
@@ -7216,6 +7304,14 @@ pub(crate) fn agent_config_path() -> std::path::PathBuf {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")));
     dir.join("rlinker-agent.config.json")
+}
+
+/// 写运行期配置（pretty JSON，无 BOM）：面板「保存配置」与「登录后回写服务端分配的机 ID」共用。
+pub(crate) fn save_agent_config(cfg: &AgentConfig) -> Result<std::path::PathBuf, String> {
+    let path = agent_config_path();
+    let text = serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败：{e}"))?;
+    std::fs::write(&path, text).map_err(|e| format!("写 {} 失败：{e}", path.display()))?;
+    Ok(path)
 }
 
 fn authorized(headers: &str, query: &str, token: &str) -> bool {

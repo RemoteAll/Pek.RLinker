@@ -95,6 +95,15 @@ pub struct TunnelShare {
     pub wan_ip: Option<IpAddr>,
     /// C# `SignInClientStore.Name`（登录名）：跟 `Transfer` 的 clone 共享，`ReSignIn` 改名后各处一起变
     pub machine_name: String,
+    /// 本机机 ID（C# `SignInClientStore.Id` / `networkInfo.MachineId`）：配置留空时由服务端
+    /// 首次登录分配（`SignInResponseInfo.MachineId`）→ `set_machine_id` 后所有 clone 一起变。
+    pub machine_id: String,
+    /// 信令服务器 IP + 信标端口（`Transfer::server_ip` / `beacon_port` 的共享副本）：
+    /// 面板改「信令服务器地址/端口」后 `set_server` 热切换，clone 共享，不用重启进程。
+    pub server_ip: Option<IpAddr>,
+    pub beacon_port: Option<u16>,
+    /// STUN 服务器（随 `server_ip`/`beacon_port` 一起热更新）
+    pub stun_fallback: Option<StunServer>,
 }
 
 /// C# `TunnelTransfer.RefreshNetwork` 里的局部函数 `GetLocalIP(server)`：
@@ -186,7 +195,7 @@ impl Transfer {
     pub fn machine_name(&self) -> String {
         let s = self.share.lock().unwrap().machine_name.clone();
         if s.is_empty() {
-            self.machine_id.clone()
+            self.machine_id()
         } else {
             s
         }
@@ -195,6 +204,52 @@ impl Transfer {
     /// 设置登录名（登录时 / `ReSignIn` 改名后调）。
     pub fn set_machine_name(&self, name: &str) {
         self.share.lock().unwrap().machine_name = name.to_string();
+    }
+
+    /// 本机机 ID（C# `SignInClientStore.Id`）：共享值，服务端首次分配后 `set_machine_id` 更新，
+    /// 所有 `Transfer` clone 一起变（未分配时回落构造时的占位值）。
+    pub fn machine_id(&self) -> String {
+        let s = self.share.lock().unwrap().machine_id.clone();
+        if s.is_empty() {
+            self.machine_id.clone()
+        } else {
+            s
+        }
+    }
+
+    /// 更新本机机 ID（C# `signInClientStore.SetId(signResp.MachineId)`）。
+    pub fn set_machine_id(&self, id: &str) {
+        if !id.is_empty() {
+            self.share.lock().unwrap().machine_id = id.to_string();
+        }
+    }
+
+    /// 当前信令服务器端点（`ip`, `beacon_port`）：读共享副本（`set_server` 改过就用新值）。
+    pub fn server(&self) -> (IpAddr, u16) {
+        let s = self.share.lock().unwrap();
+        (
+            s.server_ip.unwrap_or(self.server_ip),
+            s.beacon_port.unwrap_or(self.beacon_port),
+        )
+    }
+
+    /// 面板改「信令服务器地址/端口」后热切换（不用重启进程）：同步更新 `File`/STUN，所有 clone 一起变。
+    /// 信令连接本身由 `SignalClient::resign_in(Some(new_addr), ..)` 重连。
+    pub fn set_server(&self, ip: IpAddr, beacon_port: u16) {
+        let mut s = self.share.lock().unwrap();
+        s.server_ip = Some(ip);
+        s.beacon_port = Some(beacon_port);
+        s.stun_fallback = Some(StunServer::new(ip.to_string(), beacon_port));
+    }
+
+    /// 当前 STUN 服务器（共享；随 `set_server` 热更新）。
+    pub fn stun(&self) -> Option<StunServer> {
+        self.share
+            .lock()
+            .unwrap()
+            .stun_fallback
+            .clone()
+            .or_else(|| self.stun_fallback.clone())
     }
 
     pub fn new(
@@ -215,6 +270,11 @@ impl Transfer {
                 }
             });
         }
+        let mut share = TunnelShare::default();
+        share.machine_id = machine_id.clone();
+        share.server_ip = Some(server_ip);
+        share.beacon_port = Some(beacon_port);
+        share.stun_fallback = stun_fallback.clone();
         Self {
             machine_id,
             signal,
@@ -227,7 +287,7 @@ impl Transfer {
             fec: false,
             relay: false,
             relay_only: false,
-            share: Arc::new(std::sync::Mutex::new(TunnelShare::default())),
+            share: Arc::new(std::sync::Mutex::new(share)),
             udp_port_map,
             tcp_port_map: Arc::new(TcpPortMap::new()),
         }
@@ -273,7 +333,8 @@ impl Transfer {
         }
 
         // C# `NetworkHelper.GetRouteLevel(tunnelMessengerAdapter.ServerHost.ToString())`
-        let host = format!("{}:{}", self.server_ip, self.beacon_port);
+        let (srv_ip, _) = self.server();
+        let host = format!("{srv_ip}");
         let (level, ips) = crate::route_level::get_route_level(&host).await;
         let mut local_ips: Vec<IpAddr> = crate::net::local_ipv6s()
             .into_iter()
@@ -463,13 +524,14 @@ impl Transfer {
     }
 
     fn beacon_addr(&self) -> SocketAddr {
-        SocketAddr::new(self.server_ip, self.beacon_port)
+        let (ip, beacon) = self.server();
+        SocketAddr::new(ip, beacon)
     }
 
     /// 采集一次 STUN 样本喂给 Radar（用于端口预测）。
     pub async fn radar_probe_once(&self) {
-        if let Some(stun) = &self.stun_fallback {
-            if let Some(out) = query_binding(stun, std::time::Duration::from_millis(1200)).await {
+        if let Some(stun) = self.stun() {
+            if let Some(out) = query_binding(&stun, std::time::Duration::from_millis(1200)).await {
                 let mut r = self.radar.lock().await;
                 r.add_sample(PublicEndpointSample {
                     address: out.reflexive.ip(),
@@ -489,7 +551,7 @@ impl Transfer {
         &self,
         protocol: WanPortProtocolType,
     ) -> Option<WanPortInfo> {
-        let ep = wanport::get_wan_port(self.beacon_addr(), protocol, self.stun_fallback.as_ref())
+        let ep = wanport::get_wan_port(self.beacon_addr(), protocol, self.stun().as_ref())
             .await?;
         let predict_ports = {
             let r = self.radar.lock().await;
@@ -505,7 +567,7 @@ impl Transfer {
             remote,
             local_ips,
             route_level,
-            machine_id: self.machine_id.clone(),
+            machine_id: self.machine_id(),
             machine_name: self.machine_name(),
             port_map_lan,
             port_map_wan,
@@ -869,7 +931,7 @@ impl Transfer {
             return None;
         }
         // C#：`Info.NodeId` 匹配的节点优先，其次其它节点；这里没有预置 NodeId，按返回顺序逐个尝试
-        let fallback = Some(SocketAddr::new(self.server_ip, RELAY_NODE_DEFAULT_PORT));
+        let fallback = Some(SocketAddr::new(self.server().0, RELAY_NODE_DEFAULT_PORT));
         for node in &ask.nodes {
             let ri = RelayInfo {
                 node_id: node.node_id.clone(),
@@ -899,7 +961,7 @@ impl Transfer {
                 flow_id,
                 ..TunnelTransportInfo::default()
             };
-            info.local.machine_id = self.machine_id.clone();
+            info.local.machine_id = self.machine_id();
             info.local.machine_name = self.machine_name();
             info.remote.machine_id = remote_machine_id.to_string();
             info.configure
@@ -916,7 +978,7 @@ impl Transfer {
             match relay_connect_initiator(
                 addr,
                 flow_id as u64,
-                &self.machine_id,
+                &self.machine_id(),
                 remote_machine_id,
                 &ask.master_id,
             )
@@ -1014,7 +1076,7 @@ impl Transfer {
             self.signal.send_fail(&info).await;
             return None;
         };
-        let fallback = Some(SocketAddr::new(self.server_ip, RELAY_NODE_DEFAULT_PORT));
+        let fallback = Some(SocketAddr::new(self.server().0, RELAY_NODE_DEFAULT_PORT));
         let Some(addr) = relay_node_addr(&ri, fallback) else {
             log::warn!(
                 "中继应答：节点地址无法解析（host={:?} node={:?} 对端={remote_id} 通道={}）",

@@ -27,7 +27,9 @@ const SIGNIN_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 fn parse_args() -> AgentConfig {
     let mut cfg = AgentConfig {
-        machine_id: format!("agent-{:08x}", rand::random::<u32>()),
+        // C# `ConfigClientInfo.Id` 默认是空串：首次登录由服务端 `NewId()` 分配（24 位 ObjectId）
+        // 并写回配置文件；之后每次启动用同一个 ID（面板里可手改或清空重分配）
+        machine_id: String::new(),
         machine_name: String::new(),
         group_id: "default".to_string(),
         server_host: "127.0.0.1".to_string(),
@@ -284,7 +286,7 @@ async fn main() -> anyhow::Result<()> {
     if let Some(code) = staragent_cli() {
         std::process::exit(code);
     }
-    let config = parse_args();
+    let mut config = parse_args();
     // token：命令行 --token 指定；否则随机生成并打印
     let token = {
         let mut t = String::new();
@@ -340,8 +342,9 @@ async fn main() -> anyhow::Result<()> {
 
     // C# `SignInClientTransfer.SignIn2Server`：发包前先 `signInArgsTransfer.Invoke(host, args)` 组装登录参数
     // （Top `signin-gpwd` → `signin-key`/`signin-password` → `machineKey`/`machineStr` → `version` → `userid`/`avatar`）
-    let machine_name = if config.machine_name.is_empty() {
-        config.machine_id.clone()
+    // 登录名：配置了就用配置值，没配就用计算机名（C# `SignInClientStore.Name` 默认 `Dns.GetHostName()`）
+    let machine_name = if config.machine_name.trim().is_empty() {
+        rlinker_rt::sys_id::hostname()
     } else {
         config.machine_name.clone()
     };
@@ -482,6 +485,7 @@ async fn main() -> anyhow::Result<()> {
         panel,
         resign_retrying: AtomicBool::new(false),
         super_: AtomicBool::new(false),
+        ever_signed_in: AtomicBool::new(false),
         transfer: Mutex::new(None),
         connections: Mutex::new(Vec::new()),
         tuntap,
@@ -577,16 +581,31 @@ async fn main() -> anyhow::Result<()> {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
+            // 信令地址每次重取：面板「配置」页改地址/端口后（热切换）本轮重试就用新地址
+            let try_addr = state
+                .signin_ctx
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|c| c.control_addr)
+                .unwrap_or(control_addr);
+            // 配置每次重取（面板「配置」页改过分组/口令/机 ID 时，本轮重试就用新值；C# 每次登录现读 store）
+            let cur = state.config.lock().unwrap().clone();
+            let cur_name = if cur.machine_name.trim().is_empty() {
+                rlinker_rt::sys_id::hostname()
+            } else {
+                cur.machine_name.clone()
+            };
             // 每次尝试都重新取一次 `tunnelNet` 快照（C# 每次登录都跑 `SignInArgsTransfer.Invoke`）
             let net_json = net_state.lock().unwrap().args_net_json();
             let args = match rlinker_core::signin_signal::signin_client_args(
-                &config.group_password,
-                &config.super_key,
-                &config.super_password,
+                &cur.group_password,
+                &cur.super_key,
+                &cur.super_password,
                 &machine_key,
                 &machine_str,
-                &config.userid,
-                &config.avatar,
+                &cur.userid,
+                &cur.avatar,
                 &net_json,
             ) {
                 Ok(v) => v,
@@ -600,21 +619,48 @@ async fn main() -> anyhow::Result<()> {
                 }
             };
             let sign_info = SignInfo {
-                machine_id: config.machine_id.clone(),
-                machine_name: machine_name.clone(),
-                group_id: config.group_id.clone(),
+                machine_id: cur.machine_id.clone(),
+                machine_name: cur_name.clone(),
+                group_id: cur.group_id.clone(),
                 version: rlinker_core::signin_signal::APP_VERSION.to_string(),
                 args,
             };
-            match signal.dial_login(control_addr, &sign_info).await {
-                Ok(_) => break,
+            match signal.dial_login(try_addr, &sign_info).await {
+                // C# `SignInClientTransfer.SignIn2Server`：`signInClientStore.SetId(signResp.MachineId)`
+                Ok(resp) => {
+                    if !resp.machine_id.is_empty() && resp.machine_id != config.machine_id {
+                        log::info!(
+                            "服务端分配本机唯一 ID：{}（原配置：{:?}）",
+                            resp.machine_id,
+                            config.machine_id
+                        );
+                        config.machine_id = resp.machine_id.clone();
+                    }
+                    break;
+                }
                 Err(e) => {
                     log::warn!(
-                        "连接信令服务 {control_addr} 失败（第 {attempt} 次）：{e}；{}s 后重试",
+                        "连接信令服务 {try_addr} 失败（第 {attempt} 次）：{e}；{}s 后重试",
                         SIGNIN_RETRY_INTERVAL.as_secs()
                     );
                     tokio::time::sleep(SIGNIN_RETRY_INTERVAL).await;
                 }
+            }
+        }
+    }
+    // C# `SignInClientTransfer.SignIn2Server`：`signInClientStore.SetId(signResp.MachineId)` 后
+    // 各处读到的都是同一个 ID（Transfer / Updater / AppState），并把新 ID 写回配置文件
+    {
+        let id = config.machine_id.clone();
+        if !id.is_empty() {
+            transfer.set_machine_id(&id);
+            *state.config.lock().unwrap() = config.clone();
+            state.updater.set_machine_id(&id);
+            // 首次（或清空后）由服务端分配的 ID → 落盘，重启后保持不变（C# 写 client.json）
+            if let Err(e) = web::save_agent_config(&state.config.lock().unwrap().clone()) {
+                log::warn!("写回本机唯一 ID 到配置失败：{e}");
+            } else {
+                log::info!("本机唯一 ID（服务端分配/沿用）= {id}，已写入 rlinker-agent.config.json");
             }
         }
     }
@@ -631,6 +677,7 @@ async fn main() -> anyhow::Result<()> {
     );
     *state.wan_ip.lock().unwrap() = local_wan;
     state.connected.store(true, std::sync::atomic::Ordering::SeqCst);
+    state.ever_signed_in.store(true, std::sync::atomic::Ordering::SeqCst);
 
     // C# `SignInClientTransfer.SignIn` 登录成功后：`GetServerVersion()`（`7 Version`）+ `CheckSuper()`（`19`）
     match signal.signin_server_version().await {

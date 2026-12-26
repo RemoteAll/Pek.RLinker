@@ -1,8 +1,10 @@
-# 与 C# 版（`G:\GitHub\linker`）一致性审计
+# 与 C# 版（`E:\GitHub\linker`）一致性审计
 
 > **用户硬约束（2026-12-22）**：「一定要记住一点，**一定要和 C# 版本的功能实现一模一样**」。
-> 以后新增 / 修改任何功能，先在 `G:\GitHub\linker\src` 找到对应 C# 实现照着做（字段名、线格式、算法、参数、边界）；
+> 以后新增 / 修改任何功能，先在 `E:\GitHub\linker\src` 找到对应 C# 实现照着做（字段名、线格式、算法、参数、边界）；
 > **做不到 1:1 移植必须先跟用户确认**，不许自行改用替代算法或自创协议。
+> 用户 2026-12-26 再次强调：「**我不是让你参考C#版本的功能一比一实现么？结果你现在是这也没有实现，那也没有实现吗？**」
+> → 配置面/唯一 ID 的缺口已在第 127 步补齐，仍差项见 §二 第 16 条。
 
 - 重写时间：**2026-12-24（第 91 步后）**；上一版（2026-12-22）只覆盖到第 28 步，已过期（备份在 `artifacts/audit_old_20261222.md`）。
 - 依据：`docs/决策记录.md` 的「第 1 步 ~ 第 91 步」逐节；每条都有 `文件:行号` / 向量行数 / 单测 / 冒烟脚本作证据。
@@ -112,6 +114,22 @@
     但 C# 服务端其余 HTTP 控制器（relay/白名单/access 等）的 HTTP 入口**未做**（对应信令消息接口已有）。
 14. **默认外连（故意偏差，第 123 步）**：C# 默认 `UpdateUrl=static.snltty.com`、flow 上报 `linker.snltty.com:1802`
     （原作者服务器）；本项目默认**全部关闭**（`update_url=""`、`update_check=false`、`flow_report="off"`），由部署方填自己的地址。
+15. ~~**客户端唯一 ID / 服务端中继密钥 / 改信令免重启**~~ ✅ 第 127 步已按 C# 补齐：
+    - 客户端 `Id`：`SignInResponseInfo.MachineId`（服务端 `NewId()` 24 hex）→ 写回 `rlinker-agent.config.json`
+      （C# `ConfigClientInfo.Id` / `SignInClientTransfer.cs:268-271`）；配置留空即让服务端重新分配；
+    - 服务端 `RelayServerConfigInfo.{NodeId,Name,MasterKey}` 持久化到 `rlinker-signal.config.json`（首次随机生成），
+      面板展示 `shareKey/shareKeyManager` 并可改；
+    - 改信令地址/端口 → `ReSignIn` 立即重连（C# 同），面板端口/HTTPS 仍需重启；
+    - 客户端面板补 `userid`/`avatar`（对应 `SignInClientServerInfo.UserId` / `Client.Avatar`）。
+16. **配置面与 C# 相比仍差（第 127 步核实后如实列出，未做）**：
+    - 客户端 `Servers[]` 多地址（`Host/Host1/Hosts` 轮询 + C# `TestHost` 主服能连就切回）——本项目只有单一 `server_host`；
+    - 客户端 `ConfigClientInfo.OnlyNode`、`Relay{DefaultNodeId,DefaultProtocol}` 未落配置文件（`relay_default` 仅内存）；
+    - C# 把 socks5 / forward / tunnel / tuntap / updater / wlist 各段配置都放在 `client.json` / `server.json`，
+      本项目这些配置项多数只在内存或各自 `/api/*` 端点，未统一进 `rlinker-*.config.json`；
+    - 服务端 `RelayServerNodeInfo` 其余属性（`Protocol/Connections/Bandwidth/DataEachMonth/DataRemain/Public/Url/Logo/DataMonth`）
+      未做成面板可配（当前走转发消息 `2140/2141 Update` 与白名单）；`RelayServerNodeInfo.Url/Logo` 默认仍指 `linker.snltty.com`；
+    - C# 的 `SignInClientGroupInfo.Id/Password` 在 Release 默认随机 Guid 并写盘；本项目 `group_id` 默认 `default`、`group_password` 默认空
+      （第 73 步已记录此偏差，未改）。
 
 ## 三、待做（批 D 余项，按优先级）
 

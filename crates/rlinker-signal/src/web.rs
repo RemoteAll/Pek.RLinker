@@ -249,6 +249,7 @@ where
             return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
         }
         let cfg = web.cfg.lock().unwrap().clone();
+        let relay_id = web.state.relay_identity();
         let records = web.state.sign_records();
         let online = records.iter().filter(|r| r.connected).count();
         let nodes = records
@@ -272,6 +273,11 @@ where
             "control_port": cfg.control_port,
             "beacon_port": cfg.beacon_port,
             "relay_port": cfg.relay_port,
+            "relay_node_id": relay_id.0,
+            "relay_name": relay_id.1,
+            "relay_master_key": relay_id.2,
+            "relay_share_key": relay_id.3,
+            "relay_share_key_manager": relay_id.4,
             "reverse_web_port": cfg.reverse_web_port,
             "db": cfg.db,
             "web_port": cfg.web_port,
@@ -321,9 +327,14 @@ where
             return respond_json(&mut stream, 200, &msg.to_string()).await;
         }
         log::info!("服务端配置已保存：{}", cfg_path.display());
-        // 热更新：super 口令 / 登录开关 / 面板账号
+        // 热更新：super 口令 / 登录开关 / 面板账号 / 中继节点身份
         web.state.set_super(&saved_cfg.super_key, &saved_cfg.super_password);
         web.state.set_sign_in_flags(saved_cfg.sign_in_enabled, saved_cfg.sign_in_anonymous);
+        web.state.set_relay_identity(
+            &saved_cfg.relay_node_id,
+            &saved_cfg.relay_name,
+            &saved_cfg.relay_master_key,
+        );
         if !saved_cfg.web_password.trim().is_empty() {
             let user = if saved_cfg.web_user.trim().is_empty() {
                 "admin".to_string()
@@ -446,6 +457,24 @@ fn apply_config_patch(cfg: &mut SignalConfig, v: &serde_json::Value) {
     if let Some(p) = v.get("relay_port").and_then(|x| x.as_u64()) {
         if p <= 65535 {
             cfg.relay_port = p as u16;
+        }
+    }
+    if let Some(s) = v.get("relay_node_id").and_then(|x| x.as_str()) {
+        let s = s.trim();
+        if !s.is_empty() {
+            cfg.relay_node_id = s.to_string();
+        }
+    }
+    if let Some(s) = v.get("relay_name").and_then(|x| x.as_str()) {
+        let s = s.trim();
+        if !s.is_empty() {
+            cfg.relay_name = s.to_string();
+        }
+    }
+    if let Some(s) = v.get("relay_master_key").and_then(|x| x.as_str()) {
+        let s = s.trim();
+        if !s.is_empty() {
+            cfg.relay_master_key = s.to_string();
         }
     }
     if let Some(p) = v.get("reverse_web_port").and_then(|x| x.as_u64()) {

@@ -20,6 +20,13 @@ pub struct SignalConfig {
     pub beacon_port: u16,
     /// 中继节点监听端口（C# `Relay`；0 = 不启用）
     pub relay_port: u16,
+    /// 中继节点 ID（C# `RelayServerConfigInfo.NodeId`，GUID 36 位大写；空 → 首次启动随机生成并落盘）
+    pub relay_node_id: String,
+    /// 中继节点名（C# `RelayServerConfigInfo.Name`，默认 `default`）
+    pub relay_name: String,
+    /// 中继主密钥（C# `RelayServerConfigInfo.MasterKey`，32 位小写 hex；空 → 首次启动随机生成并落盘）
+    /// 节点对外分享的 `shareKey` / `shareKeyManager` 由它 + node_id + host 推导（改密钥后旧 shareKey 失效）
+    pub relay_master_key: String,
     /// 内网穿透 HTTP Host 路由端口（C# `WebPort`；0 = 不启用）
     pub reverse_web_port: u16,
     /// SQLite 文件（登录记录 + 白名单；默认 `signal.db`）
@@ -60,6 +67,11 @@ impl Default for SignalConfig {
             control_port: 61802,
             beacon_port: 61803,
             relay_port: 0,
+            // 中继节点身份：C# 首次运行由 `Guid.NewGuid()` / `Guid.Md5()` 生成并写入 server.json；
+            // 这里空串由 `load_or_init` 补随机值并落盘（重启不变，shareKey 稳定）
+            relay_node_id: String::new(),
+            relay_name: "default".to_string(),
+            relay_master_key: String::new(),
             reverse_web_port: 0,
             db: "signal.db".to_string(),
             sign_clean_days: crate::sign_store::DEFAULT_CLEAN_DAYS,
@@ -140,6 +152,30 @@ pub fn load_or_init() -> SignalConfig {
     }
     if cfg.db.trim().is_empty() {
         cfg.db = "signal.db".to_string();
+    }
+    if cfg.relay_name.trim().is_empty() {
+        cfg.relay_name = "default".to_string();
+    }
+    if cfg.relay_node_id.trim().is_empty() {
+        // C# `RelayServerNodeInfo.NodeId = Guid.NewGuid().ToString().ToUpper()`
+        let a = rand::random::<u32>();
+        let b = rand::random::<u16>();
+        let c = rand::random::<u16>();
+        let d = rand::random::<u16>();
+        let e = (rand::random::<u64>() & 0xffff_ffff_ffff) as u64;
+        cfg.relay_node_id = format!("{a:08X}-{b:04X}-{c:04X}-{d:04X}-{e:012X}");
+        log::info!("已生成中继节点 ID（写入 {}）：{}", path.display(), cfg.relay_node_id);
+    }
+    if cfg.relay_master_key.trim().is_empty() {
+        // C# `RelayServerConfigInfo.MasterKey = Guid.NewGuid().ToString().Md5()`（32 位小写 hex）
+        cfg.relay_master_key = format!(
+            "{:08x}{:08x}{:08x}{:08x}",
+            rand::random::<u32>(),
+            rand::random::<u32>(),
+            rand::random::<u32>(),
+            rand::random::<u32>()
+        );
+        log::info!("已生成中继主密钥（写入 {}）：{}", path.display(), cfg.relay_master_key);
     }
     if cfg.super_key.trim().is_empty() || cfg.super_password.trim().is_empty() {
         cfg.super_key = format!("{:016X}{:016X}", rand::random::<u64>(), rand::random::<u64>());

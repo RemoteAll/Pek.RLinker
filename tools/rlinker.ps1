@@ -320,15 +320,15 @@ function Show-Summary($Cfg) {
     if ($hasAgent) {
         Write-Host ("  客户端面板: {0}://127.0.0.1:{1}/  （同端口也接受 {2}://）" -f $scheme, $wp, $(if ($Cfg.web_tls) { 'http' } else { 'https' }))
         Write-Host ("  客户端账号: {0} / {1}" -f $Cfg.web_user, $Cfg.web_password)
-        Write-Host ("  机 ID     : {0}    分组: {1}    服务端: {2}:{3}" -f $Cfg.machine_id, $Cfg.group_id, $Cfg.server_host, $cp)
+        Write-Host ("  机 ID     : {0}    分组: {1}    服务端: {2}:{3}" -f $(if ($Cfg.machine_id) { $Cfg.machine_id } else { '（首次登录由服务端分配）' }), $Cfg.group_id, $Cfg.server_host, $cp)
         if ($Cfg.server_host -in @('127.0.0.1', 'localhost', '::1') -and -not $hasSignal) {
-            Write-Host '  改服务端  : 本机包内没有 rlinker-signal；若服务端在其它机器，打开上面客户端面板 → 「配置」→ 填服务器地址/端口 → 保存 → 重启' -ForegroundColor Yellow
+            Write-Host '  改服务端  : 本机包内没有 rlinker-signal；若服务端在其它机器，打开上面客户端面板 → 「配置」→ 填服务器地址/端口 → 保存（自动热重连，不用重启）' -ForegroundColor Yellow
         }
     } else {
         Write-Host '  角色      : 服务端 only（本目录未含 rlinker-agent.exe）'
     }
     Write-Host '  防火墙    : 服务端对外必开 TCP 61802、UDP+TCP 61803；面板（服务端 61805 / 客户端 61804）仅远程访问时才开（本机 127.0.0.1 不用）；客户端无需手开端口（详见 部署文档.md）'
-    Write-Host  '  全部配置  : 面板「配置」页（服务端 22 项 / 客户端含地址端口、机ID、分组与分组密码、超级口令、kcp/fec/relay、TLS）'
+    Write-Host  '  全部配置  : 面板「配置」页（服务端 25 项 / 客户端含地址端口、唯一 ID、分组与分组密码、超级口令、userid/avatar、kcp/fec/relay、TLS）'
     Write-Host  '  停止/查看 : 双击 停止.bat / 状态.bat（或 tools\rlinker.ps1 stop|status）'
     Write-Host ("  日志      : {0}\signal.out.log、{0}\agent.out.log" -f $LogDir)
     Write-Host '=========================================' -ForegroundColor Green

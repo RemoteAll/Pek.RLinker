@@ -275,7 +275,7 @@ function renderOverview() {
   if (!s.connected) {
     html += `<div class="card mb-16" style="border-color:#f59e0b">
       <div class="section-title" style="color:#f59e0b">⚠ 尚未连接信令服务（当前尝试 ${esc(s.server || '')}）</div>
-      <div class="muted">若服务端在其它机器（或改了端口）：到「⚙ 配置」页把「信令服务器地址」和「控制端口」填对 → 点「保存配置」→ 双击包里的「重启.bat」生效（面板每 10s 会自动重试登录，服务端起来后也可自动连上）。</div>
+      <div class="muted">若服务端在其它机器（或改了端口）：到「⚙ 配置」页把「信令服务器地址」和「控制端口」填对 → 点「保存配置」<b>立即热重连，不用重启程序</b>（面板每 10s 也会自动重试登录，服务端起来后自动连上）。</div>
     </div>`;
   }
   html += `
@@ -706,6 +706,8 @@ async function loadConfig() {
   $('cfg-gpwd').value = j.group_password || '';
   $('cfg-superkey').value = j.super_key || '';
   $('cfg-superpwd').value = j.super_password || '';
+  $('cfg-userid').value = j.userid || '';
+  $('cfg-avatar').value = j.avatar || '';
   $('cfg-kcp').checked = !!j.kcp;
   $('cfg-fec').checked = !!j.fec;
   $('cfg-relay').checked = !!j.relay;
@@ -727,12 +729,14 @@ function renderConfig() {
       <div class="form-group"><label>信标端口（默认 61803）</label><input id="cfg-bport" type="number" placeholder="61803"></div>
     </div>
     <div class="row-2">
-      <div class="form-group"><label>本机 ID（machine_id）</label><input id="cfg-mid" type="text" placeholder="默认=计算机名"></div>
-      <div class="form-group"><label>本机名称（machine_name，可空）</label><input id="cfg-mname" type="text"></div>
+      <div class="form-group"><label>本机唯一 ID（machine_id；留空=首次登录由服务端分配并写入配置）</label><input id="cfg-mid" type="text" placeholder="留空 = 服务端分配（如 65f1a2b3c4d5e6f7a8b9c0d1）"></div>
+      <div class="form-group"><label>本机名称（machine_name；空=计算机名）</label><input id="cfg-mname" type="text"></div>
       <div class="form-group"><label>分组（group_id；同组才能互打洞）</label><input id="cfg-group" type="text" placeholder="default"></div>
       <div class="form-group"><label>分组密码（group_password，可空）</label><input id="cfg-gpwd" type="text"></div>
-      <div class="form-group"><label>超级口令 key（super_key）</label><input id="cfg-superkey" type="text"></div>
+      <div class="form-group"><label>超级口令 key（super_key；需与服务端一致才能拿 super 权限）</label><input id="cfg-superkey" type="text"></div>
       <div class="form-group"><label>超级口令 password（super_password）</label><input id="cfg-superpwd" type="text"></div>
+      <div class="form-group"><label>用户 ID（userid，可选；白名单/额度按它分配）</label><input id="cfg-userid" type="text"></div>
+      <div class="form-group"><label>头像（avatar，可选）</label><input id="cfg-avatar" type="text"></div>
     </div>
     <div class="form-group"><label><input id="cfg-kcp" type="checkbox"> UDP 隧道启用 KCP 可靠层</label></div>
     <div class="form-group"><label><input id="cfg-fec" type="checkbox"> UDP 隧道启用块级 FEC（优先于 KCP）</label></div>
@@ -744,7 +748,7 @@ function renderConfig() {
       <button class="btn btn-primary" onclick="saveConfig()">保存配置</button>
       <button class="btn btn-ghost" onclick="loadConfig()">重新读取</button>
     </div>
-    <div class="muted">保存会写 rlinker-agent.config.json 并热更新 kcp/fec/relay 开关；地址/端口/HTTPS 需重启生效。</div>
+    <div class="muted">保存会写 rlinker-agent.config.json；kcp/fec/relay 与信令服务器地址/端口（自动重连）均热生效，面板端口/HTTPS 需重启。</div>
     <div class="muted">端口提示：客户端无需手开端口（出站 + 程序自动 UPnP/NAT-PMP 映射）；本面板端口 61804 仅远程访问时才需开放（本机 127.0.0.1 不用）；服务端对外必开 TCP 61802、UDP+TCP 61803。</div>
   </div>
   <div class="card">
@@ -771,6 +775,8 @@ async function saveConfig() {
     group_password: ($('cfg-gpwd').value || '').trim(),
     super_key: $('cfg-superkey').value,
     super_password: $('cfg-superpwd').value,
+    userid: ($('cfg-userid').value || '').trim(),
+    avatar: ($('cfg-avatar').value || '').trim(),
     kcp: $('cfg-kcp').checked, fec: $('cfg-fec').checked,
     relay: $('cfg-relay').checked, relay_only: $('cfg-relayonly').checked,
     web_tls: $('cfg-tls').checked,

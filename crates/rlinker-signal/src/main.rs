@@ -266,6 +266,9 @@ async fn main() -> anyhow::Result<()> {
     let state = SignalState::new();
     state.set_super(&cfg.super_key, &cfg.super_password);
     state.set_sign_in_flags(cfg.sign_in_enabled, cfg.sign_in_anonymous);
+    // 中继节点身份/主密钥（C# `RelayServerConfigInfo.{NodeId,Name,MasterKey}`）：
+    // 持久化在配置里，重启后 shareKey 不变（之前每次启动随机 → 主控/客户端导入的 key 一重启就失效）
+    state.set_relay_identity(&cfg.relay_node_id, &cfg.relay_name, &cfg.relay_master_key);
     state.set_white_list_config(&cfg.wlist_type, &cfg.wlist_value);
     // SQLite 持久化（C# 用一个 LiteDB `configs/db.db`；这里一个 SQLite 文件，走 Pek.RCode）。
     // 空串 → 用默认路径 `signal.db`（不提供「关闭持久化」开关）
