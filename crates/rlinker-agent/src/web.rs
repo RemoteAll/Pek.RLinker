@@ -2798,6 +2798,10 @@ where
                 "listeners": state.socks5_proxy.listener_ports(),
                 "peers": state.socks5_tunnels.lock().unwrap().keys().cloned().collect::<Vec<_>>(),
             },
+            // 本机的 `Socks5Info`（= C# `Socks5Decenter.GetData()`）：decenter Pull 按 C# 语义排除自己
+            // （`DecenterServerMessenger.Pull` 过滤 `c.Key != hashcode`），`/api/socks5/get` 里只有对端，
+            // 面板本机行要显示自己的 socks5 监听就得从这里回退。
+            "socks5_own": socks5_info_json(&socks5_own_info(&state, &cfg.machine_id)),
         });
         return respond_json(&mut stream, 200, &body.to_string()).await;
     }

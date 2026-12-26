@@ -239,19 +239,41 @@ function toggleTheme() {
 }
 
 /* ── 状态与概览 ────────────────────────────────────────── */
+/* 设备名单（/api/signin/list 要走一次信令往返，较慢）：后台刷新 + 缓存 8s，不阻塞 3s 轮询 */
+let _listCache = [];
+let _listAt = 0;
+let _listPending = false;
+function refreshSigninList() {
+  if (_listPending || Date.now() - _listAt < 8000) return;
+  _listPending = true;
+  api('/api/signin/list?page=1&size=200').then(j => {
+    if (j && j.list) {
+      _listCache = j.list;
+      _listAt = Date.now();
+      if (statusData) {
+        statusData._list = _listCache;
+        statusData._names = _listCache.map(x => ({
+          machine_id: x.machine_id, machine_name: x.machine_name, online: !!x.connected
+        }));
+        if (devCtx.open) { const q = $('dev-quick'); if (q) q.innerHTML = devQuickHtml(); }
+        else if (curPanel === 'overview') renderOverview();
+      }
+    }
+  }).catch(() => { _listAt = Date.now(); }).then(() => { _listPending = false; });
+}
 async function loadStatus(silent) {
   try {
-    const [st, lst, vn, sk, fw] = await Promise.all([
+    refreshSigninList();
+    const [st, vn, sk, fw] = await Promise.all([
       api('/api/status'),
-      api('/api/signin/list?page=1&size=200').catch(() => null),
       api('/api/vnet').catch(() => null),
       api('/api/socks5/get').catch(() => null),
       api('/api/forward/list').catch(() => null)
     ]);
     statusData = st || {};
-    // C# 管理端设备列表的数据：登录名单（含版本/在线）+ 对端 TuntapInfo（网卡IP）+ socks5 列表 + 转发项
-    statusData._list = (lst && lst.list) ? lst.list : [];
-    statusData._names = statusData._list.map(x => ({
+    // C# 管理端设备列表的数据：登录名单（缓存）+ 对端 TuntapInfo（网卡IP）+ socks5 列表 + 转发项
+    statusData._list = _listCache;
+    statusData._names = _listCache.map(x => ({
       machine_id: x.machine_id, machine_name: x.machine_name, online: !!x.connected
     }));
     statusData._vnet = vn || {};
@@ -298,25 +320,34 @@ function renderOverview() {
     <div class="stat"><div class="stat-val mono">${esc(vn.vip || '未配')}${vn.vip && vn.prefix ? '/' + vn.prefix : ''}</div><div class="stat-lbl">本机虚拟 IP</div></div>
   </div>`;
 
-  html += '<div class="card"><div class="section-title">设备列表（同组，点击「打洞」建立连接）</div>';
+  html += '<div class="card"><div class="section-title">设备列表（同组，点单元格即可配置对应项）</div>';
   if (!list.length) {
     html += '<div class="empty-state"><div class="empty-icon">👥</div>名单为空（未登录信令或无同组设备）</div>';
   } else {
-    html += '<table class="svc-table"><tr><th>设备</th><th>版本</th><th>网络</th><th>网卡IP</th><th>代理转发</th><th>显示项</th><th style="text-align:right">操作</th></tr>';
+    let maxVer = '';
+    for (const n of list) { if (n.version && n.version > maxVer) maxVer = n.version; }
+    html += '<table class="csl-table"><tr><th>设备名</th><th>版本</th><th>网络</th><th>网卡IP</th><th>代理转发</th><th>显示项</th><th style="text-align:right">操作</th></tr>';
     for (const n of list) {
       const me = n.machine_id === s.machine_id;
       const pi = peerInfos[n.machine_id] || null;
       const conn = conns.find(c => c.peer === n.machine_id);
-      const sk = socksList[n.machine_id] || null;
+      // 本机自己的 Socks5Info 不在 `/api/socks5/get`（decenter 同步排除自己，C# 同口径）→ 用 `/api/status` 的 socks5_own
+      const sk = socksList[n.machine_id] || (me ? (s.socks5_own || null) : null);
       const delay = delays[n.machine_id];
-      // 设备名（C# 第一列：名称 + 本机★，下面小字机 ID）
+      const idq = esc(n.machine_id);
       const name = (n.machine_name || '').trim() || n.machine_id;
-      let devCell = `<div class="svc-name">${esc(name)}${me ? ' <span class="badge badge-gray">本机 ★</span>' : ''}</div>`
-        + `<div class="mono muted" style="font-size:12px">${esc(n.machine_id)}</div>`;
-      // 网络：在线/离线 + 是否已打洞（传输名）
-      let netCell = n.connected ? '<span class="badge badge-green">在线</span>' : '<span class="badge badge-gray">离线</span>';
-      if (conn) netCell += ` <span class="badge badge-green">${esc(conn.transport || '已连接')}</span>`;
-      // 网卡IP：本机 = 自己 vip；对端 = decenter TuntapInfo.ip（无则从 peers 映射反查）+ 延迟
+      // 设备名（点击 → 改名）
+      const devCell = `<div class="csl-cell" title="点击改名" onclick="renameDevice('${idq}')">`
+        + `<div class="svc-name">${esc(name)}${me ? ' <span class="csl-tip">本机 ★</span>' : ''}</div>`
+        + `<div class="csl-sub mono" style="font-size:11px">${idq}</div></div>`;
+      // 版本（旧于最高版本标红）
+      const verCell = `<span class="csl-ver${(maxVer && n.version && n.version !== maxVer) ? ' bad' : ''}">${esc(n.version || '')}</span>`;
+      // 网络（点击 → 打洞/连接弹窗）
+      const netCell = `<div class="csl-cell" title="点击进入打洞/连接" onclick="openDevice('${idq}','connect')">`
+        + (n.connected ? '<span class="csl-dot"></span><span>在线</span>' : '<span class="csl-dot off"></span><span class="csl-sub">离线</span>')
+        + (conn ? `<div class="csl-sub">${esc(conn.transport || '已连接')}</div>` : (n.connected ? '<div class="csl-sub">未打洞</div>' : ''))
+        + '</div>';
+      // 网卡IP（点击 → 「配置本组的网络」弹窗，照 C#）
       let ip = '';
       if (me) {
         ip = vn.vip ? (vn.vip + (vn.prefix ? '/' + vn.prefix : '')) : '';
@@ -325,24 +356,24 @@ function renderOverview() {
       } else if (vn.peers) {
         for (const k of Object.keys(vn.peers)) { if (vn.peers[k] === n.machine_id) { ip = k; break; } }
       }
-      let ipCell = ip ? `<span class="mono">${esc(ip)}</span>` : '<span class="muted">—</span>';
-      if (delay !== undefined && delay !== null) {
-        ipCell += delay < 0 ? ' <span class="bad-txt">不通</span>' : ` <span class="ok-txt">${delay}ms</span>`;
-      }
-      // 代理转发：C# Socks5Info（socks5://wan:port + 运行/停）
-      let skCell = '<span class="muted">—</span>';
+      const ipCell = `<div class="csl-cell" title="点击配置本组的网络" onclick="openNetDialog()">`
+        + (ip ? `<span class="csl-dot"></span><span class="csl-ip">${esc(ip)}</span>` : '<span class="csl-sub">点击配置网络</span>')
+        + ((delay !== undefined && delay !== null) ? `<div class="csl-ms${delay < 0 ? ' bad' : ''}">${delay < 0 ? '不通' : delay + 'ms'}</div>` : '')
+        + '</div>';
+      // 代理转发（点击 → SOCKS5 弹窗）
+      const skOn = !!(sk && sk.Status === 2);
+      let skInner = '';
       if (sk && sk.Port) {
         const host = (sk.Wan && sk.Wan !== '0.0.0.0') ? sk.Wan : (n.ip ? String(n.ip).split(':')[0] : '');
-        skCell = `<span class="mono">socks5://${esc(host)}:${sk.Port}</span>`
-          + (sk.Status === 2 ? ' <span class="badge badge-green">运行</span>' : ' <span class="badge badge-gray">停</span>');
-      }
-      // 显示项：转发(n)（对端 TuntapInfo.Forwards 条数）/ 本机转发项
+        skInner = `<span class="mono csl-sub">socks5://${esc(host)}:${sk.Port}</span><span class="csl-tgl${skOn ? ' on' : ''}"><i></i></span>`;
+      } else skInner = '<span class="csl-sub">点击配置…</span>';
+      const skCell = `<div class="csl-cell" title="点击配置 SOCKS5 代理转发" onclick="openDevice('${idq}','socks5')">${skInner}</div>`;
+      // 显示项（点击 → 端口转发弹窗）
       const fcount = me ? myFwd : (pi ? (pi.forwards || 0) : 0);
-      const fwdCell = `<span class="muted">转发(${fcount}) / 内网穿透(—)</span>`;
-      // 操作：参考 C# 管理端——行内只留一个「操作 ▾」，其余（打洞/改名/设默认中继/转发/SOCKS5/虚拟网卡/…）进弹窗
-      const ops = `<button class="btn btn-secondary btn-sm" onclick="openDevice('${esc(n.machine_id)}')">操作 ▾</button>`;
-      html += `<tr><td>${devCell}</td><td class="mono">${esc(n.version || '')}</td><td>${netCell}</td>`
-        + `<td>${ipCell}</td><td>${skCell}</td><td>${fwdCell}</td><td style="text-align:right">${ops}</td></tr>`;
+      const fwdCell = `<div class="csl-cell" title="点击进入端口转发" onclick="openDevice('${idq}','forward')">`
+        + `<div class="csl-sub">端口转发(${fcount})</div><div class="csl-sub">内网穿透(—)</div></div>`;
+      const ops = `<button class="csl-op" onclick="openDevice('${idq}')">操作 ▾</button>`;
+      html += `<tr><td>${devCell}</td><td>${verCell}</td><td>${netCell}</td><td>${ipCell}</td><td>${skCell}</td><td>${fwdCell}</td><td style="text-align:right">${ops}</td></tr>`;
     }
     html += '</table>';
   }
@@ -388,12 +419,76 @@ const DEV_TABS = [
   { k: 'relay', label: '🛰 中继节点' },
   { k: 'flow', label: '📈 流量统计' }
 ];
-function openDevice(id) {
+function openDevice(id, tab) {
   devCtx.open = true; devCtx.peer = id || '';
   const dev = ((statusData && statusData._list) || []).find(n => n.machine_id === id) || {};
   $('dev-title').textContent = '操作 · ' + (((dev.machine_name || '').trim()) || id || '设备');
   $('dev-overlay').classList.remove('hidden');
-  switchDevTab('connect');
+  switchDevTab(tab || 'connect');
+}
+
+/* ── 配置本组的网络（照 C# 管理端弹窗：点设备行「网卡IP」格打开）─────────── */
+function ip4ToU32(s) {
+  const p = String(s == null ? '' : s).trim().split('.');
+  if (p.length !== 4) return null;
+  let v = 0;
+  for (const x of p) {
+    if (!/^\d{1,3}$/.test(x)) return null;
+    const n = Number(x); if (n > 255) return null;
+    v = v * 256 + n;
+  }
+  return v >>> 0;
+}
+function u32ToIp4(v) { return [24, 16, 8, 0].map(sh => (v >>> sh) & 255).join('.'); }
+function netCalc() {
+  const ipv = ip4ToU32($('net-prefix').value);
+  const plen = Number($('net-plen').value || 0);
+  const ids = ['net-v-network', 'net-v-gw', 'net-v-first', 'net-v-last', 'net-v-bcast', 'net-v-count'];
+  if (ipv === null || !(plen >= 16 && plen <= 31)) { ids.forEach(x => { const el = $(x); if (el) el.textContent = '—'; }); return null; }
+  const mask = plen === 0 ? 0 : (0xFFFFFFFF << (32 - plen)) >>> 0;
+  const network = (ipv & mask) >>> 0;
+  const bcast = (network | (~mask >>> 0)) >>> 0;
+  const gw = (network + 1) >>> 0;
+  const first = (network + 2) >>> 0;
+  const last = bcast - 1;
+  $('net-v-network').textContent = u32ToIp4(network);
+  $('net-v-gw').textContent = u32ToIp4(gw);
+  $('net-v-first').textContent = u32ToIp4(first);
+  $('net-v-last').textContent = u32ToIp4(last);
+  $('net-v-bcast').textContent = u32ToIp4(bcast);
+  $('net-v-count').textContent = String(last - first + 1);
+  return { network: network, gw: gw, prefix: plen };
+}
+function netReset() {
+  const vn = (statusData && statusData._vnet) || {};
+  let plen = Number(vn.prefix || 24);
+  if (!(plen >= 16 && plen <= 31)) plen = 24;
+  let base = '10.18.18.0';
+  const v = ip4ToU32(vn.vip || '');
+  if (v !== null) {
+    const mask = (0xFFFFFFFF << (32 - plen)) >>> 0;
+    base = u32ToIp4((v & mask) >>> 0);
+  }
+  $('net-prefix').value = base;
+  $('net-plen').value = plen;
+  netCalc();
+}
+function openNetDialog() {
+  const vn = (statusData && statusData._vnet) || {};
+  const me = (statusData && statusData.machine_id) || '';
+  const pi = ((vn.peer_infos || {})[me]) || {};
+  $('net-name').value = pi.name || (vn.device && vn.device.name) || '';
+  netReset();
+  $('net-overlay').classList.remove('hidden');
+}
+function closeNetDialog() { $('net-overlay').classList.add('hidden'); }
+async function submitNetDialog() {
+  const c = netCalc();
+  if (!c) { toast('网络前缀或掩码非法（掩码 16~31）', 'error'); return; }
+  const body = { ip: u32ToIp4(c.gw), prefix: c.prefix, name: ($('net-name').value || '').trim() };
+  const j = await api('/api/lease/network', { method: 'POST', body: JSON.stringify(body) });
+  if (j && j.ok) { toast('本组网络已提交（网关 ' + body.ip + '/' + c.prefix + '）', 'success'); closeNetDialog(); }
+  else { toast('提交失败：' + ((j && j.error) || '未知原因'), 'error'); }
 }
 function closeDevice() {
   const main = document.querySelector('main');
@@ -423,10 +518,12 @@ function devQuickHtml() {
 }
 document.addEventListener('keydown', function (e) {
   const dv = $('dev-overlay');
-  if (!dv || dv.classList.contains('hidden')) return;
+  const nv = $('net-overlay');
   const dlg = $('dlg-overlay');
   if (dlg && !dlg.classList.contains('hidden')) return;
-  if (e.key === 'Escape') closeDevice();
+  if (e.key !== 'Escape') return;
+  if (nv && !nv.classList.contains('hidden')) { closeNetDialog(); return; }
+  if (dv && !dv.classList.contains('hidden')) closeDevice();
 });
 
 function switchDevTab(tab) {
@@ -443,6 +540,10 @@ function switchDevTab(tab) {
 }
 function refreshDevTab() {
   if (!token || !devCtx.open) return;
+  // 用户正在弹窗里的输入框/下拉输入时不重绘（否则 3s 一次会清掉正在输入的值，且感觉卡）
+  const ae = document.activeElement;
+  const body = $('dev-body');
+  if (ae && body && body.contains(ae) && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) return;
   const q = $('dev-quick'); if (q) q.innerHTML = devQuickHtml();
   const tab = devCtx.tab;
   if (tab === 'connect' || tab === 'socks5') loadStatus(true);
@@ -882,7 +983,7 @@ function renderConfig() {
       <div class="form-group"><label>头像（avatar，可选）</label><input id="cfg-avatar" type="text"></div>
       <div class="form-group"><label>默认中继节点 ID（relay_default_node_id，可空）</label><input id="cfg-relaynode" type="text"></div>
       <div class="form-group"><label>默认中继协议（relay_default_protocol，0=None 1=Tcp 2=Udp）</label><input id="cfg-relayproto" type="number" placeholder="0"></div>
-      <div class="form-group"><label><input id="cfg-onlynode" type="checkbox"> 仅中继节点模式（only_node，C# ConfigClientInfo.OnlyNode）</label></div>
+      <div class="form-group"><label><input id="cfg-onlynode" type="checkbox"> 导出/分享配置时作为独立节点（only_node，C# ConfigClientInfo.OnlyNode：分配新 ID·名字、不覆盖 API 口令）</label></div>
     </div>
     <div class="form-group"><label><input id="cfg-kcp" type="checkbox"> UDP 隧道启用 KCP 可靠层</label></div>
     <div class="form-group"><label><input id="cfg-fec" type="checkbox"> UDP 隧道启用块级 FEC（优先于 KCP）</label></div>

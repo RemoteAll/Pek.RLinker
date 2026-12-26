@@ -361,7 +361,7 @@ html.light .ai-msg pre{background:rgba(0,0,0,0.05)}
 .modal-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:20px}
 
 /* 设备操作弹窗（参考 C# 管理端「操作」弹窗）：低于通用对话框(dlg-overlay) 10000，高于页面 */
-.modal-mask.dev-mask{z-index:9990}
+.modal-mask.dev-mask{z-index:9990;backdrop-filter:none;background:rgba(0,0,0,0.55)}
 .modal-mask .modal-box.dev-box{max-width:min(1180px,95vw);width:min(1180px,95vw);max-height:90vh;display:flex;flex-direction:column}
 .dev-tabs{display:flex;gap:6px;flex-wrap:wrap;margin:4px 0 12px}
 .dev-tabs .btn.active{background:var(--accent);color:#fff;border-color:var(--accent)}
@@ -377,3 +377,43 @@ html.light .ai-msg pre{background:rgba(0,0,0,0.05)}
 .mono{font-family:var(--font-mono);font-size:12px}
 .ok-txt{color:var(--green)}
 .bad-txt{color:var(--red)}
+
+/* ── 设备列表：照 C# 管理端风格（浅色表头、彩色版本/IP、可点单元格）+ 配置本组网络弹窗 ── */
+.csl-table{width:100%;border-collapse:collapse;background:#fff;color:#222;font-size:13px}
+.csl-table th{background:#f3f4f6;border:1px solid #d9dde3;font-weight:600;text-align:left;padding:6px 8px;color:#333;white-space:nowrap}
+.csl-table td{border:1px solid #e3e6ea;padding:6px 8px;vertical-align:middle}
+.csl-table tr:hover td{background:#f7fbff}
+.csl-cell{cursor:pointer;border-radius:4px}
+.csl-cell:hover{background:#eef6ff !important}
+.csl-tip{font-size:11px;color:#8a94a6;margin-left:4px}
+.csl-ver{color:#3f9f3f;font-weight:700;text-decoration:underline;font-family:Consolas,monospace}
+.csl-ver.bad{color:#d14343}
+.csl-ip{color:#2e9e3e;font-weight:700;font-family:Consolas,monospace}
+.csl-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#2ecc40;margin-right:5px;vertical-align:middle}
+.csl-dot.off{background:#bbb}
+.csl-ms{color:#2e9e3e;font-weight:700}
+.csl-ms.bad{color:#d14343}
+.csl-sub{color:#5b6472}
+.csl-op{background:#fff;border:1px solid #c9ced6;border-radius:4px;padding:3px 10px;cursor:pointer;color:#333}
+.csl-op:hover{background:#f0f4fa}
+.csl-tgl{display:inline-block;width:34px;height:16px;border-radius:9px;background:#cfd5dd;position:relative;vertical-align:middle;margin-left:6px}
+.csl-tgl.on{background:#2ecc40}
+.csl-tgl i{position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:#fff;transition:left .15s}
+.csl-tgl.on i{left:20px}
+.csl-net{display:inline-flex;align-items:center;gap:5px}
+.csl-flag{display:inline-block;width:16px;height:11px;border-radius:2px;background:#e33;position:relative}
+.csl-flag.cn{background:#de2910}
+.csl-flag.cn::after{content:'';position:absolute;left:2px;top:2px;width:4px;height:4px;border-radius:50%;background:#ffde00}
+.net-box{max-width:470px !important;width:470px !important;background:#fff;color:#222}
+.net-box .modal-head h3{font-size:18px;text-align:center;margin:2px 0 14px;color:#222}
+.net-body{color:#333}
+.net-days{text-align:center;color:#666;font-size:12px;margin-bottom:14px}
+.net-row{display:flex;align-items:center;gap:8px;margin:10px 0}
+.net-row label{width:64px;text-align:right;color:#444;flex:none}
+.net-row input[type=text],.net-row input[type=number]{flex:1;min-width:0;margin:0;background:#fff;color:#222;border:1px solid #c9ced6;border-radius:4px;padding:5px 8px}
+.net-slash{color:#666;flex:none}
+.net-row .net-plen{flex:none;width:70px !important}
+.net-info{width:100%;margin:14px 0 4px;border-collapse:collapse}
+.net-info td{padding:5px 0;text-align:center;font-size:13px}
+.net-info td:first-child{color:#666;text-align:right;width:96px}
+.net-info td:last-child{color:#222;text-align:left;padding-left:44px}

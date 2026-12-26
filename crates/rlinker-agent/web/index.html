@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Pek.RLinker 管理面板</title>
-<link rel="stylesheet" href="/assets/app.css?v=2">
+<link rel="stylesheet" href="/assets/app.css?v=4">
 </head>
 <body>
 
@@ -78,8 +78,32 @@
 </div>
 </div>
 
+<!-- 配置本组的网络（照 C# 管理端弹窗：点设备行的「网卡IP」格打开） -->
+<div id="net-overlay" class="modal-mask dev-mask hidden">
+<div class="modal-box net-box">
+<div class="modal-head"><h3>配置本组的网络</h3></div>
+<div class="modal-body net-body">
+<div class="net-days" id="net-days">网络租期30天、IP租期7天</div>
+<div class="net-row"><label>网卡名</label><input id="net-name" type="text"></div>
+<div class="net-row"><label>网络前缀</label><input id="net-prefix" type="text" placeholder="10.18.18.0" oninput="netCalc()"><span class="net-slash">/</span><input id="net-plen" type="number" class="net-plen" value="24" min="16" max="31" oninput="netCalc()"><button class="btn btn-ghost btn-sm" onclick="netReset()">重置</button></div>
+<table class="net-info">
+<tr><td>网络号</td><td class="mono" id="net-v-network">—</td></tr>
+<tr><td>网关</td><td class="mono" id="net-v-gw">—</td></tr>
+<tr><td>开始IP</td><td class="mono" id="net-v-first">—</td></tr>
+<tr><td>结束IP</td><td class="mono" id="net-v-last">—</td></tr>
+<tr><td>广播号</td><td class="mono" id="net-v-bcast">—</td></tr>
+<tr><td>IP数量</td><td class="mono" id="net-v-count">—</td></tr>
+</table>
+</div>
+<div class="modal-actions">
+<button class="btn btn-secondary" onclick="closeNetDialog()">取消</button>
+<button class="btn btn-primary" onclick="submitNetDialog()">确认</button>
+</div>
+</div>
+</div>
+
 <div id="toast" class="toast"></div>
 
-<script src="/assets/app.js?v=2"></script>
+<script src="/assets/app.js?v=4"></script>
 </body>
 </html>

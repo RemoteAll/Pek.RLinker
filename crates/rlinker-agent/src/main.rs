@@ -534,7 +534,8 @@ async fn main() -> anyhow::Result<()> {
         plans: Mutex::new(Vec::new()),
         wakeups: Mutex::new(Vec::new()),
         wakeup_running: Mutex::new(std::collections::HashSet::new()),
-        socks5_port: Mutex::new(1804),
+        // C# `Socks5ConfigInfo.Port` 默认 1805（`linker.messenger.store.file\socks5\Config.cs:11`）
+        socks5_port: Mutex::new(1805),
         socks5_running: AtomicBool::new(false),
         socks5_infos: Mutex::new(std::collections::HashMap::new()),
         socks5_cidr: Mutex::new(Vec::new()),
