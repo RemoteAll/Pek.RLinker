@@ -5,7 +5,7 @@
 #   3) 起 C# linker.exe -d（配置在 exe 同目录 configs/），等 8 秒；
 #   4) 断言 Rust 信令日志出现「客户端登录成功」且 machine 名是 C# 的 Name。
 $ErrorActionPreference = 'Continue'
-$root = 'G:\Code\Rust\Pek.RLinker'
+$root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'target\debug'
 $art = Join-Path $root 'artifacts'
 New-Item -ItemType Directory -Force -Path $art | Out-Null

@@ -3,7 +3,7 @@
 # + IPEndPointFormatter.cs + IPAddressFormatter.cs (tools/cs-payload-vectors); Rust side is crates/rlinker-core
 # (modules memorypack + tunnel_signal). Outputs must match line by line.
 $ErrorActionPreference = 'Continue'
-$root = 'G:\Code\Rust\Pek.RLinker'
+$root = Split-Path -Parent $PSScriptRoot
 $art = Join-Path $root 'artifacts'
 New-Item -ItemType Directory -Force -Path $art | Out-Null
 

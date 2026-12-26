@@ -1,5 +1,5 @@
 ﻿$ErrorActionPreference = 'Continue'
-$root = 'G:\Code\Rust\Pek.RLinker'
+$root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'target\debug'
 $art = Join-Path $root 'artifacts'
 New-Item -ItemType Directory -Force -Path $art | Out-Null

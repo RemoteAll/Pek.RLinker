@@ -3,7 +3,7 @@
 # C# side: tools/cs-socks5-vectors; Rust side: crates/rlinker-core (module socks5).
 # Outputs must match line by line.
 $ErrorActionPreference = 'Continue'
-$root = 'G:\Code\Rust\Pek.RLinker'
+$root = Split-Path -Parent $PSScriptRoot
 $art = Join-Path $root 'artifacts'
 New-Item -ItemType Directory -Force -Path $art | Out-Null
 

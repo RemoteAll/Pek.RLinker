@@ -5,7 +5,7 @@
 #     machine_id = A（自己）→ 本地跑；
 #     machine_id = 不存在 → 服务端回空载荷（Helper.EmptyArray），客户端沿用原始 Wrap（error 全空）。
 $ErrorActionPreference = 'Continue'
-$root = 'G:\Code\Rust\Pek.RLinker'
+$root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'target\debug'
 $art = Join-Path $root 'artifacts'
 New-Item -ItemType Directory -Force -Path $art | Out-Null

@@ -5,7 +5,7 @@
 #   3) 起 C# linker.exe -d；起 Rust agent A（--machine-id A --relay-only --web-port 18090）；
 #   4) A 调 POST /api/connect {"to":"CS-B"} → 断言返回 transport=TcpRelay、信令日志有「中继节点开始转发」。
 $ErrorActionPreference = 'Continue'
-$root = 'G:\Code\Rust\Pek.RLinker'
+$root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'target\debug'
 $art = Join-Path $root 'artifacts'
 New-Item -ItemType Directory -Force -Path $art | Out-Null

@@ -3,7 +3,7 @@
 #   POST /api/tunnel/refresh 回 {route_level, route_ips, net{...}}，断言 isp / city 非空、nat 形如 `X/Y/IPV4-n%`；
 #   agent 日志里应有「公网信息已更新并上报（15 PushArg ok=True）」。
 $ErrorActionPreference = 'Continue'
-$root = 'G:\Code\Rust\Pek.RLinker'
+$root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'target\debug'
 $art = Join-Path $root 'artifacts'
 New-Item -ItemType Directory -Force -Path $art | Out-Null

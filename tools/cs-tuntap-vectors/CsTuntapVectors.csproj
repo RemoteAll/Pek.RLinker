@@ -8,16 +8,21 @@
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <NoWarn>CS0168;CS0219;CS8632;CS0108;CS0114</NoWarn>
   </PropertyGroup>
-  <ItemGroup>
+    <PropertyGroup>
+    <!-- C# 鍙傝€冩簮鐮佹牴锛氭湰鏈?E:\GitHub\linker\src 浼樺厛锛屽叾娆?G:\锛堝彲鐢?dotnet -p:LinkerSrc=... 瑕嗙洊锛?-->
+    <LinkerSrc Condition="'$(LinkerSrc)' == '' and Exists('E:\GitHub\linker\src')">E:\GitHub\linker\src</LinkerSrc>
+    <LinkerSrc Condition="'$(LinkerSrc)' == ''">G:\GitHub\linker\src</LinkerSrc>
+  </PropertyGroup>
+<ItemGroup>
     <Compile Include="Program.cs" />
     <Compile Include="Stubs.cs" />
     <!-- C# 原源码：地址工具（IsCast/IsBroadcast/IsMulticast） -->
-    <Compile Include="G:\GitHub\linker\src\linker.libs\extends\IPEndPointExtends.cs" />
+    <Compile Include="$(LinkerSrc)\linker.libs\extends\IPEndPointExtends.cs" />
     <!-- C# 原源码：子网/前缀换算（ToValue/ToPrefixValue/ToNetworkValue/FindSubNetworkCidr） -->
-    <Compile Include="G:\GitHub\linker\src\linker.libs\NetworkHelper.cs" />
+    <Compile Include="$(LinkerSrc)\linker.libs\NetworkHelper.cs" />
     <!-- C# 原源码：虚拟网卡数据包解包（LinkerTunDevicPacket.Unpacket） -->
-    <Compile Include="G:\GitHub\linker\src\linker.tun\device\ILinkerTunDevice.cs" />
+    <Compile Include="$(LinkerSrc)\linker.tun\device\ILinkerTunDevice.cs" />
     <!-- C# 原源码：CIDR 表（IPAddessCidrManager） -->
-    <Compile Include="G:\GitHub\linker\src\linker.libs\IPAddessCidrManager.cs" />
+    <Compile Include="$(LinkerSrc)\linker.libs\IPAddessCidrManager.cs" />
   </ItemGroup>
 </Project>

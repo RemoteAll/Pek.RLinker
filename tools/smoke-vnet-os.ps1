@@ -4,7 +4,7 @@
 # -> B 构造 ICMP 回包注入 -> 经隧道写回 A 的 wintun -> Windows 收到回包 -> ping 成功
 # 用法：先设置 $env:RLINKER_WINTUN_DLL=<wintun.dll 路径>，再运行本脚本
 $ErrorActionPreference = 'Continue'
-$root = 'G:\Code\Rust\Pek.RLinker'
+$root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'target\debug'
 $art = Join-Path $root 'artifacts'
 New-Item -ItemType Directory -Force -Path $art | Out-Null

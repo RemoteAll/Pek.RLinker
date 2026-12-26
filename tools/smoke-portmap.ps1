@@ -1,7 +1,7 @@
 # Port mapping smoke test (UPnP IGD) with a mock IGD HTTP server (no real router needed).
 # Ports: signal 18680/18681, agent web 18690, mock IGD 18123.
 $ErrorActionPreference = 'Continue'
-$root = 'G:\Code\Rust\Pek.RLinker'
+$root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'target\debug'
 $art = Join-Path $root 'artifacts'
 New-Item -ItemType Directory -Force -Path $art | Out-Null

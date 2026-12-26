@@ -11,6 +11,8 @@ pub mod portmap;
 pub mod relay_node;
 pub mod relay_transport;
 pub mod reverse_client;
+// 自升级（`Upgrade/` 目录热检测；封装 `dhrust::upgrade`，两个 bin 共用）
+pub mod self_upgrade;
 pub mod signaling;
 pub mod stun_client;
 pub mod sys_id;

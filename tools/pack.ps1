@@ -110,10 +110,51 @@ Write-Output 'CLIENT-STAGE-OK'
 
 # 2) Linux 交叉构建（zig cc；见 docs\部署文档.md §6）
 if (-not $SkipLinux) {
-    $env:CC_x86_64_unknown_linux_gnu = Join-Path $root 'artifacts\zigcc-x64.cmd'
-    $env:AR_x86_64_unknown_linux_gnu = Join-Path $root 'artifacts\zigar-x64.cmd'
-    $env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = Join-Path $root 'artifacts\zigcc-x64.cmd'
-    cargo build --target x86_64-unknown-linux-gnu --profile $Profile --bins 2>&1 | Select-Object -Last 2 | Out-String
+    # zig 包装脚本自愈：artifacts/ 不入库（会被清空），缺了就按 zig 位置现生成。
+    # cc-rs 传 `--target=x86_64-unknown-linux-gnu`，zig cc 只认 `x86_64-linux-gnu` → 过滤后转发。
+    $zigExe = $null
+    $zc = Get-Command zig -ErrorAction SilentlyContinue
+    if ($zc) { $zigExe = $zc.Source }
+    if (-not $zigExe -and $env:ZIG_EXE -and (Test-Path $env:ZIG_EXE)) { $zigExe = $env:ZIG_EXE }
+    if (-not $zigExe) {
+        Write-Output 'LINUX-CROSS-NO-ZIG: 找不到 zig（PATH 里没有 zig，也没设 ZIG_EXE）→ 无法交叉构建 Linux；可加 -SkipLinux 只打 Windows'
+        exit 1
+    }
+    $wrapPy = Join-Path $art 'zigcc_wrap.py'
+    [IO.File]::WriteAllText($wrapPy, @'
+import os, subprocess, sys
+zig = os.environ.get("ZIG_EXE", "zig")
+mode = sys.argv[1]  # cc | ar
+args = []
+i = 2
+while i < len(sys.argv):
+    a = sys.argv[i]
+    if a.startswith("--target="):
+        i += 1
+        continue
+    if a == "--target":
+        i += 2
+        continue
+    args.append(a)
+    i += 1
+if mode == "ar":
+    cmd = [zig, "ar"] + args
+else:
+    cmd = [zig, "cc", "-target", "x86_64-linux-gnu"] + args
+sys.exit(subprocess.call(cmd))
+'@, (New-Object System.Text.UTF8Encoding($false)))
+    $pyExe = (Get-Command python -ErrorAction SilentlyContinue).Source
+    if (-not $pyExe) { Write-Output 'LINUX-CROSS-NO-PYTHON: 交叉构建的 zig 包装需要 python（PATH 里找不到 python）'; exit 1 }
+    $env:ZIG_EXE = $zigExe
+    $ccCmd = Join-Path $art 'zigcc-x64.cmd'
+    $arCmd = Join-Path $art 'zigar-x64.cmd'
+    [IO.File]::WriteAllText($ccCmd, "@echo off`r`n`"$pyExe`" `"$wrapPy`" cc %*`r`n", (New-Object System.Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText($arCmd, "@echo off`r`n`"$pyExe`" `"$wrapPy`" ar %*`r`n", (New-Object System.Text.UTF8Encoding($false)))
+    Write-Output ("PACK zig=" + $zigExe)
+    $env:CC_x86_64_unknown_linux_gnu = $ccCmd
+    $env:AR_x86_64_unknown_linux_gnu = $arCmd
+    $env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = $ccCmd
+    cargo build --target x86_64-unknown-linux-gnu --profile $Profile --bins 2>&1 | Select-Object -Last 12 | Out-String
     if ($LASTEXITCODE -ne 0) { Write-Output 'BUILD-LINUX-FAIL'; exit 1 }
 
     $linSrc = Join-Path $root ("target\x86_64-unknown-linux-gnu\" + $Profile)

@@ -137,6 +137,19 @@ function Get-ProcessPath([int]$ProcessId) {
     try { return (Get-Process -Id $ProcessId -ErrorAction Stop).Path } catch { return '' }
 }
 
+# 按「本目录下的 exe 路径」找进程：自升级交接重启后 PID 会变（pids.json 过期），
+# 而且重启助手 `--restart-helper` 也是同一个 exe，一并覆盖。
+function Find-ExePids([string]$ExeName) {
+    $expected = Join-Path $BinDir $ExeName
+    $out = @()
+    try {
+        Get-CimInstance Win32_Process -Filter ("Name='" + $ExeName + "'") -ErrorAction SilentlyContinue |
+            Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -ieq $expected) } |
+            ForEach-Object { $out += [int]$_.ProcessId }
+    } catch { }
+    return $out
+}
+
 function Read-PidMap {
     $map = @{}
     if (Test-Path $PidFile) {
@@ -241,6 +254,13 @@ function Start-One([string]$Name, [string]$ExeName, [string[]]$ArgList, [int]$Po
         Write-Ok "$Name 已在运行（PID $oldPid）"
         return
     }
+    $found = @(Find-ExePids $ExeName)
+    if ($found.Count -gt 0) {
+        $script:Pids[$Name] = $found[0]
+        Save-PidMap $script:Pids
+        Write-Ok ("$Name 已在运行（PID " + ($found -join ',') + "，pids.json 已校正）")
+        return
+    }
     if ($Port -gt 0 -and (Test-Port $Port)) {
         Write-Err ("{0} 无法启动：端口 {1} 已被占用（{2}）" -f $Name, $Port, (Get-PortOwner $Port))
         throw "端口冲突：$Port"
@@ -276,22 +296,21 @@ function Start-One([string]$Name, [string]$ExeName, [string[]]$ArgList, [int]$Po
 function Stop-One([string]$Name, [string]$ExeName) {
     $svcPid = 0
     if ($script:Pids.ContainsKey($Name)) { $svcPid = [int]$script:Pids[$Name] }
-    if ($svcPid -le 0 -or -not (Test-ProcessAlive $svcPid)) {
-        if ($svcPid -gt 0) { $script:Pids.Remove($Name) }
-        return
+    $targets = @()
+    if ($svcPid -gt 0 -and (Test-ProcessAlive $svcPid)) {
+        $path = Get-ProcessPath $svcPid
+        $expected = Join-Path $BinDir $ExeName
+        if ($path -and ($path -ne $expected)) {
+            Write-Warn "$Name 的 PID $svcPid 指向 $path（不是本目录程序），跳过以免误杀"
+        } else { $targets += $svcPid }
     }
-    $path = Get-ProcessPath $svcPid
-    $expected = Join-Path $BinDir $ExeName
-    if ($path -and ($path -ne $expected)) {
-        Write-Warn "$Name 的 PID $svcPid 指向 $path（不是本目录程序），跳过以免误杀"
-        $script:Pids.Remove($Name)
-        return
-    }
-    Write-Step "停止 $Name（PID $svcPid）..."
-    Stop-Process -Id $svcPid -Force -ErrorAction SilentlyContinue
+    foreach ($p in @(Find-ExePids $ExeName)) { if ($targets -notcontains $p) { $targets += $p } }
+    if ($targets.Count -eq 0) { $script:Pids.Remove($Name); return }
+    Write-Step ("停止 $Name（PID " + ($targets -join ',') + "）...")
+    foreach ($p in $targets) { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue }
     $deadline = (Get-Date).AddSeconds(10)
     while ((Get-Date) -lt $deadline) {
-        if (-not (Test-ProcessAlive $svcPid)) { break }
+        if (@($targets | Where-Object { Test-ProcessAlive $_ }).Count -eq 0) { break }
         Start-Sleep -Milliseconds 250
     }
     $script:Pids.Remove($Name)
@@ -432,6 +451,10 @@ function Invoke-Status {
         }
         $svcPid = 0
         if ($script:Pids.ContainsKey($r.Name)) { $svcPid = [int]$script:Pids[$r.Name] }
+        if (-not (Test-ProcessAlive $svcPid)) {
+            $found = @(Find-ExePids $r.Exe)
+            if ($found.Count -gt 0) { $svcPid = $found[0] }
+        }
         $alive = Test-ProcessAlive $svcPid
         $state = '已停止'
         if ($alive) {

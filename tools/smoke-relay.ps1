@@ -3,7 +3,7 @@
 # -> TCP port forward -> small packet + 100KB echo. Ports: 18580/18581 ctrl/beacon,
 # 18590/18591 web, 19500 echo target, 19501 forward local port.
 $ErrorActionPreference = 'Continue'
-$root = 'G:\Code\Rust\Pek.RLinker'
+$root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'target\debug'
 $art = Join-Path $root 'artifacts'
 New-Item -ItemType Directory -Force -Path $art | Out-Null

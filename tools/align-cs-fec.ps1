@@ -2,7 +2,7 @@
 # C# side compiles G:\GitHub\linker\src\linker.fec\**\*.cs directly (tools/cs-fec-vectors);
 # Rust side is crates/rlinker-core (module fec_linker). Outputs must match line by line.
 $ErrorActionPreference = 'Continue'
-$root = 'G:\Code\Rust\Pek.RLinker'
+$root = Split-Path -Parent $PSScriptRoot
 $art = Join-Path $root 'artifacts'
 New-Item -ItemType Directory -Force -Path $art | Out-Null
 

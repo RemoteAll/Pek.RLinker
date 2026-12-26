@@ -2,7 +2,7 @@
 # Runs the same deterministic vectors in both languages and diffs the output line by line.
 # Also runs the Zig unit tests. Exit code 0 = aligned, 1 = mismatch / failure.
 $ErrorActionPreference = 'Continue'
-$root = 'G:\Code\Rust\Pek.RLinker'
+$root = Split-Path -Parent $PSScriptRoot
 $art = Join-Path $root 'artifacts'
 New-Item -ItemType Directory -Force -Path $art | Out-Null
 

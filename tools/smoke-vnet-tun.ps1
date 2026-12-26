@@ -1,7 +1,7 @@
 ﻿# 系统 TUN 设备冒烟（Windows wintun.dll，需要管理员）：创建虚拟网卡 -> 配置 IP -> 查询 -> 关闭并删除
 # 用法：先设置 $env:RLINKER_WINTUN_DLL=<wintun.dll 路径>，再运行本脚本
 $ErrorActionPreference = 'Continue'
-$root = 'G:\Code\Rust\Pek.RLinker'
+$root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'target\debug'
 $art = Join-Path $root 'artifacts'
 New-Item -ItemType Directory -Force -Path $art | Out-Null

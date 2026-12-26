@@ -5,7 +5,7 @@
 #     紧接着再调一次 → ran=false（C# 3000ms 节流）；
 #   /api/vnet 的 `delays` / `switch` 字段与本次结果一致。
 $ErrorActionPreference = 'Continue'
-$root = 'G:\Code\Rust\Pek.RLinker'
+$root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'target\debug'
 $art = Join-Path $root 'artifacts'
 New-Item -ItemType Directory -Force -Path $art | Out-Null

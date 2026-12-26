@@ -8,14 +8,19 @@
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <NoWarn>CS0168;CS0219;CS8632</NoWarn>
   </PropertyGroup>
-  <ItemGroup>
+    <PropertyGroup>
+    <!-- C# 鍙傝€冩簮鐮佹牴锛氭湰鏈?E:\GitHub\linker\src 浼樺厛锛屽叾娆?G:\锛堝彲鐢?dotnet -p:LinkerSrc=... 瑕嗙洊锛?-->
+    <LinkerSrc Condition="'$(LinkerSrc)' == '' and Exists('E:\GitHub\linker\src')">E:\GitHub\linker\src</LinkerSrc>
+    <LinkerSrc Condition="'$(LinkerSrc)' == ''">G:\GitHub\linker\src</LinkerSrc>
+  </PropertyGroup>
+<ItemGroup>
     <Compile Include="Program.cs" />
     <Compile Include="Stubs.cs" />
     <!-- C# 原源码：SOCKS5 协议解析/组装 + 枚举 -->
-    <Compile Include="G:\GitHub\linker\src\linker.libs\socks5\Socks5Parser.cs" />
-    <Compile Include="G:\GitHub\linker\src\linker.libs\socks5\Socks5Enum.cs" />
+    <Compile Include="$(LinkerSrc)\linker.libs\socks5\Socks5Parser.cs" />
+    <Compile Include="$(LinkerSrc)\linker.libs\socks5\Socks5Enum.cs" />
     <!-- C# 原源码：Span<byte>.GetString 扩展（依赖 NumberExtends） -->
-    <Compile Include="G:\GitHub\linker\src\linker.libs\extends\StringExtends.cs" />
-    <Compile Include="G:\GitHub\linker\src\linker.libs\extends\NumberExtends.cs" />
+    <Compile Include="$(LinkerSrc)\linker.libs\extends\StringExtends.cs" />
+    <Compile Include="$(LinkerSrc)\linker.libs\extends\NumberExtends.cs" />
   </ItemGroup>
 </Project>

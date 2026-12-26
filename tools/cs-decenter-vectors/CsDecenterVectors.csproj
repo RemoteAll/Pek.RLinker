@@ -8,13 +8,18 @@
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <NoWarn>CS0168;CS0219;CS8632;CS0108</NoWarn>
   </PropertyGroup>
-  <ItemGroup>
+    <PropertyGroup>
+    <!-- C# 鍙傝€冩簮鐮佹牴锛氭湰鏈?E:\GitHub\linker\src 浼樺厛锛屽叾娆?G:\锛堝彲鐢?dotnet -p:LinkerSrc=... 瑕嗙洊锛?-->
+    <LinkerSrc Condition="'$(LinkerSrc)' == '' and Exists('E:\GitHub\linker\src')">E:\GitHub\linker\src</LinkerSrc>
+    <LinkerSrc Condition="'$(LinkerSrc)' == ''">G:\GitHub\linker\src</LinkerSrc>
+  </PropertyGroup>
+<ItemGroup>
     <PackageReference Include="MemoryPack" Version="1.21.3" />
   </ItemGroup>
   <ItemGroup>
     <Compile Include="Program.cs" />
     <Compile Include="Stubs.cs" />
     <!-- 真 C# formatter：decenter 同步消息体 -->
-    <Compile Include="G:\GitHub\linker\src\linker.messenger.serializer.memorypack\DecenterSerializer.cs" />
+    <Compile Include="$(LinkerSrc)\linker.messenger.serializer.memorypack\DecenterSerializer.cs" />
   </ItemGroup>
 </Project>

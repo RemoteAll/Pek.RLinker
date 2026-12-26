@@ -5,7 +5,7 @@ $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 $fail = 0
 $minCore = 159
-$minRt = 54
+$minRt = 56
 $minAgent = 13
 $minSignal = 53
 
@@ -52,8 +52,15 @@ if (-not $zigCmd) {
 
 Write-Host '==== [7/16] C#<->Rust FEC 对齐校验（真实 C# linker.fec 源码 vs Rust fec_linker）===='
 $dotnetCmd = Get-Command dotnet -ErrorAction SilentlyContinue
-if (-not $dotnetCmd) {
-    Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# 对齐校验（不计入 PASS）'
+# 有 dotnet 命令但**没有 SDK**（只装了运行时）时 C# 向量工程编不了 → 显式 SKIP 并写原因
+$dotnetSdk = $false
+if ($dotnetCmd) {
+    $sdks = @(& dotnet --list-sdks 2>$null | Where-Object { $_ -match '^\d+\.' })
+    $dotnetSdk = ($sdks.Count -gt 0)
+    if (-not $dotnetSdk) { Write-Host 'SKIP-REASON: dotnet 已安装但无 .NET SDK（dotnet --list-sdks 为空），C# 向量工程无法编译' }
+}
+if (-not $dotnetSdk) {
+    Write-Host 'SKIP: 未找到 dotnet SDK，跳过 C# 对齐校验（不计入 PASS）'
 } else {
     $csOut = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tools\align-cs-fec.ps1') 2>&1
     $csCode = $LASTEXITCODE
@@ -62,8 +69,8 @@ if (-not $dotnetCmd) {
 }
 
 Write-Host '==== [8/16] C#<->Rust 信令帧对齐校验（真实 C# MessengerWrap.cs vs Rust messenger）===='
-if (-not $dotnetCmd) {
-    Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# 信令对齐校验（不计入 PASS）'
+if (-not $dotnetSdk) {
+    Write-Host 'SKIP: 未找到 dotnet SDK，跳过 C# 信令对齐校验（不计入 PASS）'
 } else {
     $sigOut = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tools\align-cs-signal.ps1') 2>&1
     $sigCode = $LASTEXITCODE
@@ -72,8 +79,8 @@ if (-not $dotnetCmd) {
 }
 
 Write-Host '==== [9/16] C#<->Rust 信令 payload 对齐校验（真 MemoryPack + TunnelSerializer.cs vs Rust tunnel_signal）===='
-if (-not $dotnetCmd) {
-    Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# payload 对齐校验（不计入 PASS）'
+if (-not $dotnetSdk) {
+    Write-Host 'SKIP: 未找到 dotnet SDK，跳过 C# payload 对齐校验（不计入 PASS）'
 } else {
     $payOut = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tools\align-cs-payload.ps1') 2>&1
     $payCode = $LASTEXITCODE
@@ -82,8 +89,8 @@ if (-not $dotnetCmd) {
 }
 
 Write-Host '==== [10/16] C#<->Rust 转发报头对齐校验（真实 C# ForwardReadPacket.cs vs Rust forward）===='
-if (-not $dotnetCmd) {
-    Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# 转发报头对齐校验（不计入 PASS）'
+if (-not $dotnetSdk) {
+    Write-Host 'SKIP: 未找到 dotnet SDK，跳过 C# 转发报头对齐校验（不计入 PASS）'
 } else {
     $fwOut = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tools\align-cs-forward.ps1') 2>&1
     $fwCode = $LASTEXITCODE
@@ -92,8 +99,8 @@ if (-not $dotnetCmd) {
 }
 
 Write-Host '==== [11/16] C#<->Rust SOCKS5 协议对齐校验（真实 C# Socks5Parser.cs vs Rust socks5）===='
-if (-not $dotnetCmd) {
-    Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# SOCKS5 对齐校验（不计入 PASS）'
+if (-not $dotnetSdk) {
+    Write-Host 'SKIP: 未找到 dotnet SDK，跳过 C# SOCKS5 对齐校验（不计入 PASS）'
 } else {
     $s5Out = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tools\align-cs-socks5.ps1') 2>&1
     $s5Code = $LASTEXITCODE
@@ -102,8 +109,8 @@ if (-not $dotnetCmd) {
 }
 
 Write-Host '==== [12/16] C#<->Rust tuntap 纯逻辑对齐校验（真 NetworkHelper.cs / ILinkerTunDevice.cs vs Rust tuntap）===='
-if (-not $dotnetCmd) {
-    Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# tuntap 对齐校验（不计入 PASS）'
+if (-not $dotnetSdk) {
+    Write-Host 'SKIP: 未找到 dotnet SDK，跳过 C# tuntap 对齐校验（不计入 PASS）'
 } else {
     $tpOut = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tools\align-cs-tuntap.ps1') 2>&1
     $tpCode = $LASTEXITCODE
@@ -112,8 +119,8 @@ if (-not $dotnetCmd) {
 }
 
 Write-Host '==== [13/16] C#<->Rust tuntap 消息体对齐校验（真 TuntapSerializer.cs + MemoryPack vs Rust tuntap_signal）===='
-if (-not $dotnetCmd) {
-    Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# tuntapmsg 对齐校验（不计入 PASS）'
+if (-not $dotnetSdk) {
+    Write-Host 'SKIP: 未找到 dotnet SDK，跳过 C# tuntapmsg 对齐校验（不计入 PASS）'
 } else {
     $tmOut = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tools\align-cs-tuntapmsg.ps1') 2>&1
     $tmCode = $LASTEXITCODE
@@ -122,8 +129,8 @@ if (-not $dotnetCmd) {
 }
 
 Write-Host '==== [14/16] C#<->Rust tuntap CIDR 分发对齐校验（真 TuntapCidrDecenterManager.cs vs Rust tuntap_cidr）===='
-if (-not $dotnetCmd) {
-    Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# tuntapcidr 对齐校验（不计入 PASS）'
+if (-not $dotnetSdk) {
+    Write-Host 'SKIP: 未找到 dotnet SDK，跳过 C# tuntapcidr 对齐校验（不计入 PASS）'
 } else {
     $tcOut = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tools\align-cs-tuntapcidr.ps1') 2>&1
     $tcCode = $LASTEXITCODE
@@ -132,8 +139,8 @@ if (-not $dotnetCmd) {
 }
 
 Write-Host '==== [15/16] C#<->Rust decenter 同步消息对齐校验（真 DecenterSerializer.cs + MemoryPack vs Rust decenter_signal）===='
-if (-not $dotnetCmd) {
-    Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# decenter 对齐校验（不计入 PASS）'
+if (-not $dotnetSdk) {
+    Write-Host 'SKIP: 未找到 dotnet SDK，跳过 C# decenter 对齐校验（不计入 PASS）'
 } else {
     $dcOut = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tools\align-cs-decenter.ps1') 2>&1
     $dcCode = $LASTEXITCODE
@@ -142,8 +149,8 @@ if (-not $dotnetCmd) {
 }
 
 Write-Host '==== [16/16] C#<->Rust relay 线格式对齐校验（真 RelaySerializer.cs + Crypto.cs vs Rust relay_signal）===='
-if (-not $dotnetCmd) {
-    Write-Host 'SKIP: 未找到 dotnet 命令，跳过 C# relay 对齐校验（不计入 PASS）'
+if (-not $dotnetSdk) {
+    Write-Host 'SKIP: 未找到 dotnet SDK，跳过 C# relay 对齐校验（不计入 PASS）'
 } else {
     $rlOut = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tools\align-cs-relay.ps1') 2>&1
     $rlCode = $LASTEXITCODE

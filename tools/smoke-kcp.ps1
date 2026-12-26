@@ -1,6 +1,6 @@
 ﻿# KCP 隧道冒烟：两端 agent 带 --kcp -> A 连 B（UDP/KCP）-> TCP 端口转发 -> 小包 + 100KB 大包回显
 $ErrorActionPreference = 'Continue'
-$root = 'G:\Code\Rust\Pek.RLinker'
+$root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'target\debug'
 $art = Join-Path $root 'artifacts'
 New-Item -ItemType Directory -Force -Path $art | Out-Null

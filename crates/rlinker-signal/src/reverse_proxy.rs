@@ -16,7 +16,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -833,9 +832,10 @@ where
 }
 
 /// C# `Path.Join(Helper.CurrentDirectory, "web", "404.html")` → `web/404_default.html`
-/// （C# 启动时 `Directory.SetCurrentDirectory(AppContext.BaseDirectory)`，即 exe 目录）。
+/// （C# 启动时 `Directory.SetCurrentDirectory(AppContext.BaseDirectory)`，即部署根；
+/// 这里用 `crate::web::base_dir()`，影子目录下也落真实部署根）。
 fn read_404_page() -> Option<String> {
-    let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("./"));
+    let dir = crate::web::base_dir();
     let exact = dir.join("web").join("404.html");
     if exact.is_file() {
         return std::fs::read_to_string(&exact).ok();

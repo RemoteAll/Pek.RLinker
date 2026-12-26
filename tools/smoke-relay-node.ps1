@@ -5,7 +5,7 @@
 #   `GET /api/relay/nodes` 也看得到这个节点；
 #   A 在后台做 `mode=ask` 握手（发 "hello" 等回显），B 随后 `mode=answer` 握手（读 "hello" 写回）→ 双方都拿到 "hello"。
 $ErrorActionPreference = 'Continue'
-$root = 'G:\Code\Rust\Pek.RLinker'
+$root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'target\debug'
 $art = Join-Path $root 'artifacts'
 New-Item -ItemType Directory -Force -Path $art | Out-Null

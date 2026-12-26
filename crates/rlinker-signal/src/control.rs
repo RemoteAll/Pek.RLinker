@@ -1254,7 +1254,7 @@ impl SignalState {
                 updater_helper = UpdaterHelper::new(
                     u.clone(),
                     Arc::new(Mutex::new(UpdaterConfig::default())),
-                    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+                    crate::web::base_dir(),
                 );
                 u
             },

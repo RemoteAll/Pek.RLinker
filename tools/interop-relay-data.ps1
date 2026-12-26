@@ -6,7 +6,7 @@
 #      （内部先 ensure_forward_channel：建 forward 通道隧道（TcpRelay）→ start_forward 监听 19501）；
 #   5) 连 127.0.0.1:19501 发 "ping-cs" → 期望收到同样字节（A→中继→C#→本地 19500→回程）。
 $ErrorActionPreference = 'Continue'
-$root = 'G:\Code\Rust\Pek.RLinker'
+$root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'target\debug'
 $art = Join-Path $root 'artifacts'
 New-Item -ItemType Directory -Force -Path $art | Out-Null

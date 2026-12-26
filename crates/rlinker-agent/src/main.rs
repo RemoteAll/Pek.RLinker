@@ -283,7 +283,9 @@ fn staragent_cli() -> Option<i32> {
         unregister.as_deref(),
         name.as_deref(),
         "RLinkerAgent",
-        None,
+        // 星尘把 `Environments="RLINKER_AGENT_BASE=<部署根>"` 写进条目：影子目录下运行时
+        // 配置/日志/证书/会话依旧落真实部署根（`dhrust::io::app_base_dir`）。
+        Some("RLINKER_AGENT_BASE"),
     )
 }
 
@@ -291,14 +293,46 @@ fn staragent_cli() -> Option<i32> {
 async fn main() -> anyhow::Result<()> {
     // 日志：走项目自己的 `dhrust::logs`（控制台 + `Log/` 按天文件，`log` 门面桥接；级别 `RUST_LOG`，默认 Info）
     // —— 与其它 Rust 项目同一套（2026-12-04 规范）；不再用 env_logger，也不照 C# `LoggerHelper` 的级别处理。
-    let log_base = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let log_base = web::agent_base_dir();
     dhrust::logs::bridge::init(log_base.join("Log"), true, dhrust::logs::level_from_env());
+    // 升级交接的「重启助手」（`dhrust::upgrade::handoff` 在 Windows 拉起）：
+    // `--restart-helper <旧PID> [原参数…]` → 等旧进程退出后以原参数拉起新版本并退出。必须先于一切业务处理。
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(job) = dhrust::upgrade::helper_job(&raw_args) {
+        let exe = std::env::current_exe()
+            .unwrap_or_else(|_| std::path::PathBuf::from("rlinker-agent.exe"));
+        dhrust::upgrade::run_helper(&job, &exe, std::time::Duration::from_secs(60));
+    }
+    // 升级前「影子自检」（`dhrust::upgrade::apply` 从暂存位置拉起）：只确认能启动，不碰业务/端口。
+    if raw_args
+        .iter()
+        .any(|a| a == rlinker_rt::self_upgrade::SELFTEST_FLAG)
+    {
+        println!("rlinker-agent {} selftest ok", env!("CARGO_PKG_VERSION"));
+        std::process::exit(0);
+    }
     // 星尘（Pek.RAgent）子服务注册：`-RegisterAgent <StarAgent.config>` / `-UnregisterAgent ...`
     // （可带 `-AgentName <名>`）→ 注册/注销后直接退出，不进正常业务
     if let Some(code) = staragent_cli() {
         std::process::exit(code);
     }
+    // C# `Program.Main` 一上来 `SetCurrentDirectory(AppContext.BaseDirectory)`：相对路径
+    // 统一锚在**部署根**（影子目录模式下也是真实部署根，`dhrust::io::app_base_dir`）。
+    let _ = std::env::set_current_dir(web::agent_base_dir());
     let mut config = parse_args();
+    // 自升级（不依赖星尘）：把新版 exe 丢进 `{部署根}/Upgrade/` 即自动自检→替换→重启
+    {
+        let bin = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
+            .unwrap_or_else(|| "rlinker-agent.exe".to_string());
+        rlinker_rt::self_upgrade::spawn_watch(
+            web::agent_base_dir(),
+            bin,
+            "RLINKER_AGENT_BASE",
+            raw_args.clone(),
+        );
+    }
     // token：命令行 --token 指定；否则随机生成并打印
     let token = {
         let mut t = String::new();
@@ -440,14 +474,9 @@ async fn main() -> anyhow::Result<()> {
         check_update: upd_cli.check,
     }));
     // C# `Program.Main` 一开始就 `SetCurrentDirectory(AppContext.BaseDirectory)`：updater 的工作目录是
-    // **程序所在目录**，不是 shell 的 cwd。用 cwd 时 `UpdaterHelper::new` 的 `clear()`（递归删 `*.temp`）
+    // **部署根**（影子目录安全），不是 shell 的 cwd。用 cwd 时 `UpdaterHelper::new` 的 `clear()`（递归删 `*.temp`）
     // 会把整个 cwd 走一遍 —— 从仓库根启动 agent 时实测要 ~5s，Web 面板跟着晚起（冒烟全被拖挂）。
-    let app_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| {
-            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
-        });
+    let app_dir = web::agent_base_dir();
     let updater_helper = rlinker_rt::updater::UpdaterHelper::new(
         updater_state.clone(),
         updater_config.clone(),

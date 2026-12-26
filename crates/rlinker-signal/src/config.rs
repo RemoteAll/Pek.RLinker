@@ -102,13 +102,10 @@ impl Default for SignalConfig {
     }
 }
 
-/// 配置路径：**exe 所在目录** `rlinker-signal.config.json`（与 agent 的 `rlinker-agent.config.json` 同处）。
+/// 配置路径：**部署根** `rlinker-signal.config.json`（与 agent 的 `rlinker-agent.config.json` 同处；
+/// 影子目录下也落真实部署根，见 `crate::web::base_dir`）。
 pub fn config_path() -> PathBuf {
-    let dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    dir.join("rlinker-signal.config.json")
+    crate::web::base_dir().join("rlinker-signal.config.json")
 }
 
 /// 读配置（自愈）：

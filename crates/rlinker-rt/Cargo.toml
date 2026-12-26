@@ -19,6 +19,10 @@ rcgen = { workspace = true }
 # C# `UpdaterHelper`：`HttpClient`（检查/下载）+ `ZipFile.OpenRead`（解压 updater.zip）
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
+# 生态公共库：自升级管线（`dhrust::upgrade`：静置/自检/原子替换/交接重启）+
+# `dhrust::io::app_base_dir`（枚子目录安全的部署根）——与 Pek.RAgent / Pek.RPanlServer / HLZX.EIP 同一套
+# 注意：与 agent/signal 的 `dhrust` 声明共用同一路径，feature 并集（log-bridge / net-tls）不影响本 crate。
+dhrust = { path = "../../../DH.RustBase" }
 
 # Linux /dev/net/tun 用（ioctl / open）；其他平台不引入
 [target.'cfg(target_os = "linux")'.dependencies]

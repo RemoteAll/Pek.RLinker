@@ -5,7 +5,7 @@
 #      解析到 C，建立 tuntap 通道直达，**不经 B 转发**，所以 TTL 仍是 64；真正的逐跳转发 TTL-1 由 `smoke-vnet-route.ps1` 覆盖
 #      （那里目标是 LAN 地址 10.9.9.9，不是任何机器的 vip））
 $ErrorActionPreference = 'Continue'
-$root = 'G:\Code\Rust\Pek.RLinker'
+$root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'target\debug'
 $art = Join-Path $root 'artifacts'
 New-Item -ItemType Directory -Force -Path $art | Out-Null

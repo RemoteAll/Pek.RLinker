@@ -17,7 +17,7 @@
 #      `sign in to node default 127.0.0.1:18080 success` → Rust 节点 5s 发 2135 Report →
 #      C# 主控收到（版本不同）回 2145 Upgrade → Rust 日志 `relay Upgrade：...`。
 $ErrorActionPreference = 'Continue'
-$root = 'G:\Code\Rust\Pek.RLinker'
+$root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'target\debug'
 $art = Join-Path $root 'artifacts'
 New-Item -ItemType Directory -Force -Path $art | Out-Null

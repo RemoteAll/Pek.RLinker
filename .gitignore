@@ -45,3 +45,9 @@ tools/cs-relay-vectors/bin/
 tools/cs-relay-vectors/obj/
 # `dhrust::logs` 按天日志目录
 Log/
+# 自升级投放目录（程序自生成；从仓库根跑时也会建，不入库）
+Upgrade/
+Update/
+# 升级替换时旧程序让位/备份副本（Windows `.old-<时间戳>` / `.bak-<时间戳>`）
+*.old-*
+*.bak-*

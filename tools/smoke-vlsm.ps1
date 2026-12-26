@@ -6,7 +6,7 @@
 #      不匹配五元组的回包仍被拦下。
 # 注入用 `/api/vnet/dev/os-inject` + 协议 17（UDP）：`/api/vnet/inject` 造的是协议号 253，判决分支走不到。
 $ErrorActionPreference = 'Continue'
-$root = 'G:\Code\Rust\Pek.RLinker'
+$root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'target\debug'
 $art = Join-Path $root 'artifacts'
 New-Item -ItemType Directory -Force -Path $art | Out-Null

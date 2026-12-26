@@ -2211,13 +2211,11 @@ struct CloseBody {
     local_port: u16,
 }
 
-/// 部署根目录（exe 所在目录）：`panel_cert` 把证书落 `{base}/Config/keys/panel.{pem,key}`
-/// （与本项目的运行期配置 `rlinker-agent.config.json` 同处，均属「程序自生成、不入仓库/发布包」）。
+/// 部署根目录（**影子目录安全**）：星尘 Shadow 模式下 exe 在 `<根>/../shadow/<名>-<hash>/`，
+/// 配置/日志/证书/会话一律落真实部署根，不能跟着 exe 走（影子目录重启即换名删除）。
+/// 解析顺序见 `dhrust::io::app_base_dir`：`RLINKER_AGENT_BASE` → 星尘 `BasePath` → `<root>/bin/exe` → cwd → 影子上溯。
 pub(crate) fn agent_base_dir() -> std::path::PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
+    dhrust::io::app_base_dir(&["RLINKER_AGENT_BASE", "BasePath"])
 }
 
 /// 启动 Web 配置服务。
@@ -7380,14 +7378,10 @@ async fn portmap_action(
     }
 }
 
-/// 运行期配置文件路径：**exe 所在目录**（C# `SetCurrentDirectory(AppContext.BaseDirectory)`；
-/// 与 updater 的工作目录一致）。文件缺失时按命令行/默认值跑，`/api/config` 保存会生成它。
+/// 运行期配置文件路径：**部署根**（影子目录安全，见 [`agent_base_dir`]）。
+/// 文件缺失时按命令行/默认值跑，`/api/config` 保存会生成它。
 pub(crate) fn agent_config_path() -> std::path::PathBuf {
-    let dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")));
-    dir.join("rlinker-agent.config.json")
+    agent_base_dir().join("rlinker-agent.config.json")
 }
 
 /// 候选信令地址（C# `SignInClientTransfer.SignInTask`：`[Host, Host1, ..Hosts]`，空项跳过）。

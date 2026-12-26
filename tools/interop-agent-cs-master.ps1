@@ -12,7 +12,7 @@
 #      Rust 日志 `relay SignIn 成功：server_id=<C# NodeId> ... manageable=true`；
 #   6) agent `GET /api/relay/nodes`（2105 发给 C# 主控）→ 期望同时有 Rust 节点与 C# 节点（`GetNodes(super=true)` 全量）。
 $ErrorActionPreference = 'Continue'
-$root = 'G:\Code\Rust\Pek.RLinker'
+$root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'target\debug'
 $art = Join-Path $root 'artifacts'
 New-Item -ItemType Directory -Force -Path $art | Out-Null

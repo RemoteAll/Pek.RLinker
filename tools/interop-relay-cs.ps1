@@ -6,7 +6,7 @@
 #   5) A 调 POST /api/connect {"to":"<CS-B 机 ID>"}：A 走 2103 Ask -> 节点 -> TcpRelay，BeginForward 转发给 C#；
 #   6) 断言 A 的 /api/connect 返回 transport=TcpRelay，并打印两端日志尾部。
 $ErrorActionPreference = 'Continue'
-$root = 'G:\Code\Rust\Pek.RLinker'
+$root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'target\debug'
 $art = Join-Path $root 'artifacts'
 New-Item -ItemType Directory -Force -Path $art | Out-Null

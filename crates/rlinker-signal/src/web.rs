@@ -31,12 +31,10 @@ pub struct WebState {
     pub web_tls_active: AtomicBool,
 }
 
-/// 部署根目录（exe 所在目录）：`panel_cert` 把证书落 `{base}/Config/keys/panel.{pem,key}`。
+/// 部署根目录（**影子目录安全**）：`panel_cert` 把证书落 `{base}/Config/keys/panel.{pem,key}`。
+/// 解析顺序见 `dhrust::io::app_base_dir`：`RLINKER_SIGNAL_BASE` → 星尘 `BasePath` → `<root>/bin/exe` → cwd → 影子上溯。
 pub fn base_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    dhrust::io::app_base_dir(&["RLINKER_SIGNAL_BASE", "BasePath"])
 }
 
 /// 启动服务端管理面板（同端口 HTTP + HTTPS：peek 首字节 `0x16` 走 TLS，其余走明文）。
