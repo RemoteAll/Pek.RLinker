@@ -5,23 +5,72 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Pek.RLinker</title>
 <style>
-html,body{margin:0;height:100%;background:#0f172a;color:#e2e8f0;font-family:system-ui,sans-serif}
-.bar{padding:8px 12px;font-size:13px;color:#94a3b8;display:flex;gap:8px;align-items:center}
-input{background:#0f172a;border:1px solid #334155;border-radius:8px;color:#e2e8f0;padding:6px}
-button{background:#3b82f6;border:0;color:#fff;border-radius:8px;padding:6px 12px;cursor:pointer}
-iframe{flex:1;width:100%;border:0;background:#0f172a}
+html,body{margin:0;height:100%;background:#0f172a;color:#e2e8f0;font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
 .wrap{display:flex;flex-direction:column;height:100%}
+.bar{padding:8px 12px;font-size:13px;color:#94a3b8;display:flex;gap:10px;align-items:center;border-bottom:1px solid #1e293b;background:#0b1220}
+.dot{width:9px;height:9px;border-radius:50%;background:#64748b;flex:none}
+.dot.on{background:#22c55e}
+.dot.off{background:#ef4444}
+.bar .msg{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+button{background:#1e293b;border:1px solid #334155;color:#e2e8f0;border-radius:8px;padding:5px 12px;cursor:pointer;font-size:13px}
+button:hover{background:#334155}
+a.link{color:#60a5fa;text-decoration:none;font-size:13px}
+iframe{flex:1;width:100%;border:0;background:#0f172a}
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="bar">
-    <span>Agent Web 配置地址</span>
-    <input id="agent" value="http://127.0.0.1:18090/" style="width:280px"/>
-    <button onclick="document.getElementById('view').src=document.getElementById('agent').value">打开</button>
-    <span>（桌面壳与浏览器/手机端共用同一配置入口；先启动 rlinker-agent）</span>
+    <span class="dot" id="dot"></span>
+    <span class="msg" id="msg">正在检测本机 rlinker-agent（127.0.0.1:61804）…</span>
+    <a class="link" id="open" href="http://127.0.0.1:61804/" target="_blank">在浏览器打开</a>
+    <button onclick="reloadView()">↻ 刷新</button>
   </div>
-  <iframe id="view" src="http://127.0.0.1:18090/"></iframe>
+  <iframe id="view" src="about:blank"></iframe>
 </div>
+<script>
+/* 桌面壳：直接内嵌本机 rlinker-agent 的 Web 配置面板（默认 61804）。
+ * 面板前端与无头/浏览器/手机端是同一份（crates/rlinker-agent/web），桌面壳不重复写业务页。
+ * 探测：对本机面板 /api/config 发一次请求（401 也算「端口已开」）；不通则每 2s 重探。 */
+const PANEL = 'http://127.0.0.1:61804/';
+const PROBE = PANEL + 'api/config';
+let loaded = false;
+
+function setState(on, text) {
+  document.getElementById('dot').className = 'dot ' + (on ? 'on' : 'off');
+  document.getElementById('msg').textContent = text;
+}
+function reloadView() {
+  if (loaded) document.getElementById('view').src = PANEL + '?t=' + Date.now();
+  else probe();
+}
+async function reachable() {
+  const ctl = new AbortController();
+  const tid = setTimeout(() => ctl.abort(), 1500);
+  try {
+    await fetch(PROBE, { cache: 'no-store', signal: ctl.signal });
+    return true;
+  } catch (e) {
+    return false;
+  } finally {
+    clearTimeout(tid);
+  }
+}
+async function probe() {
+  if (await reachable()) {
+    if (!loaded) {
+      loaded = true;
+      document.getElementById('view').src = PANEL;
+    }
+    setState(true, '已连接本机 rlinker-agent 面板（127.0.0.1:61804）');
+  } else {
+    loaded = false;
+    setState(false, '未检测到本机 rlinker-agent（127.0.0.1:61804）：请先启动它（启动.bat），2 秒后自动重试…');
+    setTimeout(probe, 2000);
+  }
+}
+document.getElementById('open').href = PANEL;
+probe();
+</script>
 </body>
 </html>
