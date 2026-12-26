@@ -23,6 +23,10 @@ if ($LASTEXITCODE -ne 0) { Write-Output 'BUILD-WIN-FAIL'; exit 1 }
 $winSrc = Join-Path $root ("target\" + $Profile)
 $winStage = Join-Path $root 'dist\win-x64'
 Remove-Item $winStage -Recurse -Force -ErrorAction SilentlyContinue
+if (Test-Path $winStage) {
+    Write-Output ('STAGE-LOCKED: ' + $winStage + ' 没删干净（有 rlinker-agent/rlinker-signal 进程在跑占用？先停掉再打包）')
+    exit 1
+}
 New-Item -ItemType Directory -Force -Path $winStage | Out-Null
 foreach ($f in @('rlinker-signal.exe', 'rlinker-agent.exe')) {
     $p = Join-Path $winSrc $f
@@ -44,6 +48,10 @@ Write-Output 'WIN-STAGE-OK'
 # 1b) 纯 Server 包（只含 rlinker-signal.exe + 启停脚本）
 $srvStage = Join-Path $root 'dist\win-x64-server'
 Remove-Item $srvStage -Recurse -Force -ErrorAction SilentlyContinue
+if (Test-Path $srvStage) {
+    Write-Output ('STAGE-LOCKED: ' + $srvStage + ' 没删干净（先停掉运行中的 rlinker-* 再打包）')
+    exit 1
+}
 New-Item -ItemType Directory -Force -Path $srvStage | Out-Null
 Copy-Item (Join-Path $winSrc 'rlinker-signal.exe') $srvStage -Force
 Copy-Item (Join-Path $root 'docs\部署文档.md') (Join-Path $srvStage '部署文档.md') -Force
@@ -58,6 +66,10 @@ Write-Output 'SERVER-STAGE-OK'
 # 1c) 纯 Client 包（只含 rlinker-agent.exe + 启停脚本）
 $cliStage = Join-Path $root 'dist\win-x64-client'
 Remove-Item $cliStage -Recurse -Force -ErrorAction SilentlyContinue
+if (Test-Path $cliStage) {
+    Write-Output ('STAGE-LOCKED: ' + $cliStage + ' 没删干净（先停掉运行中的 rlinker-* 再打包）')
+    exit 1
+}
 New-Item -ItemType Directory -Force -Path $cliStage | Out-Null
 Copy-Item (Join-Path $winSrc 'rlinker-agent.exe') $cliStage -Force
 Copy-Item (Join-Path $root 'docs\部署文档.md') (Join-Path $cliStage '部署文档.md') -Force
