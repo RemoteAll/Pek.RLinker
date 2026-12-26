@@ -2071,6 +2071,16 @@ pub async fn connect(
     addr: SocketAddr,
     sign: &SignInfo,
 ) -> std::io::Result<(SignalClient, mpsc::Receiver<SignalEvent>)> {
+    let (client, ev_rx) = connect_idle(addr);
+    client.dial_login(addr, sign).await?;
+    Ok((client, ev_rx))
+}
+
+/// 建一个**未连接**的 `SignalClient`（`messenger` 空闲态 + 事件通道）。
+///
+/// 对齐 C# `LinkerMessengerEntry`：客户端面板（`UseApiClient`）在登录（`UseSignInClient`）**之前**启动，
+/// 服务端没起时面板也能打开改配置 —— 所以先用 `connect_idle` 把 client / state / 面板建好，再调 `dial_login` 登录。
+pub fn connect_idle(addr: SocketAddr) -> (SignalClient, mpsc::Receiver<SignalEvent>) {
     let (ev_tx, ev_rx) = mpsc::channel::<SignalEvent>(256);
     let client = SignalClient {
         messenger: MessengerConn::new_idle(),
@@ -2079,14 +2089,13 @@ pub async fn connect(
         ev_tx,
         server: Arc::new(std::sync::Mutex::new(addr)),
     };
-    client.dial_login(addr, sign).await?;
-    Ok((client, ev_rx))
+    (client, ev_rx)
 }
 
 impl SignalClient {
     /// 拨号 → TLS → 在**共享的** `messenger` 上装连接 → `SignIn_V_1_3_1` → 起入站循环。
     /// `ReSignIn` 也走这里（同一份 `messenger` / `reverse` / 事件通道，只是换了一条连接）。
-    async fn dial_login(
+    pub async fn dial_login(
         &self,
         addr: SocketAddr,
         sign: &SignInfo,

@@ -55,6 +55,20 @@ New-Item -ItemType Directory -Force -Path $srvTools | Out-Null
 Copy-Item (Join-Path $root 'tools\rlinker.ps1') $srvTools -Force
 Write-Output 'SERVER-STAGE-OK'
 
+# 1c) 纯 Client 包（只含 rlinker-agent.exe + 启停脚本）
+$cliStage = Join-Path $root 'dist\win-x64-client'
+Remove-Item $cliStage -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path $cliStage | Out-Null
+Copy-Item (Join-Path $winSrc 'rlinker-agent.exe') $cliStage -Force
+Copy-Item (Join-Path $root 'docs\部署文档.md') (Join-Path $cliStage '部署文档.md') -Force
+foreach ($b in @('启动.bat', '启动客户端.bat', '停止.bat', '状态.bat', '重启.bat')) {
+    Copy-Item (Join-Path $root $b) $cliStage -Force
+}
+$cliTools = Join-Path $cliStage 'tools'
+New-Item -ItemType Directory -Force -Path $cliTools | Out-Null
+Copy-Item (Join-Path $root 'tools\rlinker.ps1') $cliTools -Force
+Write-Output 'CLIENT-STAGE-OK'
+
 # 2) Linux 交叉构建（zig cc；见 docs\部署文档.md §6）
 if (-not $SkipLinux) {
     $env:CC_x86_64_unknown_linux_gnu = Join-Path $root 'artifacts\zigcc-x64.cmd'
@@ -102,6 +116,11 @@ $zipSrv = Join-Path $root ("dist\rlinker-" + $ver + "-win-x64-server.zip")
 Remove-Item $zipSrv -Force -ErrorAction SilentlyContinue
 Compress-Archive -Path (Join-Path $srvStage '*') -DestinationPath $zipSrv -Force
 $outFiles += $zipSrv
+
+$zipCli = Join-Path $root ("dist\rlinker-" + $ver + "-win-x64-client.zip")
+Remove-Item $zipCli -Force -ErrorAction SilentlyContinue
+Compress-Archive -Path (Join-Path $cliStage '*') -DestinationPath $zipCli -Force
+$outFiles += $zipCli
 
 if (-not $SkipLinux) {
     $zipLin = Join-Path $root ("dist\rlinker-" + $ver + "-linux-x64.zip")

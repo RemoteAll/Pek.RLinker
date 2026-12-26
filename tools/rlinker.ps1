@@ -37,7 +37,8 @@ param(
     [string]$WebPassword = '',
     [switch]$NoTls,
     [switch]$NoSignal,
-    [switch]$NoAgent
+    [switch]$NoAgent,
+    [switch]$NoBrowser
 )
 
 $ErrorActionPreference = 'Stop'
@@ -328,10 +329,19 @@ function Show-Summary($Cfg) {
 
 function Invoke-Start {
     Write-Step "程序目录：$BinDir"
+    $hasAgent = Test-Path (Join-Path $BinDir 'rlinker-agent.exe')
+    # 小白引导：客户端首次启动（无配置文件且没传 -Server）→ 在控制台问一下服务端 IP，直接回车 = 本机 127.0.0.1
+    if ($hasAgent -and (-not $NoAgent) -and (-not (Test-Path $ConfigFile)) -and (-not $Server)) {
+        Write-Host ''
+        Write-Host '首次启动：请输入服务端 IP（直接回车 = 127.0.0.1 本机自己）' -ForegroundColor Yellow
+        try {
+            $ans = Read-Host '服务端 IP'
+            if ($ans -and $ans.Trim()) { $Server = $ans.Trim() }
+        } catch { }
+    }
     $cfg = Get-Config
     $wp = [int]$cfg.web_port
     $hasSignal = Test-Path (Join-Path $BinDir 'rlinker-signal.exe')
-    $hasAgent = Test-Path (Join-Path $BinDir 'rlinker-agent.exe')
     $sc = Get-SignalConfig
     $scp = [int]$sc.control_port
     $sbp = [int]$sc.beacon_port
@@ -361,6 +371,23 @@ function Invoke-Start {
     if ($NoAgent -and -not $NoSignal -and -not $hasSignal) { Write-Err '本包无 rlinker-signal.exe，无法启动服务端'; throw '缺少服务端程序' }
     if ($NoSignal -and -not $NoAgent -and -not $hasAgent) { Write-Err '本包无 rlinker-agent.exe，无法启动客户端'; throw '缺少客户端程序' }
     Show-Summary $cfg
+    # 小白友好：启动后自动打开浏览器面板（http，避开自签证书警告）；-NoBrowser 可关
+    if (-not $NoBrowser) {
+        try {
+            if ($hasSignal -and (-not $NoSignal)) {
+                $url = "http://127.0.0.1:$($sc.web_port)/"
+                Start-Process $url | Out-Null
+                Write-Host "[+] 已打开服务端面板：$url" -ForegroundColor Green
+            }
+            if ($hasAgent -and (-not $NoAgent)) {
+                $url = "http://127.0.0.1:$wp/"
+                Start-Process $url | Out-Null
+                Write-Host "[+] 已打开客户端面板：$url" -ForegroundColor Green
+            }
+        } catch {
+            Write-Warn "自动打开浏览器失败（不影响使用）：$($_.Exception.Message)"
+        }
+    }
 }
 
 function Invoke-Stop {

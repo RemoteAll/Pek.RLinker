@@ -356,78 +356,12 @@ async fn main() -> anyhow::Result<()> {
     let net_signal: Arc<Mutex<Option<signaling::SignalClient>>> = Arc::new(Mutex::new(None));
     rlinker_rt::net_info::spawn_refresh_net(net_state.clone(), net_signal.clone());
     log::info!("登录参数：machineStr={machine_str} machineKey={machine_key}");
-    // 连接信令服务（C# 对齐：先 TLS 握手 + `SignIn_V_1_3_1` 登录，再建旧中继通道）
-    // C# `SignInClientTransfer.SignInTask`（`SetIntervalLong(..., 10000)`）未连接分支：连不上就每 10s 重试，
-    // 直到成功（此前本项目首次失败直接 `?` 退出，服务端晚起就再也连不上）
+    // C# `LinkerMessengerEntry`：面板（`UseApiClient`）在登录（`UseSignInClient`）**之前**启动——
+    // 先用 `connect_idle` 建未连接的 client，把 `Transfer`/`AppState`/Web 面板起好，
+    // 再进登录重试循环（服务端没起时面板也能打开改配置，不会启动超时）。
     // messenger flow 统计（C# MessengerResolverFlow / MessengerSenderFlow）
     let flow_messenger = Arc::new(rlinker_core::flow_stats::MessengerFlowStats::new());
-    let (signal, mut events) = {
-        let mut attempt = 0u32;
-        loop {
-            attempt += 1;
-            // 每次尝试都重新取一次 `tunnelNet` 快照（C# 每次登录都跑 `SignInArgsTransfer.Invoke`）
-            let net_json = net_state.lock().unwrap().args_net_json();
-            let args = match rlinker_core::signin_signal::signin_client_args(
-                &config.group_password,
-                &config.super_key,
-                &config.super_password,
-                &machine_key,
-                &machine_str,
-                &config.userid,
-                &config.avatar,
-                &net_json,
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    log::error!(
-                        "登录参数组装失败（第 {attempt} 次）：{e}；{}s 后重试",
-                        SIGNIN_RETRY_INTERVAL.as_secs()
-                    );
-                    tokio::time::sleep(SIGNIN_RETRY_INTERVAL).await;
-                    continue;
-                }
-            };
-            let sign_info = SignInfo {
-                machine_id: config.machine_id.clone(),
-                machine_name: machine_name.clone(),
-                group_id: config.group_id.clone(),
-                version: rlinker_core::signin_signal::APP_VERSION.to_string(),
-                args,
-            };
-            match signaling::connect(control_addr, &sign_info).await {
-                Ok(v) => break v,
-                Err(e) => {
-                    log::warn!(
-                        "连接信令服务 {control_addr} 失败（第 {attempt} 次）：{e}；{}s 后重试",
-                        SIGNIN_RETRY_INTERVAL.as_secs()
-                    );
-                    tokio::time::sleep(SIGNIN_RETRY_INTERVAL).await;
-                }
-            }
-        }
-    };
-    // 公网信息刷新任务拿到登录后的信令客户端（`UploadNet` 的 `15 PushArg` 用它；未登录前是 None）
-    *net_signal.lock().unwrap() = Some(signal.clone());
-    // C# `SignInClientTransfer`：`clientSignInState.WanAddress = signResp.IP`
-    let local_wan = signal.local_wan_ip();
-    log::info!("本端公网 IP（`SignInClientState.WanAddress`）：{local_wan:?}");
-    log::info!(
-        "agent {} connected to signal {} (beacon udp/tcp port {})",
-        config.machine_id,
-        control_addr,
-        config.beacon_port
-    );
-
-    // C# `SignInClientTransfer.SignIn` 登录成功后：`GetServerVersion()`（`7 Version`）+ `CheckSuper()`（`19`）
-    match signal.signin_server_version().await {
-        Some(v) => log::info!("get server version:{v}"),
-        None => log::warn!("取服务端版本失败（`7 Version` 无响应）"),
-    }
-    signal.set_messenger_flow_stats(flow_messenger.clone());
-    let is_super = signal
-        .signin_check_super(&config.super_key, &config.super_password)
-        .await;
-    log::info!("CheckSuper：super={is_super}");
+    let (signal, mut events) = signaling::connect_idle(control_addr);
     // 组建打洞编排器
     let mut transfer = Transfer::new(
         config.machine_id.clone(),
@@ -543,11 +477,11 @@ async fn main() -> anyhow::Result<()> {
             net_state: net_state.clone(),
         })),
         updater,
-        connected: AtomicBool::new(true),
+        connected: AtomicBool::new(false),
         web_tls_active: AtomicBool::new(false),
         panel,
         resign_retrying: AtomicBool::new(false),
-        super_: AtomicBool::new(is_super),
+        super_: AtomicBool::new(false),
         transfer: Mutex::new(None),
         connections: Mutex::new(Vec::new()),
         tuntap,
@@ -556,7 +490,7 @@ async fn main() -> anyhow::Result<()> {
         forward_tunnels: Mutex::new(HashMap::new()),
         socks5_proxy,
         socks5_tunnels: Mutex::new(HashMap::new()),
-        flow_messenger,
+        flow_messenger: flow_messenger.clone(),
         flow_forward,
         flow_socks5,
         flow_tunnel,
@@ -584,7 +518,7 @@ async fn main() -> anyhow::Result<()> {
         socks5_running: AtomicBool::new(false),
         socks5_infos: Mutex::new(std::collections::HashMap::new()),
         socks5_cidr: Mutex::new(Vec::new()),
-        wan_ip: Mutex::new(local_wan),
+        wan_ip: Mutex::new(None),
         socks5_lans: Mutex::new(Vec::new()),
         signal_ip: Mutex::new(None),
         socks5_version: std::sync::atomic::AtomicU64::new(0),
@@ -599,48 +533,8 @@ async fn main() -> anyhow::Result<()> {
     // 虚拟网卡收包任务（TuntapProxy 的 ip_sink → 写设备 / 网对网转发）
     state.spawn_vnet_rx();
     state.set_transfer(transfer.clone());
-    // C# `SignInClientTransfer.SignInTask`（`SetIntervalLong(..., 10000)`）：
-    // 已连接 → `Exp()`（续期，回 `Hosts`；本项目恒空）；**未连接 → 重新 `SignIn`**
-    // （C# `clientSignInState.Connected == false` 分支；本项目只有一个信令地址 → `resign_in`，
-    //   它失败时自己在后台每 10s 重试，`resign_retrying` 防重复 spawn）
-    {
-        let st = state.clone();
-        let sig = signal.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(SIGNIN_RETRY_INTERVAL).await;
-                if !sig.is_connected() {
-                    st.connected.store(false, std::sync::atomic::Ordering::SeqCst);
-                    log::warn!("信令连接已断开（C# SignInTask 未连接分支）：重新登录");
-                    match st.resign_in().await {
-                        Ok(id) => {
-                            log::info!("重新登录成功：machine_id={id}");
-                        }
-                        Err(e) => log::warn!("重新登录失败：{e}"),
-                    }
-                    continue;
-                }
-                st.connected.store(true, std::sync::atomic::Ordering::SeqCst);
-                let hosts = sig.signin_exp().await;
-                if !hosts.is_empty() {
-                    log::info!("Exp 回备用信令地址（Hosts）：{hosts:?}");
-                }
-            }
-        });
-    }
     // C# `SignInClientState.Connection.Address`（`SignInRouteExclusionPolicy` 用）
     *state.signal_ip.lock().unwrap() = Some(server_ip);
-    // C# `SignInClientState.OnSignInSuccessBefore`：`RefreshRouteLevel()` + `tunnelTransfer.Refresh()`
-    // （C# `Refresh()` = `RefreshNet` + `RefreshRouteLevel` + `RefreshNetwork`；`RefreshNet` 那半在
-    //  `rt::net_info::spawn_refresh_net` 的后台循环里，这里调 `Transfer::refresh` 做后两半）
-    {
-        let t = transfer.clone();
-        tokio::spawn(async move { t.refresh().await; });
-    }
-    // C# `UpdaterClientTransfer.Init`（首次登录成功）：`UpdateTask()`（先跑一次 2620 再按 3s/15s 定时）
-    // + `updateInfo.Update()`
-    state.updater.spawn_update_task(signal.clone());
-    state.updater.touch();
 
     // C# `UpdaterHelper` 构造里的 `updaterInstaller.Clear()`（递归删 `*.temp`）：dev 下程序目录是
     // `target\debug`（2.7 万个文件，扫一遍 ~5s），放后台跑，别挡住 Web 面板起来（C# 程序目录很小，同步没关系）
@@ -675,6 +569,121 @@ async fn main() -> anyhow::Result<()> {
             }));
     }
     }
+
+    // ── 连接信令服务（C# 对齐：TLS + `SignIn_V_1_3_1` 登录）──
+    // Web 面板已在上面先起（C# `UseApiClient` 先于 `UseSignInClient`）；连不上每 10s 重试，
+    // 不影响面板访问（服务端没起也能打开面板改 server_host 等）。
+    {
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            // 每次尝试都重新取一次 `tunnelNet` 快照（C# 每次登录都跑 `SignInArgsTransfer.Invoke`）
+            let net_json = net_state.lock().unwrap().args_net_json();
+            let args = match rlinker_core::signin_signal::signin_client_args(
+                &config.group_password,
+                &config.super_key,
+                &config.super_password,
+                &machine_key,
+                &machine_str,
+                &config.userid,
+                &config.avatar,
+                &net_json,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    log::error!(
+                        "登录参数组装失败（第 {attempt} 次）：{e}；{}s 后重试",
+                        SIGNIN_RETRY_INTERVAL.as_secs()
+                    );
+                    tokio::time::sleep(SIGNIN_RETRY_INTERVAL).await;
+                    continue;
+                }
+            };
+            let sign_info = SignInfo {
+                machine_id: config.machine_id.clone(),
+                machine_name: machine_name.clone(),
+                group_id: config.group_id.clone(),
+                version: rlinker_core::signin_signal::APP_VERSION.to_string(),
+                args,
+            };
+            match signal.dial_login(control_addr, &sign_info).await {
+                Ok(_) => break,
+                Err(e) => {
+                    log::warn!(
+                        "连接信令服务 {control_addr} 失败（第 {attempt} 次）：{e}；{}s 后重试",
+                        SIGNIN_RETRY_INTERVAL.as_secs()
+                    );
+                    tokio::time::sleep(SIGNIN_RETRY_INTERVAL).await;
+                }
+            }
+        }
+    }
+    // 公网信息刷新任务拿到登录后的信令客户端（`UploadNet` 的 `15 PushArg` 用它；未登录前是 None）
+    *net_signal.lock().unwrap() = Some(signal.clone());
+    // C# `SignInClientTransfer`：`clientSignInState.WanAddress = signResp.IP`
+    let local_wan = signal.local_wan_ip();
+    log::info!("本端公网 IP（`SignInClientState.WanAddress`）：{local_wan:?}");
+    log::info!(
+        "agent {} connected to signal {} (beacon udp/tcp port {})",
+        config.machine_id,
+        control_addr,
+        config.beacon_port
+    );
+    *state.wan_ip.lock().unwrap() = local_wan;
+    state.connected.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    // C# `SignInClientTransfer.SignIn` 登录成功后：`GetServerVersion()`（`7 Version`）+ `CheckSuper()`（`19`）
+    match signal.signin_server_version().await {
+        Some(v) => log::info!("get server version:{v}"),
+        None => log::warn!("取服务端版本失败（`7 Version` 无响应）"),
+    }
+    signal.set_messenger_flow_stats(flow_messenger.clone());
+    let is_super = signal
+        .signin_check_super(&config.super_key, &config.super_password)
+        .await;
+    log::info!("CheckSuper：super={is_super}");
+    state.super_.store(is_super, std::sync::atomic::Ordering::SeqCst);
+
+    // C# `SignInClientTransfer.SignInTask`（`SetIntervalLong(..., 10000)`）：
+    // 已连接 → `Exp()`（续期，回 `Hosts`；本项目恒空）；**未连接 → 重新 `SignIn`**
+    // （C# `clientSignInState.Connected == false` 分支；本项目只有一个信令地址 → `resign_in`，
+    //   它失败时自己在后台每 10s 重试，`resign_retrying` 防重复 spawn）
+    {
+        let st = state.clone();
+        let sig = signal.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(SIGNIN_RETRY_INTERVAL).await;
+                if !sig.is_connected() {
+                    st.connected.store(false, std::sync::atomic::Ordering::SeqCst);
+                    log::warn!("信令连接已断开（C# SignInTask 未连接分支）：重新登录");
+                    match st.resign_in().await {
+                        Ok(id) => {
+                            log::info!("重新登录成功：machine_id={id}");
+                        }
+                        Err(e) => log::warn!("重新登录失败：{e}"),
+                    }
+                    continue;
+                }
+                st.connected.store(true, std::sync::atomic::Ordering::SeqCst);
+                let hosts = sig.signin_exp().await;
+                if !hosts.is_empty() {
+                    log::info!("Exp 回备用信令地址（Hosts）：{hosts:?}");
+                }
+            }
+        });
+    }
+    // C# `SignInClientState.OnSignInSuccessBefore`：`RefreshRouteLevel()` + `tunnelTransfer.Refresh()`
+    // （C# `Refresh()` = `RefreshNet` + `RefreshRouteLevel` + `RefreshNetwork`；`RefreshNet` 那半在
+    //  `rt::net_info::spawn_refresh_net` 的后台循环里，这里调 `Transfer::refresh` 做后两半）
+    {
+        let t = transfer.clone();
+        tokio::spawn(async move { t.refresh().await; });
+    }
+    // C# `UpdaterClientTransfer.Init`（首次登录成功）：`UpdateTask()`（先跑一次 2620 再按 3s/15s 定时）
+    // + `updateInfo.Update()`
+    state.updater.spawn_update_task(signal.clone());
+    state.updater.touch();
 
     // 可选：按命令行启动虚拟网卡（--vnet-ip 10.0.0.1/24 [--vnet-route 10.0.1.0/24=B]）
     if let Some(cli) = parse_vnet_cli() {
