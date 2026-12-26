@@ -735,6 +735,31 @@ fn vnet_json(vn: &VnetState) -> serde_json::Value {
         },
         // C# `TuntapInfo.Delay`（本地字段、不上线）：ICMP 往返毫秒（-1 = 不通）
         "delays": vn.delays.iter().map(|(k, v)| (k.clone(), *v)).collect::<HashMap<String, i32>>(),
+        // C# `TuntapInfo`（decenter 同步来的对端网卡信息：网卡 IP / 名称 / 转发数 / MTU）
+        // ——面板「设备列表」的 网卡IP / 显示项 列用
+        "peer_infos": vn
+            .peer_infos
+            .iter()
+            .map(|(k, i)| {
+                (
+                    k.clone(),
+                    serde_json::json!({
+                        "machine_id": i.machine_id,
+                        "status": i.status,
+                        "ip": i.ip.map(|o| std::net::Ipv4Addr::from(o).to_string()),
+                        "prefix_length": i.prefix_length,
+                        "name": i.name,
+                        "network_name": i.network_name,
+                        "mtu": i.mtu,
+                        "switch": i.switch,
+                        "vlsm_status": i.vlsm_status,
+                        "wan": i.wan.map(|o| std::net::Ipv4Addr::from(o).to_string()),
+                        "forwards": i.forwards.len(),
+                        "lans": i.lans.len(),
+                    }),
+                )
+            })
+            .collect::<HashMap<String, serde_json::Value>>(),
         "switch": vn.tuntap_switch,
         "device": vn.device_kind.as_ref().map(|k| serde_json::json!({
             "kind": k,

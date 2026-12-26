@@ -201,14 +201,16 @@ function enterApp() {
   switchPanel(panelFromHash());
   if (pollTimer) clearInterval(pollTimer);
   pollTimer = setInterval(() => {
-    if (curPanel === 'overview' && !document.hidden) loadStatus(true);
+    if (document.hidden) return;
+    if (devCtx.open) refreshDevTab();
+    else if (curPanel === 'overview') loadStatus(true);
   }, 3000);
 }
 
 /* ── 导航 / 主题 ───────────────────────────────────────── */
 function panelFromHash() {
   const h = (location.hash || '').replace('#', '');
-  const ok = ['overview', 'connect', 'forward', 'socks5', 'vnet', 'portmap', 'relay', 'flow', 'config'];
+  const ok = ['overview', 'config'];
   return ok.includes(h) ? h : 'overview';
 }
 function bindNav() {
@@ -217,6 +219,7 @@ function bindNav() {
   });
 }
 function switchPanel(name) {
+  if (name !== 'overview' && name !== 'config') name = 'overview';
   curPanel = name;
   document.querySelectorAll('#nav-bar a').forEach(a => a.classList.toggle('active', a.dataset.panel === name));
   document.querySelectorAll('main .panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + name));
@@ -224,14 +227,8 @@ function switchPanel(name) {
 }
 function refreshAll() {
   if (!token) return;
+  if (devCtx.open) { refreshDevTab(); return; }
   if (curPanel === 'overview') loadStatus();
-  else if (curPanel === 'connect') loadStatus();
-  else if (curPanel === 'forward') loadForwards();
-  else if (curPanel === 'socks5') loadStatus();
-  else if (curPanel === 'vnet') loadVnet();
-  else if (curPanel === 'portmap') renderPortmap();
-  else if (curPanel === 'relay') loadRelay();
-  else if (curPanel === 'flow') loadFlows();
   else if (curPanel === 'config') loadConfig();
 }
 function toggleTheme() {
@@ -244,12 +241,22 @@ function toggleTheme() {
 /* ── 状态与概览 ────────────────────────────────────────── */
 async function loadStatus(silent) {
   try {
-    const [st, nm] = await Promise.all([
+    const [st, lst, vn, sk, fw] = await Promise.all([
       api('/api/status'),
-      api('/api/signin/names').catch(() => null)
+      api('/api/signin/list?page=1&size=200').catch(() => null),
+      api('/api/vnet').catch(() => null),
+      api('/api/socks5/get').catch(() => null),
+      api('/api/forward/list').catch(() => null)
     ]);
     statusData = st || {};
-    statusData._names = (nm && nm.list) ? nm.list : [];
+    // C# 管理端设备列表的数据：登录名单（含版本/在线）+ 对端 TuntapInfo（网卡IP）+ socks5 列表 + 转发项
+    statusData._list = (lst && lst.list) ? lst.list : [];
+    statusData._names = statusData._list.map(x => ({
+      machine_id: x.machine_id, machine_name: x.machine_name, online: !!x.connected
+    }));
+    statusData._vnet = vn || {};
+    statusData._socks5 = (sk && sk.List) ? sk.List : {};
+    statusData._fwd = (fw && fw.list) ? fw.list : [];
     renderHeader();
     if (curPanel === 'overview') renderOverview();
     if (curPanel === 'connect') renderConnect();
@@ -266,12 +273,16 @@ function renderHeader() {
     + ' · 程序 v' + (s.app_version || '?') + ' · 协议 ' + (s.protocol_version || '?');
 }
 function renderOverview() {
+  // 对齐 C# 管理端「设备列表」：设备名 | 版本 | 网络 | 网卡IP | 代理转发 | 显示项 | 操作
   const s = statusData || {};
   const conns = s.connections || [];
-  const names = s._names || [];
-  const fwd = s.forward || {};
-  const socks = s.socks5 || {};
-  const online = names.filter(n => n.online).length;
+  const list = s._list || [];
+  const vn = s._vnet || {};
+  const peerInfos = vn.peer_infos || {};
+  const delays = vn.delays || {};
+  const socksList = s._socks5 || {};
+  const myFwd = (s._fwd || []).filter(i => !i.machine_id || i.machine_id === s.machine_id).length;
+  const online = list.filter(n => n.connected).length;
   let html = '';
   if (!s.connected) {
     html += `<div class="card mb-16" style="border-color:#f59e0b">
@@ -282,14 +293,63 @@ function renderOverview() {
   html += `
   <div class="stats-grid mb-16">
     <div class="stat"><div class="stat-val ${s.connected ? 'ok-txt' : 'bad-txt'}">${s.connected ? '已连接' : '未连接'}</div><div class="stat-lbl">信令服务</div></div>
+    <div class="stat"><div class="stat-val">${online} / ${list.length}</div><div class="stat-lbl">在线设备 / 同组</div></div>
     <div class="stat"><div class="stat-val">${conns.length}</div><div class="stat-lbl">隧道连接</div></div>
-    <div class="stat"><div class="stat-val">${online} / ${names.length}</div><div class="stat-lbl">同组在线设备</div></div>
-    <div class="stat"><div class="stat-val">${(fwd.listeners || []).length}</div><div class="stat-lbl">转发监听</div></div>
-    <div class="stat"><div class="stat-val">${(socks.listeners || []).length}</div><div class="stat-lbl">SOCKS5 监听</div></div>
-  </div>
-  <div class="card mb-16">
-    <div class="section-title">当前隧道连接（点对端打洞成功后出现）</div>`;
-  if (!conns.length) html += '<div class="empty-state"><div class="empty-icon">🔗</div>暂无隧道连接：到「打洞连接」页输入对端机 ID 发起打洞</div>';
+    <div class="stat"><div class="stat-val mono">${esc(vn.vip || '未配')}${vn.vip && vn.prefix ? '/' + vn.prefix : ''}</div><div class="stat-lbl">本机虚拟 IP</div></div>
+  </div>`;
+
+  html += '<div class="card"><div class="section-title">设备列表（同组，点击「打洞」建立连接）</div>';
+  if (!list.length) {
+    html += '<div class="empty-state"><div class="empty-icon">👥</div>名单为空（未登录信令或无同组设备）</div>';
+  } else {
+    html += '<table class="svc-table"><tr><th>设备</th><th>版本</th><th>网络</th><th>网卡IP</th><th>代理转发</th><th>显示项</th><th style="text-align:right">操作</th></tr>';
+    for (const n of list) {
+      const me = n.machine_id === s.machine_id;
+      const pi = peerInfos[n.machine_id] || null;
+      const conn = conns.find(c => c.peer === n.machine_id);
+      const sk = socksList[n.machine_id] || null;
+      const delay = delays[n.machine_id];
+      // 设备名（C# 第一列：名称 + 本机★，下面小字机 ID）
+      const name = (n.machine_name || '').trim() || n.machine_id;
+      let devCell = `<div class="svc-name">${esc(name)}${me ? ' <span class="badge badge-gray">本机 ★</span>' : ''}</div>`
+        + `<div class="mono muted" style="font-size:12px">${esc(n.machine_id)}</div>`;
+      // 网络：在线/离线 + 是否已打洞（传输名）
+      let netCell = n.connected ? '<span class="badge badge-green">在线</span>' : '<span class="badge badge-gray">离线</span>';
+      if (conn) netCell += ` <span class="badge badge-green">${esc(conn.transport || '已连接')}</span>`;
+      // 网卡IP：本机 = 自己 vip；对端 = decenter TuntapInfo.ip（无则从 peers 映射反查）+ 延迟
+      let ip = '';
+      if (me) {
+        ip = vn.vip ? (vn.vip + (vn.prefix ? '/' + vn.prefix : '')) : '';
+      } else if (pi && pi.ip && pi.ip !== '0.0.0.0') {
+        ip = pi.ip + '/' + (pi.prefix_length || 24);
+      } else if (vn.peers) {
+        for (const k of Object.keys(vn.peers)) { if (vn.peers[k] === n.machine_id) { ip = k; break; } }
+      }
+      let ipCell = ip ? `<span class="mono">${esc(ip)}</span>` : '<span class="muted">—</span>';
+      if (delay !== undefined && delay !== null) {
+        ipCell += delay < 0 ? ' <span class="bad-txt">不通</span>' : ` <span class="ok-txt">${delay}ms</span>`;
+      }
+      // 代理转发：C# Socks5Info（socks5://wan:port + 运行/停）
+      let skCell = '<span class="muted">—</span>';
+      if (sk && sk.Port) {
+        const host = (sk.Wan && sk.Wan !== '0.0.0.0') ? sk.Wan : (n.ip ? String(n.ip).split(':')[0] : '');
+        skCell = `<span class="mono">socks5://${esc(host)}:${sk.Port}</span>`
+          + (sk.Status === 2 ? ' <span class="badge badge-green">运行</span>' : ' <span class="badge badge-gray">停</span>');
+      }
+      // 显示项：转发(n)（对端 TuntapInfo.Forwards 条数）/ 本机转发项
+      const fcount = me ? myFwd : (pi ? (pi.forwards || 0) : 0);
+      const fwdCell = `<span class="muted">转发(${fcount}) / 内网穿透(—)</span>`;
+      // 操作：参考 C# 管理端——行内只留一个「操作 ▾」，其余（打洞/改名/设默认中继/转发/SOCKS5/虚拟网卡/…）进弹窗
+      const ops = `<button class="btn btn-secondary btn-sm" onclick="openDevice('${esc(n.machine_id)}')">操作 ▾</button>`;
+      html += `<tr><td>${devCell}</td><td class="mono">${esc(n.version || '')}</td><td>${netCell}</td>`
+        + `<td>${ipCell}</td><td>${skCell}</td><td>${fwdCell}</td><td style="text-align:right">${ops}</td></tr>`;
+    }
+    html += '</table>';
+  }
+  html += '</div>';
+
+  html += '<div class="card"><div class="section-title">当前隧道连接（点对端打洞成功后出现）</div>';
+  if (!conns.length) html += '<div class="empty-state"><div class="empty-icon">🔗</div>暂无隧道连接：在设备列表点「打洞」或到「打洞连接」页输入对端机 ID</div>';
   else {
     html += '<table class="svc-table"><tr><th>对端</th><th>传输</th><th>协议</th><th>对端地址</th><th>KCP / FEC</th></tr>';
     for (const c of conns) {
@@ -299,23 +359,98 @@ function renderOverview() {
     html += '</table>';
   }
   html += '</div>';
-
-  html += '<div class="card"><div class="section-title">同组设备（信令名单）</div>';
-  if (!names.length) html += '<div class="empty-state"><div class="empty-icon">👥</div>名单为空（未登录信令或无同组设备）</div>';
-  else {
-    html += '<table class="svc-table"><tr><th>机 ID</th><th>名称</th><th>状态</th><th style="text-align:right">操作</th></tr>';
-    for (const n of names) {
-      const me = n.machine_id === s.machine_id;
-      html += `<tr><td class="svc-name mono">${esc(n.machine_id)}${me ? ' <span class="badge badge-gray">本机</span>' : ''}</td>`
-        + `<td>${esc(n.machine_name || '')}</td>`
-        + `<td>${n.online ? '<span class="badge badge-green">在线</span>' : '<span class="badge badge-gray">离线</span>'}</td>`
-        + `<td style="text-align:right">${(!me && n.online)
-          ? `<button class="btn btn-primary btn-sm" onclick="doConnect('${esc(n.machine_id)}')">打洞</button>` : ''}</td></tr>`;
-    }
-    html += '</table>';
-  }
-  html += '</div>';
   $('panel-overview').innerHTML = html;
+}
+
+/* 设备列表操作：改名（C# SignInApiController.SetName → /api/signin/setname）、设为默认中继（relay syncdefault） */
+async function renameDevice(id) {
+  const cur = ((statusData._list || []).find(n => n.machine_id === id) || {}).machine_name || '';
+  const v = await dlgPrompt('修改设备名', '输入新的设备名称（对方在线时由服务端转发 4 SetNameForward → 3 SetName）：', { value: cur, placeholder: '设备名' });
+  if (v === null || v === undefined) return;
+  const j = await api('/api/signin/setname', { method: 'POST', body: JSON.stringify({ id: id, name: (v || '').trim(), avatar: '' }) });
+  if (j && j.ok) { toast('已改名', 'success'); loadStatus(); }
+  else { toast('改名失败：' + ((j && j.error) || '未知原因'), 'error'); }
+}
+async function setDefaultRelay(id) {
+  const j = await api('/api/relay/syncdefault', { method: 'POST', body: JSON.stringify({ Ids: [], Data: { Key: id, Value: 1 } }) });
+  if (j && j.ok) { toast('已设为默认中继节点', 'success'); loadRelay(); }
+  else { toast('设置失败：' + ((j && j.error) || '未知原因'), 'error'); }
+}
+
+/* ── 设备操作弹窗（参考 C# 管理端行内「操作」弹窗：子页签在弹窗内切换，不占导航） ── */
+const devCtx = { open: false, peer: '', tab: '' };
+const DEV_TABS = [
+  { k: 'connect', label: '🔗 打洞连接' },
+  { k: 'forward', label: '🔀 端口转发' },
+  { k: 'socks5', label: '🧦 SOCKS5' },
+  { k: 'vnet', label: '🕸 虚拟网卡' },
+  { k: 'portmap', label: '🚪 端口映射' },
+  { k: 'relay', label: '🛰 中继节点' },
+  { k: 'flow', label: '📈 流量统计' }
+];
+function openDevice(id) {
+  devCtx.open = true; devCtx.peer = id || '';
+  const dev = ((statusData && statusData._list) || []).find(n => n.machine_id === id) || {};
+  $('dev-title').textContent = '操作 · ' + (((dev.machine_name || '').trim()) || id || '设备');
+  $('dev-overlay').classList.remove('hidden');
+  switchDevTab('connect');
+}
+function closeDevice() {
+  const main = document.querySelector('main');
+  const body = $('dev-body');
+  while (body.firstChild) { const c = body.firstChild; if (c.classList) c.classList.remove('active'); main.appendChild(c); }
+  $('dev-overlay').classList.add('hidden');
+  devCtx.open = false; devCtx.peer = '';
+  switchPanel('overview');
+}
+function renderDevTabs() {
+  let html = '';
+  for (const t of DEV_TABS) {
+    html += `<button class="btn btn-ghost btn-sm${devCtx.tab === t.k ? ' active' : ''}" onclick="switchDevTab('${t.k}')">${t.label}</button>`;
+  }
+  $('dev-tabs').innerHTML = html;
+}
+function devQuickHtml() {
+  const id = devCtx.peer || '';
+  const me = id === ((statusData || {}).machine_id || '');
+  const dev = ((statusData && statusData._list) || []).find(n => n.machine_id === id) || {};
+  let h = '<span class="muted">当前设备：</span><span class="mono">' + esc(id || '（未选）') + '</span>';
+  if (!me && dev.connected) h += ` <button class="btn btn-primary btn-sm" onclick="doConnect('${esc(id)}')">打洞</button>`;
+  if (dev.connected) h += ` <button class="btn btn-ghost btn-sm" onclick="renameDevice('${esc(id)}')">改名</button>`;
+  if (!me && id) h += ` <button class="btn btn-ghost btn-sm" onclick="setDefaultRelay('${esc(id)}')">设为默认中继</button>`;
+  h += ' <span class="muted">（子页签为全局面板，尚未按设备过滤）</span>';
+  return h;
+}
+document.addEventListener('keydown', function (e) {
+  const dv = $('dev-overlay');
+  if (!dv || dv.classList.contains('hidden')) return;
+  const dlg = $('dlg-overlay');
+  if (dlg && !dlg.classList.contains('hidden')) return;
+  if (e.key === 'Escape') closeDevice();
+});
+
+function switchDevTab(tab) {
+  devCtx.tab = tab;
+  const main = document.querySelector('main');
+  const body = $('dev-body');
+  // 把上个子页签的 panel 挪回 main，再把本次的要的 panel 挪进来
+  while (body.firstChild) { const c = body.firstChild; if (c.classList) c.classList.remove('active'); main.appendChild(c); }
+  const el = document.getElementById('panel-' + tab);
+  if (el) { el.classList.add('active'); body.appendChild(el); }
+  curPanel = tab;
+  renderDevTabs();
+  refreshDevTab();
+}
+function refreshDevTab() {
+  if (!token || !devCtx.open) return;
+  const q = $('dev-quick'); if (q) q.innerHTML = devQuickHtml();
+  const tab = devCtx.tab;
+  if (tab === 'connect' || tab === 'socks5') loadStatus(true);
+  else if (tab === 'forward') loadForwards();
+  else if (tab === 'vnet') loadVnet();
+  else if (tab === 'portmap') renderPortmap();
+  else if (tab === 'relay') loadRelay();
+  else if (tab === 'flow') loadFlows();
 }
 
 /* ── 打洞连接 ──────────────────────────────────────────── */

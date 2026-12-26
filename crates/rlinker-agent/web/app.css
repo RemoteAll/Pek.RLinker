@@ -359,6 +359,14 @@ html.light .ai-msg pre{background:rgba(0,0,0,0.05)}
 .modal-body{font-size:13px;color:var(--text-secondary);line-height:1.6}
 .modal-body input[type=text],.modal-body input[type=password]{width:100%;margin-top:10px}
 .modal-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:20px}
+
+/* 设备操作弹窗（参考 C# 管理端「操作」弹窗）：低于通用对话框(dlg-overlay) 10000，高于页面 */
+.modal-mask.dev-mask{z-index:9990}
+.modal-mask .modal-box.dev-box{max-width:min(1180px,95vw);width:min(1180px,95vw);max-height:90vh;display:flex;flex-direction:column}
+.dev-tabs{display:flex;gap:6px;flex-wrap:wrap;margin:4px 0 12px}
+.dev-tabs .btn.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+.dev-body{flex:1;min-height:0;overflow:auto}
+.dev-quick{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px;font-size:12px}
 #dlg-ok.danger{background:var(--red);border-color:var(--red)}
 .err{color:var(--red);font-size:12px;min-height:16px;margin-top:8px}
 .muted{color:var(--text-tertiary)}

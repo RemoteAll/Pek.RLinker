@@ -17,7 +17,7 @@
 
     可选参数（仅 start/restart 生效；给了就写回配置文件）：
         -MachineId <id>     机 ID（默认 本机计算机名）
-        -Server <ip>        信令服务器地址（单机/首台默认 127.0.0.1；多机填服务端 IP）
+        -Server <ip>        信令服务器地址（纯客户端包默认线上 120.79.187.148；整包/本机自带服务端默认 127.0.0.1）
         -ControlPort <p> / -BeaconPort <p> / -WebPort <p>
         -WebUser <u> / -WebPassword <p>
         -NoTls              关闭面板 HTTPS（只跑明文 HTTP）
@@ -159,7 +159,9 @@ function New-Config {
         machine_id     = $(if ($MachineId) { $MachineId } else { $env:COMPUTERNAME })
         machine_name   = ''
         group_id       = $(if ($Group) { $Group } else { 'default' })
-        server_host    = $(if ($Server) { $Server } else { '127.0.0.1' })
+        # 信令服务器：纯客户端包（无 rlinker-signal.exe）默认连线上 120.79.187.148；
+        # 整包/本机自带服务端默认 127.0.0.1（-Server 仍可覆盖）
+        server_host    = $(if ($Server) { $Server } elseif (Test-Path (Join-Path $BinDir 'rlinker-signal.exe')) { '127.0.0.1' } else { '120.79.187.148' })
         control_port   = $(if ($ControlPort -gt 0) { $ControlPort } else { 61802 })
         beacon_port    = $(if ($BeaconPort -gt 0) { $BeaconPort } else { 61803 })
         web_port       = $(if ($WebPort -gt 0) { $WebPort } else { 61804 })

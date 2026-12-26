@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Pek.RLinker 管理面板</title>
-<link rel="stylesheet" href="/assets/app.css?v=1">
+<link rel="stylesheet" href="/assets/app.css?v=2">
 </head>
 <body>
 
@@ -35,15 +35,8 @@
 </header>
 
 <nav id="nav-bar" class="glass">
-<a data-panel="overview" class="active">📊 概览</a>
-<a data-panel="connect">🔗 打洞连接</a>
-<a data-panel="forward">🔀 端口转发</a>
-<a data-panel="socks5">🧦 SOCKS5</a>
-<a data-panel="vnet">🕸 虚拟网卡</a>
-<a data-panel="portmap">🚪 端口映射</a>
-<a data-panel="relay">🛰 中继节点</a>
-<a data-panel="flow">📈 流量统计</a>
-<a data-panel="config">⚙ 配置</a>
+ <a data-panel="overview" class="active">🏠 首页</a>
+ <a data-panel="config">⚙ 配置</a>
 </nav>
 
 <main>
@@ -72,8 +65,21 @@
 </div>
 </div>
 
+<!-- 设备操作弹窗（参考 C# 管理端「操作」弹窗：子页签在弹窗内切换；不占导航菜单） -->
+<div id="dev-overlay" class="modal-mask dev-mask hidden">
+<div class="modal-box dev-box">
+<div class="modal-head"><h3 id="dev-title">设备操作</h3></div>
+<div class="dev-tabs" id="dev-tabs"></div>
+<div class="dev-quick" id="dev-quick"></div>
+<div class="modal-body dev-body" id="dev-body"></div>
+<div class="modal-actions">
+<button class="btn btn-secondary" onclick="closeDevice()">关闭</button>
+</div>
+</div>
+</div>
+
 <div id="toast" class="toast"></div>
 
-<script src="/assets/app.js?v=1"></script>
+<script src="/assets/app.js?v=2"></script>
 </body>
 </html>
