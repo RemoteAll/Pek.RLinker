@@ -262,7 +262,8 @@ function renderHeader() {
   const s = statusData || {};
   $('status-dot-header').className = 'dot ' + (s.connected ? 'on' : 'off');
   $('header-meta').textContent = (s.machine_id ? ('本机 ' + s.machine_id + ' · ') : '')
-    + (s.connected ? ('已连接 ' + (s.server || '')) : '未连接信令');
+    + (s.connected ? ('已连接 ' + (s.server || '')) : '未连接信令')
+    + ' · 程序 v' + (s.app_version || '?') + ' · 协议 ' + (s.protocol_version || '?');
 }
 function renderOverview() {
   const s = statusData || {};
@@ -699,6 +700,8 @@ async function loadConfig() {
   if (!j || curPanel !== 'config') return;
   $('cfg-host').value = j.server_host || '';
   $('cfg-cport').value = j.control_port || '';
+  $('cfg-host1').value = j.server_host1 || '';
+  $('cfg-hosts').value = (j.server_hosts || []).join(',');
   $('cfg-bport').value = j.beacon_port || '';
   $('cfg-mid').value = j.machine_id || '';
   $('cfg-mname').value = j.machine_name || '';
@@ -708,6 +711,9 @@ async function loadConfig() {
   $('cfg-superpwd').value = j.super_password || '';
   $('cfg-userid').value = j.userid || '';
   $('cfg-avatar').value = j.avatar || '';
+  $('cfg-onlynode').checked = !!j.only_node;
+  $('cfg-relaynode').value = j.relay_default_node_id || '';
+  $('cfg-relayproto').value = j.relay_default_protocol != null ? j.relay_default_protocol : 0;
   $('cfg-kcp').checked = !!j.kcp;
   $('cfg-fec').checked = !!j.fec;
   $('cfg-relay').checked = !!j.relay;
@@ -726,6 +732,8 @@ function renderConfig() {
     <div class="row-2">
       <div class="form-group"><label>信令服务器地址（IP 或域名）</label><input id="cfg-host" type="text" placeholder="如 1.2.3.4"></div>
       <div class="form-group"><label>控制端口（默认 61802）</label><input id="cfg-cport" type="number" placeholder="61802"></div>
+      <div class="form-group"><label>备用信令地址 2（server_host1；主地址连不上时试它）</label><input id="cfg-host1" type="text" placeholder="如 backup.example.com 或 1.2.3.5:61802"></div>
+      <div class="form-group"><label>更多备用地址（逗号分隔，可空）</label><input id="cfg-hosts" type="text" placeholder="如 1.2.3.5:61802,b.example.com"></div>
       <div class="form-group"><label>信标端口（默认 61803）</label><input id="cfg-bport" type="number" placeholder="61803"></div>
     </div>
     <div class="row-2">
@@ -737,6 +745,9 @@ function renderConfig() {
       <div class="form-group"><label>超级口令 password（super_password）</label><input id="cfg-superpwd" type="text"></div>
       <div class="form-group"><label>用户 ID（userid，可选；白名单/额度按它分配）</label><input id="cfg-userid" type="text"></div>
       <div class="form-group"><label>头像（avatar，可选）</label><input id="cfg-avatar" type="text"></div>
+      <div class="form-group"><label>默认中继节点 ID（relay_default_node_id，可空）</label><input id="cfg-relaynode" type="text"></div>
+      <div class="form-group"><label>默认中继协议（relay_default_protocol，0=None 1=Tcp 2=Udp）</label><input id="cfg-relayproto" type="number" placeholder="0"></div>
+      <div class="form-group"><label><input id="cfg-onlynode" type="checkbox"> 仅中继节点模式（only_node，C# ConfigClientInfo.OnlyNode）</label></div>
     </div>
     <div class="form-group"><label><input id="cfg-kcp" type="checkbox"> UDP 隧道启用 KCP 可靠层</label></div>
     <div class="form-group"><label><input id="cfg-fec" type="checkbox"> UDP 隧道启用块级 FEC（优先于 KCP）</label></div>
@@ -768,6 +779,8 @@ async function saveConfig() {
   const body = {
     server_host: ($('cfg-host').value || '').trim(),
     control_port: Number(($('cfg-cport').value || '0')),
+    server_host1: ($('cfg-host1').value || '').trim(),
+    server_hosts: ($('cfg-hosts').value || '').split(',').map(s => s.trim()).filter(s => s),
     beacon_port: Number(($('cfg-bport').value || '0')),
     machine_id: ($('cfg-mid').value || '').trim(),
     machine_name: ($('cfg-mname').value || '').trim(),
@@ -777,6 +790,9 @@ async function saveConfig() {
     super_password: $('cfg-superpwd').value,
     userid: ($('cfg-userid').value || '').trim(),
     avatar: ($('cfg-avatar').value || '').trim(),
+    only_node: $('cfg-onlynode').checked,
+    relay_default_node_id: ($('cfg-relaynode').value || '').trim(),
+    relay_default_protocol: Number(($('cfg-relayproto').value || '0')),
     kcp: $('cfg-kcp').checked, fec: $('cfg-fec').checked,
     relay: $('cfg-relay').checked, relay_only: $('cfg-relayonly').checked,
     web_tls: $('cfg-tls').checked,

@@ -34,6 +34,8 @@ fn parse_args() -> AgentConfig {
         group_id: "default".to_string(),
         server_host: "127.0.0.1".to_string(),
         control_port: 61802,
+        server_host1: String::new(),
+        server_hosts: Vec::new(),
         beacon_port: 61803,
         web_port: 61804,
         // 面板 HTTPS（自签证书）：默认关；`--web-tls` 或面板「配置」页开
@@ -54,6 +56,9 @@ fn parse_args() -> AgentConfig {
         group_password: String::new(),
         userid: String::new(),
         avatar: String::new(),
+        only_node: false,
+        relay_default_node_id: String::new(),
+        relay_default_protocol: 0,
     };
     // 运行期配置（面板「保存配置」写的 `rlinker-agent.config.json`，exe 同目录）：
     // 先读文件作默认，下面的命令行参数再覆盖（对齐 C# 启动时读配置 + 命令行优先）。
@@ -159,6 +164,13 @@ fn parse_update_cli() -> UpdateCli {
         }
     }
     cli
+}
+
+async fn resolve_ep(host: &str, port: u16) -> Option<SocketAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(SocketAddr::new(ip, port));
+    }
+    tokio::net::lookup_host((host, port)).await.ok()?.next()
 }
 
 async fn resolve_ip(host: &str) -> Option<IpAddr> {
@@ -462,8 +474,12 @@ async fn main() -> anyhow::Result<()> {
     socks5_proxy.set_flow_stats(flow_socks5.clone());
     let state = Arc::new(AppState {
         config: Mutex::new(config.clone()),
-        // C# `IRelayClientStore`（`DefaultNodeId` 默认空 / `DefaultProtocol` 默认 `None`=0）
-        relay_default: Mutex::new((String::new(), 0u8)),
+        // C# `IRelayClientStore`（`DefaultNodeId` / `DefaultProtocol`）：
+        // 持久化在 `rlinker-agent.config.json`，启动时从配置载入
+        relay_default: Mutex::new((
+            config.relay_default_node_id.clone(),
+            config.relay_default_protocol,
+        )),
         // C# `RelayClientTestTransfer`：`Nodes` 缓存 + `lastTicksManager`（构造即 tick → 首轮必刷新）
         relay_nodes: Mutex::new(Vec::new()),
         relay_subscribe_ms: std::sync::atomic::AtomicU64::new(
@@ -581,15 +597,7 @@ async fn main() -> anyhow::Result<()> {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-            // 信令地址每次重取：面板「配置」页改地址/端口后（热切换）本轮重试就用新地址
-            let try_addr = state
-                .signin_ctx
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|c| c.control_addr)
-                .unwrap_or(control_addr);
-            // 配置每次重取（面板「配置」页改过分组/口令/机 ID 时，本轮重试就用新值；C# 每次登录现读 store）
+            // 配置每次重取（面板「配置」页改过分组/口令/机 ID/地址时，本轮重试就用新值；C# 每次登录现读 store）
             let cur = state.config.lock().unwrap().clone();
             let cur_name = if cur.machine_name.trim().is_empty() {
                 rlinker_rt::sys_id::hostname()
@@ -625,27 +633,50 @@ async fn main() -> anyhow::Result<()> {
                 version: rlinker_core::signin_signal::APP_VERSION.to_string(),
                 args,
             };
-            match signal.dial_login(try_addr, &sign_info).await {
-                // C# `SignInClientTransfer.SignIn2Server`：`signInClientStore.SetId(signResp.MachineId)`
-                Ok(resp) => {
-                    if !resp.machine_id.is_empty() && resp.machine_id != config.machine_id {
-                        log::info!(
-                            "服务端分配本机唯一 ID：{}（原配置：{:?}）",
-                            resp.machine_id,
-                            config.machine_id
-                        );
-                        config.machine_id = resp.machine_id.clone();
+            // C# `SignInClientTransfer.SignInTask` 未连接分支：按 `[Host, Host1, ..Hosts]` 顺序试，
+            // 解析/连接/登录任一失败 → 换下一个候选；全部失败 → 等 10s 再来
+            let mut ok = false;
+            for (h, p) in web::signin_endpoints(&cur) {
+                let Some(addr) = resolve_ep(&h, p).await else {
+                    log::warn!("信令地址 {h}:{p} 解析失败，尝试下一个候选");
+                    continue;
+                };
+                match signal.dial_login(addr, &sign_info).await {
+                    // C# `SignInClientTransfer.SignIn2Server`：`signInClientStore.SetId(signResp.MachineId)`
+                    Ok(resp) => {
+                        if !resp.machine_id.is_empty() && resp.machine_id != config.machine_id {
+                            log::info!(
+                                "服务端分配本机唯一 ID：{}（原配置：{:?}）",
+                                resp.machine_id,
+                                config.machine_id
+                            );
+                            config.machine_id = resp.machine_id.clone();
+                        }
+                        // C# `clientSignInState.SignInHost = host`：记下实际连上的地址（ReSignIn 用它）
+                        if let Some(ctx) = state.signin_ctx.lock().unwrap().as_mut() {
+                            ctx.control_addr = addr;
+                        }
+                        if addr != control_addr {
+                            log::info!("已连上备用信令地址 {addr}（主地址 {control_addr} 不可达）");
+                        }
+                        ok = true;
+                        break;
                     }
-                    break;
-                }
-                Err(e) => {
-                    log::warn!(
-                        "连接信令服务 {try_addr} 失败（第 {attempt} 次）：{e}；{}s 后重试",
-                        SIGNIN_RETRY_INTERVAL.as_secs()
-                    );
-                    tokio::time::sleep(SIGNIN_RETRY_INTERVAL).await;
+                    Err(e) => {
+                        log::warn!(
+                            "连接信令服务 {addr} 失败（第 {attempt} 次）：{e}；尝试下一个候选"
+                        );
+                    }
                 }
             }
+            if ok {
+                break;
+            }
+            log::warn!(
+                "本轮所有信令候选地址都连不上（第 {attempt} 次）；{}s 后重试",
+                SIGNIN_RETRY_INTERVAL.as_secs()
+            );
+            tokio::time::sleep(SIGNIN_RETRY_INTERVAL).await;
         }
     }
     // C# `SignInClientTransfer.SignIn2Server`：`signInClientStore.SetId(signResp.MachineId)` 后
@@ -692,9 +723,9 @@ async fn main() -> anyhow::Result<()> {
     state.super_.store(is_super, std::sync::atomic::Ordering::SeqCst);
 
     // C# `SignInClientTransfer.SignInTask`（`SetIntervalLong(..., 10000)`）：
-    // 已连接 → `Exp()`（续期，回 `Hosts`；本项目恒空）；**未连接 → 重新 `SignIn`**
-    // （C# `clientSignInState.Connected == false` 分支；本项目只有一个信令地址 → `resign_in`，
-    //   它失败时自己在后台每 10s 重试，`resign_retrying` 防重复 spawn）
+    // - 未连接 → 重新 `SignIn`（`resign_in`：失败时它自己在后台每 10s 重试，`resign_retrying` 防叠）
+    // - 已连接 → `Exp()`（续期；C# `Exp` 只在连的是主服 `SignInHost == Server.Host` 时把服务端下发的
+    //   `Hosts` 写回配置）+ `TestHost(Server.Host)`：当前不是主服、主服 5s 内能连 → `SignIn(Server.Host)` 切回主服
     {
         let st = state.clone();
         let sig = signal.clone();
@@ -713,9 +744,69 @@ async fn main() -> anyhow::Result<()> {
                     continue;
                 }
                 st.connected.store(true, std::sync::atomic::Ordering::SeqCst);
+                // 主服地址（C# `Server.Host` + `control_port`）
+                let cur = st.config.lock().unwrap().clone();
+                let primary = resolve_ep(cur.server_host.trim(), cur.control_port).await;
+                let cur_addr = st
+                    .signin_ctx
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|c| c.control_addr);
+                let on_primary = primary.is_some() && cur_addr == primary;
+                // C# `Exp()`：续期 + （在主服时）把服务端 `Config.Hosts` 写回 `Hosts`
                 let hosts = sig.signin_exp().await;
-                if !hosts.is_empty() {
-                    log::info!("Exp 回备用信令地址（Hosts）：{hosts:?}");
+                if !hosts.is_empty() && on_primary {
+                    let changed = {
+                        let mut c = st.config.lock().unwrap();
+                        if c.server_hosts == hosts {
+                            None
+                        } else {
+                            c.server_hosts = hosts.clone();
+                            Some(c.clone())
+                        }
+                    };
+                    if let Some(snap) = changed {
+                        match web::save_agent_config(&snap) {
+                            Ok(_) => log::info!("Exp 回备用信令地址（Hosts）已写入配置：{hosts:?}"),
+                            Err(e) => log::warn!("Exp 回备用信令地址写配置失败：{e}"),
+                        }
+                    }
+                } else if !hosts.is_empty() {
+                    log::info!("Exp 回备用信令地址（Hosts，当前非主服连接不写入）：{hosts:?}");
+                }
+                // C# `TestHost(Server.Host)`：已在主服 → 不测；否则 5s 内能 TCP 连上主服就切回
+                if on_primary {
+                    continue;
+                }
+                let Some(primary) = primary else {
+                    log::warn!(
+                        "主信令地址 {}:{} 解析失败（TestHost 跳过）",
+                        cur.server_host,
+                        cur.control_port
+                    );
+                    continue;
+                };
+                let reachable = matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        tokio::net::TcpStream::connect(primary)
+                    )
+                    .await,
+                    Ok(Ok(_))
+                );
+                if !reachable {
+                    continue;
+                }
+                log::info!(
+                    "主信令 {primary} 已可连，切回主服（C# TestHost → SignIn(Server.Host)）"
+                );
+                if let Some(ctx) = st.signin_ctx.lock().unwrap().as_mut() {
+                    ctx.control_addr = primary;
+                }
+                match st.resign_in().await {
+                    Ok(id) => log::info!("切回主服登录成功：machine_id={id}"),
+                    Err(e) => log::warn!("切回主服登录失败：{e}"),
                 }
             }
         });
@@ -1868,6 +1959,16 @@ async fn main() -> anyhow::Result<()> {
                         match rlinker_core::relay_signal::parse_kv_protocol_payload(&info.data) {
                             Ok((key, protocol)) => {
                                 *state.relay_default.lock().unwrap() = (key.clone(), protocol);
+                                // 写回 `rlinker-agent.config.json`（C# `RelayClientStore.DefaultNodeId/DefaultProtocol` 在 client.json）
+                                let snap = {
+                                    let mut c = state.config.lock().unwrap();
+                                    c.relay_default_node_id = key.clone();
+                                    c.relay_default_protocol = protocol;
+                                    c.clone()
+                                };
+                                if let Err(e) = web::save_agent_config(&snap) {
+                                    log::warn!("ConfigSync RelayDefault 写配置失败：{e}");
+                                }
                                 log::info!(
                                     "配置同步 ConfigSync：RelayDefault → node_id={key} protocol={protocol}"
                                 );

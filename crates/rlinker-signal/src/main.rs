@@ -269,6 +269,8 @@ async fn main() -> anyhow::Result<()> {
     // 中继节点身份/主密钥（C# `RelayServerConfigInfo.{NodeId,Name,MasterKey}`）：
     // 持久化在配置里，重启后 shareKey 不变（之前每次启动随机 → 主控/客户端导入的 key 一重启就失效）
     state.set_relay_identity(&cfg.relay_node_id, &cfg.relay_name, &cfg.relay_master_key);
+    // C# `ConfigServerInfo.Hosts`（`17 Exp` 下发给客户端的备用信令地址）
+    state.set_hosts(cfg.hosts.clone());
     state.set_white_list_config(&cfg.wlist_type, &cfg.wlist_value);
     // SQLite 持久化（C# 用一个 LiteDB `configs/db.db`；这里一个 SQLite 文件，走 Pek.RCode）。
     // 空串 → 用默认路径 `signal.db`（不提供「关闭持久化」开关）

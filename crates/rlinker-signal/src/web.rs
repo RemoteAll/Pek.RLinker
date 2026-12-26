@@ -269,10 +269,14 @@ where
             .collect::<Vec<_>>();
         let body = serde_json::json!({
             "ok": true,
+            // 程序包版本（Cargo `0.1.0`） vs 协议版本（= `APP_VERSION` = C# `VersionHelper.Version` `v2.0.22`）
+            "app_version": env!("CARGO_PKG_VERSION"),
+            "protocol_version": rlinker_core::signin_signal::APP_VERSION,
             "host": cfg.host,
             "control_port": cfg.control_port,
             "beacon_port": cfg.beacon_port,
             "relay_port": cfg.relay_port,
+            "hosts": cfg.hosts,
             "relay_node_id": relay_id.0,
             "relay_name": relay_id.1,
             "relay_master_key": relay_id.2,
@@ -335,6 +339,7 @@ where
             &saved_cfg.relay_name,
             &saved_cfg.relay_master_key,
         );
+        web.state.set_hosts(saved_cfg.hosts.clone());
         if !saved_cfg.web_password.trim().is_empty() {
             let user = if saved_cfg.web_user.trim().is_empty() {
                 "admin".to_string()
@@ -453,6 +458,15 @@ fn apply_config_patch(cfg: &mut SignalConfig, v: &serde_json::Value) {
         if (1..=65535).contains(&p) {
             cfg.beacon_port = p as u16;
         }
+    }
+    if let Some(arr) = v.get("hosts").and_then(|x| x.as_array()) {
+        // C# `ConfigServerInfo.Hosts`（备用信令地址，`17 Exp` 下发）
+        cfg.hosts = arr
+            .iter()
+            .filter_map(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
     }
     if let Some(p) = v.get("relay_port").and_then(|x| x.as_u64()) {
         if p <= 65535 {

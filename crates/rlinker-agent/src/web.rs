@@ -27,6 +27,12 @@ pub struct AgentConfig {
     pub group_id: String,
     pub server_host: String,
     pub control_port: u16,
+    /// C# `SignInClientServerInfo.Host1`（第二信令地址；登录失败时依次尝试）
+    #[serde(default)]
+    pub server_host1: String,
+    /// C# `SignInClientServerInfo.Hosts`（更多备用地址；`17 Exp` 也会改写它，持久化）
+    #[serde(default)]
+    pub server_hosts: Vec<String>,
     pub beacon_port: u16,
     pub web_port: u16,
     /// 面板 HTTPS（自签证书；**同一端口**同时接受 `http://` 与 `https://`，见 `serve()`）
@@ -68,6 +74,15 @@ pub struct AgentConfig {
     /// C# `SignInClientStore.Avatar`（登录 args `avatar`）
     #[serde(default)]
     pub avatar: String,
+    /// C# `ConfigClientInfo.OnlyNode`（仅中继节点模式；C# 在配置导出时用它决定是否带 ApiPassword）
+    #[serde(default)]
+    pub only_node: bool,
+    /// C# `RunningConfigInfo.Relay.DefaultNodeId`（`IRelayClientStore.DefaultNodeId`）
+    #[serde(default)]
+    pub relay_default_node_id: String,
+    /// C# `RunningConfigInfo.Relay.DefaultProtocol`（`TunnelProtocolType`，`None = 0`）
+    #[serde(default)]
+    pub relay_default_protocol: u8,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2452,6 +2467,26 @@ where
                     if let Some(s) = v.get("avatar").and_then(|x| x.as_str()) {
                         cfg.avatar = s.trim().to_string();
                     }
+                    if let Some(s) = v.get("server_host1").and_then(|x| x.as_str()) {
+                        cfg.server_host1 = s.trim().to_string();
+                    }
+                    if let Some(arr) = v.get("server_hosts").and_then(|x| x.as_array()) {
+                        cfg.server_hosts = arr
+                            .iter()
+                            .filter_map(|x| x.as_str())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                    }
+                    if let Some(b) = v.get("only_node").and_then(|x| x.as_bool()) {
+                        cfg.only_node = b;
+                    }
+                    if let Some(s) = v.get("relay_default_node_id").and_then(|x| x.as_str()) {
+                        cfg.relay_default_node_id = s.trim().to_string();
+                    }
+                    if let Some(p) = v.get("relay_default_protocol").and_then(|x| x.as_u64()) {
+                        cfg.relay_default_protocol = p as u8;
+                    }
                     if let Some(p) = v.get("control_port").and_then(|x| x.as_u64()) {
                         if (1..=65535).contains(&p) {
                             cfg.control_port = p as u16;
@@ -2518,6 +2553,12 @@ where
                     return respond_json(&mut stream, 200, &msg.to_string()).await;
                 }
                 log::info!("配置已保存：{}", cfg_path.display());
+                // C# `IRelayClientStore`（`DefaultNodeId/DefaultProtocol`）：配置改了默认节点就同步到内存状态
+                {
+                    let c = state.config.lock().unwrap().clone();
+                    *state.relay_default.lock().unwrap() =
+                        (c.relay_default_node_id.clone(), c.relay_default_protocol);
+                }
                 // 面板账号热更新（已签发会话令牌保持有效；空口令不覆盖启动时随机生成的）
                 {
                     let c = state.config.lock().unwrap().clone();
@@ -2704,6 +2745,10 @@ where
             .collect::<Vec<_>>();
         let body = serde_json::json!({
             "machine_id": cfg.machine_id,
+            // 程序包版本（Cargo `0.1.0`） vs 协议版本（登录 `SignInfo.Version` / 登录 args `version`，
+            // = `APP_VERSION` = C# `VersionHelper.Version` `v2.0.22`；C# 服务端拒 `< v1.9.8`）
+            "app_version": env!("CARGO_PKG_VERSION"),
+            "protocol_version": rlinker_core::signin_signal::APP_VERSION,
             "connected": state.is_signal_connected(),
             "server": format!("{}:{}", cfg.server_host, cfg.control_port),
             "beacon_port": cfg.beacon_port,
@@ -3364,7 +3409,17 @@ where
         t.signal.config_sync184_forward(&info).await;
         let my_id = state.config.lock().unwrap().machine_id.clone();
         if ids.is_empty() || ids.iter().any(|x| x == &my_id) {
-            *state.relay_default.lock().unwrap() = (key, protocol);
+            *state.relay_default.lock().unwrap() = (key.clone(), protocol);
+            // C# `RelayClientStore.SetDefault* + Confirm()`：写回 `client.json`（这里 rlinker-agent.config.json）
+            let snap = {
+                let mut c = state.config.lock().unwrap();
+                c.relay_default_node_id = key;
+                c.relay_default_protocol = protocol;
+                c.clone()
+            };
+            if let Err(e) = save_agent_config(&snap) {
+                log::warn!("写回默认中继节点到配置失败：{e}");
+            }
         }
         return respond_json(&mut stream, 200, r#"{"ok":true}"#).await;
     }
@@ -7304,6 +7359,38 @@ pub(crate) fn agent_config_path() -> std::path::PathBuf {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")));
     dir.join("rlinker-agent.config.json")
+}
+
+/// 候选信令地址（C# `SignInClientTransfer.SignInTask`：`[Host, Host1, ..Hosts]`，空项跳过）。
+/// 返回 `(host, port)`：主地址用 `server_host` + `control_port`；备用项可写 `ip`/`域名`/`ip:port`（无端口用 `control_port`）。
+pub(crate) fn signin_endpoints(cfg: &AgentConfig) -> Vec<(String, u16)> {
+    fn parse_one(s: &str, default_port: u16) -> Option<(String, u16)> {
+        let s = s.trim();
+        if s.is_empty() {
+            return None;
+        }
+        match s.rsplit_once(':') {
+            Some((h, ps)) if !h.contains(':') => match ps.parse::<u16>() {
+                Ok(p) if p > 0 => Some((h.to_string(), p)),
+                _ => Some((s.to_string(), default_port)),
+            },
+            _ => Some((s.to_string(), default_port)),
+        }
+    }
+    let mut out: Vec<(String, u16)> = Vec::new();
+    let primary = cfg.server_host.trim();
+    if !primary.is_empty() {
+        out.push((primary.to_string(), cfg.control_port));
+    }
+    if let Some(e) = parse_one(&cfg.server_host1, cfg.control_port) {
+        out.push(e);
+    }
+    for h in &cfg.server_hosts {
+        if let Some(e) = parse_one(h, cfg.control_port) {
+            out.push(e);
+        }
+    }
+    out
 }
 
 /// 写运行期配置（pretty JSON，无 BOM）：面板「保存配置」与「登录后回写服务端分配的机 ID」共用。

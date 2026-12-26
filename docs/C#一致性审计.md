@@ -121,15 +121,24 @@
       面板展示 `shareKey/shareKeyManager` 并可改；
     - 改信令地址/端口 → `ReSignIn` 立即重连（C# 同），面板端口/HTTPS 仍需重启；
     - 客户端面板补 `userid`/`avatar`（对应 `SignInClientServerInfo.UserId` / `Client.Avatar`）。
-16. **配置面与 C# 相比仍差（第 127 步核实后如实列出，未做）**：
-    - 客户端 `Servers[]` 多地址（`Host/Host1/Hosts` 轮询 + C# `TestHost` 主服能连就切回）——本项目只有单一 `server_host`；
-    - 客户端 `ConfigClientInfo.OnlyNode`、`Relay{DefaultNodeId,DefaultProtocol}` 未落配置文件（`relay_default` 仅内存）；
+16. **配置面与 C# 相比仍差（第 127 步核实后如实列出；第 128 步已消掉前 2 条）**：
+    - ~~客户端 `Servers[]` 多地址（`Host/Host1/Hosts` 轮询 + C# `TestHost` 主服能连就切回）——本项目只有单一 `server_host`~~
+      ✅ 第 128 步：`server_host1` / `server_hosts` + `SignInTask` 候选轮询 + `TestHost`（TCP 5s）切回主服 + 服务端 `ConfigServerInfo.Hosts`
+      经 `17 Exp` 下发并写回配置（`signin_endpoints`）；
+    - ~~客户端 `ConfigClientInfo.OnlyNode`、`Relay{DefaultNodeId,DefaultProtocol}` 未落配置文件（`relay_default` 仅内存）~~
+      ✅ 第 128 步：`only_node` / `relay_default_node_id` / `relay_default_protocol` 写入 `rlinker-agent.config.json`，
+      `/api/relay/syncdefault` 与 `ConfigSync "RelayDefault"` 均持久化（C# `RelayClientStore.SetDefault* + Confirm()`）；
+      ★ 但 C# `OnlyNode` 唯一用途在 `ConfigApiController.GetConfig`（配置导出时决定 `Id` 是否新生成 / 是否带 `ApiPassword`），
+      本项目**没有移植 C# 的配置导出接口**，所以这里只做了字段与持久化，行为层未接；
     - C# 把 socks5 / forward / tunnel / tuntap / updater / wlist 各段配置都放在 `client.json` / `server.json`，
       本项目这些配置项多数只在内存或各自 `/api/*` 端点，未统一进 `rlinker-*.config.json`；
     - 服务端 `RelayServerNodeInfo` 其余属性（`Protocol/Connections/Bandwidth/DataEachMonth/DataRemain/Public/Url/Logo/DataMonth`）
       未做成面板可配（当前走转发消息 `2140/2141 Update` 与白名单）；`RelayServerNodeInfo.Url/Logo` 默认仍指 `linker.snltty.com`；
     - C# 的 `SignInClientGroupInfo.Id/Password` 在 Release 默认随机 Guid 并写盘；本项目 `group_id` 默认 `default`、`group_password` 默认空
-      （第 73 步已记录此偏差，未改）。
+      （第 73 步已记录此偏差，未改）；
+    - C# `SignInClientServerInfo` 是**多服务器数组**（`Servers[]`，每项自带 `Name/Host/Host1/Hosts/SuperKey/SuperPassword/UserId`），
+      本项目是单主地址 + 备用列表（`server_host` / `control_port` / `server_host1` / `server_hosts`），结构不等价；
+      `Servers[]` 数组形态未做。
 
 ## 三、待做（批 D 余项，按优先级）
 

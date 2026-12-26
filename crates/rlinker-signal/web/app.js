@@ -250,6 +250,7 @@ function renderOverview() {
     <div class="section-title">服务信息</div>
     <table class="svc-table">
       <tr><td class="svc-name">监听地址</td><td class="mono">${esc(s.host || '')}</td></tr>
+      <tr><td class="svc-name">程序版本 / 协议版本</td><td class="mono">v${esc(s.app_version || '')} / ${esc(s.protocol_version || '')}</td></tr>
       <tr><td class="svc-name">控制 / 信标</td><td class="mono">${s.control_port || ''} / ${s.beacon_port || ''}</td></tr>
       <tr><td class="svc-name">中继节点 / 穿透 HTTP</td><td class="mono">${s.relay_port || 0} / ${s.reverse_web_port || 0}${(s.relay_port || s.reverse_web_port) ? '' : '（关）'}</td></tr>
       <tr><td class="svc-name">中继节点 ID</td><td class="mono">${esc(s.relay_node_id || '')}</td></tr>
@@ -287,7 +288,7 @@ function renderOverview() {
   if (!online.length) {
     html += '<div class="empty-state"><div class="empty-icon">👥</div>暂无在线设备：等到客户端登录本服务端后出现</div>';
   } else {
-    html += '<table class="svc-table"><tr><th>机 ID</th><th>名称</th><th>分组</th><th>版本</th><th>登录时间</th></tr>';
+    html += '<table class="svc-table"><tr><th>机 ID</th><th>名称</th><th>分组</th><th>版本（协议 v2.0.22）</th><th>登录时间</th></tr>';
     for (const n of online.slice(0, 20)) {
       html += `<tr><td class="svc-name mono">${esc(n.machine_id)}</td><td>${esc(n.machine_name || '')}</td>`
         + `<td>${esc(n.group_id || '')}</td><td>${esc(n.version || '')}</td><td class="mono">${fmtTicks(n.last_sign_in)}</td></tr>`;
@@ -304,7 +305,7 @@ function renderNodes() {
   if (!nodes.length) {
     html += '<div class="empty-state"><div class="empty-icon">👥</div>暂无登录记录</div>';
   } else {
-    html += '<table class="svc-table"><tr><th>机 ID</th><th>名称</th><th>分组</th><th>版本</th><th>用户</th><th>状态</th><th>最后登录</th></tr>';
+    html += '<table class="svc-table"><tr><th>机 ID</th><th>名称</th><th>分组</th><th>版本（协议）</th><th>用户</th><th>状态</th><th>最后登录</th></tr>';
     for (const n of nodes) {
       html += `<tr><td class="svc-name mono">${esc(n.machine_id)}</td><td>${esc(n.machine_name || '')}</td>`
         + `<td>${esc(n.group_id || '')}</td><td>${esc(n.version || '')}</td><td class="mono">${esc(n.user_id || '')}</td>`
@@ -326,6 +327,7 @@ async function loadConfig() {
   $('cfg-host').value = j.host || '';
   $('cfg-cport').value = j.control_port || '';
   $('cfg-bport').value = j.beacon_port || '';
+  $('cfg-hosts').value = (j.hosts || []).join(',');
   $('cfg-relay-port').value = j.relay_port || 0;
   $('cfg-relay-nodeid').value = j.relay_node_id || '';
   $('cfg-relay-name').value = j.relay_name || '';
@@ -360,6 +362,7 @@ function renderConfig() {
       <div class="form-group"><label>监听地址（host）</label><input id="cfg-host" type="text" placeholder="0.0.0.0"></div>
       <div class="form-group"><label>控制端口（control_port，TCP/UDP）</label><input id="cfg-cport" type="number" placeholder="61802"></div>
       <div class="form-group"><label>信标 / STUN 端口（beacon_port，UDP+TCP）</label><input id="cfg-bport" type="number" placeholder="61803"></div>
+      <div class="form-group"><label>备用信令地址（hosts，逗号分隔；17 Exp 下发给客户端做备用候选）</label><input id="cfg-hosts" type="text" placeholder="如 1.2.3.4:61802,backup.example.com:61802"></div>
       <div class="form-group"><label>中继节点端口（relay_port，0=关）</label><input id="cfg-relay-port" type="number" placeholder="0"></div>
       <div class="form-group"><label>中继节点 ID（relay_node_id）</label><input id="cfg-relay-nodeid" type="text"></div>
       <div class="form-group"><label>中继节点名（relay_name）</label><input id="cfg-relay-name" type="text" placeholder="default"></div>
@@ -423,6 +426,7 @@ async function saveConfig() {
     host: ($('cfg-host').value || '').trim(),
     control_port: num('cfg-cport'),
     beacon_port: num('cfg-bport'),
+    hosts: ($('cfg-hosts').value || '').split(',').map(s => s.trim()).filter(s => s),
     relay_port: num('cfg-relay-port'),
     relay_node_id: ($('cfg-relay-nodeid').value || '').trim(),
     relay_name: ($('cfg-relay-name').value || '').trim(),

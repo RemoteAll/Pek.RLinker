@@ -1199,6 +1199,8 @@ pub struct SignalState {
     sign_in_enabled: Arc<std::sync::atomic::AtomicBool>,
     /// C# `SignInConfigServerInfo.Anonymous`（false 且非 super → `"need sign key and password"`）
     sign_in_anonymous: Arc<std::sync::atomic::AtomicBool>,
+    /// C# `ConfigServerInfo.Hosts`（`17 Exp` 回给客户端的备用信令地址表）
+    hosts: Arc<Mutex<Vec<String>>>,
 }
 
 impl Default for SignalState {
@@ -1268,7 +1270,17 @@ impl SignalState {
             // C# `Config.cs:62-63` 默认都是 true
             sign_in_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             sign_in_anonymous: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            hosts: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// C# `ConfigServerInfo.Hosts`（`17 Exp` 下发给客户端的备用信令地址）。
+    pub fn set_hosts(&self, hosts: Vec<String>) {
+        *self.hosts.lock().unwrap() = hosts;
+    }
+
+    pub fn hosts(&self) -> Vec<String> {
+        self.hosts.lock().unwrap().clone()
     }
 
     /// C# `ISignInServerStore.Enabled` / `.Anonymous` 两个开关（默认都 true，同 `Config.cs:62-63`）。
@@ -2808,13 +2820,13 @@ async fn handle_messenger(
             }
             SIGNIN_EXP => {
                 // C# `SignInServerMessenger.Exp`（17）：`signCaching.Exp(conn.Id)` 刷新 LastSignIn/LastTicks，
-                // 回 `signInStore.Hosts`（`string[]`，`server.json` 默认 `[]`）。
-                // 本项目暂无「代理/备用信令地址」配置 → 回空数组（`00000000`）。
+                // 回 `signInStore.Hosts`（`string[]`，= `ConfigServerInfo.Hosts`，默认 `[]`）。
                 if let Some(from) = &machine_id {
                     state.signs.exp(from);
                 }
+                let hosts = state.hosts();
                 let mut w = rlinker_core::memorypack::MpWriter::new();
-                w.strings(&[]);
+                w.strings(&hosts);
                 send_resp(reply, request_id, RESPONSE_CODE_OK, w.into_vec());
             }
             tunnel_messenger_ids::INFO_FORWARD => {

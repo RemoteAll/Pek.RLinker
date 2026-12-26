@@ -18,6 +18,8 @@ pub struct SignalConfig {
     pub control_port: u16,
     /// 信标 / STUN 端口 UDP+TCP（默认 61803）
     pub beacon_port: u16,
+    /// 备用信令地址（C# `ConfigServerInfo.Hosts`；`17 Exp` 下发给客户端，客户端存为 `Hosts` 候选）
+    pub hosts: Vec<String>,
     /// 中继节点监听端口（C# `Relay`；0 = 不启用）
     pub relay_port: u16,
     /// 中继节点 ID（C# `RelayServerConfigInfo.NodeId`，GUID 36 位大写；空 → 首次启动随机生成并落盘）
@@ -66,6 +68,7 @@ impl Default for SignalConfig {
             host: "0.0.0.0".to_string(),
             control_port: 61802,
             beacon_port: 61803,
+            hosts: Vec::new(),
             relay_port: 0,
             // 中继节点身份：C# 首次运行由 `Guid.NewGuid()` / `Guid.Md5()` 生成并写入 server.json；
             // 这里空串由 `load_or_init` 补随机值并落盘（重启不变，shareKey 稳定）

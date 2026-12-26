@@ -1,10 +1,13 @@
 ﻿param(
     [string]$Profile = 'fast',
-    [switch]$SkipLinux
+    [switch]$SkipLinux,
+    # 默认每次打包自动升 patch 版本（0.1.0 → 0.1.1）；不想升就传 -NoBump
+    [switch]$NoBump
 )
 # Pek.RLinker 打包：构建 + 组装 dist\win-x64 / dist\linux-x64 + 打 zip + 反向自检
 # 用法：.\tools\pack.ps1            （Windows fast + Linux 交叉）
 #       .\tools\pack.ps1 -SkipLinux （只打 Windows）
+#       .\tools\pack.ps1 -NoBump    （不自动升版本号）
 # 约束（配置文件不进发布包）：包里不得出现 rlinker-agent.config.json / Config\keys / *.db
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
@@ -12,8 +15,29 @@ Set-Location $root
 $art = Join-Path $root 'artifacts'
 New-Item -ItemType Directory -Force -Path $art | Out-Null
 
+# 版本号：默认每次打包自动升 patch（写回根 Cargo.toml 的 `[workspace.package] version` 与 src-tauri\Cargo.toml，
+# 这样 exe 里的 `CARGO_PKG_VERSION`（/api/status 的 app_version）、面板显示与 zip 名三者一致）。
+# 协议版本 `APP_VERSION`（v2.0.22，对齐 C#）不变。
 $verLine = Select-String -Path 'Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
 $ver = if ($verLine) { $verLine.Matches[0].Groups[1].Value } else { '0.0.0' }
+if (-not $NoBump) {
+    $parts = $ver.Split('.')
+    if ($parts.Length -ge 3) {
+        $newVer = "$($parts[0]).$($parts[1]).$([int]$parts[2] + 1)"
+        $pat = '(?m)^version\s*=\s*"' + [regex]::Escape($ver) + '"'
+        foreach ($f in @('Cargo.toml', 'src-tauri\Cargo.toml')) {
+            $fp = Join-Path $root $f
+            if (-not (Test-Path $fp)) { continue }
+            $t = [IO.File]::ReadAllText($fp)
+            $t2 = [regex]::Replace($t, $pat, ('version = "' + $newVer + '"'), 1)
+            if ($t2 -ne $t) {
+                [IO.File]::WriteAllText($fp, $t2, (New-Object System.Text.UTF8Encoding($false)))
+                Write-Output "PACK bump $f : $ver -> $newVer"
+            }
+        }
+        $ver = $newVer
+    }
+}
 Write-Output ("PACK version=$ver profile=$Profile")
 
 # 1) Windows 构建
