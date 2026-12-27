@@ -14,6 +14,8 @@ pub mod access_signal;
 pub mod action_signal;
 pub mod candidates;
 pub mod cidr;
+// 配置导出 / 组共享（C# `ConfigApiController` 纯逻辑，第 157 步）
+pub mod config_export;
 // 国家过滤（C# `linker.messenger.listen\CountryTransfer.cs` + `GeoRegistryInfo`，第 147 步）
 pub mod country;
 pub mod crypto;

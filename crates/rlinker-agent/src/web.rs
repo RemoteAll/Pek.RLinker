@@ -3562,6 +3562,110 @@ where
     if method == "GET" && path == "/assets/app.js" {
         return respond_asset(&mut stream, "application/javascript; charset=utf-8", APP_JS).await;
     }
+    // ---- /api/config/{copy,sharegroup,joingroup}（第 157 步；C# `ConfigApiController` 的导出 / 组共享）----
+    if method == "POST" && path == "/api/config/copy" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let req = rlinker_core::config_export::ConfigExportRequest::from_json(&v);
+        // C# `GetConfig`：`Single || OnlyNode` → `signInClientTransfer.GetNewId()`（服务端 `12 NewId`）
+        let need_new_id = req.single || state.config.lock().unwrap().only_node;
+        let new_id = if need_new_id {
+            new_machine_id(&state).await
+        } else {
+            String::new()
+        };
+        let src = export_source(&state);
+        let data = rlinker_core::config_export::export_base64(&src, &req, &new_id);
+        log::info!(
+            "配置导出（Copy）：single={} only_node={} server={} super={} group={} updater={} 新 Id={:?}（{} 字符 base64）",
+            req.single,
+            src.only_node,
+            req.server,
+            req.super_,
+            req.group,
+            req.updater,
+            new_id,
+            data.len()
+        );
+        let resp = serde_json::json!({"ok": true, "data": data});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/config/sharegroup" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let (id, pwd) = {
+            let c = state.config.lock().unwrap();
+            (c.group_id.clone(), c.group_password.clone())
+        };
+        let data = rlinker_core::config_export::share_group_encode(&id, &pwd);
+        log::info!("组共享码已生成（ShareGroup）：分组={id:?}（{} 字符 base64）", data.len());
+        let resp = serde_json::json!({"ok": true, "data": data});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/config/joingroup" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        // C# `JoinGroup`：`param.Content` 就是那串 base64 本身；本项目面板走 JSON，也接受 `{"data":"..."}`
+        let text = body.trim();
+        let b64 = if text.starts_with('{') {
+            serde_json::from_str::<serde_json::Value>(text)
+                .ok()
+                .and_then(|v| {
+                    v.get("data")
+                        .or_else(|| v.get("Data"))
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_default()
+        } else {
+            text.to_string()
+        };
+        let Some((id, pwd)) = rlinker_core::config_export::share_group_decode(&b64) else {
+            let resp = serde_json::json!({"ok": false, "error": "bad share group code"});
+            return respond_json(&mut stream, 200, &resp.to_string()).await;
+        };
+        let (cur_id, cur_pwd) = {
+            let c = state.config.lock().unwrap();
+            (c.group_id.clone(), c.group_password.clone())
+        };
+        // C#：`Groups.Any(c => c.Id == info.Id && c.Password == info.Pwd)` → 已在该组 → false
+        if cur_id == id && cur_pwd == pwd {
+            let resp = serde_json::json!({"ok": false, "error": "already in this group"});
+            return respond_json(&mut stream, 200, &resp.to_string()).await;
+        }
+        {
+            let mut c = state.config.lock().unwrap();
+            c.group_id = id.clone();
+            c.group_password = pwd; // 本机只有单个分组（C# 是 Groups 数组，偏差见审计）
+        }
+        let snapshot = state.config.lock().unwrap().clone();
+        if let Err(e) = save_agent_config(&snapshot) {
+            log::warn!("加入分组后保存配置失败（group_id={id:?}）：{e}");
+        }
+        log::info!("已加入分组（JoinGroup）：group_id={id:?} → 重新登录（C# ReSignIn）");
+        let st = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = st.resign_in().await {
+                log::warn!("JoinGroup 后重新登录失败（group_id={id:?}）：{e}");
+            }
+        });
+        let resp = serde_json::json!({"ok": true});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
     if method == "GET" && path == "/api/config" {
         if !authorized(&headers, query, &state.token) {
             return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
@@ -8778,6 +8882,8 @@ fn access_check(
                 need.push((av::GROUP, "Group"));
             }
         }
+        // `ConfigApiController.cs:121/143/165/303`（Copy / Save / Export / ShareGroup 都标 `[Access(Export)]`）
+        "/api/config/copy" | "/api/config/sharegroup" => need.push((av::EXPORT, "Export")),
         // `SyncApiController.cs:33`（Sync `[Access(Sync)]`）
         "/api/sync/sync" => need.push((av::SYNC, "Sync")),
         // `TunnelApiController.cs:260`（SetTransports `[Access(Transport)]`）
@@ -9415,6 +9521,68 @@ pub(crate) fn save_agent_config(cfg: &AgentConfig) -> Result<std::path::PathBuf,
     let text = serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败：{e}"))?;
     std::fs::write(&path, text).map_err(|e| format!("写 {} 失败：{e}", path.display()))?;
     Ok(path)
+}
+
+/// 第 157 步：C# `ConfigApiController.GetConfig` 里用到的「本机客户端配置」快照
+/// （`config.Data.Client` 的那几个字段 + `AccessStore` + `CApi` + `Updater`）。
+pub fn export_source(state: &AppState) -> rlinker_core::config_export::ExportSource {
+    use std::sync::atomic::Ordering;
+    let c = state.config.lock().unwrap().clone();
+    let api_password = state
+        .api_password
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_default();
+    rlinker_core::config_export::ExportSource {
+        id: c.machine_id.clone(),
+        name: c.machine_name.clone(),
+        api_password,
+        web_port: c.web_port as i32,
+        // C# `ApiClientInfo.WebRoot` 默认 `./web/`；本项目内嵌前端没有 web 根 → 交给 core 填默认
+        web_root: String::new(),
+        full_access: state.access_full.load(Ordering::Relaxed),
+        access_bits: state
+            .access_bits
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_default(),
+        group_id: c.group_id.clone(),
+        group_password: c.group_password.clone(),
+        server_host: c.server_host.clone(),
+        server_host1: c.server_host1.clone(),
+        server_hosts: c.server_hosts.clone(),
+        userid: c.userid.clone(),
+        super_key: c.super_key.clone(),
+        super_password: c.super_password.clone(),
+        only_node: c.only_node,
+        updater_sync2_server: state.updater.sync2_server(),
+    }
+}
+
+/// C# `SignInClientTransfer.GetNewId()`（`12 NewId`）：向服务端要 24 hex 新 Id；
+/// 未登录/超时 → 本地生成**同形** ObjectId（C# 由服务端给，本条为偏差，见审计 §二）。
+pub async fn new_machine_id(state: &Arc<AppState>) -> String {
+    if let Some(t) = state.get_transfer() {
+        let id = t.signal.signin_new_id().await;
+        if !id.trim().is_empty() {
+            return id;
+        }
+        log::warn!("配置导出：向服务端要新 Id 失败（未连接或 3s 超时），改本地生成同形 24 hex");
+    } else {
+        log::warn!("配置导出：尚未登录信令，新 Id 改本地生成同形 24 hex（C# 由服务端 NewId 给）");
+    }
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(0);
+    let rnd = rand::random::<u64>().to_le_bytes();
+    rlinker_core::signin_signal::new_object_id(
+        now_secs,
+        [rnd[0], rnd[1], rnd[2], rnd[3], rnd[4]],
+        rand::random::<u32>(),
+    )
 }
 
 /// C# 各 `*ClientStore` 里「运行时状态 = 落盘数据」的子系统（第 156 步）：

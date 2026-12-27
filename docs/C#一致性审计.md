@@ -258,7 +258,8 @@ C# 全仓实测：**53 处 `HasAccess(AccessValue.X)` + 22 处 `[Access(AccessVa
 | plugin 级 | `linker.messenger.api\Entry.cs:21`（`HasAccess(Web)` 才注册 API 插件）+ `WebServer.cs:66`（`HasAccess(int) = HasAccess(Api) && HasAccess((AccessValue)access)`） | `web::access_check` 对所有 `/api/*`（除 `/api/panel/*`、`/api/tls*`）先要 `Web` + `Api` |
 | 方法级（第 152 步新增，集中门控） | `ForwardApiController.cs:41/44/69/72/92/96`、`ReverseApiController.cs:56/60/84/87/107/110/129/133/152/156`、`WakeupApiController.cs:41/44/69/72/92/96/166/171`、`TuntapApiController.cs:121/129/181/186/321`、`SignInApiController.cs:59/66/93/112/37/41/81`、`SyncApiController.cs:33`、`TunnelApiController.cs:260`、`ChannelApiController.cs:46`、`FlowApiController.cs:150/177/204/227/254`、`LoggerApiController.cs:28/64` | `access_check` 表：`ForwardShowSelf/Other`(forward list, reverse list)、`ForwardSelf/Other`(forward 写, reverse 写)、`WakeupSelf/Other`、`TuntapStatusSelf/Other`(run/stop)、`TuntapChangeSelf/Other`(tuntap update, `POST /api/vnet`)、`Lease`(`POST /api/lease/network`)、`RenameSelf`(setname)、`Config`(`/api/signin/delete`、`POST /api/config`)、`Group`(`POST /api/config` 带分组字段)、`Sync`(`/api/sync/sync`)、`Transport`(`/api/tunnel/settransports`)、`TunnelRemove`(`/api/tunnel/remove`)、`ForwardFlow`/`Socks5Flow`(flow 两端点)、`LoggerShow`/`LoggerLevel`；`Self`/`Other` 按目标机 ID 分档（`request_target_is_self`） |
 | 方法级（既有内联，保持） | `AccessApiController.cs:63/91/97`、`ActionApiController.cs:34/45/69`、`FirewallApiController.cs:42~119`、`Socks5ApiController.cs:72~132`、`FlowApiController.cs:150/204` | 对应的 inline `has_access(&state, N)`（`Access` 27、`Action` 29、`Firewall*` 44/45、`Socks5*` 36~39、`SetApiPassword*` 41/42、`ReverseFlow` 30、`RelayFlow` 31） |
-| 未覆盖（无对应 HTTP 端点） | `Export`(26，`ConfigApiController.cs:121/143/165/303`) —— 本项目未移植 C# 配置导出接口；`TunnelFlow`(52，`GetTunnelFlows`) —— 本项目无该端点 | 记入待办 A4 |
+| 未覆盖（无对应 HTTP 端点） | `TunnelFlow`(52，`GetTunnelFlows`) —— 本项目无该端点 | 记入待办 A4 |
+| 第 157 步补齐 | `Export`(26，`ConfigApiController.cs:121/143/165/303`) | `access_check` 增 `(av::EXPORT, "Export")`，盖 `/api/config/copy`、`/api/config/sharegroup`（第 157 步）；`Save`/`Export` 端点待第 158 步 |
 
 **待办（按优先级）**：
 ① 真网卡端到端联调（`wintun.dll`）与 `SrcProxy`/`DstProxy` 真流量实测；
@@ -269,6 +270,10 @@ C# 全仓实测：**53 处 `HasAccess(AccessValue.X)` + 22 处 `[Access(AccessVa
 ④ ~~子系统配置统一落盘（`ForwardItemInfo` / `FirewallRule` / `WakeupInfo` / `PlanInfo` 等 core DTO 需加 serde）~~ ✅ 第 156 步已完成
    （core 5 个类型加 serde 派生；agent `AgentConfig` 10 个落盘字段 + `load_subsystems`/`flush_subsystems`/5s 兜底；冒烟 `SUBSYS156-OK`）；
 ⑤ 服务端 C# 其余 HTTP 控制器（relay/白名单/access…）的 HTTP 入口与配置导出接口（`ConfigApiController` 的 `Copy/Save/Export/ShareGroup/JoinGroup/Install` + `Export` 权限位 + `OnlyNode` 行为）；
+   ✅ **第 157 步部分完成**：`core::config_export`（`ConfigExportInfo` / `assign_access` / `export_json` = `GetConfig`+`Copy`，含 `OnlyNode`/`Single` 行为 /
+   `share_group_encode/decode`）+ agent `POST /api/config/{copy,sharegroup,joingroup}` + `Export`(26) 门控；冒烟 `artifacts\s157-export.ps1` → `CONFIGEXPORT157-OK`。
+   **待第 158 步**：`Export`（zip 打包 `:143`）/ `Save`（`exportResolver.Save`）/ `Install` / `InstallCopy` / `InstallSave` / `Get`（`DataVersion` 哈希）+
+   `ExportResolver`（`ResolverType = 222`）；另：服务端其余 HTTP 控制器尚未做；
 ⑥ ~~发现中继地址映射 `maps` 实际为空~~ ✅ 第 155 步已完成
    （`discovery_maps_from_lans` = C# `BuildMaps` + `prepare_address_maps` = C# `PrepareAddressMaps`，已传进 `DiscoveryRelay::start`）。
 （`linker.discovery` 协议层与 socket 层 + `maps` / `linker.nat` 四件套 / `CountryTransfer` / `rapp` / `logger` / `SetMaps` / `Access` 权限位 / 服务端节点属性均已对齐，见上表。）
