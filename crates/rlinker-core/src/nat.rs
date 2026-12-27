@@ -517,6 +517,551 @@ impl LinkerDstProxy {
     }
 }
 
+// ==================== LinkerSrcProxy（C# `linker.nat\LinkerSrcProxy.cs` 的包级逻辑） ====================
+
+/// C# `LinkerSrcProxyFlags`。
+pub const SRC_FLAG_FIN: u8 = 0b0000_0001;
+pub const SRC_FLAG_SYN: u8 = 0b0000_0010;
+pub const SRC_FLAG_RST: u8 = 0b0000_0100;
+pub const SRC_FLAG_PSH: u8 = 0b0000_1000;
+pub const SRC_FLAG_ACK: u8 = 0b0001_0000;
+pub const SRC_FLAG_URG: u8 = 0b0010_0000;
+/// C# `LinkerSrcProxyFlags.SynAck` = `Syn | Ack`
+pub const SRC_FLAG_SYN_ACK: u8 = SRC_FLAG_SYN | SRC_FLAG_ACK;
+
+/// C# `LinkerSrcProxy.NatKey`：**相等判断是对称的**（`(src,dst)` 与 `(dst,src)` 算同一个 key），
+/// Hash 也是四个字段异或（同样对称）—— 照抄 C# `NatKeyComparer`。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SrcNatKey {
+    pub src_ip: u32,
+    pub src_port: u16,
+    pub dst_ip: u32,
+    pub dst_port: u16,
+}
+
+impl SrcNatKey {
+    /// 源/目的互换后的 key（C# 比较器的第二个条件）
+    pub fn swapped(&self) -> Self {
+        Self {
+            src_ip: self.dst_ip,
+            src_port: self.dst_port,
+            dst_ip: self.src_ip,
+            dst_port: self.src_port,
+        }
+    }
+}
+
+impl PartialEq for SrcNatKey {
+    fn eq(&self, other: &Self) -> bool {
+        let (a, b) = (
+            (self.src_ip, self.src_port, self.dst_ip, self.dst_port),
+            (other.src_ip, other.src_port, other.dst_ip, other.dst_port),
+        );
+        a == b || (self.dst_ip, self.dst_port, self.src_ip, self.src_port) == b
+    }
+}
+impl Eq for SrcNatKey {}
+impl std::hash::Hash for SrcNatKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // C# `(int)obj.SrcIp ^ obj.SrcPort ^ (int)obj.DstIp ^ obj.DstPort`
+        let x: u32 = self.src_ip ^ (self.src_port as u32) ^ self.dst_ip ^ (self.dst_port as u32);
+        x.hash(state);
+    }
+}
+
+/// C# `LinkerSrcProxy.SrcCacheInfo`（一条源代理映射）。
+///
+/// C# 里同一个对象挂在**两个字典 key** 下（`(srcIp, srcPort)` 与 `(srcIp, newPort)`）；这里用同一结构体
+/// 放在 `Vec` 里、查表时按两个端口匹配，语义等价（`Fin`/`LastTime` 改动对两个 key 同时可见）。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SrcCacheInfo {
+    pub last_time: u64,
+    pub dst_addr: u32,
+    pub dst_port: u16,
+    pub src_port: u16,
+    pub new_port: u16,
+    pub fin: bool,
+    pub hash_code: i32,
+    /// 源 IP（C# 在字典 key 上；这里放进结构体便于查表）
+    pub src_ip: u32,
+}
+
+/// C# `LinkerSrcProxy.ConnectionState` 的**纯状态**部分（socket / `Pipe` 留在 rt 层）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SrcConnState {
+    pub hash_code: i32,
+    /// C# `ReadPacket` 的地址端口（要回给对端的读包头）
+    pub read_src_addr: u32,
+    pub read_dst_addr: u32,
+    pub read_src_port: u16,
+    pub read_dst_port: u16,
+    /// C# `ReadPacket.Flags`
+    pub flags: u8,
+    /// C# `Sending`（默认 `true`；`HandlePsh` 里 `= window > 0`）
+    pub sending: bool,
+    /// C# `Receiving`（默认 `true`；`SendWindow` 里 `= window > 0`）
+    pub receiving: bool,
+    /// C# `Received`（累计未发出字节）
+    pub received: i64,
+    /// C# `Tcs` 是否已 `SetResult`（`HandleSynAck` 置位）
+    pub acked: bool,
+}
+
+impl SrcConnState {
+    /// C# `AddReceived(value)`（`Interlocked.Add`，这里单线程直接加）
+    pub fn add_received(&mut self, value: i64) {
+        self.received += value;
+    }
+    /// C# `NeedPause`：`Received > 512 * 1024 && Receiving`
+    pub fn need_pause(&self) -> bool {
+        self.received > 512 * 1024 && self.receiving
+    }
+    /// C# `NeedResume`：`Received < 128 * 1024 && Receiving == false`
+    pub fn need_resume(&self) -> bool {
+        self.received < 128 * 1024 && !self.receiving
+    }
+}
+
+/// `write` 交给 rt 层的 **socket 动作**（C# 同名方法里直接 `await` 的部分）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SrcWriteAction {
+    /// 无动作（标志没命中任何 `Handle*`，或 `HandleSyn` 判定不支持代理）
+    None,
+    /// C# `HandleSyn`：rt 层拨号到 `(key.dst_ip, key.dst_port)`（5s 超时），成功后把 `syn_ack` 读包发回对端
+    Dial {
+        key: SrcNatKey,
+        hash_code: i32,
+        syn_ack: SrcConnState,
+    },
+    /// C# `HandlePsh`：把 `packet[40..]` 写入连接（`payload_len` 字节）；`need_pause` → rt 层回 `window = 0`
+    Data {
+        key: SrcNatKey,
+        window: u16,
+        payload_len: usize,
+        need_pause: bool,
+    },
+    /// C# `HandleSynAck`：`Tcs.SetResult()`
+    Acked { key: SrcNatKey },
+    /// C# `HandleRst`：连接已被摘除
+    Reset { key: SrcNatKey },
+}
+
+/// `SrcProxyPacket`（C# `LinkerSrcProxy` 内的只读视图，固定偏移）。
+struct SrcProxyPacketView<'a> {
+    buf: &'a [u8],
+}
+
+impl<'a> SrcProxyPacketView<'a> {
+    fn protocol(&self) -> u8 {
+        self.buf[9]
+    }
+    fn ihl(&self) -> usize {
+        ((self.buf[0] & 0x0f) as usize) * 4
+    }
+    fn src_addr(&self) -> u32 {
+        u32::from_be_bytes([self.buf[12], self.buf[13], self.buf[14], self.buf[15]])
+    }
+    fn dst_addr(&self) -> u32 {
+        u32::from_be_bytes([self.buf[16], self.buf[17], self.buf[18], self.buf[19]])
+    }
+    fn src_port(&self) -> u16 {
+        let p = self.ihl();
+        u16::from_be_bytes([self.buf[p], self.buf[p + 1]])
+    }
+    fn dst_port(&self) -> u16 {
+        let p = self.ihl();
+        u16::from_be_bytes([self.buf[p + 2], self.buf[p + 3]])
+    }
+    fn seq(&self) -> u32 {
+        let p = self.ihl();
+        u32::from_be_bytes([
+            self.buf[p + 4],
+            self.buf[p + 5],
+            self.buf[p + 6],
+            self.buf[p + 7],
+        ])
+    }
+    fn cq(&self) -> u32 {
+        let p = self.ihl();
+        u32::from_be_bytes([
+            self.buf[p + 8],
+            self.buf[p + 9],
+            self.buf[p + 10],
+            self.buf[p + 11],
+        ])
+    }
+    fn data_offset(&self) -> u8 {
+        let p = self.ihl();
+        (self.buf[p + 12] >> 4) & 0x0f
+    }
+    fn head_length(&self) -> usize {
+        (self.data_offset() as usize) * 4
+    }
+    fn flag(&self) -> u8 {
+        self.buf[self.ihl() + 13]
+    }
+    fn window_size(&self) -> u16 {
+        let p = self.ihl();
+        u16::from_be_bytes([self.buf[p + 14], self.buf[p + 15]])
+    }
+    fn is_only_syn(&self) -> bool {
+        self.flag() == SRC_FLAG_SYN
+    }
+    fn is_fin_or_rst(&self) -> bool {
+        self.flag() & (SRC_FLAG_FIN | SRC_FLAG_RST) != 0
+    }
+    fn nat_key(&self) -> SrcNatKey {
+        SrcNatKey {
+            src_ip: self.src_addr(),
+            src_port: self.src_port(),
+            dst_ip: self.dst_addr(),
+            dst_port: self.dst_port(),
+        }
+    }
+}
+
+/// `SrcProxyPacket` 的写访问（`Read` 里改写地址端口用）。
+struct SrcProxyPacketMut<'a> {
+    buf: &'a mut [u8],
+}
+
+impl<'a> SrcProxyPacketMut<'a> {
+    fn ihl(&self) -> usize {
+        ((self.buf[0] & 0x0f) as usize) * 4
+    }
+    fn set_src_addr(&mut self, v: u32) {
+        self.buf[12..16].copy_from_slice(&v.to_be_bytes());
+    }
+    fn set_dst_addr(&mut self, v: u32) {
+        self.buf[16..20].copy_from_slice(&v.to_be_bytes());
+    }
+    fn set_src_port(&mut self, v: u16) {
+        let p = self.ihl();
+        self.buf[p..p + 2].copy_from_slice(&v.to_be_bytes());
+    }
+    fn set_dst_port(&mut self, v: u16) {
+        let p = self.ihl();
+        self.buf[p + 2..p + 4].copy_from_slice(&v.to_be_bytes());
+    }
+}
+
+/// C# `LinkerSrcProxy`（「TUN 虚拟网卡自转发：TCP/IP 三层转四层代理」）的**包级逻辑**。
+///
+/// 语义：本机（`tunIp`）发出的 TCP 连接不是直接走隧道，而是被改写成
+/// `proxySrc:newPort → tunIp:proxyPort`（`proxyPort` = 本机起的 TCP 监听端口，`proxySrc` = 网段网络号），
+/// 由本机代理进程把它「接到本地 socket → 再按 44 字节读包头送回对端」；从代理端口回来的包再还原成
+/// `原对端:原端口 → tunIp:原源端口`。
+///
+/// 与 C# 的分工（同第 143 步 `LinkerDstProxy`）：C# 在本类里同时做 `listenSocketTcp` 监听 / `AcceptAsync`、
+/// `HandleSyn` 拨号、`Sender`/`Rcver` 双向管道；这里只保留**纯逻辑**：
+/// `setup`（端口由调用方给，rt 侧负责 bind/listen）、`shutdown`、`read`、`write`（返回 `SrcWriteAction`
+/// 让 rt 层做 socket 动作）、`clear_expired`、以及 `find_src_cache`/`add_accepted_connection` 两个
+/// 供 rt 侧 `AcceptAsync`/`ConnectAsync` 使用的登记接口。
+#[derive(Debug, Default)]
+pub struct LinkerSrcProxy {
+    running: bool,
+    /// C# `proxyPort`
+    proxy_port: u16,
+    /// C# `tunIp`
+    tun_ip: u32,
+    /// C# `proxySrc` = `ToNetworkValue(srcAddr, prefixLength)`
+    proxy_src: u32,
+    /// C# `srcMap`（同一条目按 `(srcIp, srcPort)` 与 `(srcIp, newPort)` 两个 key 可查）
+    src_map: Vec<SrcCacheInfo>,
+    /// C# `connections`
+    connections: HashMap<SrcNatKey, SrcConnState>,
+}
+
+impl LinkerSrcProxy {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    pub fn proxy_port(&self) -> u16 {
+        self.proxy_port
+    }
+
+    pub fn src_cache_len(&self) -> usize {
+        self.src_map.len()
+    }
+
+    pub fn connection_len(&self) -> usize {
+        self.connections.len()
+    }
+
+    /// C# `Setup(srcAddr, prefixLength, callback, ref error)`：先 `Shutdown()`，再记
+    /// `proxySrc = ToNetworkValue(srcAddr, prefixLength)` / `tunIp = ToValue(srcAddr)` / `proxyPort`
+    /// （C# 里 `proxyPort` 来自新 bind 的监听 socket，这里由调用方传入）。
+    pub fn setup(&mut self, src_addr: Ipv4Addr, prefix_len: u8, proxy_port: u16) -> bool {
+        self.shutdown();
+        let mask = to_prefix_value(prefix_len);
+        let v = to_value(&src_addr.octets());
+        self.proxy_src = v & mask;
+        self.tun_ip = v;
+        self.proxy_port = proxy_port;
+        self.running = true;
+        true
+    }
+
+    /// C# `Shutdown()`：停 + 清 `srcMap` / `connections`（C# 还负责关监听 socket 与各连接 socket）。
+    pub fn shutdown(&mut self) {
+        self.running = false;
+        self.src_map.clear();
+        self.connections.clear();
+    }
+
+    /// 查 `srcMap`：命中 `(src_ip, src_port)` 或 `(src_ip, new_port)` 的条目下标。
+    fn find_cache_idx(&self, src_ip: u32, port: u16) -> Option<usize> {
+        self.src_map
+            .iter()
+            .position(|c| c.src_ip == src_ip && (c.src_port == port || c.new_port == port))
+    }
+
+    /// C# `AcceptAsync` 里的 `srcMap.TryGetValue(new SrcKey(ToValue(local.Address), remote.Port))`。
+    ///
+    /// ★ 照抄 C# 的坑：`srcMap` 的 key 用的是**改写前**的 `SrcAddr`（`tunIp`），而 accept 出来的
+    /// `local.Address` 是**改写后**的 `proxySrc`（`prefixLength < 32` 时二者不同）→ 查不到，C# 会直接关连接。
+    pub fn find_src_cache(&self, local_ip: u32, remote_port: u16) -> Option<SrcCacheInfo> {
+        self.find_cache_idx(local_ip, remote_port)
+            .map(|i| self.src_map[i])
+    }
+
+    /// C# `ConnectAsync` 的连接登记：`key = (tunIp, cache.SrcPort, cache.DstAddr, cache.DstPort)`，
+    /// 读包头 `SrcAddr = tunIp` / `DstAddr = cache.DstAddr` / `SrcPort = cache.SrcPort` / `DstPort = cache.DstPort`、
+    /// `Flags = Syn`。rt 侧随后发这个 Syn 读包并等 15s 的 `SynAck`（`acked`）。
+    pub fn add_accepted_connection(&mut self, cache: &SrcCacheInfo) -> SrcNatKey {
+        let key = SrcNatKey {
+            src_ip: self.tun_ip,
+            src_port: cache.src_port,
+            dst_ip: cache.dst_addr,
+            dst_port: cache.dst_port,
+        };
+        let st = SrcConnState {
+            hash_code: cache.hash_code,
+            read_src_addr: self.tun_ip,
+            read_dst_addr: cache.dst_addr,
+            read_src_port: cache.src_port,
+            read_dst_port: cache.dst_port,
+            flags: SRC_FLAG_SYN,
+            sending: true,
+            receiving: true,
+            received: 0,
+            acked: false,
+        };
+        self.connections.insert(key, st);
+        key
+    }
+
+    pub fn connection(&self, key: &SrcNatKey) -> Option<&SrcConnState> {
+        self.connections.get(key)
+    }
+
+    pub fn connection_mut(&mut self, key: &SrcNatKey) -> Option<&mut SrcConnState> {
+        self.connections.get_mut(key)
+    }
+
+    /// C# `Read(packet)`：**读网卡**时调用。返回 `true` = 不处理（C# 注释「往下走」）；`false` = 已改写。
+    ///
+    /// - 只处理「协议 = TCP 且 `SrcAddr == tunIp`」，否则返回 `true`。
+    /// - `SrcPort == proxyPort`（从代理端口回来的）：按 `(SrcAddr, DstPort=newPort)` 查 `srcMap` 命中 →
+    ///   改写成 `cache.DstAddr:cache.DstPort → SrcAddr(=tunIp):cache.SrcPort`。
+    /// - 其它（从访问端来的）：按 `(SrcAddr, SrcPort)` 查；查不到且**不是纯 SYN** → 返回 `true`；
+    ///   纯 SYN 时调 `hash_code(DstAddr)`，为 0（对端不支持 SRC 代理）→ 返回 `true`；否则建映射
+    ///   （`new_port()` 提供随机新端口，对应 C# `NetworkHelper.ApplyNewPort()`）→ 改写成
+    ///   `proxySrc:newPort → SrcAddr(=tunIp):proxyPort`。
+    /// - `FIN`/`RST` 的包会给映射打 `fin = true` 并刷新 `last_time`。
+    pub fn read<F: FnMut(u32) -> i32>(
+        &mut self,
+        packet: &mut [u8],
+        now_ms: u64,
+        new_port: &mut dyn FnMut() -> u16,
+        hash_code: &mut F,
+    ) -> bool {
+        if !self.running || packet.len() < 20 {
+            return true;
+        }
+        let (protocol, src_addr, ihl) = {
+            let p = SrcProxyPacketView { buf: packet };
+            (p.protocol(), p.src_addr(), p.ihl())
+        };
+        if protocol != 6 || src_addr != self.tun_ip {
+            return true; // 往下走
+        }
+        if ihl < 20 || packet.len() < ihl + 4 {
+            return true;
+        }
+        let (src_port, dst_port, flag, dst_addr) = {
+            let p = SrcProxyPacketView { buf: packet };
+            (p.src_port(), p.dst_port(), p.flag(), p.dst_addr())
+        };
+        let fin_or_rst = flag & (SRC_FLAG_FIN | SRC_FLAG_RST) != 0;
+
+        if src_port == self.proxy_port {
+            // 从代理端口回来的
+            if let Some(idx) = self.find_cache_idx(src_addr, dst_port) {
+                if fin_or_rst {
+                    self.src_map[idx].fin = true;
+                }
+                self.src_map[idx].last_time = now_ms;
+                let c = self.src_map[idx];
+                let mut p = SrcProxyPacketMut { buf: packet };
+                p.set_dst_addr(src_addr); // C# `DstAddr = SrcAddr`
+                p.set_dst_port(c.src_port);
+                p.set_src_addr(c.dst_addr);
+                p.set_src_port(c.dst_port);
+            }
+        } else {
+            // 从访问端来的
+            let idx = match self.find_cache_idx(src_addr, src_port) {
+                Some(i) => i,
+                None => {
+                    if flag != SRC_FLAG_SYN {
+                        return true; // 只有纯 SYN 才建映射，其它继续走原路
+                    }
+                    let hc = hash_code(dst_addr);
+                    if hc == 0 {
+                        return true; // 不支持代理
+                    }
+                    self.src_map.push(SrcCacheInfo {
+                        src_ip: src_addr,
+                        last_time: now_ms,
+                        dst_addr,
+                        dst_port,
+                        src_port,
+                        new_port: new_port(),
+                        fin: false,
+                        hash_code: hc,
+                    });
+                    self.src_map.len() - 1
+                }
+            };
+            if fin_or_rst {
+                self.src_map[idx].fin = true;
+            }
+            self.src_map[idx].last_time = now_ms;
+            let c = self.src_map[idx];
+            let proxy_src = self.proxy_src;
+            let proxy_port = self.proxy_port;
+            let mut p = SrcProxyPacketMut { buf: packet };
+            p.set_dst_addr(src_addr); // C# `DstAddr = SrcAddr`
+            p.set_dst_port(proxy_port);
+            p.set_src_addr(proxy_src);
+            p.set_src_port(c.new_port);
+        }
+        false
+    }
+
+    /// C# `WriteAsync(packet, originDstIp)` 的包级部分。返回 `(已消费, 动作)`：
+    /// 已消费 = `true` 表示钩子返回 `(None, None)`（不写设备）；`false` = `(None, Next | Write)`（继续往下）。
+    ///
+    /// 照抄 C# 的分派顺序：`GetKeyAndFlag` 得到 `(NatKey, flag, win, next)`，
+    /// `next = (Seq == 0 && Cq == 0)`，`next == false` 直接返回「已消费」；否则按 flag：
+    /// `Psh` → `HandlePsh`、`Syn` → `HandleSyn`、`SynAck` → `HandleSynAck`、`Rst` → `HandleRst`，其它无动作。
+    pub fn write<F: FnMut(u32) -> i32>(
+        &mut self,
+        packet: &[u8],
+        origin_dst_ip: u32,
+        hash_code: &mut F,
+    ) -> (bool, SrcWriteAction) {
+        if packet.len() < 40 {
+            return (false, SrcWriteAction::None);
+        }
+        let (key, flag, win, next) = {
+            let p = SrcProxyPacketView { buf: packet };
+            (p.nat_key(), p.flag(), p.window_size(), p.seq() == 0 && p.cq() == 0)
+        };
+        if !next {
+            return (true, SrcWriteAction::None); // C# `if (next == false) return true;`
+        }
+        match flag {
+            SRC_FLAG_PSH => (false, self.handle_psh(key, win, packet.len() - 40)),
+            SRC_FLAG_SYN => (false, self.handle_syn(key, origin_dst_ip, hash_code)),
+            SRC_FLAG_SYN_ACK => {
+                self.handle_syn_ack(&key);
+                (false, SrcWriteAction::Acked { key })
+            }
+            SRC_FLAG_RST => {
+                self.handle_rst(&key);
+                (false, SrcWriteAction::Reset { key })
+            }
+            _ => (false, SrcWriteAction::None),
+        }
+    }
+
+    /// C# `HandleSyn`：`hashcode = callback(key.SrcIp)`（0 → 直接返回）；否则登记连接状态并返回 `Dial`。
+    /// （C# 后面还有：拨号 5s 超时、发 `SynAck` 读包、双向 `Rcver`/`Sender` —— 留给 rt 层。）
+    fn handle_syn<F: FnMut(u32) -> i32>(
+        &mut self,
+        key: SrcNatKey,
+        origin_dst_ip: u32,
+        hash_code: &mut F,
+    ) -> SrcWriteAction {
+        let hc = hash_code(key.src_ip);
+        if hc == 0 {
+            return SrcWriteAction::None;
+        }
+        let st = SrcConnState {
+            hash_code: hc,
+            read_src_addr: origin_dst_ip,
+            read_dst_addr: key.src_ip,
+            read_src_port: key.dst_port,
+            read_dst_port: key.src_port,
+            flags: SRC_FLAG_SYN_ACK,
+            sending: true,
+            receiving: true,
+            received: 0,
+            acked: false,
+        };
+        // C# `connections.AddOrUpdate(key, state, (a, b) => state)`
+        self.connections.insert(key, st);
+        SrcWriteAction::Dial {
+            key,
+            hash_code: hc,
+            syn_ack: st,
+        }
+    }
+
+    /// C# `HandleSynAck`：命中连接 → `Tcs.SetResult()`（这里只置 `acked`）。
+    fn handle_syn_ack(&mut self, key: &SrcNatKey) {
+        if let Some(st) = self.connections.get_mut(key) {
+            st.acked = true;
+        }
+    }
+
+    /// C# `HandlePsh`：命中连接 → `Sending = window > 0`、`AddReceived(payload.Length)`；
+    /// 超过 512K 且仍在收 → 调用方（rt 层）要回 `window = 0`（`need_pause`）。
+    fn handle_psh(&mut self, key: SrcNatKey, window: u16, payload_len: usize) -> SrcWriteAction {
+        if let Some(st) = self.connections.get_mut(&key) {
+            st.sending = window > 0;
+            st.add_received(payload_len as i64);
+            let need_pause = st.need_pause();
+            SrcWriteAction::Data {
+                key,
+                window,
+                payload_len,
+                need_pause,
+            }
+        } else {
+            SrcWriteAction::None
+        }
+    }
+
+    /// C# `HandleRst`：`connections.TryRemove(key)` + 释放连接（socket 由 rt 层关）。
+    fn handle_rst(&mut self, key: &SrcNatKey) {
+        self.connections.remove(key);
+    }
+
+    /// C# `SrcMapClearTask`（30s 一轮）：`Fin && now - LastTime > 60s` 的映射摘掉（未 FIN 的不摘）。
+    pub fn clear_expired(&mut self, now_ms: u64) {
+        self.src_map
+            .retain(|c| !(c.fin && now_ms.saturating_sub(c.last_time) > 60 * 1000));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -825,5 +1370,348 @@ mod dst_proxy_tests {
         assert_eq!(d.icmp_map.len(), 1);
         d.clear_expired(10_000 + 30_001);
         assert!(d.icmp_map.is_empty(), "icmp 30s 过期");
+    }
+}
+
+#[cfg(test)]
+mod src_proxy_tests {
+    use super::*;
+
+    const TUN: [u8; 4] = [10, 18, 18, 2];
+    const PEER: [u8; 4] = [10, 18, 18, 3];
+    const PROXY_PORT: u16 = 33333;
+    const NEW_PORT: u16 = 22222;
+
+    fn u(ip: [u8; 4]) -> u32 {
+        u32::from_be_bytes(ip)
+    }
+
+    /// 建一个最小的 IPv4 + TCP 包（40 字节头 + 载荷），字段顺序照 `LinkerSrcProxy.SrcProxyPacket`。
+    #[allow(clippy::too_many_arguments)]
+    fn tcp(
+        src: [u8; 4],
+        dst: [u8; 4],
+        sport: u16,
+        dport: u16,
+        flag: u8,
+        seq: u32,
+        ack: u32,
+        window: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut p = vec![0u8; 40 + payload.len()];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&((40 + payload.len()) as u16).to_be_bytes());
+        p[9] = 6;
+        p[12..16].copy_from_slice(&src);
+        p[16..20].copy_from_slice(&dst);
+        p[20..22].copy_from_slice(&sport.to_be_bytes());
+        p[22..24].copy_from_slice(&dport.to_be_bytes());
+        p[24..28].copy_from_slice(&seq.to_be_bytes());
+        p[28..32].copy_from_slice(&ack.to_be_bytes());
+        p[32] = 0x50; // data offset = 5
+        p[33] = flag;
+        p[34..36].copy_from_slice(&window.to_be_bytes());
+        p[40..].copy_from_slice(payload);
+        p
+    }
+
+    fn proxy() -> LinkerSrcProxy {
+        let mut p = LinkerSrcProxy::new();
+        // 10.18.18.2/24 → proxySrc = 10.18.18.0，tunIp = 10.18.18.2
+        assert!(p.setup(Ipv4Addr::new(10, 18, 18, 2), 24, PROXY_PORT));
+        p
+    }
+
+    #[test]
+    fn setup_records_proxy_src_tun_ip_and_port() {
+        let p = proxy();
+        assert!(p.is_running());
+        assert_eq!(p.proxy_port(), PROXY_PORT);
+        assert_eq!(p.proxy_src, u([10, 18, 18, 0]));
+        assert_eq!(p.tun_ip, u(TUN));
+        assert_eq!(p.src_cache_len(), 0);
+        assert_eq!(p.connection_len(), 0);
+        // shutdown 清空并停
+        let mut p = proxy();
+        let mut syn = tcp(TUN, PEER, 11111, 5201, SRC_FLAG_SYN, 1, 0, 65535, &[]);
+        assert!(!p.read(&mut syn, 1_000, &mut || NEW_PORT, &mut |_| 7));
+        assert_eq!(p.src_cache_len(), 1);
+        p.shutdown();
+        assert!(!p.is_running());
+        assert_eq!(p.src_cache_len(), 0);
+        // 停之后 read 直接放行
+        let mut syn2 = tcp(TUN, PEER, 11111, 5201, SRC_FLAG_SYN, 1, 0, 65535, &[]);
+        assert!(p.read(&mut syn2, 1_000, &mut || NEW_PORT, &mut |_| 7));
+    }
+
+    #[test]
+    fn syn_from_tun_is_rewritten_to_proxy_port() {
+        let mut p = proxy();
+        // 10.18.18.2:11111 → 10.18.18.3:5201 [SYN]
+        let mut syn = tcp(TUN, PEER, 11111, 5201, SRC_FLAG_SYN, 100, 0, 65535, &[]);
+        let mut hash_calls = 0;
+        let mut hc = |ip: u32| {
+            hash_calls += 1;
+            assert_eq!(ip, u(PEER)); // C# 调的是 `callback.Callback(srcProxyPacket.DstAddr)`
+            7
+        };
+        let r = p.read(&mut syn, 1_000, &mut || NEW_PORT, &mut hc);
+        assert!(!r, "已改写 → 返回 false");
+        let v = SrcProxyPacketView { buf: &syn };
+        assert_eq!(v.src_addr(), u([10, 18, 18, 0])); // proxySrc
+        assert_eq!(v.src_port(), NEW_PORT); // cache.NewPort
+        assert_eq!(v.dst_addr(), u(TUN)); // tunIp
+        assert_eq!(v.dst_port(), PROXY_PORT); // proxyPort
+        assert_eq!(hash_calls, 1);
+        assert_eq!(p.src_cache_len(), 1);
+        let c = p.src_map[0];
+        assert_eq!(c.src_ip, u(TUN));
+        assert_eq!(c.src_port, 11111);
+        assert_eq!(c.new_port, NEW_PORT);
+        assert_eq!(c.dst_addr, u(PEER));
+        assert_eq!(c.dst_port, 5201);
+        assert_eq!(c.hash_code, 7);
+        assert!(!c.fin);
+        assert_eq!(c.last_time, 1_000);
+    }
+
+    #[test]
+    fn reply_from_proxy_port_restores_original_peer() {
+        let mut p = proxy();
+        let mut syn = tcp(TUN, PEER, 11111, 5201, SRC_FLAG_SYN, 1, 0, 65535, &[]);
+        assert!(!p.read(&mut syn, 1_000, &mut || NEW_PORT, &mut |_| 7));
+
+        // 代理端口回来的：10.18.18.2:33333 → 10.18.18.2:22222 [PSH+ACK]
+        let mut reply = tcp(
+            TUN,
+            TUN,
+            PROXY_PORT,
+            NEW_PORT,
+            SRC_FLAG_PSH | SRC_FLAG_ACK,
+            1,
+            1,
+            65535,
+            b"hi",
+        );
+        assert!(!p.read(&mut reply, 2_000, &mut || 0, &mut |_| 0));
+        let v = SrcProxyPacketView { buf: &reply };
+        assert_eq!(v.src_addr(), u(PEER)); // cache.DstAddr
+        assert_eq!(v.src_port(), 5201); // cache.DstPort
+        assert_eq!(v.dst_addr(), u(TUN)); // 原 SrcAddr
+        assert_eq!(v.dst_port(), 11111); // cache.SrcPort
+        assert_eq!(p.src_map[0].last_time, 2_000);
+
+        // 查不到的代理端口回包：不改写但仍返回 false（照抄 C#）
+        let mut miss = tcp(TUN, TUN, PROXY_PORT, 44444, SRC_FLAG_ACK, 1, 1, 65535, &[]);
+        assert!(!p.read(&mut miss, 2_500, &mut || 0, &mut |_| 0));
+        let v = SrcProxyPacketView { buf: &miss };
+        assert_eq!(v.src_addr(), u(TUN));
+        assert_eq!(v.dst_port(), 44444);
+    }
+
+    #[test]
+    fn non_tcp_unknown_source_and_non_syn_pass_through() {
+        let mut p = proxy();
+
+        // UDP → true（往下走）
+        let mut udp = vec![0u8; 28];
+        udp[0] = 0x45;
+        udp[9] = 17;
+        udp[12..16].copy_from_slice(&TUN);
+        udp[16..20].copy_from_slice(&PEER);
+        assert!(p.read(&mut udp, 0, &mut || NEW_PORT, &mut |_| 7));
+
+        // 源不是 tunIp → true
+        let mut other = tcp([10, 18, 18, 9], PEER, 11111, 5201, SRC_FLAG_SYN, 1, 0, 100, &[]);
+        assert!(p.read(&mut other, 0, &mut || NEW_PORT, &mut |_| 7));
+
+        // 未知连接的非 SYN → true（继续走原路）
+        let mut ack = tcp(TUN, PEER, 11112, 5201, SRC_FLAG_ACK, 1, 1, 100, &[]);
+        assert!(p.read(&mut ack, 0, &mut || NEW_PORT, &mut |_| 7));
+
+        // 纯 SYN 但 `callback(ip) == 0`（对端不支持 SRC 代理）→ true
+        let mut syn = tcp(TUN, PEER, 11113, 5201, SRC_FLAG_SYN, 1, 0, 100, &[]);
+        assert!(p.read(&mut syn, 0, &mut || NEW_PORT, &mut |_| 0));
+        assert_eq!(p.src_cache_len(), 0);
+    }
+
+    #[test]
+    fn fin_marks_cache_and_clear_expired_drops_after_60s() {
+        let mut p = proxy();
+        let mut syn = tcp(TUN, PEER, 11111, 5201, SRC_FLAG_SYN, 1, 0, 100, &[]);
+        assert!(!p.read(&mut syn, 1_000, &mut || NEW_PORT, &mut |_| 7));
+
+        // FIN（访问端来的）→ fin = true、last_time 刷新
+        let mut fin = tcp(TUN, PEER, 11111, 5201, SRC_FLAG_FIN, 2, 1, 100, &[]);
+        assert!(!p.read(&mut fin, 2_000, &mut || 0, &mut |_| 7));
+        assert!(p.src_map[0].fin);
+        assert_eq!(p.src_map[0].last_time, 2_000);
+
+        // 正好 60s 不算过；60s + 1ms 才摘
+        p.clear_expired(2_000 + 60_000);
+        assert_eq!(p.src_cache_len(), 1);
+        p.clear_expired(2_000 + 60_001);
+        assert_eq!(p.src_cache_len(), 0);
+
+        // 未 FIN 的映射不因超时被清（C# 只清 `Fin` 的）
+        let mut p2 = proxy();
+        let mut syn2 = tcp(TUN, PEER, 11111, 5201, SRC_FLAG_SYN, 1, 0, 100, &[]);
+        assert!(!p2.read(&mut syn2, 1_000, &mut || NEW_PORT, &mut |_| 7));
+        p2.clear_expired(1_000 + 10 * 60 * 1000);
+        assert_eq!(p2.src_cache_len(), 1);
+    }
+
+    #[test]
+    fn write_dispatch_matches_csharp() {
+        let mut p = proxy();
+        let origin = u([10, 18, 18, 7]);
+
+        // seq != 0（`next == false`）→ C# 直接 `return true`（已消费），无动作
+        let pkt = tcp(TUN, PEER, 11111, 5201, SRC_FLAG_SYN, 1, 0, 100, &[]);
+        let (consumed, act) = p.write(&pkt, origin, &mut |_| 7);
+        assert!(consumed);
+        assert_eq!(act, SrcWriteAction::None);
+
+        // seq == 0 && ack == 0 && 纯 SYN，但 `callback(srcIp) == 0` → 不拨号
+        let syn = tcp(TUN, PEER, 11111, 5201, SRC_FLAG_SYN, 0, 0, 100, &[]);
+        let (consumed, act) = p.write(&syn, origin, &mut |_| 0);
+        assert!(!consumed);
+        assert_eq!(act, SrcWriteAction::None);
+        assert_eq!(p.connection_len(), 0);
+
+        // 纯 SYN + 回调命中 → Dial，读包头照 HandleSyn 填
+        let (consumed, act) = p.write(&syn, origin, &mut |_| 7);
+        assert!(!consumed);
+        let SrcWriteAction::Dial {
+            key,
+            hash_code,
+            syn_ack,
+        } = act
+        else {
+            panic!("expected Dial, got {act:?}");
+        };
+        assert_eq!(hash_code, 7);
+        assert_eq!(key.src_ip, u(TUN));
+        assert_eq!(key.src_port, 11111);
+        assert_eq!(key.dst_ip, u(PEER));
+        assert_eq!(key.dst_port, 5201);
+        assert_eq!(syn_ack.hash_code, 7);
+        assert_eq!(syn_ack.read_src_addr, origin); // originDstIp
+        assert_eq!(syn_ack.read_dst_addr, u(TUN)); // key.SrcIp
+        assert_eq!(syn_ack.read_src_port, 5201); // key.DstPort
+        assert_eq!(syn_ack.read_dst_port, 11111); // key.SrcPort
+        assert_eq!(syn_ack.flags, SRC_FLAG_SYN_ACK);
+        assert!(!syn_ack.acked);
+        assert_eq!(p.connection_len(), 1);
+
+        // SynAck（源目的反过来）→ NatKey 对称相等 → 命中并置 acked
+        let synack = tcp(PEER, TUN, 5201, 11111, SRC_FLAG_SYN_ACK, 0, 0, 100, &[]);
+        let (consumed, act) = p.write(&synack, 0, &mut |_| 7);
+        assert!(!consumed);
+        assert_eq!(act, SrcWriteAction::Acked { key });
+        assert!(p.connection(&key).unwrap().acked);
+
+        // Psh（window = 0）→ sending = false，Received += 载荷长度
+        let psh = tcp(PEER, TUN, 5201, 11111, SRC_FLAG_PSH, 0, 0, 0, b"hello");
+        let (consumed, act) = p.write(&psh, 0, &mut |_| 7);
+        assert!(!consumed);
+        let SrcWriteAction::Data {
+            key: dkey,
+            window,
+            payload_len,
+            need_pause,
+        } = act
+        else {
+            panic!("expected Data, got {act:?}");
+        };
+        assert_eq!(dkey, key);
+        assert_eq!(window, 0);
+        assert_eq!(payload_len, 5);
+        assert!(!need_pause);
+        let st = p.connection(&key).unwrap();
+        assert!(!st.sending);
+        assert_eq!(st.received, 5);
+
+        // 连接不存在时的 Psh → 无动作（C# `if (connections.TryGetValue(...))`）
+        let orphan = tcp(PEER, TUN, 9999, 11111, SRC_FLAG_PSH, 0, 0, 100, b"x");
+        let (consumed, act) = p.write(&orphan, 0, &mut |_| 7);
+        assert!(!consumed);
+        assert_eq!(act, SrcWriteAction::None);
+
+        // 其它标志（ACK）→ 无动作
+        let ack = tcp(PEER, TUN, 5201, 11111, SRC_FLAG_ACK, 0, 0, 100, &[]);
+        let (consumed, act) = p.write(&ack, 0, &mut |_| 7);
+        assert!(!consumed);
+        assert_eq!(act, SrcWriteAction::None);
+
+        // Rst → 摘除连接
+        let rst = tcp(PEER, TUN, 5201, 11111, SRC_FLAG_RST, 0, 0, 100, &[]);
+        let (consumed, act) = p.write(&rst, 0, &mut |_| 7);
+        assert!(!consumed);
+        assert_eq!(act, SrcWriteAction::Reset { key });
+        assert_eq!(p.connection_len(), 0);
+    }
+
+    #[test]
+    fn nat_key_equality_and_hash_are_symmetric() {
+        let a = SrcNatKey {
+            src_ip: 0x0a1212_02,
+            src_port: 11111,
+            dst_ip: 0x0a1212_03,
+            dst_port: 5201,
+        };
+        let b = a.swapped();
+        assert_eq!(a, b);
+        assert_eq!(b, a);
+        let mut m: HashMap<SrcNatKey, u32> = HashMap::new();
+        m.insert(a, 1);
+        assert_eq!(m.get(&b), Some(&1)); // 对称 key 能查到同一个条目
+        // 不同连接不相等
+        let c = SrcNatKey {
+            dst_port: 5202,
+            ..a
+        };
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn accepted_connection_and_pause_resume_thresholds() {
+        let mut p = proxy();
+        let mut syn = tcp(TUN, PEER, 11111, 5201, SRC_FLAG_SYN, 1, 0, 100, &[]);
+        assert!(!p.read(&mut syn, 1_000, &mut || NEW_PORT, &mut |_| 7));
+
+        // C# `AcceptAsync`：key = `SrcKey(ToValue(local.Address), remote.Port)`
+        // 按 newPort 能查到（local.Address 恰为 tunIp 时）
+        let cache = p.find_src_cache(u(TUN), NEW_PORT).unwrap();
+        assert_eq!(cache.dst_port, 5201);
+        // ★ 照抄的 C# 坑：accept 的 local.Address 是 proxySrc(10.18.18.0) → 查不到
+        assert!(p.find_src_cache(u([10, 18, 18, 0]), NEW_PORT).is_none());
+
+        // C# `ConnectAsync` 的登记：读包头 SrcAddr = tunIp / DstAddr = cache.DstAddr / Flags = Syn
+        let key = p.add_accepted_connection(&cache);
+        assert_eq!(key.src_port, 11111);
+        assert_eq!(key.dst_port, 5201);
+        let st = *p.connection(&key).unwrap();
+        assert_eq!(st.hash_code, 7);
+        assert_eq!(st.read_src_addr, u(TUN));
+        assert_eq!(st.read_dst_addr, u(PEER));
+        assert_eq!(st.read_src_port, 11111);
+        assert_eq!(st.read_dst_port, 5201);
+        assert_eq!(st.flags, SRC_FLAG_SYN);
+
+        // 512K / 128K 门槛（严格大于 / 严格小于）
+        let st = p.connection_mut(&key).unwrap();
+        st.add_received(512 * 1024);
+        assert!(!st.need_pause(), "正好 512K 不算 >");
+        st.add_received(1);
+        assert!(st.need_pause());
+        st.receiving = false;
+        assert!(!st.need_pause());
+        assert!(!st.need_resume(), "512K+1 不小于 128K");
+        st.received = 128 * 1024;
+        assert!(!st.need_resume(), "正好 128K 不算 <（C# `Received < 128 * 1024`）");
+        st.received = 128 * 1024 - 1;
+        assert!(st.need_resume());
     }
 }
