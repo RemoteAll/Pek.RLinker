@@ -4,9 +4,9 @@ $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 $fail = 0
-$minCore = 211
+$minCore = 212
 $minRt = 64
-$minAgent = 21
+$minAgent = 22
 $minSignal = 57
 
 function Run-Tests($pkg, $minPassed, $label) {

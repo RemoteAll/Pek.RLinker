@@ -726,6 +726,36 @@ impl DiscoveryAddressMapEntry {
     pub fn mapped_network(&self) -> Ipv4Addr {
         Ipv4Addr::from(self.mapped_network)
     }
+
+    /// C# `DiscoveryAddressMapEntry.RealNetworkOverlaps`（第 155 步）。
+    pub fn real_network_overlaps(&self, other: &Self) -> bool {
+        networks_overlap(self.real_network, self.mask, other.real_network, other.mask)
+    }
+
+    /// C# `DiscoveryAddressMapEntry.MappedNetworkOverlaps`（第 155 步）。
+    pub fn mapped_network_overlaps(&self, other: &Self) -> bool {
+        networks_overlap(self.mapped_network, self.mask, other.mapped_network, other.mask)
+    }
+}
+
+/// C# `DiscoveryAddressMapEntry.NetworksOverlap`：**任一方向**包含即算重叠（两边掩码可不同）。
+fn networks_overlap(left_network: u32, left_mask: u32, right_network: u32, right_mask: u32) -> bool {
+    (left_network & right_mask) == right_network || (right_network & left_mask) == left_network
+}
+
+/// C# `DiscoveryRelayTransfer.PrepareAddressMaps`（第 155 步）：按顺序收，
+/// 与**已收项**的 `RealNetwork` 或 `MappedNetwork` 重叠的一律跳过（C# 同：不报警，只不收）。
+pub fn prepare_address_maps(maps: &[DiscoveryAddressMapEntry]) -> Vec<DiscoveryAddressMapEntry> {
+    let mut result: Vec<DiscoveryAddressMapEntry> = Vec::with_capacity(maps.len());
+    for m in maps {
+        let overlaps = result
+            .iter()
+            .any(|a| m.real_network_overlaps(a) || m.mapped_network_overlaps(a));
+        if !overlaps {
+            result.push(*m);
+        }
+    }
+    result
 }
 
 /// C# `DiscoveryProtocolRewriteContext` 的纯逻辑部分：拿一张地址映射表做 `real → mapped`。
@@ -1586,6 +1616,45 @@ mod tests {
         assert_eq!(ctx.try_map_real_to_mapped([192, 168, 5, 6]), Some([10, 18, 5, 6]));
         assert_eq!(ctx.try_map_real_to_mapped([8, 8, 8, 8]), None);
         assert!(!DiscoveryRewriteContext::new(&[]).has_address_maps());
+    }
+
+    /// 第 155 步：C# `DiscoveryAddressMapEntry.RealNetworkOverlaps` / `NetworksOverlap` +
+    /// `DiscoveryRelayTransfer.PrepareAddressMaps`（重叠的跳过）。
+    #[test]
+    fn prepare_address_maps_drops_overlaps_like_csharp() {
+        let mk = |mapped: (u8, u8, u8, u8), real: (u8, u8, u8, u8), p: i32| {
+            DiscoveryAddressMapEntry::create(
+                Ipv4Addr::new(mapped.0, mapped.1, mapped.2, mapped.3),
+                Ipv4Addr::new(real.0, real.1, real.2, real.3),
+                p,
+            )
+            .unwrap()
+        };
+        let a = mk((10, 18, 0, 0), (192, 168, 0, 0), 16); // real 192.168/16 → mapped 10.18/16
+        // real 落在 a 的 real 网段内 → RealNetworkOverlaps
+        let b = mk((10, 19, 0, 0), (192, 168, 1, 0), 24);
+        assert!(a.real_network_overlaps(&b));
+        assert!(b.real_network_overlaps(&a), "重叠是对称的");
+        // mapped 落在 a 的 mapped 网段内 → MappedNetworkOverlaps
+        let c = mk((10, 18, 5, 0), (172, 16, 0, 0), 24);
+        assert!(a.mapped_network_overlaps(&c));
+        assert!(c.mapped_network_overlaps(&a));
+        // 掩码不同的「包含」也算重叠（C# NetworksOverlap 双向包含）
+        let wide = mk((10, 0, 0, 0), (172, 16, 0, 0), 8);
+        let narrow = mk((10, 18, 0, 0), (172, 16, 1, 0), 24);
+        assert!(wide.real_network_overlaps(&narrow));
+        assert!(narrow.real_network_overlaps(&wide));
+        // 完全不沾的两条都保留
+        let d = mk((10, 30, 0, 0), (172, 20, 0, 0), 16);
+        assert!(!a.real_network_overlaps(&d));
+        assert!(!a.mapped_network_overlaps(&d));
+        // PrepareAddressMaps：按顺序收，a 之后 b/c 都因重叠被跳过，d 保留
+        let got = prepare_address_maps(&[a, b, c, d]);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].real_network(), Ipv4Addr::new(192, 168, 0, 0));
+        assert_eq!(got[1].real_network(), Ipv4Addr::new(172, 20, 0, 0));
+        // 空入参
+        assert!(prepare_address_maps(&[]).is_empty());
     }
 
     /// C# `RewriteDnsLikeAddresses`：响应里的 A 记录地址按映射改写；查询（QR=0）不改。

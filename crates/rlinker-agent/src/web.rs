@@ -1983,10 +1983,41 @@ pub fn discovery_protocols_from_config(
     list
 }
 
-/// C# `TuntapDiscoveryTransfer.SetupSuccess`：`StartRelay(Info.IP, BuildProtocols(), BuildMaps())`。
+/// C# `TuntapDiscoveryTransfer.BuildMaps`（第 155 步）：地址映射表的**数据源 = 本机 `Lans`**。
 ///
-/// ★ `maps` 目前为空：Rust 侧的 `peer_lans` 没有 C# `LanInfo.MapIP` 那个「映射地址」概念
-/// （见 `docs/C#一致性审计.md` §五），所以地址重写暂时没映射表可用；等 `LanInfo.MapIP` 接上后传进来即可。
+/// ```csharp
+/// Info.Lans.Where(c => c.MapIP != null && IPAddress.Any.Equals(c.MapIP) == false)
+///     .Select(c => new DiscoveryAddressMap {
+///         MappedNetwork = c.IP, RealNetwork = c.MapIP, PrefixLength = c.PrefixLength })
+/// ```
+///
+/// ★ 与 `TuntapAdapter.SetMaps`（`FakeIP=IP/RealIP=MapIP/MapPrefixLength`、筛 `Disabled`）**不同**：
+/// 这里**不看 `Disabled`**、用 `PrefixLength`（不是 `MapPrefixLength`），照 C# 原样。
+/// 之后还要过 C# `DiscoveryRelayTransfer.PrepareAddressMaps`（重叠的跳过）。
+pub fn discovery_maps_from_lans(
+    lans: &[VnetLanCfg],
+) -> Vec<rlinker_core::discovery::DiscoveryAddressMapEntry> {
+    let mut out = Vec::new();
+    for l in lans {
+        let li = l.to_lan_info();
+        let (Some(ip), Some(map_ip)) = (li.ip, li.map_ip) else {
+            continue;
+        };
+        if ip == [0, 0, 0, 0] || map_ip == [0, 0, 0, 0] {
+            continue; // `MapIP == Any`（或 `IP == Any`）→ C# 的 `Where` 滤掉
+        }
+        if let Some(e) = rlinker_core::discovery::DiscoveryAddressMapEntry::create(
+            Ipv4Addr::from(ip),
+            Ipv4Addr::from(map_ip),
+            li.prefix_length as i32,
+        ) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// C# `TuntapDiscoveryTransfer.SetupSuccess`：`StartRelay(Info.IP, BuildProtocols(), BuildMaps())`。
 pub fn start_discovery_relay(state: &Arc<AppState>) -> usize {
     let (tun_ip, prefix) = {
         let vn = state.vnet.lock().unwrap();
@@ -1998,9 +2029,12 @@ pub fn start_discovery_relay(state: &Arc<AppState>) -> usize {
             }
         }
     };
-    let protocols = {
+    let (protocols, maps) = {
         let cfg = state.config.lock().unwrap();
-        discovery_protocols_from_config(&cfg)
+        let maps = rlinker_core::discovery::prepare_address_maps(&discovery_maps_from_lans(
+            &cfg.vnet_lans,
+        ));
+        (discovery_protocols_from_config(&cfg), maps)
     };
     let enabled = protocols.iter().filter(|p| !p.disabled).count();
     if enabled == 0 {
@@ -2020,9 +2054,28 @@ pub fn start_discovery_relay(state: &Arc<AppState>) -> usize {
             "局域网发现中继：本机没有可用的 LAN IPv4 网卡（只回环/链路本地），仍按协议默认启动"
         );
     }
+    if !maps.is_empty() {
+        let text: Vec<String> = maps
+            .iter()
+            .map(|m| {
+                format!(
+                    "{}/{}→{}/{}",
+                    m.real_network(),
+                    m.prefix_length,
+                    m.mapped_network(),
+                    m.prefix_length
+                )
+            })
+            .collect();
+        log::info!(
+            "局域网发现中继：地址映射 {} 条（C# Discovery relay maps）: {}",
+            maps.len(),
+            text.join(", ")
+        );
+    }
     state
         .discovery_relay
-        .start(tun_ip, prefix, &protocols, &lan_ips, &[])
+        .start(tun_ip, prefix, &protocols, &lan_ips, &maps)
 }
 
 /// 源代理对端的「连接哈希」（C# `ITunnelConnection.GetHashCode()`）：按机 ID 取 FNV-1a 32 位，
@@ -9608,6 +9661,52 @@ mod tests {
         assert_eq!(li.prefix_length, 16);
         assert_eq!(li.map_prefix_length, 16, "map_prefix 0 → 取 prefix_length");
         assert_eq!(li.map_ip, Some([0, 0, 0, 0]), "空 map_ip → Any");
+    }
+
+    /// 第 155 步：C# `TuntapDiscoveryTransfer.BuildMaps` + `DiscoveryRelayTransfer.PrepareAddressMaps`
+    /// —— `Lans.Where(MapIP != null && !Any)`，`MappedNetwork = IP`、`RealNetwork = MapIP`、`PrefixLength = PrefixLength`；
+    /// **不筛 `Disabled`**（与 `SetMaps` 不同）；重叠项按顺序丢弃。
+    #[test]
+    fn discovery_maps_from_lans_matches_csharp_build_maps() {
+        let mk = |ip: &str, p: u8, map: &str, mp: u8, disabled: bool| VnetLanCfg {
+            ip: ip.to_string(),
+            prefix_length: p,
+            disabled,
+            map_ip: map.to_string(),
+            map_prefix_length: mp,
+            remark: String::new(),
+        };
+        let lans = vec![
+            // MapIP 非 Any → 收；前缀用 PrefixLength(24) 而不是 MapPrefixLength(16)
+            mk("192.168.1.0", 24, "10.18.18.0", 16, false),
+            // MapIP 空 / 0.0.0.0 = Any → 跳过
+            mk("192.168.2.0", 24, "", 0, false),
+            mk("192.168.3.0", 24, "0.0.0.0", 0, false),
+            // Disabled 但 C# `BuildMaps` 不筛 → 仍收
+            mk("192.168.4.0", 24, "10.19.0.0", 24, true),
+            // IP = Any → 跳过
+            mk("0.0.0.0", 24, "10.20.0.0", 24, false),
+        ];
+        let got = discovery_maps_from_lans(&lans);
+        assert_eq!(got.len(), 2, "只有两条（含 Disabled 那条）");
+        assert_eq!(got[0].mapped_network(), Ipv4Addr::new(192, 168, 1, 0));
+        assert_eq!(got[0].real_network(), Ipv4Addr::new(10, 18, 18, 0));
+        assert_eq!(got[0].prefix_length, 24, "用 LanInfo.PrefixLength");
+        assert_eq!(got[1].mapped_network(), Ipv4Addr::new(192, 168, 4, 0));
+        assert_eq!(got[1].real_network(), Ipv4Addr::new(10, 19, 0, 0));
+        // PrepareAddressMaps：新加的 192.168.5.0 → 10.19.0.0 与 got[1] 的 real 重叠 → 丢弃
+        let mut all = got.clone();
+        all.push(
+            rlinker_core::discovery::DiscoveryAddressMapEntry::create(
+                Ipv4Addr::new(192, 168, 5, 0),
+                Ipv4Addr::new(10, 19, 0, 0),
+                24,
+            )
+            .unwrap(),
+        );
+        let prepared = rlinker_core::discovery::prepare_address_maps(&all);
+        assert_eq!(prepared.len(), 2, "重叠的映射被跳过");
+        assert_eq!(prepared[1].mapped_network(), Ipv4Addr::new(192, 168, 4, 0));
     }
 
     /// 第 151 步：C# `TuntapAdapter.SetMaps()` —— 数据源是**本机** `Lans`（不是对端），
