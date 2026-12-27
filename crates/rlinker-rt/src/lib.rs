@@ -2,6 +2,8 @@
 //! STUN 客户端、信标 WAN 端口探测、UDP/TCP 同时打开传输、连接数据面、信令与编排。
 
 pub mod connection;
+// 局域网发现中继（C# `linker.discovery` 的 `DiscoveryRelayTransfer`/`Session`，第 140 步）
+pub mod discovery_relay;
 pub mod forward_proxy;
 pub mod icmp;
 pub mod messenger_conn;

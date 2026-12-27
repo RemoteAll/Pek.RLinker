@@ -1753,6 +1753,12 @@ pub async fn start_vnet_device(
         vn.device_kind = Some(dev_kind.clone());
     }
     log::info!("虚拟网卡已启动: kind={dev_kind} name={dev_name}");
+    // 局域网发现中继（第 140 步；C# `TuntapDiscoveryTransfer.SetupSuccess` → `StartRelay(tunIp, protocols, maps)`）：
+    // 虚拟网卡起来后按 `vnet_discoverys` 配置为每个启用协议起 LAN/TUN 双 socket 会话
+    let n = start_discovery_relay(state);
+    if n > 0 {
+        log::info!("局域网发现中继：已启动 {n} 个协议会话（C# TuntapDiscoveryTransfer.SetupSuccess）");
+    }
     Ok(VnetDeviceInfo {
         kind: dev_kind,
         name: dev_name,
@@ -1760,8 +1766,71 @@ pub async fn start_vnet_device(
     })
 }
 
+/// 局域网发现中继：把配置 `vnet_discoverys` 套到 `core::discovery::presets()` 上
+/// （C# `TuntapDiscoveryTransfer.BuildProtocols`：预设逐个按 `Name` 找保存项，覆盖 `Disabled` / `LanIps`）。
+pub fn discovery_protocols_from_config(
+    cfg: &AgentConfig,
+) -> Vec<rlinker_core::discovery::DiscoveryProtocolInfo> {
+    let mut list = rlinker_core::discovery::presets();
+    for p in list.iter_mut() {
+        if let Some(c) = cfg.vnet_discoverys.iter().find(|d| d.name == p.name) {
+            p.disabled = c.disabled;
+            p.lan_ips = c
+                .lan_ips
+                .iter()
+                .filter_map(|s| s.trim().parse::<Ipv4Addr>().ok())
+                .collect();
+        }
+    }
+    list
+}
+
+/// C# `TuntapDiscoveryTransfer.SetupSuccess`：`StartRelay(Info.IP, BuildProtocols(), BuildMaps())`。
+///
+/// ★ `maps` 目前为空：Rust 侧的 `peer_lans` 没有 C# `LanInfo.MapIP` 那个「映射地址」概念
+/// （见 `docs/C#一致性审计.md` §五），所以地址重写暂时没映射表可用；等 `LanInfo.MapIP` 接上后传进来即可。
+pub fn start_discovery_relay(state: &Arc<AppState>) -> usize {
+    let (tun_ip, prefix) = {
+        let vn = state.vnet.lock().unwrap();
+        match vn.my_vip {
+            Some(IpAddr::V4(v)) if !v.is_unspecified() => (v, vn.my_prefix),
+            _ => {
+                log::debug!("局域网发现中继：还没有虚拟 IP，跳过启动");
+                return 0;
+            }
+        }
+    };
+    let protocols = {
+        let cfg = state.config.lock().unwrap();
+        discovery_protocols_from_config(&cfg)
+    };
+    let enabled = protocols.iter().filter(|p| !p.disabled).count();
+    if enabled == 0 {
+        log::debug!("局域网发现中继：配置里所有协议都被禁用，跳过启动");
+        return 0;
+    }
+    let lan_ips: Vec<Ipv4Addr> = rlinker_rt::net::local_ipv4s()
+        .into_iter()
+        .filter(|ip| {
+            *ip != tun_ip
+                && !ip.is_loopback()
+                && !rlinker_core::discovery::is_link_local(*ip)
+        })
+        .collect();
+    if lan_ips.is_empty() {
+        log::warn!(
+            "局域网发现中继：本机没有可用的 LAN IPv4 网卡（只回环/链路本地），仍按协议默认启动"
+        );
+    }
+    state
+        .discovery_relay
+        .start(tun_ip, prefix, &protocols, &lan_ips, &[])
+}
+
 /// 关闭当前虚拟网卡设备与桥接任务；返回是否有关闭掉的设备。
 pub fn stop_vnet_device(state: &AppState) -> bool {
+    // 局域网发现中继（第 140 步；C# `TuntapDiscoveryTransfer.ShutdownSuccess` → `StopRelay()`）
+    state.discovery_relay.stop();
     let (device, handle) = {
         let mut vn = state.vnet.lock().unwrap();
         let d = vn.device.take();
@@ -1846,6 +1915,8 @@ pub struct AppState {
     pub forwards: Mutex<Vec<ForwardInfo>>,
     /// 虚拟网卡（L3 路由）状态
     pub vnet: Mutex<VnetState>,
+    /// 局域网发现中继（第 140 步；C# `TuntapDiscoveryTransfer` 的 `DiscoveryRelayTransfer`）
+    pub discovery_relay: Arc<rlinker_rt::discovery_relay::DiscoveryRelay>,
     /// 端口映射（UPnP IGD / NAT-PMP）状态
     pub portmap: Mutex<PortMapState>,
     /// 更新客户端（C# `UpdaterClientTransfer`：`/api/updater/*` 与 2615/2620 状态机，第 62 步）

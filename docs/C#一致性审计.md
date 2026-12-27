@@ -176,7 +176,7 @@
 
 | C# 模块 | 作用 | Rust 对应 | 判定 |
 |---|---|---|---|
-| `linker.discovery`（29 文件 / 3320 行） | 局域网发现中继：mDNS / SSDP / LLMNR / NBNS / WS-Discovery / Hikvision-SADP，载荷地址重写 + relay 会话（`DiscoveryRelayTransfer.cs`、`DiscoveryRelaySession.cs` 36KB、`DiscoveryProtocolPayloadRewriteHelper.cs` 19KB、`DiscoveryProtocolPresets.cs`…） | `core::discovery`（第 138 步：仅**协议目录 + 地址判定**，3 单测）+ DTO `tuntap_signal::DiscoveryInfo`（线格式，含 decenter `discoverys` 字段） | **部分**（预设/配置面已入；**relay 会话未移植**） |
+| `linker.discovery`（29 文件 / 3320 行） | 局域网发现中继：mDNS / SSDP / LLMNR / NBNS / WS-Discovery / Hikvision-SADP，载荷地址重写 + relay 会话（`DiscoveryRelayTransfer.cs`、`DiscoveryRelaySession.cs` 36KB、`DiscoveryProtocolPayloadRewriteHelper.cs` 19KB、`DiscoveryProtocolPresets.cs`…） | 第 138 步：协议目录 + 配置面 `discoverys`；第 139 步：`core::discovery` 协议处理器层（7 种 handler + `select()` + 匹配键 + DNS/HTTP/XML 解析 + `RecentPacketCache`）；第 140 步：`core::discovery` 地址映射 + 载荷重写（DNS A/NB、SSDP `LOCATION`、WS `XAddrs`、SADP）+ `QueryTracker`，`rt::discovery_relay` 会话（LAN/TUN 双 socket，替代 C# 共享 socket + `IP_PKTINFO`）+ agent `start/stop` 接线 | **已对齐（有简化）**：组播只发一次（C# 每 LAN 网卡各一次）、未移植 `RequesterResponseSocket`（每 LAN ≤512）；`DiscoveryAddressMap` 由 `LanInfo.MapIP` 提供（Rust 侧 `peer_lans` 暂无 `MapIP`，故 `maps` 暂空） |
 | `linker.nat`（4 文件 / 1954 行） | 包钩子：`LinkerDstMapping`（`lanMap` 地址映射）、`LinkerDstProxy`、`LinkerSrcProxy`（`SWITCH_SRC_PROXY`）、`LinkerFirewall`（规则引擎） | 无（`web.rs` 注释「规则引擎未移植」；`SWITCH_SRC_PROXY`/`SWITCH_APP_NAT` 仅常量） | **缺失** |
 | `linker.messenger.listen` | 控制端口 TCP/UDP 监听 + `CountryTransfer`（GeoRegistry 国家白/黑名单 + `BlackMessengers`） | 监听本身 ✅（`rlinker-signal/src/control.rs`）；**`CountryTransfer` 国家过滤缺失** | **部分** |
 | `linker.messenger.rapp`（2/44） | 远程应用（Windows `TSAppAllowList` 注册表枚举报表） | 无 | **缺失** |

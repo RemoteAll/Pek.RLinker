@@ -593,6 +593,8 @@ async fn main() -> anyhow::Result<()> {
         forward_items: Mutex::new(Vec::new()),
         forward_subing: std::sync::atomic::AtomicBool::new(false),
         vnet: Mutex::new(web::VnetState::default()),
+        // 局域网发现中继（第 140 步）：虚拟网卡启停时起/停
+        discovery_relay: rlinker_rt::discovery_relay::DiscoveryRelay::new(),
         portmap: Mutex::new(web::PortMapState::default()),
         tunnel_direct: Mutex::new(tunnel_direct::TunnelDirectState {
             net: net_state.clone(),
