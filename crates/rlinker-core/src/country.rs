@@ -10,11 +10,14 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 
+use serde::{Deserialize, Serialize};
+
 /// C# `GeoRegistryInfo.Url` 默认值。
 pub const DEFAULT_URL: &str = "http://ftp.apnic.net/apnic/stats/apnic/delegated-apnic-latest";
 
 /// C# `GeoRegistryInfo`（`linker.messenger.listen\IListenStore.cs`）。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GeoRegistryInfo {
     pub url: String,
     pub white_country: Vec<String>,

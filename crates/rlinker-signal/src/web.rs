@@ -650,6 +650,8 @@ where
             &saved_cfg.relay_master_key,
         );
         web.state.set_hosts(saved_cfg.hosts.clone());
+        // 国家过滤（第 148 步；C# `IListenStore.GeoRegistry` 热生效）
+        web.state.set_geo_registry(saved_cfg.geo_registry.clone());
         if !saved_cfg.web_password.trim().is_empty() {
             let user = if saved_cfg.web_user.trim().is_empty() {
                 "admin".to_string()
@@ -833,6 +835,36 @@ fn apply_config_patch(cfg: &mut SignalConfig, v: &serde_json::Value) {
     }
     if let Some(s) = v.get("wlist_value").and_then(|x| x.as_str()) {
         cfg.wlist_value = s.trim().to_string();
+    }
+    // 国家过滤（第 148 步；C# `GeoRegistry{Url, WhiteCountry, BlackCountry, BlackMessengers}`）
+    if let Some(g) = v.get("geo_registry") {
+        let cur = &mut cfg.geo_registry;
+        if let Some(s) = g.get("url").and_then(|x| x.as_str()) {
+            cur.url = s.trim().to_string();
+        }
+        if let Some(arr) = g.get("white_country").and_then(|x| x.as_array()) {
+            cur.white_country = arr
+                .iter()
+                .filter_map(|x| x.as_str())
+                .map(|s| s.trim().to_uppercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(arr) = g.get("black_country").and_then(|x| x.as_array()) {
+            cur.black_country = arr
+                .iter()
+                .filter_map(|x| x.as_str())
+                .map(|s| s.trim().to_uppercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(arr) = g.get("black_messengers").and_then(|x| x.as_array()) {
+            cur.black_messengers = arr
+                .iter()
+                .filter_map(|x| x.as_u64())
+                .map(|n| n.min(u16::MAX as u64) as u16)
+                .collect();
+        }
     }
     if let Some(s) = v.get("update_url").and_then(|x| x.as_str()) {
         cfg.update_url = s.trim().to_string();

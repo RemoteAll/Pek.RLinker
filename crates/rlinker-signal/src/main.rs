@@ -6,6 +6,8 @@
 
 mod config;
 mod control;
+// 国家过滤的 APNIC 下载/读文件任务（C# `CountryTransfer.Worker`，第 148 步）
+mod country;
 mod db;
 mod reverse;
 mod reverse_proxy;
@@ -305,6 +307,8 @@ async fn main() -> anyhow::Result<()> {
     state.set_relay_identity(&cfg.relay_node_id, &cfg.relay_name, &cfg.relay_master_key);
     // C# `ConfigServerInfo.Hosts`（`17 Exp` 下发给客户端的备用信令地址）
     state.set_hosts(cfg.hosts.clone());
+    // 国家过滤（第 148 步；C# `IListenStore.GeoRegistry`）
+    state.set_geo_registry(cfg.geo_registry.clone());
     state.set_white_list_config(&cfg.wlist_type, &cfg.wlist_value);
     // SQLite 持久化（C# 用一个 LiteDB `configs/db.db`；这里一个 SQLite 文件，走 Pek.RCode）。
     // 空串 → 用默认路径 `signal.db`；**相对路径一律相对于部署根**（影子目录安全）。
@@ -383,6 +387,8 @@ async fn main() -> anyhow::Result<()> {
     control::spawn_node_dialer(state.clone());
     // 登录记录清理（C# `SignInServerCaching.ClearTask`，5 分钟一轮）
     control::spawn_sign_clean_task(state.clone());
+    // 国家过滤（C# `CountryTransfer.Worker`：3s 一轮，仅元数据检查 + 必要时下载/读文件，第 148 步）
+    country::spawn_country_task(state.clone());
     control::spawn_report_task(state.clone());
     // flow 统计（C# `FlowRelay`/`FlowReverse` 的 Diff 定时器 + `FlowResolver` 5s 汇总）+ 控制端口 UDP 的 FlowReport 接收
     control::spawn_flow_task(state.clone());

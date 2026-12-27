@@ -1201,6 +1201,10 @@ pub struct SignalState {
     sign_in_anonymous: Arc<std::sync::atomic::AtomicBool>,
     /// C# `ConfigServerInfo.Hosts`（`17 Exp` 回给客户端的备用信令地址表）
     hosts: Arc<Mutex<Vec<String>>>,
+    /// 国家过滤（C# `CountryTransfer`，第 148 步）
+    country: Arc<Mutex<rlinker_core::country::CountryTransfer>>,
+    /// C# `IListenStore.GeoRegistry`（面板/配置可改，热生效）
+    geo_registry: Arc<Mutex<rlinker_core::country::GeoRegistryInfo>>,
 }
 
 impl Default for SignalState {
@@ -1271,7 +1275,53 @@ impl SignalState {
             sign_in_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             sign_in_anonymous: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             hosts: Arc::new(Mutex::new(Vec::new())),
+            country: Arc::new(Mutex::new(rlinker_core::country::CountryTransfer::new())),
+            geo_registry: Arc::new(Mutex::new(rlinker_core::country::GeoRegistryInfo::default())),
         }
+    }
+
+    /// C# `IListenStore.GeoRegistry` 热更新（面板保存配置时调）。
+    pub fn set_geo_registry(&self, g: rlinker_core::country::GeoRegistryInfo) {
+        *self.geo_registry.lock().unwrap() = g;
+    }
+
+    pub fn geo_registry(&self) -> rlinker_core::country::GeoRegistryInfo {
+        self.geo_registry.lock().unwrap().clone()
+    }
+
+    /// C# `CountryTransfer.Test(type, ip)`：`false` = 拒绕（control 端口按首字节 + 来源 IP 过滤）。
+    pub fn country_test(&self, type_: u8, ip: std::net::IpAddr) -> bool {
+        let cfg = self.geo_registry.lock().unwrap().clone();
+        self.country.lock().unwrap().test(type_, ip, &cfg)
+    }
+
+    /// C# `CountryTransfer.Read()`：把 APNIC 文本灌进去。
+    pub fn country_load_text(&self, text: &str) {
+        self.country.lock().unwrap().load_text(text);
+    }
+
+    pub fn country_records_len(&self) -> usize {
+        self.country.lock().unwrap().records_len()
+    }
+
+    pub fn country_last(&self) -> Option<String> {
+        self.country
+            .lock()
+            .unwrap()
+            .last()
+            .map(|s| s.to_string())
+    }
+
+    pub fn country_need_read(&self, file_exists: bool) -> bool {
+        self.country.lock().unwrap().need_read(file_exists)
+    }
+
+    pub fn country_need_update(&self, file_exists: bool, today_ymd: &str, hour: u32) -> bool {
+        let cfg = self.geo_registry.lock().unwrap().clone();
+        self.country
+            .lock()
+            .unwrap()
+            .need_update(file_exists, today_ymd, hour, &cfg)
     }
 
     /// C# `ConfigServerInfo.Hosts`（`17 Exp` 下发给客户端的备用信令地址）。
@@ -1663,6 +1713,11 @@ pub fn spawn_flow_report_listener(state: SignalState, host: String, port: u16) {
                         Ok((n, from)) => {
                             let data = &buf[..n];
                             if n == 0 {
+                                continue;
+                            }
+                            // C# `TcpServer.BindUdp`：`if (countryTransfer.Test(buffer.Span[0], ep.Address) == false) continue;`
+                            if !state.country_test(data[0], from.ip()) {
+                                log::debug!("control UDP 包来自 {from} 被国家过滤拒绕（type={}）", data[0]);
                                 continue;
                             }
                             // C# `ResolverType.Wan`(0)：UDP 版 —— `TunnelServerWanResolver.Resolve(socket, ep, memory)`
@@ -2109,6 +2164,16 @@ async fn handle_client(stream: TcpStream, peer: SocketAddr, acceptor: TlsAccepto
             log::warn!("control 连接 {peer} 5 秒内未发送 ResolverType 首字节，断开");
             return;
         }
+    }
+    // C# `TcpServer.BeginReceive`：
+    // `if (countryTransfer.Test(type, (socket.RemoteEndPoint).Address.MapToIPv4()) == false) { cts.Cancel(); socket.SafeClose(); return; }`
+    if !state.country_test(first[0], peer.ip()) {
+        log::warn!(
+            "control 连接 {peer} 被国家过滤拒绕（ResolverType={}，国家表 {} 条）",
+            first[0],
+            state.country_records_len()
+        );
+        return;
     }
     match first[0] {
         RESOLVER_TYPE_WAN => {
@@ -8972,5 +9037,58 @@ mod tests {
             "127.0.0.1:1802",
             "Any/Loopback → 连接地址"
         );
+    }
+
+    /// 第 148 步：国家过滤门（`control.rs` 首字节处调 `country_test`）——
+    /// 白/黑名单 + `black_messengers` + 国家表三条件，私网放行。
+    #[test]
+    fn country_filter_gates_control_by_first_byte_and_ip() {
+        use rlinker_core::country::GeoRegistryInfo;
+        use std::net::IpAddr;
+        let state = SignalState::new();
+        state.set_geo_registry(GeoRegistryInfo {
+            white_country: vec!["JP".to_string()],
+            black_messengers: vec![1],
+            ..Default::default()
+        });
+        // 国家表为空 → 全放
+        let cn: IpAddr = "1.2.3.4".parse().unwrap();
+        assert!(state.country_test(1, cn), "records 为空时放行");
+
+        let text = "2|apnic|20261225|1|19890101|20261225|+0800\n\
+apnic|CN|ipv4|1.2.3.0|256|20110101|allocated\n\
+apnic|JP|ipv4|5.6.7.0|1024|20110101|allocated\n";
+        state.country_load_text(text);
+        assert_eq!(state.country_records_len(), 2);
+        assert_eq!(state.country_last().as_deref(), Some("20261225"));
+
+        let jp: IpAddr = "5.6.7.1".parse().unwrap();
+        let lan: IpAddr = "192.168.1.1".parse().unwrap();
+        // 白名单只有 JP、受控 type=1 → CN 拒、JP 放、私网放
+        assert!(!state.country_test(1, cn));
+        assert!(state.country_test(1, jp));
+        assert!(state.country_test(1, lan));
+        // 别的 ResolverType（不在 black_messengers）→ 放
+        assert!(state.country_test(0, cn));
+        assert!(state.country_test(2, cn));
+        // 白/黑名单都空 → 放
+        state.set_geo_registry(GeoRegistryInfo {
+            black_messengers: vec![1],
+            ..Default::default()
+        });
+        assert!(state.country_test(1, cn));
+
+        // 白/黑名单都空时 need_update 恒 false（即使文件不在）
+        assert!(!state.country_need_update(false, "20261227", 10));
+        // NeedUpdate：有国家配置 + 文件不在 → 要下载；日期与 last 相同 → 不下载
+        state.set_geo_registry(GeoRegistryInfo {
+            white_country: vec!["JP".to_string()],
+            black_messengers: vec![1],
+            ..Default::default()
+        });
+        assert!(state.country_need_update(false, "20261227", 10));
+        assert!(!state.country_need_update(true, "20261225", 10));
+        // NeedRead：文件在 && 还没读过（刚 load_text 过 → last 有 → false）
+        assert!(!state.country_need_read(true));
     }
 }

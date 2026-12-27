@@ -586,6 +586,13 @@ async function loadConfig() {
   $('cfg-tlssans').value = (j.web_tls_sans || []).join(',');
   $('cfg-webuser').value = j.web_user || '';
   $('cfg-webpwd').value = j.web_password || '';
+  {
+    const g = j.geo_registry || {};
+    $('cfg-geo-url').value = g.url || '';
+    $('cfg-geo-white').value = (g.white_country || []).join(',');
+    $('cfg-geo-black').value = (g.black_country || []).join(',');
+    $('cfg-geo-msg').value = (g.black_messengers || []).join(',');
+  }
   loadTls();
 }
 function renderConfig() {
@@ -623,6 +630,16 @@ function renderConfig() {
       <button class="btn btn-ghost btn-sm" type="button" onclick="copySuperPair()">复制 key/password</button>
     </div>
     <div class="muted">改完点下方「保存配置」热生效（客户端需填相同的 key+password 才能拿 super 权限）。</div>
+  </div>
+  <div class="card">
+    <div class="section-title">国家过滤（C# GeoRegistry：按 IP 归属国家拦控制端口）</div>
+    <div class="form-group"><label>APNIC 列表地址（geo_registry.url）</label><input id="cfg-geo-url" type="text" placeholder="http://ftp.apnic.net/apnic/stats/apnic/delegated-apnic-latest"></div>
+    <div class="row-2">
+      <div class="form-group"><label>白名单国家码（white_country，逗号分隔；空 = 不限）</label><input id="cfg-geo-white" type="text" placeholder="CN,HK"></div>
+      <div class="form-group"><label>黑名单国家码（black_country，逗号分隔）</label><input id="cfg-geo-black" type="text" placeholder="JP,US"></div>
+      <div class="form-group"><label>受控消息类型（black_messengers，逗号分隔的 ResolverType：1=登录信令 0=Wan 7=RelayReport）</label><input id="cfg-geo-msg" type="text" placeholder="1"></div>
+    </div>
+    <div class="muted">三条件全满足才拦：国家表已加载 && 该 type 在 black_messengers 里 && 白/黑名单非空；私网 / IPv6 一律放行。改后保存热生效，每 3s 自查是否需要重新下载（每天 4 点后且日期不同）。</div>
   </div>
   <div class="card">
     <div class="section-title">更新与统计上报</div>
@@ -700,7 +717,13 @@ async function saveConfig() {
     web_tls: $('cfg-webtls').checked,
     web_tls_sans: ($('cfg-tlssans').value || '').split(',').map(s => s.trim()).filter(s => s),
     web_user: ($('cfg-webuser').value || '').trim(),
-    web_password: ($('cfg-webpwd').value || '').trim()
+    web_password: ($('cfg-webpwd').value || '').trim(),
+    geo_registry: {
+      url: ($('cfg-geo-url').value || '').trim(),
+      white_country: ($('cfg-geo-white').value || '').split(',').map(s => s.trim()).filter(s => s),
+      black_country: ($('cfg-geo-black').value || '').split(',').map(s => s.trim()).filter(s => s),
+      black_messengers: ($('cfg-geo-msg').value || '').split(',').map(s => Number(s.trim())).filter(n => Number.isFinite(n) && n > 0)
+    }
   };
   const ok = await dlgConfirm('保存服务端配置', '将写入 exe 同目录的 rlinker-signal.config.json。super 口令/登录开关/面板账号/中继身份热更新；监听地址、端口、数据库、更新源需重启后生效，继续吗？', '保存');
   if (!ok) return;

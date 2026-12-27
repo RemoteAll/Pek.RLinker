@@ -60,6 +60,9 @@ pub struct SignalConfig {
     /// 面板登录账号 / 口令（口令空 → 启动时随机生成并落盘）
     pub web_user: String,
     pub web_password: String,
+    /// 国家过滤（C# `server.json` 的 `GeoRegistry{Url, WhiteCountry, BlackCountry, BlackMessengers}`，第 148 步）：
+    /// 控制端口读到首字节 `ResolverType` 后用来源 IP 查 APNIC 网段国家；三条件全满足才拦（见 `core::country`）
+    pub geo_registry: rlinker_core::country::GeoRegistryInfo,
 }
 
 impl Default for SignalConfig {
@@ -98,6 +101,7 @@ impl Default for SignalConfig {
             web_tls_sans: Vec::new(),
             web_user: "admin".to_string(),
             web_password: String::new(),
+            geo_registry: rlinker_core::country::GeoRegistryInfo::default(),
         }
     }
 }
