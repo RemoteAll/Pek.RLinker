@@ -96,6 +96,10 @@ pub struct AgentConfig {
     /// 虚拟网卡名（C# `TuntapConfigInfo.Name`，默认 `rlinker`）
     #[serde(default)]
     pub vnet_name: String,
+    /// **默认组网**：自动连接（C# `TuntapSwitch.AutoConnect = 8`）。默认 true：
+    /// 同组在线、已拿到虚拟 IP 的对端若还没隧道，自动发起 tuntap 通道打洞（登录后 + 30s 周期）
+    #[serde(default = "default_true")]
+    pub vnet_auto_connect: bool,
     /// 客户端自动升级（第 134 步）：**服务端面板地址**（如 `http://1.2.3.4:61805`）；
     /// 空 = 按 `server_host` + 服务端面板默认端口 `61805` 推导
     #[serde(default)]
@@ -524,6 +528,83 @@ pub async fn ping_peers(state: &Arc<AppState>, my_id: &str) -> usize {
             .collect::<Vec<_>>()
             .join(" ")
     );
+    n
+}
+
+/// **默认组网 · 自动连接**（第 137 步，C# `TuntapSwitch.AutoConnect = 8`）：
+/// 同组在线、已拿到虚拟 IP 的对端若还没有 `tuntap` 隧道 → 主动打洞建隧道（`ensure_channel(peer, "tuntap")`）。
+///
+/// 与 C# 的关系：C# 在 `AutoConnect` 开着时由 `TuntapPingTransfer.Ping`（30s）对所有对端发 ICMP →
+/// 包进虚拟网卡 → `TuntapProxy.ConnectTunnel` 按需打洞；本项目在**没有系统虚拟网卡（缺 wintun.dll）时也要能组网**，
+/// 所以把触发前移为「周期直接对无隧道的对端发起 tuntap 通道连接」（同一套 `connect_channel` 打洞路径），
+/// 效果一致：同组设备自动建隧道 → 设备列表「网卡IP」绿点（P2P）/「与[x]的链接」有行。
+///
+/// 节流：同一对端 20 秒内只发起一次；每轮最多 8 个对端（失败下一轮再试）。返回本轮发起的端数。
+pub fn auto_connect_peers(state: &Arc<AppState>, my_id: &str) -> usize {
+    use rlinker_core::tuntap_signal::{STATUS_RUNNING, SWITCH_AUTO_CONNECT};
+    use std::sync::OnceLock;
+    static LAST: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    // 1) 收集候选：同组同步来的对端 TuntapInfo（有虚拟 IP + Running）且当前没有 tuntap 隧道
+    let candidates: Vec<String> = {
+        let vn = state.vnet.lock().unwrap();
+        if (vn.tuntap_switch as u32) & SWITCH_AUTO_CONNECT != SWITCH_AUTO_CONNECT {
+            return 0;
+        }
+        vn.peer_infos
+            .values()
+            .filter(|i| !i.machine_id.is_empty() && i.machine_id != my_id)
+            // 只让**机 ID 较小**的一侧主动发起：否则两端同时自动打洞会各建一条（面板会看到 2 条隧道）
+            .filter(|i| my_id < i.machine_id.as_str())
+            .filter(|i| matches!(i.ip, Some(b) if b != [0, 0, 0, 0]))
+            .filter(|i| i.status & STATUS_RUNNING == STATUS_RUNNING)
+            .map(|i| i.machine_id.clone())
+            .collect()
+    };
+    if candidates.is_empty() {
+        return 0;
+    }
+    // 2) 已有隧道 / 20s 内试过的跳过
+    let no_tunnel: Vec<String> = {
+        let has = state.tuntap_tunnels.lock().unwrap();
+        candidates
+            .into_iter()
+            .filter(|p| !has.contains_key(p))
+            .collect()
+    };
+    if no_tunnel.is_empty() {
+        return 0;
+    }
+    let now = now_ms().max(0) as u64;
+    let mut todo: Vec<String> = Vec::new();
+    {
+        let m = LAST.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut last = m.lock().unwrap();
+        last.retain(|_, t| now.saturating_sub(*t) < 120_000);
+        for p in no_tunnel {
+            let recent = last
+                .get(&p)
+                .map(|t| now.saturating_sub(*t) < 20_000)
+                .unwrap_or(false);
+            if recent || todo.len() >= 8 {
+                continue;
+            }
+            last.insert(p.clone(), now);
+            todo.push(p);
+        }
+    }
+    let n = todo.len();
+    for peer in todo {
+        let st = state.clone();
+        tokio::spawn(async move {
+            match st
+                .ensure_channel(&peer, rlinker_rt::transfer::CHANNEL_TUNTAP)
+                .await
+            {
+                Ok(()) => log::info!("默认组网：已与 {peer} 建立 tuntap 隧道（自动连接）"),
+                Err(e) => log::debug!("默认组网：与 {peer} 自动打洞未成功（下一轮重试）：{e}"),
+            }
+        });
+    }
     n
 }
 
@@ -2788,7 +2869,22 @@ where
                     if let Some(b) = v.get("upgrade_auto").and_then(|x| x.as_bool()) {
                         cfg.upgrade_auto = b;
                     }
+                    // 默认组网（第 137 步）：自动连接开关
+                    if let Some(b) = v.get("vnet_auto_connect").and_then(|x| x.as_bool()) {
+                        cfg.vnet_auto_connect = b;
+                    }
                 };
+                // 默认组网开关热更新：同步 C# `TuntapSwitch.AutoConnect`（位 8）
+                {
+                    let on = state.config.lock().unwrap().vnet_auto_connect;
+                    let bit = rlinker_core::tuntap_signal::SWITCH_AUTO_CONNECT as i32;
+                    let mut vn = state.vnet.lock().unwrap();
+                    if on {
+                        vn.tuntap_switch |= bit;
+                    } else {
+                        vn.tuntap_switch &= !bit;
+                    }
+                }
                 // 自动升级配置热更新（不重启就按新周期/新地址查）
                 {
                     let c = state.config.lock().unwrap().clone();
@@ -3440,6 +3536,28 @@ where
                     if let Err(e) = save_agent_config(&c) {
                         log::warn!("保存虚拟网卡地址到配置失败（{}）：{e}", agent_config_path().display());
                     }
+                }
+            }
+        }
+        // 默认组网（第 137 步）：`switch` 里的 AutoConnect 位回写到配置（与 C# 管理端「自动连接」开关同一语义）
+        {
+            let sw_on = {
+                let vn = state.vnet.lock().unwrap();
+                (vn.tuntap_switch as u32) & rlinker_core::tuntap_signal::SWITCH_AUTO_CONNECT
+                    == rlinker_core::tuntap_signal::SWITCH_AUTO_CONNECT
+            };
+            let snap = {
+                let mut cfg = state.config.lock().unwrap();
+                if cfg.vnet_auto_connect != sw_on {
+                    cfg.vnet_auto_connect = sw_on;
+                    Some(cfg.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(c) = snap {
+                if let Err(e) = save_agent_config(&c) {
+                    log::warn!("默认组网：保存自动连接开关失败（{}）：{e}", agent_config_path().display());
                 }
             }
         }

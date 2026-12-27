@@ -65,6 +65,8 @@ fn parse_args() -> AgentConfig {
         vnet_vip: String::new(),
         vnet_prefix: 24,
         vnet_name: String::new(),
+        // 默认组网（第 137 步）：默认打开 C# 的「自动连接」（同组设备自动打洞建隧道）
+        vnet_auto_connect: true,
         // 客户端自动升级（第 134 步）：默认启用；URL 空 = 按 server_host:61805 推导
         upgrade_url: String::new(),
         upgrade_interval: 1800,
@@ -142,6 +144,8 @@ fn parse_args() -> AgentConfig {
                     .unwrap_or(cfg.upgrade_interval)
             }
             "--no-upgrade" => cfg.upgrade_auto = false,
+            // 默认组网开关（第 137 步）：--no-auto-connect 关掉自动连接（= C# 取消「自动连接」）
+            "--no-auto-connect" => cfg.vnet_auto_connect = false,
             _ => {}
         }
     }
@@ -611,6 +615,16 @@ async fn main() -> anyhow::Result<()> {
     state.spawn_vnet_rx();
     // 客户端自动升级定时任务（登录成功后才会真正去查：任务内部看 `connected`）
     state.auto_upgrade.spawn(state.clone());
+    // 默认组网（第 137 步）：把配置里的 `vnet_auto_connect` 套到 C# `TuntapSwitch.AutoConnect`（位 8）
+    {
+        let mut vn = state.vnet.lock().unwrap();
+        let bit = rlinker_core::tuntap_signal::SWITCH_AUTO_CONNECT as i32;
+        if config.vnet_auto_connect {
+            vn.tuntap_switch |= bit;
+        } else {
+            vn.tuntap_switch &= !bit;
+        }
+    }
     // 虚拟网卡默认启用（用户口径「虚拟网卡是要默认就启用吧」）：启动即建虚拟网卡并套用配置里的
     // `vnet_vip` / `vnet_prefix` / `vnet_name`（`rlinker-agent.config.json`），免每次手动点「启动」；
     // `vnet_auto=false` 或环境变量 `RLINKER_VNET_AUTO=0` 可关。
@@ -1136,6 +1150,11 @@ async fn main() -> anyhow::Result<()> {
                         }
                         if changed > 0 {
                             log::info!("decenter Pull：更新 {changed} 个对端 TuntapInfo");
+                            // 默认组网（第 137 步）：发现新对端 → 立刻发起自动连接（20s/端节流，无候选时 0 开销）
+                            let n = web::auto_connect_peers(&st, &my_id);
+                            if n > 0 {
+                                log::info!("默认组网：Pull 发现对端后向 {n} 个端发起自动打洞");
+                            }
                         }
                     }
                     None => log::debug!("decenter Pull：服务端暂无对端数据"),
@@ -1350,6 +1369,18 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
+    // 默认组网：登录成功后立刻来一轮自动连接（不等 30s 周期；等 3s 让 decenter 同步先拿到对端 TuntapInfo）
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let my_id = st.config.lock().unwrap().machine_id.clone();
+            let n = web::auto_connect_peers(&st, &my_id);
+            if n > 0 {
+                log::info!("默认组网：登录后向 {n} 个对端发起自动打洞");
+            }
+        });
+    }
     // 对端延迟（C# `TuntapPingTransfer.PingTask`：`TimerHelper.SetIntervalLong(..., 30000)`，
     // 只在 `tuntapTransfer.Status == TuntapStatus.Running` 时跑；本项目 Running = 虚拟网卡设备已启动）
     {
@@ -1358,6 +1389,12 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
+                // 默认组网（第 137 步）：自动连接每隔 30s 补一轮（不依赖系统虚拟网卡是否在跑）
+                let my_id_now = st.config.lock().unwrap().machine_id.clone();
+                let c = web::auto_connect_peers(&st, &my_id_now);
+                if c > 0 {
+                    log::info!("默认组网（30s）：向 {c} 个无隧道对端发起自动打洞");
+                }
                 let running = { st.vnet.lock().unwrap().device.is_some() };
                 if !running {
                     continue;
@@ -1552,6 +1589,11 @@ async fn main() -> anyhow::Result<()> {
                         };
                         if changed {
                             log::info!("decenter Notify：更新对端 {machine} 的 TuntapInfo");
+                            // 默认组网（第 137 步）：Notified 到新对端 → 立刻发起自动连接（20s/端节流）
+                            let n = web::auto_connect_peers(&state, &my_id);
+                            if n > 0 {
+                                log::info!("默认组网：Notify 发现对端后向 {n} 个端发起自动打洞");
+                            }
                         }
                     }
                     Ok(None) => log::warn!("decenter Notify：TuntapInfo 为 null"),
