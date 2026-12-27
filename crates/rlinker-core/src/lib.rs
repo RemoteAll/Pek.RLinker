@@ -29,6 +29,7 @@ pub mod messenger;
 pub mod mesh_signal;
 pub mod model;
 pub mod mux;
+pub mod nat;
 pub mod packet;
 pub mod net_info;
 pub mod portmap;

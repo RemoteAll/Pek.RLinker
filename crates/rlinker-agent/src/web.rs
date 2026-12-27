@@ -245,6 +245,9 @@ pub struct VnetState {
     pub lease_info: Option<rlinker_core::tuntap_signal::LeaseInfo>,
     /// C# `LinkerTunPacketHookVlsm`：VLSM 包钩子（第 16 步 core 1:1 移植，此处接线到收包写设备/发包读设备）
     pub vlsm: rlinker_core::tuntap_vlsm::VlsmHook,
+    /// C# `LinkerDstMapping`（`linker.nat` 的网段映射，第 141 步）：
+    /// 网卡读包后 `to_fake_dst`（源地址换假 IP）、写网卡前 `to_real_dst`（目的地址换真 IP）
+    pub dst_map: rlinker_core::nat::LinkerDstMapping,
     /// C# `TuntapInfo.Delay`（本地字段、不上线）：各端的 ICMP 往返毫秒（-1 = 不通）；机 ID → 毫秒。
     /// 由 `ping_peers`（C# `TuntapPingTransfer.Ping`）写、`/api/vnet` 暴露
     pub delays: HashMap<String, i32>,
@@ -275,6 +278,7 @@ impl Default for VnetState {
             tuntap_id: [0u8; 16],
             lease_info: None,
             vlsm: rlinker_core::tuntap_vlsm::VlsmHook::new(),
+            dst_map: rlinker_core::nat::LinkerDstMapping::new(),
             delays: HashMap::new(),
             tuntap_switch: 0,
             rx: Vec::new(),
@@ -1472,7 +1476,32 @@ pub fn apply_peer_tuntap_info(
         .map(|old| *old != info)
         .unwrap_or(true);
     vn.peer_infos.insert(info.machine_id.clone(), info);
+    // C# `TuntapAdapter.SetMaps()`：对端的 `LanInfo`（含 `MapIP`）变了 → 重建网段映射表
+    if changed {
+        refresh_dst_map(vn);
+    }
     changed
+}
+
+/// C# `TuntapAdapter.SetMaps()`：把 `TuntapLanInfo`（有 IP / MapIP、非 Any、未禁用）转成 `DstMapInfo` 并 `SetDsts`。
+///
+/// ★ 数据源与 C# 不同（已记审计 §五）：C# 用**本机** `TuntapConfigTransfer.Info.Lans`；
+/// 本项目本机 lans 配置面还没有 `MapIP`（`peer_lans` 只有网段），先从 decenter 同步来的对端
+/// `TuntapInfo.lans`（带 `map_ip`）里收，等本机 lans 配置接上后再改成同一数据源。
+pub fn refresh_dst_map(vn: &mut VnetState) {
+    let mut maps: Vec<rlinker_core::nat::DstMapInfo> = Vec::new();
+    for i in vn.peer_infos.values() {
+        for m in rlinker_core::nat::dst_maps_from_lans(&i.lans) {
+            if !maps.iter().any(|x| {
+                x.fake_ip == m.fake_ip
+                    && x.real_ip == m.real_ip
+                    && x.prefix_length == m.prefix_length
+            }) {
+                maps.push(m);
+            }
+        }
+    }
+    vn.dst_map.set_dsts(&maps);
 }
 
 /// 本机 `TuntapInfo`（C# `TuntapDecenter.GetData()`）：给 decenter 同步用。
@@ -1685,7 +1714,13 @@ pub async fn start_vnet_device(
                     continue;
                 }
             };
-            let pkt = buf[..n].to_vec();
+            let mut pkt = buf[..n].to_vec();
+            // C# `LinkerTunPacketHookLanMap.Read`（ReadLevel = Highest，先于 Vlsm）：
+            // 网卡读出的包，源地址在 NAT 表里 → 换回假 IP（回程能对得上）
+            {
+                let mut vn = st.vnet.lock().unwrap();
+                vn.dst_map.to_fake_dst(&mut pkt);
+            }
             // C# `LinkerTunPacketHookVlsm.Read`：只有 `OneWay && enable_sub` 时记录出向五元组（供回程 NAT 放行）
             {
                 let mut vn = st.vnet.lock().unwrap();
@@ -2536,7 +2571,7 @@ impl AppState {
         self.tuntap.set_ip_sink(ip_tx);
         let st = self.clone();
         tokio::spawn(async move {
-            while let Some((from_peer, pkt)) = ip_rx.recv().await {
+            while let Some((from_peer, mut pkt)) = ip_rx.recv().await {
                 let src = vnet::ipv4_src(&pkt).map(|i| i.to_string());
                 let dst = vnet::ipv4_dest(&pkt).map(|i| i.to_string());
                 let payload_hex = vnet::ipv4_payload(&pkt).map(to_hex).unwrap_or_default();
@@ -2581,6 +2616,12 @@ impl AppState {
                             pkt.len()
                         );
                         continue;
+                    }
+                    // C# `LinkerTunPacketHookLanMap.WriteAsync`（WriteLevel = Lowest → 最后）：
+                    // 写网卡前把假网段目的地址换成真 IP（并记 NAT 表）
+                    {
+                        let mut vn = st.vnet.lock().unwrap();
+                        vn.dst_map.to_real_dst(&mut pkt);
                     }
                     match device {
                         Some(dev) => {
