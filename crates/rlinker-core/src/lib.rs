@@ -14,6 +14,8 @@ pub mod access_signal;
 pub mod action_signal;
 pub mod candidates;
 pub mod cidr;
+// 国家过滤（C# `linker.messenger.listen\CountryTransfer.cs` + `GeoRegistryInfo`，第 147 步）
+pub mod country;
 pub mod crypto;
 pub mod decenter_signal;
 pub mod discovery;

@@ -302,6 +302,21 @@ impl LinkerDstProxy {
         self.dic.len()
     }
 
+    /// C# `dic.TryGetValue(new SrcKey(srcIp, port))`：查映射的**原目标** `(cache.ip, cache.port)`。
+    /// 供 rt 层 TCP accept / UDP 收包后按来源 `(ip, port)` 找到要拨的地址。
+    pub fn lookup(&self, src_ip: u32, port: u16) -> Option<(u32, u16)> {
+        self.dic
+            .get(&(src_ip, port as u32))
+            .map(|c| (c.ip, c.port))
+    }
+
+    /// C# `cache.LastTime = Environment.TickCount64`（rt 层 UDP 收包时刷新）。
+    pub fn touch(&mut self, src_ip: u32, port: u16, now_ms: u64) {
+        if let Some(c) = self.dic.get_mut(&(src_ip, port as u32)) {
+            c.last_time = now_ms;
+        }
+    }
+
     /// C# `Read(packet)`：从网卡读出的**回包**，把源地址（以及 TCP/UDP 的源端口）还原成映射里记的原目标。
     pub fn read(&mut self, packet: &mut [u8], now_ms: u64) {
         if !self.running || packet.len() < 20 {

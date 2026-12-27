@@ -29,6 +29,14 @@ pub async fn ping6(ip: Ipv6Addr, timeout_ms: u64) -> Option<u32> {
     }
 }
 
+/// 发一次 ICMP Echo（**同步**，阻塞当前线程 ≤ `timeout_ms`）。
+///
+/// 对应 C# 里同步的 `Ping.Send(ip, 1000)` 用法（`LinkerDstProxy.Ping`：ICMP 探活门控写网卡）。
+/// 成功（收到 Echo Reply）返回 `true`。
+pub fn ping_sync(ip: Ipv4Addr, timeout_ms: u64) -> bool {
+    ping_blocking(ip, timeout_ms).is_some()
+}
+
 /// 发一次 ICMP Echo（`timeout_ms` 毫秒超时）。成功返回往返毫秒，超时/失败返回 `None`。
 ///
 /// C# 对应：`PingReply.Status == IPStatus.Success ? (int)pingReply.RoundtripTime : -1`。
