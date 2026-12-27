@@ -160,8 +160,29 @@
 
 ## 四、处理原则（长期有效）
 
-1. 任何新功能先在 `G:\GitHub\linker\src` 找 C# 实现照做；做不到 1:1 先问用户。
+1. 任何新功能先在 `E:\GitHub\linker\src` 找 C# 实现照做；做不到 1:1 先问用户。
 2. 结论必须有**实测数据 / 源码 `文件:行号`**，不许猜（用户 2026-10-29：「不能猜」）。
 3. 每步收尾：`docs/决策记录.md` 新增一节（含用户原话）→ 记忆同步 → `tools\regression.ps1` → 提交并推送。
 4. 门槛只能抬高（`$minCore` / `$minRt` / `$minSignal` / `$minAgent` / 各 align 最少行数）。
 5. 默认不打包；用户明确说「打包/出包/部署」才跑打包脚本。
+
+---
+
+## 五、C# 模块级全量对账（第 138 步，2026-12-27）
+
+> 起因（用户原话）：「**怎么现在又搞出缺的了，你到底对齐C#版本的？**」——
+> 此前只做「逐步骤登记」，没有把 `E:\GitHub\linker\src` 的全部模块与 Rust `crates/` 对过一遍，导致整块模块能漏（`linker.discovery`）、判定口径也能漏（`IsCast`）。
+> 下面是 `src` 下 44 个有代码目录的逐个判定（`Get-ChildItem src -Directory` 计数：`linker.discovery` 29 文件/3320 行、`linker.nat` 4/1954、`linker.messenger.api` 5/402、`linker.messenger.rapp` 2/44、`linker.messenger.logger` 3/216 等）。
+
+| C# 模块 | 作用 | Rust 对应 | 判定 |
+|---|---|---|---|
+| `linker.discovery`（29 文件 / 3320 行） | 局域网发现中继：mDNS / SSDP / LLMNR / NBNS / WS-Discovery / Hikvision-SADP，载荷地址重写 + relay 会话（`DiscoveryRelayTransfer.cs`、`DiscoveryRelaySession.cs` 36KB、`DiscoveryProtocolPayloadRewriteHelper.cs` 19KB、`DiscoveryProtocolPresets.cs`…） | `core::discovery`（第 138 步：仅**协议目录 + 地址判定**，3 单测）+ DTO `tuntap_signal::DiscoveryInfo`（线格式，含 decenter `discoverys` 字段） | **部分**（预设/配置面已入；**relay 会话未移植**） |
+| `linker.nat`（4 文件 / 1954 行） | 包钩子：`LinkerDstMapping`（`lanMap` 地址映射）、`LinkerDstProxy`、`LinkerSrcProxy`（`SWITCH_SRC_PROXY`）、`LinkerFirewall`（规则引擎） | 无（`web.rs` 注释「规则引擎未移植」；`SWITCH_SRC_PROXY`/`SWITCH_APP_NAT` 仅常量） | **缺失** |
+| `linker.messenger.listen` | 控制端口 TCP/UDP 监听 + `CountryTransfer`（GeoRegistry 国家白/黑名单 + `BlackMessengers`） | 监听本身 ✅（`rlinker-signal/src/control.rs`）；**`CountryTransfer` 国家过滤缺失** | **部分** |
+| `linker.messenger.rapp`（2/44） | 远程应用（Windows `TSAppAllowList` 注册表枚举报表） | 无 | **缺失** |
+| `linker.messenger.logger`（3/216） | 内存环形日志 + 分页查询 / 清空 / 级别与缓冲大小设置 API（`LoggerApiController.cs`、`ILoggerStore.cs`） | 仅 `/api/logs` 读 `Log/*.log` 文件尾（agent/signal 面板） | **部分** |
+| `linker.messenger.api`（5/402） | 管理端 Web 服务器（`ApiController` 反射路由 + `ApiPassword`/`WebPort`/`WebRoot` + `Access` 权限位） | 自研 HTTP 面板（agent 61804 / signal 61805 + `x-token` + `PanelSession` 登录） | **形态不同**（等价功能已具备） |
+| `linker.messenger.tuntap` | `TuntapProxy.InputPacket` 广播判定 = `IPV4Broadcast \|\| IPV6Multicast`（`Version==4 && DstIp.IsCast()`）且 `Info.Multicast == false` 才 `SendAll` | 第 138 步已 1:1：`vnet::ipv4_is_broadcast` → `tuntap::is_cast`；出向桥接 `TunPacket::unpack` + `SWITCH_MULTICAST` | **已对齐**（第 138 步） |
+| 其余（`fec`/`forward`/`kcp`/`stun`/`tun`/`upnp`/`route.win`/`memorypack`/`store.file`/`rpolicy`/`messenger.*`） | — | 见 §一 / §二 / §三 | 已对齐或已在 §二 登记偏差 |
+
+**待办（按优先级）**：① `linker.discovery` 的 `DiscoveryRelayTransfer`/`DiscoveryRelaySession`（UDP 多播/广播收发 + 地址重写 + 与虚拟网卡双向中继）；② `linker.nat` 三个包钩子（`lanMap` 地址映射、`SrcProxy`、`firewall` 规则引擎）；③ `CountryTransfer` 国家过滤；④ `rapp`；⑤ logger 内存日志与设置；⑥ `api` 的 `Access` 权限位（现为令牌 + `PanelSession`，形态差异需用户确认是否要对齐）。

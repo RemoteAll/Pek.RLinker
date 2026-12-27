@@ -100,6 +100,10 @@ pub struct AgentConfig {
     /// 同组在线、已拿到虚拟 IP 的对端若还没隧道，自动发起 tuntap 通道打洞（登录后 + 30s 周期）
     #[serde(default = "default_true")]
     pub vnet_auto_connect: bool,
+    /// **广播/多播走发现中继**（C# `TuntapSwitch.Multicast = 16`，默认 false = 广播/多播包 `SendAll` 发给所有对端）。
+    /// 开 = 广播/多播包也按「IP→对端」表查/建通道（C# `TuntapProxy.InputPacket` 的 else 分支，配合 `linker.discovery`）
+    #[serde(default)]
+    pub vnet_multicast: bool,
     /// 客户端自动升级（第 134 步）：**服务端面板地址**（如 `http://1.2.3.4:61805`）；
     /// 空 = 按 `server_host` + 服务端面板默认端口 `61805` 推导
     #[serde(default)]
@@ -110,6 +114,14 @@ pub struct AgentConfig {
     /// 是否启用自动升级（默认 true：定时问服务端「客户端升级包」有无新版本，有就下载 → `Upgrade/` → 自动替换重启）
     #[serde(default = "default_true")]
     pub upgrade_auto: bool,
+    /// 局域网发现中继（第 138 步；C# `TuntapInfo.Discoverys`）：每项 `{name, disabled, lan_ips}`；
+    /// 空 = 用 `rlinker_core::discovery::presets()`（C# `TuntapDiscoveryTransfer.BuildDefaults`）
+    #[serde(default)]
+    pub vnet_discoverys: Vec<DiscoverySaveCfg>,
+    /// 广播/多播泛洪的**省流量上限**（第 138 步）：每秒最多发多少个广播/多播包（默认 200，0 = 不限）。
+    /// 同包 500ms 内去重是固定值；丢掉只做聚合计数（最多 30s 一条日志）
+    #[serde(default = "default_broadcast_pps")]
+    pub vnet_broadcast_pps: u32,
 }
 
 fn default_true() -> bool {
@@ -120,6 +132,51 @@ fn default_upgrade_interval() -> u64 {
 }
 fn default_vnet_prefix() -> u8 {
     24
+}
+fn default_broadcast_pps() -> u32 {
+    DEFAULT_BROADCAST_PPS
+}
+
+/// C# `DiscoveryProtocolSaveInfo` 的持久化形态（3 个成员：`Name` / `Disabled` / `LanIps`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DiscoverySaveCfg {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub lan_ips: Vec<String>,
+}
+
+/// C# `TuntapDiscoveryTransfer.BuildDefaults`：保存列表为空 → 全用预设（`Disabled=false`、无 `LanIps`）；
+/// 否则「保存的 ∪ 预设」（按 `Name` 去重，保存项优先）。
+pub fn effective_discoverys(cfg: &AgentConfig) -> Vec<DiscoverySaveCfg> {
+    let mut out: Vec<DiscoverySaveCfg> = cfg
+        .vnet_discoverys
+        .iter()
+        .filter(|d| !d.name.trim().is_empty())
+        .cloned()
+        .collect();
+    if out.is_empty() {
+        return rlinker_core::discovery::presets()
+            .into_iter()
+            .map(|p| DiscoverySaveCfg {
+                name: p.name,
+                disabled: p.disabled,
+                lan_ips: Vec::new(),
+            })
+            .collect();
+    }
+    for p in rlinker_core::discovery::presets() {
+        if !out.iter().any(|d| d.name == p.name) {
+            out.push(DiscoverySaveCfg {
+                name: p.name,
+                disabled: p.disabled,
+                lan_ips: Vec::new(),
+            });
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -974,11 +1031,20 @@ fn query_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
-fn vnet_json(vn: &VnetState) -> serde_json::Value {
+fn vnet_json(vn: &VnetState, discoverys: &[DiscoverySaveCfg]) -> serde_json::Value {
     serde_json::json!({
         "ok": true,
         "vip": vn.my_vip.map(|i| i.to_string()),
         "prefix": vn.my_prefix,
+        // 局域网发现中继（第 138 步；C# `TuntapInfo.Discoverys`）
+        "discoverys": discoverys
+            .iter()
+            .map(|d| serde_json::json!({
+                "name": d.name,
+                "disabled": d.disabled,
+                "lan_ips": d.lan_ips,
+            }))
+            .collect::<Vec<_>>(),
         "peers": vn
             .peer_vips
             .iter()
@@ -1031,6 +1097,11 @@ fn vnet_json(vn: &VnetState) -> serde_json::Value {
             })
             .collect::<HashMap<String, serde_json::Value>>(),
         "switch": vn.tuntap_switch,
+        // 第 138 步：`Switch` 位的可读视图（面板用）
+        "auto_connect": (vn.tuntap_switch as u32)
+            & rlinker_core::tuntap_signal::SWITCH_AUTO_CONNECT
+            != 0,
+        "multicast": (vn.tuntap_switch as u32) & rlinker_core::tuntap_signal::SWITCH_MULTICAST != 0,
         "device": vn.device_kind.as_ref().map(|k| serde_json::json!({
             "kind": k,
             "name": vn.device_name.clone().unwrap_or_default(),
@@ -1044,6 +1115,89 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// 广播/多播泛洪的**省流量护栏**（第 138 步；用户「也要考虑中继省流量哦」）。
+///
+/// C# `TuntapProxy.SendAll` 把每个广播/多播包无脑发给**所有**隧道对端，同一包经中继节点会被放大 N 倍；
+/// 本项目在泛洪前加两道闸：① 同包（按内容哈希）`BROADCAST_DEDUPE_MS` 内只发一次；② 每秒最多
+/// `vnet_broadcast_pps` 个广播包（0 = 不限）。丢包只做聚合计数，最多每 30s 打一条汇总日志。
+pub const DEFAULT_BROADCAST_PPS: u32 = 200;
+pub const BROADCAST_DEDUPE_MS: u64 = 500;
+
+#[derive(Default)]
+pub struct FloodGuard {
+    seen: HashMap<u64, u64>,
+    tokens: f64,
+    last_refill_ms: u64,
+    dropped_dedupe: u64,
+    dropped_rate: u64,
+    last_log_ms: u64,
+}
+
+impl FloodGuard {
+    /// 允许发送返回 `true`；否则 `false`（重复包或超速率）。
+    pub fn allow(&mut self, pkt: &[u8], pps: u32, now_ms: u64) -> bool {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        pkt.hash(&mut h);
+        let key = h.finish();
+        // ① 同包去重（窗口内）
+        if let Some(t) = self.seen.get(&key) {
+            if now_ms.saturating_sub(*t) < BROADCAST_DEDUPE_MS {
+                self.dropped_dedupe += 1;
+                self.maybe_log(now_ms);
+                return false;
+            }
+        }
+        if self.seen.len() > 4096 {
+            let cutoff = now_ms.saturating_sub(BROADCAST_DEDUPE_MS);
+            self.seen.retain(|_, t| *t >= cutoff);
+        }
+        self.seen.insert(key, now_ms);
+        // ② 每秒包数上限（令牌桶；0 = 不限）
+        if pps > 0 {
+            let cap = pps as f64;
+            if self.last_refill_ms == 0 {
+                self.tokens = cap;
+                self.last_refill_ms = now_ms;
+            } else {
+                let dt = now_ms.saturating_sub(self.last_refill_ms) as f64;
+                self.tokens = (self.tokens + dt * cap / 1000.0).min(cap);
+                self.last_refill_ms = now_ms;
+            }
+            if self.tokens < 1.0 {
+                self.dropped_rate += 1;
+                self.maybe_log(now_ms);
+                return false;
+            }
+            self.tokens -= 1.0;
+        }
+        true
+    }
+
+    fn maybe_log(&mut self, now_ms: u64) {
+        if self.last_log_ms == 0 {
+            self.last_log_ms = now_ms;
+            return;
+        }
+        if now_ms.saturating_sub(self.last_log_ms) < 30_000 {
+            return;
+        }
+        log::info!(
+            "虚拟网卡广播/多播限流：近 30s 丢弃 重复 {d} 个、超速率 {r} 个（vnet_broadcast_pps，0 = 不限）",
+            d = self.dropped_dedupe,
+            r = self.dropped_rate
+        );
+        self.dropped_dedupe = 0;
+        self.dropped_rate = 0;
+        self.last_log_ms = now_ms;
+    }
+}
+
+fn flood_guard() -> &'static Mutex<FloodGuard> {
+    static GUARD: std::sync::OnceLock<Mutex<FloodGuard>> = std::sync::OnceLock::new();
+    GUARD.get_or_init(|| Mutex::new(FloodGuard::default()))
 }
 
 fn parse_cidr(s: &str) -> Option<(Ipv4Addr, u8)> {
@@ -1327,7 +1481,9 @@ pub fn apply_peer_tuntap_info(
 /// `SetupError`/`NatError`/`SystemInfo`/`Forwards`/`Switch`/`NetworkName`/`Mtu`/`MssFix`/`VlsmStatus`/
 /// `FecProfile`/`Discoverys`；本项目 `/api/vnet` 只维护 vip / 前缀 / 自报 LAN，其余字段取默认值。
 pub fn own_tuntap_info(state: &AppState, my_id: &str) -> rlinker_core::tuntap_signal::TuntapInfo {
-    use rlinker_core::tuntap_signal::{LanInfo, TuntapInfo, STATUS_RUNNING};
+    use rlinker_core::tuntap_signal::{
+        DiscoveryInfo, LanInfo, TuntapInfo, STATUS_RUNNING,
+    };
 
     let (vip, prefix, lans) = {
         let vn = state.vnet.lock().unwrap();
@@ -1341,6 +1497,19 @@ pub fn own_tuntap_info(state: &AppState, my_id: &str) -> rlinker_core::tuntap_si
         Some(IpAddr::V4(v4)) => Some(v4.octets()),
         _ => Some([0, 0, 0, 0]),
     };
+    // C# `TuntapDecenter.GetData()`：`Discoverys = tuntapConfigTransfer.Info.Discoverys`
+    let discoverys: Vec<DiscoveryInfo> = effective_discoverys(&state.config.lock().unwrap())
+        .into_iter()
+        .map(|d| DiscoveryInfo {
+            name: d.name,
+            disabled: d.disabled,
+            lan_ips: d
+                .lan_ips
+                .iter()
+                .map(|s| s.parse::<Ipv4Addr>().ok().map(|v| v.octets()))
+                .collect(),
+        })
+        .collect();
     TuntapInfo {
         machine_id: my_id.to_string(),
         status: STATUS_RUNNING,
@@ -1354,6 +1523,7 @@ pub fn own_tuntap_info(state: &AppState, my_id: &str) -> rlinker_core::tuntap_si
                 ..Default::default()
             })
             .collect(),
+        discoverys,
         ..Default::default()
     }
 }
@@ -1521,6 +1691,37 @@ pub async fn start_vnet_device(
                 let mut vn = st.vnet.lock().unwrap();
                 let _ = vn.vlsm.read(&pkt, now_ms());
             }
+            // C# `TuntapProxy.InputPacket`：
+            //   if ((packet.IPV4Broadcast || packet.IPV6Multicast) && tuntapConfigTransfer.Info.Multicast == false)
+            //       return SendAll(packet);
+            //   else → 查 `tuntapCidrConnectionManager.TryGet(dst)` / `ConnectTunnel(dst)`
+            // 其中 `IPV4Broadcast = Version == 4 && DstIp.IsCast()`（含**定向子网广播** `x.x.x.255`）、
+            // `IPV6Multicast = Version == 6 && DstIp[0] == 0xFF`；`Multicast` = `TuntapInfo.Switch` 位 16。
+            let is_cast = rlinker_core::tuntap::TunPacket::unpack(&pkt, 0)
+                .map(|p| p.ipv4_broadcast() || p.ipv6_multicast())
+                .unwrap_or(false);
+            let multicast_on = {
+                use rlinker_core::tuntap_signal::SWITCH_MULTICAST;
+                let vn = st.vnet.lock().unwrap();
+                (vn.tuntap_switch as u32) & SWITCH_MULTICAST != 0
+            };
+            if is_cast && !multicast_on {
+                // 省流量护栏（第 138 步）：同包 500ms 去重 + 每秒包数上限（`vnet_broadcast_pps`，0 = 不限）
+                let pps = st.config.lock().unwrap().vnet_broadcast_pps;
+                let allowed = {
+                    let now = now_ms().max(0) as u64;
+                    flood_guard().lock().unwrap().allow(&pkt, pps, now)
+                };
+                if !allowed {
+                    continue;
+                }
+                // C# `TuntapProxy.SendAll`：广播包发给所有隧道连接
+                let sent = st.tuntap.send_all(pkt.clone()).await;
+                if sent == 0 {
+                    log::debug!("虚拟网卡广播包没有在线对端，丢弃（{} 字节）", pkt.len());
+                }
+                continue;
+            }
             let dst = match vnet::ipv4_dest(&pkt) {
                 Some(IpAddr::V4(v)) => v,
                 _ => {
@@ -1528,14 +1729,6 @@ pub async fn start_vnet_device(
                     continue;
                 }
             };
-            if vnet::ipv4_is_broadcast(&pkt) {
-                // C# `TuntapProxy.SendAll`：广播包发给所有隧道连接
-                let n = st.tuntap.send_all(pkt.clone()).await;
-                if n == 0 {
-                    log::debug!("虚拟网卡广播包没有在线对端，丢弃（{n} 字节）");
-                }
-                continue;
-            }
             let peer = {
                 let vn = st.vnet.lock().unwrap();
                 resolve_peer(&vn, dst)
@@ -2873,16 +3066,33 @@ where
                     if let Some(b) = v.get("vnet_auto_connect").and_then(|x| x.as_bool()) {
                         cfg.vnet_auto_connect = b;
                     }
+                    // 广播/多播（第 138 步）：C# `TuntapSwitch.Multicast`
+                    if let Some(b) = v.get("vnet_multicast").and_then(|x| x.as_bool()) {
+                        cfg.vnet_multicast = b;
+                    }
+                    // 广播/多播泛洪省流量上限（第 138 步）：每秒包数
+                    if let Some(n) = v.get("vnet_broadcast_pps").and_then(|x| x.as_u64()) {
+                        cfg.vnet_broadcast_pps = n.min(u32::MAX as u64) as u32;
+                    }
                 };
-                // 默认组网开关热更新：同步 C# `TuntapSwitch.AutoConnect`（位 8）
+                // 默认组网 / 多播开关热更新：同步 C# `TuntapSwitch.AutoConnect`（位 8）与 `Multicast`（位 16）
                 {
-                    let on = state.config.lock().unwrap().vnet_auto_connect;
-                    let bit = rlinker_core::tuntap_signal::SWITCH_AUTO_CONNECT as i32;
+                    let (on, mcast) = {
+                        let c = state.config.lock().unwrap();
+                        (c.vnet_auto_connect, c.vnet_multicast)
+                    };
                     let mut vn = state.vnet.lock().unwrap();
+                    let bit = rlinker_core::tuntap_signal::SWITCH_AUTO_CONNECT as i32;
                     if on {
                         vn.tuntap_switch |= bit;
                     } else {
                         vn.tuntap_switch &= !bit;
+                    }
+                    let mbit = rlinker_core::tuntap_signal::SWITCH_MULTICAST as i32;
+                    if mcast {
+                        vn.tuntap_switch |= mbit;
+                    } else {
+                        vn.tuntap_switch &= !mbit;
                     }
                 }
                 // 自动升级配置热更新（不重启就按新周期/新地址查）
@@ -3484,8 +3694,32 @@ where
         }
         let resp = {
             let vn = state.vnet.lock().unwrap();
-            vnet_json(&vn)
+            let ds = effective_discoverys(&state.config.lock().unwrap());
+            vnet_json(&vn, &ds)
         };
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    // 局域网发现中继的协议目录（第 138 步；C# `TuntapApiController.Discoverys` = `tuntap/discoverys`）
+    if method == "GET" && path == "/api/tuntap/discoverys" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let list: Vec<serde_json::Value> = rlinker_core::discovery::presets()
+            .into_iter()
+            .map(|p| {
+                serde_json::json!({
+                    "name": p.name,
+                    "address": p.address.to_string(),
+                    "port": p.port,
+                    "type": p.type_.as_i32(),
+                    "ttl": p.ttl,
+                    "disabled": p.disabled,
+                    "lan_ips": p.lan_ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+                    "remark": p.remark,
+                })
+            })
+            .collect();
+        let resp = serde_json::json!({"ok": true, "list": list});
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
     if method == "POST" && path == "/api/vnet" {
@@ -3506,6 +3740,54 @@ where
         if let Some(e) = apply_err {
             let resp = serde_json::json!({"ok": false, "error": e});
             return respond_json(&mut stream, 200, &resp.to_string()).await;
+        }
+        // 局域网发现中继（第 138 步）：`discoverys: [{name, disabled, lan_ips:[..]}]` → 写回配置
+        if let Some(arr) = v.get("discoverys").and_then(|x| x.as_array()) {
+            let mut parsed: Vec<DiscoverySaveCfg> = Vec::new();
+            for it in arr {
+                let name = it
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                let disabled = it.get("disabled").and_then(|x| x.as_bool()).unwrap_or(false);
+                let lan_ips = it
+                    .get("lan_ips")
+                    .and_then(|x| x.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                parsed.push(DiscoverySaveCfg {
+                    name,
+                    disabled,
+                    lan_ips,
+                });
+            }
+            let snap = {
+                let mut cfg = state.config.lock().unwrap();
+                if cfg.vnet_discoverys != parsed {
+                    cfg.vnet_discoverys = parsed;
+                    Some(cfg.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(c) = snap {
+                if let Err(e) = save_agent_config(&c) {
+                    log::warn!(
+                        "保存局域网发现配置失败（{}）：{e}",
+                        agent_config_path().display()
+                    );
+                }
+            }
         }
         // 用 C# 的 ParseIPs 规则从 `lans` 派生路由（自动剔除重复网段）
         {
@@ -3561,11 +3843,37 @@ where
                 }
             }
         }
+        // 广播/多播（第 138 步）：`switch` 里的 Multicast 位回写到配置
+        {
+            let mcast_on = {
+                let vn = state.vnet.lock().unwrap();
+                (vn.tuntap_switch as u32) & rlinker_core::tuntap_signal::SWITCH_MULTICAST
+                    == rlinker_core::tuntap_signal::SWITCH_MULTICAST
+            };
+            let snap = {
+                let mut cfg = state.config.lock().unwrap();
+                if cfg.vnet_multicast != mcast_on {
+                    cfg.vnet_multicast = mcast_on;
+                    Some(cfg.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(c) = snap {
+                if let Err(e) = save_agent_config(&c) {
+                    log::warn!(
+                        "保存多播/广播开关失败（{}）：{e}",
+                        agent_config_path().display()
+                    );
+                }
+            }
+        }
         // 系统虚拟网卡运行中：按 C# `AddRoute` 的差异语义同步系统路由（尽力而为）
         let route_errors = sync_os_routes(&state).await;
         let resp = {
             let vn = state.vnet.lock().unwrap();
-            let mut j = vnet_json(&vn);
+            let ds = effective_discoverys(&state.config.lock().unwrap());
+            let mut j = vnet_json(&vn, &ds);
             if !route_errors.is_empty() {
                 j["route_errors"] = serde_json::json!(route_errors);
             }
@@ -8171,5 +8479,94 @@ mod tests {
             "Y"
         );
         assert_eq!(updater_content_from_json(&serde_json::json!({})), "");
+    }
+
+    /// 第 138 步：`effective_discoverys` = C# `TuntapDiscoveryTransfer.BuildDefaults`
+    /// （空 → 全用预设；否则保存的 ∪ 预设，按 Name 去重，保存项优先）。
+    #[test]
+    fn effective_discoverys_matches_csharp_build_defaults() {
+        let mut cfg: AgentConfig = serde_json::from_str(
+            r#"{"machine_id":"A","server_host":"127.0.0.1","control_port":61802,"beacon_port":61803,"web_port":61804}"#,
+        )
+        .unwrap();
+        assert!(cfg.vnet_discoverys.is_empty(), "默认配置没有保存过 discoverys");
+        // 1) 空列表 → 6 个预设，全部 enabled、无 LanIps
+        let got = effective_discoverys(&cfg);
+        let names: Vec<&str> = got.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "mDNS",
+                "SSDP",
+                "LLMNR",
+                "NBNS",
+                "WS-Discovery",
+                "Hikvision-SADP"
+            ]
+        );
+        assert!(got.iter().all(|d| !d.disabled && d.lan_ips.is_empty()));
+
+        // 2) 只保存了 mDNS（禁掉 + 指定网卡 IP）→ 保存项保留，其余预设补进来
+        cfg.vnet_discoverys = vec![DiscoverySaveCfg {
+            name: "mDNS".to_string(),
+            disabled: true,
+            lan_ips: vec!["192.168.1.5".to_string()],
+        }];
+        let got = effective_discoverys(&cfg);
+        assert_eq!(got.len(), 6, "去重后仍是 6 项（保存项覆盖同名的预设）");
+        assert_eq!(got[0].name, "mDNS");
+        assert!(got[0].disabled);
+        assert_eq!(got[0].lan_ips, vec!["192.168.1.5".to_string()]);
+        assert!(got.iter().filter(|d| d.name == "mDNS").count() == 1);
+        assert!(got.iter().any(|d| d.name == "SSDP" && !d.disabled));
+
+        // 3) 空名字项被忽略
+        cfg.vnet_discoverys = vec![DiscoverySaveCfg {
+            name: "  ".to_string(),
+            disabled: true,
+            lan_ips: vec![],
+        }];
+        assert_eq!(effective_discoverys(&cfg).len(), 6);
+    }
+
+    /// 第 138 步：广播泛洪省流量护栏（同包 500ms 去重 + 每秒包数上限）。
+    #[test]
+    fn flood_guard_dedupes_and_rate_limits() {
+        let mut g = FloodGuard::default();
+        let pkt = b"broadcast-packet";
+        let pkt2 = b"broadcast-packet-2";
+        // 首包放行；同包 500ms 内再来 → 去重
+        assert!(g.allow(pkt, 200, 1_000));
+        assert!(!g.allow(pkt, 200, 1_200));
+        assert!(!g.allow(pkt, 200, 1_499));
+        // 超过 500ms 的同一包再放行
+        assert!(g.allow(pkt, 200, 1_500));
+        // 不同的包不受去重影响
+        assert!(g.allow(pkt2, 200, 1_600));
+
+        // 速率上限：pps=2 → 同一毫秒内第 3 个不同包被限（先补满令牌）
+        let mut g2 = FloodGuard::default();
+        let mut sent = 0;
+        for i in 0..10u8 {
+            // 用变化的第一个字节避免去重
+            let mut p = vec![i; 32];
+            p[1] = i;
+            if g2.allow(&p, 2, 10_000) {
+                sent += 1;
+            }
+        }
+        assert_eq!(sent, 2, "同一毫秒内 pps=2 只放 2 个");
+
+        // pps = 0 → 不限速（只去重）
+        let mut g3 = FloodGuard::default();
+        let mut sent3 = 0;
+        for i in 0..10u8 {
+            let mut p = vec![i; 32];
+            p[1] = i;
+            if g3.allow(&p, 0, 20_000) {
+                sent3 += 1;
+            }
+        }
+        assert_eq!(sent3, 10, "pps=0 不限速，全是不同包 → 全放行");
     }
 }

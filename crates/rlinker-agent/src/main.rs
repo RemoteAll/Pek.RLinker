@@ -67,10 +67,16 @@ fn parse_args() -> AgentConfig {
         vnet_name: String::new(),
         // 默认组网（第 137 步）：默认打开 C# 的「自动连接」（同组设备自动打洞建隧道）
         vnet_auto_connect: true,
+        // 广播/多播走发现中继（第 138 步；C# `TuntapSwitch.Multicast = 16`）：默认关，广播包 SendAll
+        vnet_multicast: false,
         // 客户端自动升级（第 134 步）：默认启用；URL 空 = 按 server_host:61805 推导
         upgrade_url: String::new(),
         upgrade_interval: 1800,
         upgrade_auto: true,
+        // 局域网发现中继（第 138 步）：空 = 用预设 6 协议（C# `BuildDefaults`）
+        vnet_discoverys: Vec::new(),
+        // 广播/多播泛洪省流量上限（第 138 步）：每秒最多多少个广播包
+        vnet_broadcast_pps: web::DEFAULT_BROADCAST_PPS,
     };
     // 运行期配置（面板「保存配置」写的 `rlinker-agent.config.json`，exe 同目录）：
     // 先读文件作默认，下面的命令行参数再覆盖（对齐 C# 启动时读配置 + 命令行优先）。
@@ -146,6 +152,15 @@ fn parse_args() -> AgentConfig {
             "--no-upgrade" => cfg.upgrade_auto = false,
             // 默认组网开关（第 137 步）：--no-auto-connect 关掉自动连接（= C# 取消「自动连接」）
             "--no-auto-connect" => cfg.vnet_auto_connect = false,
+            // 广播/多播走发现中继（第 138 步）：--vnet-multicast 开（= C# 勾上 `TuntapSwitch.Multicast`）
+            "--vnet-multicast" => cfg.vnet_multicast = true,
+            // 广播/多播泛洪省流量上限（第 138 步）：--broadcast-pps 200（0 = 不限）
+            "--broadcast-pps" => {
+                cfg.vnet_broadcast_pps = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(cfg.vnet_broadcast_pps)
+            }
             _ => {}
         }
     }
@@ -616,6 +631,7 @@ async fn main() -> anyhow::Result<()> {
     // 客户端自动升级定时任务（登录成功后才会真正去查：任务内部看 `connected`）
     state.auto_upgrade.spawn(state.clone());
     // 默认组网（第 137 步）：把配置里的 `vnet_auto_connect` 套到 C# `TuntapSwitch.AutoConnect`（位 8）
+    // 广播/多播（第 138 步）：`vnet_multicast` → `TuntapSwitch.Multicast`（位 16）
     {
         let mut vn = state.vnet.lock().unwrap();
         let bit = rlinker_core::tuntap_signal::SWITCH_AUTO_CONNECT as i32;
@@ -623,6 +639,12 @@ async fn main() -> anyhow::Result<()> {
             vn.tuntap_switch |= bit;
         } else {
             vn.tuntap_switch &= !bit;
+        }
+        let mbit = rlinker_core::tuntap_signal::SWITCH_MULTICAST as i32;
+        if config.vnet_multicast {
+            vn.tuntap_switch |= mbit;
+        } else {
+            vn.tuntap_switch &= !mbit;
         }
     }
     // 虚拟网卡默认启用（用户口径「虚拟网卡是要默认就启用吧」）：启动即建虚拟网卡并套用配置里的

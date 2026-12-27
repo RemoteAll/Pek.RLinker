@@ -135,13 +135,15 @@ pub fn ipv4_ttl(packet: &[u8]) -> Option<u8> {
     Some(packet[8])
 }
 
-/// 目的地址是否为广播/多播（255.255.255.255 或 224/4）。
+/// 目的地址是否为广播/多播 —— **C# `IPEndPointExtends.IsCast`**（`IsBroadcast || IsMulticast`）。
+/// `IsBroadcast` = `address[3] == 255 || ReadUInt32BigEndian(address) == 0xFFFFFFFF`，
+/// 所以**定向子网广播**（如 `10.18.18.255`）也算广播；`IsMulticast` = `224/4`。
+///
+/// 第 138 步修正：此前这里只认 `255.255.255.255` 与 `224/4`，与 C# `LinkerTunDevicPacket.IPV4Broadcast`
+/// （`Version == 4 && DstIp.IsCast()`）不一致 —— `10.18.18.255` 被当单播、查不到路由就丢了。
 pub fn ipv4_is_broadcast(packet: &[u8]) -> bool {
     match ipv4_dest(packet) {
-        Some(IpAddr::V4(d)) => {
-            let o = d.octets();
-            d == Ipv4Addr::BROADCAST || (o[0] & 0xf0) == 0xe0
-        }
+        Some(IpAddr::V4(d)) => crate::tuntap::is_cast(&d.octets()),
         _ => false,
     }
 }
@@ -254,6 +256,15 @@ mod tests {
         assert!(ipv4_is_broadcast(&m));
         let u = build_ipv4(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2), b"");
         assert!(!ipv4_is_broadcast(&u));
+        // 第 138 步：定向子网广播（C# `IsBroadcast` = 末字节 255）与 239/8 多播同样算 Cast
+        let d = build_ipv4(Ipv4Addr::new(10, 18, 18, 2), Ipv4Addr::new(10, 18, 18, 255), b"");
+        assert!(ipv4_is_broadcast(&d));
+        let m2 = build_ipv4(
+            Ipv4Addr::new(10, 18, 18, 2),
+            Ipv4Addr::new(239, 255, 255, 250),
+            b"",
+        );
+        assert!(ipv4_is_broadcast(&m2));
 
         // 指定协议号（ICMP=1）与校验和
         let icmp = build_ipv4_proto(
