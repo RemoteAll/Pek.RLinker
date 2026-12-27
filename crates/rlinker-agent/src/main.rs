@@ -77,6 +77,8 @@ fn parse_args() -> AgentConfig {
         vnet_discoverys: Vec::new(),
         // 广播/多播泛洪省流量上限（第 138 步）：每秒最多多少个广播包
         vnet_broadcast_pps: web::DEFAULT_BROADCAST_PPS,
+        // 源代理（第 146 步；C# `TuntapConfig.SrcProxy`）：默认关（需双方都开）
+        vnet_src_proxy: false,
     };
     // 运行期配置（面板「保存配置」写的 `rlinker-agent.config.json`，exe 同目录）：
     // 先读文件作默认，下面的命令行参数再覆盖（对齐 C# 启动时读配置 + 命令行优先）。
@@ -161,6 +163,8 @@ fn parse_args() -> AgentConfig {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(cfg.vnet_broadcast_pps)
             }
+            // 源代理（第 146 步）：--src-proxy 开（= C# `TuntapConfig.SrcProxy`）
+            "--src-proxy" => cfg.vnet_src_proxy = true,
             _ => {}
         }
     }
@@ -595,6 +599,8 @@ async fn main() -> anyhow::Result<()> {
         vnet: Mutex::new(web::VnetState::default()),
         // 局域网发现中继（第 140 步）：虚拟网卡启停时起/停
         discovery_relay: rlinker_rt::discovery_relay::DiscoveryRelay::new(),
+        // 源代理（第 146 步）：虚拟网卡启停时起/停
+        src_proxy: rlinker_rt::src_proxy::SrcProxy::new(),
         portmap: Mutex::new(web::PortMapState::default()),
         tunnel_direct: Mutex::new(tunnel_direct::TunnelDirectState {
             net: net_state.clone(),
@@ -649,6 +655,13 @@ async fn main() -> anyhow::Result<()> {
             vn.tuntap_switch |= mbit;
         } else {
             vn.tuntap_switch &= !mbit;
+        }
+        // 源代理（第 146 步）：`vnet_src_proxy` → `TuntapSwitch.SrcProxy`（位 1024）
+        let sbit = rlinker_core::tuntap_signal::SWITCH_SRC_PROXY as i32;
+        if config.vnet_src_proxy {
+            vn.tuntap_switch |= sbit;
+        } else {
+            vn.tuntap_switch &= !sbit;
         }
     }
     // 虚拟网卡默认启用（用户口径「虚拟网卡是要默认就启用吧」）：启动即建虚拟网卡并套用配置里的

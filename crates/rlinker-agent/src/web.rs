@@ -122,6 +122,11 @@ pub struct AgentConfig {
     /// 同包 500ms 内去重是固定值；丢掉只做聚合计数（最多 30s 一条日志）
     #[serde(default = "default_broadcast_pps")]
     pub vnet_broadcast_pps: u32,
+    /// **源代理**（第 146 步；C# `TuntapConfig.SrcProxy` = `TuntapInfo.Switch` 的 `SrcProxy` 位 1024）：
+    /// 开 = 把「本机 → 对端」的 TCP 连接拦下走本机代理端口（三层转四层，`LinkerSrcProxy`）；
+    /// 需**双方都开**（C# `TuntapProxy.TestIp` 还要求对端 `TuntapInfo.Switch` 带 `SrcProxy` 位）
+    #[serde(default)]
+    pub vnet_src_proxy: bool,
 }
 
 fn default_true() -> bool {
@@ -1106,6 +1111,8 @@ fn vnet_json(vn: &VnetState, discoverys: &[DiscoverySaveCfg]) -> serde_json::Val
             & rlinker_core::tuntap_signal::SWITCH_AUTO_CONNECT
             != 0,
         "multicast": (vn.tuntap_switch as u32) & rlinker_core::tuntap_signal::SWITCH_MULTICAST != 0,
+        // 第 146 步：`Switch` 的 SrcProxy 位（`TuntapConfig.SrcProxy`）
+        "src_proxy": (vn.tuntap_switch as u32) & rlinker_core::tuntap_signal::SWITCH_SRC_PROXY != 0,
         "device": vn.device_kind.as_ref().map(|k| serde_json::json!({
             "kind": k,
             "name": vn.device_name.clone().unwrap_or_default(),
@@ -1733,6 +1740,21 @@ pub async fn start_vnet_device(
                     fw.add_allow(&pkt, now_ms().max(0) as u64);
                 }
             }
+            // C# `LinkerTunPacketHookLanSrcProxy.Read`（`ReadLevel = Low9`）：
+            // `LinkerSrcProxy.Read` 命中（返回 `false` = 已改写）→ 钩子 `(WriteBack, Next | Send)`
+            // → 回写网卡（本机 TCP 栈接住改写后的包）+ 不再进隧道
+            if st.src_proxy.is_running() && !st.src_proxy.read(&mut pkt) {
+                let dev = { st.vnet.lock().unwrap().device.clone() };
+                match dev {
+                    Some(dev) => {
+                        if let Err(e) = dev.write_packet(&pkt).await {
+                            log::warn!("源代理：回写网卡失败（{} 字节）: {e}", pkt.len());
+                        }
+                    }
+                    None => log::debug!("源代理：包已改写但虚拟网卡设备未启动，丢弃"),
+                }
+                continue;
+            }
             // C# `TuntapProxy.InputPacket`：
             //   if ((packet.IPV4Broadcast || packet.IPV6Multicast) && tuntapConfigTransfer.Info.Multicast == false)
             //       return SendAll(packet);
@@ -1800,6 +1822,11 @@ pub async fn start_vnet_device(
     let n = start_discovery_relay(state);
     if n > 0 {
         log::info!("局域网发现中继：已启动 {n} 个协议会话（C# TuntapDiscoveryTransfer.SetupSuccess）");
+    }
+    // 源代理（第 146 步；C# `LinkerTunDeviceAdapter.Setup` → `lanSrcProxy.Setup(address, prefixLength, this, ...)`，
+    // 无论 `SrcProxy` 开关都无条件起监听，开关只在 `TestIp` 里判定）
+    if start_src_proxy(state).await {
+        log::info!("源代理已随虚拟网卡启动（C# LinkerSrcProxy.Setup）");
     }
     Ok(VnetDeviceInfo {
         kind: dev_kind,
@@ -1869,10 +1896,100 @@ pub fn start_discovery_relay(state: &Arc<AppState>) -> usize {
         .start(tun_ip, prefix, &protocols, &lan_ips, &[])
 }
 
+/// 源代理对端的「连接哈希」（C# `ITunnelConnection.GetHashCode()`）：按机 ID 取 FNV-1a 32 位，
+/// 映到非零 `i32`（`test_ip` 返回 `0` 表示「不支持源代理」）。
+pub fn src_proxy_hash(peer: &str) -> i32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in peer.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    if h == 0 {
+        1
+    } else {
+        h as i32
+    }
+}
+
+/// 哈希 → 机 ID（在已知对端里反查；对应 C# `tuntapCidrConnectionManager` 按 `HashCode` 反查连接）。
+fn src_proxy_peer_of(state: &AppState, hash: i32) -> Option<String> {
+    let mut candidates: Vec<String> = {
+        let vn = state.vnet.lock().unwrap();
+        let mut v: Vec<String> = vn.peer_infos.keys().cloned().collect();
+        v.extend(vn.peer_vips.values().cloned());
+        v
+    };
+    candidates.sort();
+    candidates.dedup();
+    candidates.into_iter().find(|p| src_proxy_hash(p) == hash)
+}
+
+/// C# `TuntapProxy.TestIp(uint ip)`：路由命中某对端 && 该对端有在线隧道 && 本机开了 `SrcProxy`
+/// && 对端 `TuntapInfo.Switch` 也带 `SrcProxy` 位 → 返回该对端的连接哈希；
+/// 否则按需建 `tuntap` 通道并返回 0（C# `_ = ConnectTunnel(ip); return 0;`）。
+pub fn src_proxy_test_ip(state: &Arc<AppState>, ip: u32) -> i32 {
+    use rlinker_core::tuntap_signal::SWITCH_SRC_PROXY;
+    let dst = Ipv4Addr::from(ip);
+    let (peer, own_on) = {
+        let vn = state.vnet.lock().unwrap();
+        let own = (vn.tuntap_switch as u32) & SWITCH_SRC_PROXY != 0;
+        (resolve_peer(&vn, dst), own)
+    };
+    let Some(peer) = peer else {
+        return 0;
+    };
+    let peer_on = {
+        let vn = state.vnet.lock().unwrap();
+        vn.peer_infos
+            .get(&peer)
+            .map(|i| (i.switch as u32) & SWITCH_SRC_PROXY != 0)
+            .unwrap_or(false)
+    };
+    let has_tunnel = state.tuntap_tunnels.lock().unwrap().contains_key(&peer);
+    if own_on && peer_on && has_tunnel {
+        return src_proxy_hash(&peer);
+    }
+    if !has_tunnel {
+        state.spawn_ensure_tuntap_channel(peer, None);
+    }
+    0
+}
+
+/// 起源代理（第 146 步；C# `LinkerTunDeviceAdapter.Setup` 里的
+/// `lanSrcProxy.Setup(address, prefixLength, this, ref natError)`）：
+/// 注入两个回调（发读包帧到对端隧道 / `TestIp`）+ bind 随机端口 + 起 accept 循环。
+pub async fn start_src_proxy(state: &Arc<AppState>) -> bool {
+    let (tun_ip, prefix) = {
+        let vn = state.vnet.lock().unwrap();
+        match vn.my_vip {
+            Some(IpAddr::V4(v)) if !v.is_unspecified() => (v, vn.my_prefix),
+            _ => {
+                log::debug!("源代理：还没有虚拟 IP，跳过启动");
+                return false;
+            }
+        }
+    };
+    // 回调 1：C# `ILinkerSrcProxyCallback.Callback(LinkerSrcProxyReadPacket)` → `TuntapProxy.InputPacket(packet)`
+    let st = Arc::clone(state);
+    let send: rlinker_rt::src_proxy::SrcSendFn = Arc::new(move |hash: i32, frame: Vec<u8>| {
+        let Some(peer) = src_proxy_peer_of(&st, hash) else {
+            return false;
+        };
+        st.tuntap.try_send_to(&peer, frame)
+    });
+    // 回调 2：C# `Callback(uint ip)` → `TuntapProxy.TestIp(ip)`
+    let st = Arc::clone(state);
+    let test: rlinker_rt::src_proxy::SrcTestIpFn = Arc::new(move |ip: u32| src_proxy_test_ip(&st, ip));
+    state.src_proxy.set_callbacks(send, test);
+    state.src_proxy.setup(tun_ip, prefix).await
+}
+
 /// 关闭当前虚拟网卡设备与桥接任务；返回是否有关闭掉的设备。
 pub fn stop_vnet_device(state: &AppState) -> bool {
     // 局域网发现中继（第 140 步；C# `TuntapDiscoveryTransfer.ShutdownSuccess` → `StopRelay()`）
     state.discovery_relay.stop();
+    // 源代理（第 146 步；C# `LinkerTunDeviceAdapter.Shutdown` → `lanSrcProxy.Shutdown()`）
+    state.src_proxy.shutdown();
     let (device, handle) = {
         let mut vn = state.vnet.lock().unwrap();
         let d = vn.device.take();
@@ -1959,6 +2076,8 @@ pub struct AppState {
     pub vnet: Mutex<VnetState>,
     /// 局域网发现中继（第 140 步；C# `TuntapDiscoveryTransfer` 的 `DiscoveryRelayTransfer`）
     pub discovery_relay: Arc<rlinker_rt::discovery_relay::DiscoveryRelay>,
+    /// 源代理（第 146 步；C# `linker.nat\LinkerSrcProxy` 的 socket 层）
+    pub src_proxy: Arc<rlinker_rt::src_proxy::SrcProxy>,
     /// 端口映射（UPnP IGD / NAT-PMP）状态
     pub portmap: Mutex<PortMapState>,
     /// 更新客户端（C# `UpdaterClientTransfer`：`/api/updater/*` 与 2615/2620 状态机，第 62 步）
@@ -2581,6 +2700,21 @@ impl AppState {
         let st = self.clone();
         tokio::spawn(async move {
             while let Some((from_peer, mut pkt)) = ip_rx.recv().await {
+                // 源代理读包帧（第 146 步；C# `LinkerTunPacketHookLanSrcProxy.WriteAsync`，`WriteLevel = High9`）：
+                // 对端把 TCP 流包成 44 字节头（4 前缀 + IP/TCP 头）+ 载荷的读包帧发过来
+                if st.src_proxy.is_running() && rlinker_core::nat::is_src_read_frame(&pkt) {
+                    // ★ 偏差：C# 把整帧（含 4 字节前缀）喂进包解析（`LinkerSrcProxyWritePacket`）→ 解析错位；
+                    // 这里喂 IP 包部分（语义同 C# 注释意图）
+                    let origin_dst_ip =
+                        u32::from_be_bytes([pkt[4 + 16], pkt[4 + 17], pkt[4 + 18], pkt[4 + 19]]);
+                    let consumed = st.src_proxy.write(&pkt[4..], origin_dst_ip);
+                    if consumed {
+                        log::debug!("源代理：读包帧已消费（from={from_peer}）");
+                        continue;
+                    }
+                    // C# 写钩子返回 `(None, Next | Write)` → 继续按普通 IP 包走（写网卡/转发）
+                    pkt.drain(..4);
+                }
                 let src = vnet::ipv4_src(&pkt).map(|i| i.to_string());
                 let dst = vnet::ipv4_dest(&pkt).map(|i| i.to_string());
                 let payload_hex = vnet::ipv4_payload(&pkt).map(to_hex).unwrap_or_default();
@@ -3207,12 +3341,16 @@ where
                     if let Some(n) = v.get("vnet_broadcast_pps").and_then(|x| x.as_u64()) {
                         cfg.vnet_broadcast_pps = n.min(u32::MAX as u64) as u32;
                     }
+                    // 源代理（第 146 步）：C# `TuntapConfig.SrcProxy`
+                    if let Some(b) = v.get("vnet_src_proxy").and_then(|x| x.as_bool()) {
+                        cfg.vnet_src_proxy = b;
+                    }
                 };
-                // 默认组网 / 多播开关热更新：同步 C# `TuntapSwitch.AutoConnect`（位 8）与 `Multicast`（位 16）
+                // 默认组网 / 多播 / 源代理开关热更新：同步 C# `TuntapSwitch` 的位
                 {
-                    let (on, mcast) = {
+                    let (on, mcast, srcp) = {
                         let c = state.config.lock().unwrap();
-                        (c.vnet_auto_connect, c.vnet_multicast)
+                        (c.vnet_auto_connect, c.vnet_multicast, c.vnet_src_proxy)
                     };
                     let mut vn = state.vnet.lock().unwrap();
                     let bit = rlinker_core::tuntap_signal::SWITCH_AUTO_CONNECT as i32;
@@ -3226,6 +3364,12 @@ where
                         vn.tuntap_switch |= mbit;
                     } else {
                         vn.tuntap_switch &= !mbit;
+                    }
+                    let sbit = rlinker_core::tuntap_signal::SWITCH_SRC_PROXY as i32;
+                    if srcp {
+                        vn.tuntap_switch |= sbit;
+                    } else {
+                        vn.tuntap_switch &= !sbit;
                     }
                 }
                 // 自动升级配置热更新（不重启就按新周期/新地址查）
@@ -3996,6 +4140,31 @@ where
                 if let Err(e) = save_agent_config(&c) {
                     log::warn!(
                         "保存多播/广播开关失败（{}）：{e}",
+                        agent_config_path().display()
+                    );
+                }
+            }
+        }
+        // 源代理（第 146 步）：`switch` 里的 SrcProxy 位回写到配置（C# `TuntapConfig.SrcProxy`）
+        {
+            let src_on = {
+                let vn = state.vnet.lock().unwrap();
+                (vn.tuntap_switch as u32) & rlinker_core::tuntap_signal::SWITCH_SRC_PROXY
+                    == rlinker_core::tuntap_signal::SWITCH_SRC_PROXY
+            };
+            let snap = {
+                let mut cfg = state.config.lock().unwrap();
+                if cfg.vnet_src_proxy != src_on {
+                    cfg.vnet_src_proxy = src_on;
+                    Some(cfg.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(c) = snap {
+                if let Err(e) = save_agent_config(&c) {
+                    log::warn!(
+                        "保存源代理开关失败（{}）：{e}",
                         agent_config_path().display()
                     );
                 }
@@ -8728,5 +8897,18 @@ mod tests {
             }
         }
         assert_eq!(sent3, 10, "pps=0 不限速，全是不同包 → 全放行");
+    }
+
+    #[test]
+    fn src_proxy_hash_is_stable_nonzero_and_distinct_per_peer() {
+        // `test_ip` 的返回值：0 = 不支持源代理，所以哈希必须非零
+        let a = src_proxy_hash("NODE-A");
+        let b = src_proxy_hash("NODE-B");
+        assert_ne!(a, 0);
+        assert_ne!(b, 0);
+        assert_ne!(a, b, "不同机 ID 的哈希不同（同一哈希才能反查到唯一对端）");
+        assert_eq!(a, src_proxy_hash("NODE-A"), "同机 ID 稳定");
+        // 空机 ID 也不能回 0
+        assert_ne!(src_proxy_hash(""), 0);
     }
 }

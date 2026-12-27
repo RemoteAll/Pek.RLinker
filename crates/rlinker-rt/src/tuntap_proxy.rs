@@ -98,6 +98,15 @@ impl TuntapProxy {
         }
     }
 
+    /// 同步投递（`try_send`；通道满或无对端 / 隧道已断 → `false`）—— 给同步回调（如源代理 `SrcSendFn`）用。
+    pub fn try_send_to(&self, peer: &str, packet: Vec<u8>) -> bool {
+        let tx = self.peers.lock().unwrap().get(peer).cloned();
+        match tx {
+            Some(tx) => tx.try_send(packet).is_ok(),
+            None => false,
+        }
+    }
+
     /// C# `TuntapProxy.SendAll`：广播/多播发给所有隧道连接。返回成功入队的数量。
     pub async fn send_all(&self, packet: Vec<u8>) -> usize {
         let txs: Vec<mpsc::Sender<Vec<u8>>> =

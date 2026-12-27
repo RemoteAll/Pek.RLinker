@@ -1192,6 +1192,18 @@ impl SrcReadPacket {
     }
 }
 
+/// 识别「源代理读包帧」（`SrcReadPacket` 的线上形态）：4 字节前缀 == 长度 - 2，
+/// 且偏移 4 起是 IPv4（`0x45`）/ TCP（proto 6）/ DataOffset 5 的头。
+///
+/// 用来在隧道收包侧把源代理帧与普通 IP 包区分开（普通 IPv4 包 `frame[0] == 0x45`，前缀校验不会通过）。
+pub fn is_src_read_frame(frame: &[u8]) -> bool {
+    frame.len() >= SRC_READ_HEADER_SIZE
+        && frame[4] == 0x45
+        && frame[4 + 9] == 6
+        && frame[4 + 20 + 12] == 0x50
+        && u16::from_be_bytes([frame[0], frame[1]]) as usize == frame.len() - 2
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1913,5 +1925,26 @@ mod src_proxy_tests {
         assert_eq!(p.window_size(), 0);
         p.set_window_size(1);
         assert_eq!(p.window_size(), 1);
+    }
+
+    #[test]
+    fn is_src_read_frame_separates_read_frames_from_plain_ip_packets() {
+        // 源代理读包帧（44 字节头 + 载荷、前缀 = 长度 - 2）→ true
+        let mut p = SrcReadPacket::new();
+        p.set_payload(b"hello");
+        assert!(is_src_read_frame(p.as_bytes()));
+        // TotalLength = 0 的空载荷帧也算
+        p.set_payload(&[]);
+        assert!(is_src_read_frame(p.as_bytes()));
+
+        // 普通 IPv4/TCP 包（`frame[0] == 0x45`）→ false（前缀校验不过）
+        let tcp = tcp(TUN, PEER, 11111, 5201, SRC_FLAG_SYN, 1, 0, 65535, &[]);
+        assert!(!is_src_read_frame(&tcp));
+        // 前缀被改坏 → false
+        let mut bad = p.as_bytes().to_vec();
+        bad[1] ^= 0xff;
+        assert!(!is_src_read_frame(&bad));
+        // 太短 → false
+        assert!(!is_src_read_frame(&[0u8; 43]));
     }
 }
