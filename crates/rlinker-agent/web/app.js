@@ -40,6 +40,26 @@ function fallbackCopy(t) {
   catch (e) { toast('复制失败，请手动选择文本', 'error'); }
   ta.remove();
 }
+/* 随机口令（去易混字符 I/O/l/0/1；crypto 随机源）+ 给输入框生成/复制 */
+function randSecret(len) {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+  const arr = new Uint32Array(len);
+  crypto.getRandomValues(arr);
+  let s = '';
+  for (let i = 0; i < len; i++) s += chars[arr[i] % chars.length];
+  return s;
+}
+function genSecret(inputId, len) {
+  const el = $(inputId);
+  if (!el) return;
+  el.value = randSecret(len || 16);
+  el.dispatchEvent(new Event('input'));
+  toast('已生成新口令（点「保存配置」后生效）', 'success');
+}
+function copyField(inputId) {
+  const el = $(inputId);
+  copyText(el ? el.value : '');
+}
 
 async function api(url, opt) {
   opt = opt || {};
@@ -1198,8 +1218,8 @@ function renderConfig() {
       <div class="form-group"><label>本机名称（machine_name；空=计算机名）</label><input id="cfg-mname" type="text"></div>
       <div class="form-group"><label>分组（group_id；同组才能互打洞）</label><input id="cfg-group" type="text" placeholder="default"></div>
       <div class="form-group"><label>分组密码（group_password，可空）</label><input id="cfg-gpwd" type="text"></div>
-      <div class="form-group"><label>超级口令 key（super_key；需与服务端一致才能拿 super 权限）</label><input id="cfg-superkey" type="text"></div>
-      <div class="form-group"><label>超级口令 password（super_password）</label><input id="cfg-superpwd" type="text"></div>
+      <div class="form-group"><label>超级口令 key（super_key；需与服务端一致才能拿 super 权限）</label><div class="inp-row"><input id="cfg-superkey" type="text"><button class="btn btn-ghost btn-sm" type="button" onclick="genSecret('cfg-superkey', 12)">生成</button><button class="btn btn-ghost btn-sm" type="button" onclick="copyField('cfg-superkey')">复制</button></div></div>
+      <div class="form-group"><label>超级口令 password（super_password）</label><div class="inp-row"><input id="cfg-superpwd" type="text"><button class="btn btn-ghost btn-sm" type="button" onclick="genSecret('cfg-superpwd', 20)">生成</button><button class="btn btn-ghost btn-sm" type="button" onclick="copyField('cfg-superpwd')">复制</button></div></div>
       <div class="form-group"><label>用户 ID（userid，可选；白名单/额度按它分配）</label><input id="cfg-userid" type="text"></div>
       <div class="form-group"><label>头像（avatar，可选）</label><input id="cfg-avatar" type="text"></div>
       <div class="form-group"><label>默认中继节点 ID（relay_default_node_id，可空）</label><input id="cfg-relaynode" type="text"></div>

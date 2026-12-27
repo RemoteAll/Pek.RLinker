@@ -27,6 +27,43 @@ function toast(msg, type = 'info') {
   clearTimeout(t._tid);
   t._tid = setTimeout(() => t.classList.remove('show'), 4000);
 }
+/* 复制到剪贴板（先试 Clipboard API，非 https/被拒 → execCommand 兼容） */
+function copyText(t) {
+  if (!t) { toast('没有可复制的内容', 'error'); return; }
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(t).then(() => toast('已复制到剪贴板', 'success'), () => fallbackCopy(t));
+  } else fallbackCopy(t);
+}
+function fallbackCopy(t) {
+  const ta = document.createElement('textarea');
+  ta.value = t; ta.style.position = 'fixed'; ta.style.opacity = '0';
+  document.body.appendChild(ta); ta.focus(); ta.select();
+  try { document.execCommand('copy'); toast('已复制到剪贴板', 'success'); }
+  catch (e) { toast('复制失败，请手动选择文本', 'error'); }
+  ta.remove();
+}
+/* 随机口令（去易混字符 I/O/l/0/1；crypto 随机源） */
+function randSecret(len) {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+  const arr = new Uint32Array(len);
+  crypto.getRandomValues(arr);
+  let s = '';
+  for (let i = 0; i < len; i++) s += chars[arr[i] % chars.length];
+  return s;
+}
+/* 给输入框填一个新随机口令（需点「保存配置」才生效） */
+function genSecret(inputId, len) {
+  const el = $(inputId);
+  if (!el) return;
+  el.value = randSecret(len || 16);
+  el.dispatchEvent(new Event('input'));
+  toast('已生成新口令（点「保存配置」后生效）', 'success');
+}
+/* 把输入框的值复制到剪贴板 */
+function copyField(inputId) {
+  const el = $(inputId);
+  copyText(el ? el.value : '');
+}
 function fmtTicks(t) {
   if (!t) return '—';
   const ms = (Number(t) - 621355968000000000) / 10000;
@@ -565,7 +602,7 @@ function renderConfig() {
       <div class="form-group"><label>中继节点端口（relay_port，0=关）</label><input id="cfg-relay-port" type="number" placeholder="0"></div>
       <div class="form-group"><label>中继节点 ID（relay_node_id）</label><input id="cfg-relay-nodeid" type="text"></div>
       <div class="form-group"><label>中继节点名（relay_name）</label><input id="cfg-relay-name" type="text" placeholder="default"></div>
-      <div class="form-group"><label>中继主密钥（relay_master_key；改后旧 shareKey 失效）</label><input id="cfg-relay-mkey" type="text"></div>
+      <div class="form-group"><label>中继主密钥（relay_master_key；改后旧 shareKey 失效）</label><div class="inp-row"><input id="cfg-relay-mkey" type="text"><button class="btn btn-ghost btn-sm" type="button" onclick="genSecret('cfg-relay-mkey', 32)">生成</button><button class="btn btn-ghost btn-sm" type="button" onclick="copyField('cfg-relay-mkey')">复制</button></div></div>
       <div class="form-group"><label>内网穿透 HTTP 端口（reverse_web_port，0=关）</label><input id="cfg-revweb-port" type="number" placeholder="0"></div>
       <div class="form-group"><label>SQLite 数据库（db）</label><input id="cfg-db" type="text" placeholder="signal.db"></div>
       <div class="form-group"><label>离线记录清理天数（sign_clean_days）</label><input id="cfg-cleandays" type="number" placeholder="7"></div>
@@ -574,13 +611,18 @@ function renderConfig() {
   <div class="card">
     <div class="section-title">登录与权限（C# server.json 的 SignIn / WhiteList）</div>
     <div class="row-2">
-      <div class="form-group"><label>超级口令 key（super_key）</label><input id="cfg-superkey" type="text"></div>
-      <div class="form-group"><label>超级口令 password（super_password）</label><input id="cfg-superpwd" type="text"></div>
+      <div class="form-group"><label>超级口令 key（super_key）</label><div class="inp-row"><input id="cfg-superkey" type="text"><button class="btn btn-ghost btn-sm" type="button" onclick="genSecret('cfg-superkey', 12)">生成</button><button class="btn btn-ghost btn-sm" type="button" onclick="copyField('cfg-superkey')">复制</button></div></div>
+      <div class="form-group"><label>超级口令 password（super_password）</label><div class="inp-row"><input id="cfg-superpwd" type="text"><button class="btn btn-ghost btn-sm" type="button" onclick="genSecret('cfg-superpwd', 20)">生成</button><button class="btn btn-ghost btn-sm" type="button" onclick="copyField('cfg-superpwd')">复制</button></div></div>
       <div class="form-group"><label>白名单类型（wlist_type）</label><input id="cfg-wlisttype" type="text" placeholder="ifdian"></div>
       <div class="form-group"><label>白名单值（wlist_value）</label><input id="cfg-wlistvalue" type="text"></div>
     </div>
     <div class="form-group"><label><input id="cfg-signin-enabled" type="checkbox"> 允许登录（sign_in_enabled；关闭后拒所有登录 "sign in disabled"）</label></div>
     <div class="form-group"><label><input id="cfg-signin-anon" type="checkbox"> 允许匿名登录（sign_in_anonymous；关闭后非 super 需 key+password）</label></div>
+    <div class="toolbar">
+      <button class="btn btn-secondary btn-sm" type="button" onclick="genSuperPair()">🔐 随机生成 key + password 填入</button>
+      <button class="btn btn-ghost btn-sm" type="button" onclick="copySuperPair()">复制 key/password</button>
+    </div>
+    <div class="muted">改完点下方「保存配置」热生效（客户端需填相同的 key+password 才能拿 super 权限）。</div>
   </div>
   <div class="card">
     <div class="section-title">更新与统计上报</div>
@@ -596,7 +638,7 @@ function renderConfig() {
     <div class="row-2">
       <div class="form-group"><label>面板端口（web_port，同端口 HTTP/HTTPS）</label><input id="cfg-webport" type="number" placeholder="61805"></div>
       <div class="form-group"><label>面板账号（web_user）</label><input id="cfg-webuser" type="text" placeholder="admin"></div>
-      <div class="form-group"><label>面板口令（web_password）</label><input id="cfg-webpwd" type="text"></div>
+      <div class="form-group"><label>面板口令（web_password）</label><div class="inp-row"><input id="cfg-webpwd" type="text"><button class="btn btn-ghost btn-sm" type="button" onclick="genSecret('cfg-webpwd', 16)">生成</button><button class="btn btn-ghost btn-sm" type="button" onclick="copyField('cfg-webpwd')">复制</button></div></div>
     </div>
     <div class="form-group"><label><input id="cfg-webtls" type="checkbox"> 启用面板 HTTPS（自签证书；<b>同一端口</b>同时接受 http:// 与 https://）</label></div>
     <div class="form-group"><label>证书额外 SAN（域名 / 公网 IP，逗号分隔）</label><input id="cfg-tlssans" type="text" placeholder="如 1.2.3.4,linker.example.com"></div>
@@ -618,6 +660,17 @@ function renderConfig() {
     </div>
     <div class="muted" id="tls-url"></div>
   </div>`;
+}
+/* 一次性把 super_key + super_password 都换成新随机值（成对给客户端用） */
+function genSuperPair() {
+  const k = $('cfg-superkey'), p = $('cfg-superpwd');
+  if (k) k.value = randSecret(12);
+  if (p) p.value = randSecret(20);
+  toast('已生成新的 super key + password（点「保存配置」后生效）', 'success');
+}
+function copySuperPair() {
+  const k = $('cfg-superkey'), p = $('cfg-superpwd');
+  copyText('key=' + (k ? k.value : '') + ' password=' + (p ? p.value : ''));
 }
 async function saveConfig() {
   const num = id => Number(($(id).value || '0'));

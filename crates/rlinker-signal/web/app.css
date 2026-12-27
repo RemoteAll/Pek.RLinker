@@ -387,3 +387,8 @@ html.light .ai-msg pre{background:rgba(0,0,0,0.05)}
 .up-row label{font-size:12px;color:var(--text-tertiary)}
 .up-input{padding:6px 10px;border-radius:var(--radius-sm);border:1px solid var(--border-default);background:var(--surface-2);color:var(--text-primary);font:12px var(--font-body);width:130px}
 .up-hint{font-size:12px;color:var(--text-tertiary);margin-top:8px;line-height:1.6}
+
+/* 口令类字段：输入框 + 生成/复制（第 135 步） */
+.inp-row{display:flex;gap:6px;align-items:center}
+.inp-row input{flex:1;min-width:0}
+
