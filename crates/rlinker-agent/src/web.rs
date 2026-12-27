@@ -3666,6 +3666,152 @@ where
         let resp = serde_json::json!({"ok": true});
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
+    if method == "POST" && path == "/api/config/save" {
+        // C# `ConfigApiController.Save`（`[Access(Export)]`，`:143`）：
+        // `GetConfig` → base64 → `exportResolver.Save(signInClientState.Connection.Address, value)` → 回键
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let req = rlinker_core::config_export::ConfigExportRequest::from_json(&v);
+        let need_new_id = req.single || state.config.lock().unwrap().only_node;
+        let new_id = if need_new_id {
+            new_machine_id(&state).await
+        } else {
+            String::new()
+        };
+        let src = export_source(&state);
+        let data = rlinker_core::config_export::export_base64(&src, &req, &new_id);
+        let addr = state
+            .signin_ctx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.control_addr);
+        let Some(addr) = addr else {
+            let resp = serde_json::json!({"ok": false, "error": "尚未登录信令，不知道该把导出的配置存到哪个节点"});
+            return respond_json(&mut stream, 200, &resp.to_string()).await;
+        };
+        match rlinker_rt::export_resolver::save(addr, &data).await {
+            Ok(key) => {
+                log::info!(
+                    "配置导出（Save → ExportResolver 222）：存到 {}（{} 字节 base64），键={key}（10 分钟有效）",
+                    addr,
+                    data.len()
+                );
+                let resp = serde_json::json!({"ok": true, "key": key});
+                return respond_json(&mut stream, 200, &resp.to_string()).await;
+            }
+            Err(e) => {
+                log::warn!("配置导出（Save → ExportResolver 222）失败：目标 {addr}：{e}");
+                let resp = serde_json::json!({"ok": false, "error": e});
+                return respond_json(&mut stream, 200, &resp.to_string()).await;
+            }
+        }
+    }
+    if method == "POST" && path == "/api/config/installsave" {
+        // C# `ConfigApiController.InstallSave`（`:97-110`）：
+        // `InstallSaveInfo{Server, Value}` → `exportResolver.Get(Server, Value)` → base64 → JSON → 套进本机配置
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let gs = |k1: &str, k2: &str| -> String {
+            v.get(k1)
+                .or_else(|| v.get(k2))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let server = gs("Server", "server");
+        let key = gs("Value", "value");
+        if key.trim().is_empty() {
+            let resp = serde_json::json!({"ok": false, "error": "Value（导出键）为空"});
+            return respond_json(&mut stream, 200, &resp.to_string()).await;
+        }
+        let addr = if server.trim().is_empty() {
+            // 没写 Server → 用当前登录的控制节点（C# 要求写；这里给个兜底并记日志）
+            state
+                .signin_ctx
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|c| c.control_addr)
+        } else {
+            let cport = state.config.lock().unwrap().control_port;
+            rlinker_rt::export_resolver::parse_server_addr(&server, cport)
+        };
+        let Some(addr) = addr else {
+            let resp = serde_json::json!({"ok": false, "error": format!("Server 地址解析失败：{server:?}")});
+            return respond_json(&mut stream, 200, &resp.to_string()).await;
+        };
+        match rlinker_rt::export_resolver::get(addr, &key).await {
+            Ok(b64) => {
+                let raw = match rlinker_core::relay_signal::b64_decode(b64.trim()) {
+                    Some(r) => r,
+                    None => {
+                        let resp = serde_json::json!({"ok": false, "error": "取回的内容不是合法 base64"});
+                        return respond_json(&mut stream, 200, &resp.to_string()).await;
+                    }
+                };
+                let json: serde_json::Value = match serde_json::from_slice(&raw) {
+                    Ok(j) => j,
+                    Err(e) => {
+                        let resp = serde_json::json!({"ok": false, "error": format!("取回的内容不是合法 JSON：{e}")});
+                        return respond_json(&mut stream, 200, &resp.to_string()).await;
+                    }
+                };
+                let applied = {
+                    let mut c = state.config.lock().unwrap();
+                    apply_export_json(&mut c, &json)
+                };
+                // C# `client.Updater = {Sync2Server}` → 运行时同步开关
+                if let Some(s2s) = json
+                    .get("Client")
+                    .and_then(|c| c.get("Updater"))
+                    .and_then(|u| u.get("Sync2Server"))
+                    .and_then(|x| x.as_bool())
+                {
+                    state.updater.set_sync2_server(s2s);
+                }
+                let snapshot = state.config.lock().unwrap().clone();
+                if let Err(e) = save_agent_config(&snapshot) {
+                    log::warn!("InstallSave 后保存配置失败（已套用 {applied:?}）：{e}");
+                }
+                log::info!(
+                    "配置导入（InstallSave）：从 {addr} 取键 {key}，套用了 {} 个字段：{applied:?}",
+                    applied.len()
+                );
+                let resp = serde_json::json!({"ok": true, "applied": applied});
+                return respond_json(&mut stream, 200, &resp.to_string()).await;
+            }
+            Err(e) => {
+                log::warn!("配置导入（InstallSave → ExportResolver 222）失败：目标 {addr} 键 {key}：{e}");
+                let resp = serde_json::json!({"ok": false, "error": e});
+                return respond_json(&mut stream, 200, &resp.to_string()).await;
+            }
+        }
+    }
     if method == "GET" && path == "/api/config" {
         if !authorized(&headers, query, &state.token) {
             return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
@@ -8883,7 +9029,9 @@ fn access_check(
             }
         }
         // `ConfigApiController.cs:121/143/165/303`（Copy / Save / Export / ShareGroup 都标 `[Access(Export)]`）
-        "/api/config/copy" | "/api/config/sharegroup" => need.push((av::EXPORT, "Export")),
+        "/api/config/copy" | "/api/config/save" | "/api/config/sharegroup" => {
+            need.push((av::EXPORT, "Export"))
+        }
         // `SyncApiController.cs:33`（Sync `[Access(Sync)]`）
         "/api/sync/sync" => need.push((av::SYNC, "Sync")),
         // `TunnelApiController.cs:260`（SetTransports `[Access(Transport)]`）
@@ -9559,6 +9707,96 @@ pub fn export_source(state: &AppState) -> rlinker_core::config_export::ExportSou
         only_node: c.only_node,
         updater_sync2_server: state.updater.sync2_server(),
     }
+}
+
+/// 第 158 步：C# `ConfigApiController.InstallSave` 里「拿到导出的 `{Client, Common}` JSON 之后套进本机配置」的映射
+/// （C# 那边是 `config.Save(json)` 按段覆盖 `client.json`/`common.json`；本项目是扁平一份配置，这里逐项映射）。
+/// 返回被套用的字段名（日志用）。
+pub fn apply_export_json(cfg: &mut AgentConfig, v: &serde_json::Value) -> Vec<&'static str> {
+    let mut applied: Vec<&'static str> = Vec::new();
+    let gs = |obj: &serde_json::Value, k: &str| -> String {
+        obj.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+    };
+    let Some(client) = v.get("Client") else {
+        return applied;
+    };
+    let id = gs(client, "Id");
+    if !id.trim().is_empty() {
+        cfg.machine_id = id;
+        applied.push("machine_id");
+    }
+    let name = gs(client, "Name");
+    if !name.trim().is_empty() {
+        cfg.machine_name = name;
+        applied.push("machine_name");
+    }
+    if let Some(capi) = client.get("CApi") {
+        let pw = gs(capi, "ApiPassword");
+        if !pw.is_empty() {
+            cfg.api_password = pw;
+            applied.push("api_password");
+        }
+        if let Some(p) = capi.get("WebPort").and_then(|x| x.as_i64()) {
+            if (1..=65535).contains(&p) {
+                cfg.web_port = p as u16;
+                applied.push("web_port");
+            }
+        }
+    }
+    if let Some(f) = client.get("FullAccess").and_then(|x| x.as_bool()) {
+        cfg.access_full = f;
+        applied.push("access_full");
+    }
+    if let Some(bits) = client
+        .get("AccessBits")
+        .and_then(rlinker_core::config_export::bit_array_from_json)
+    {
+        cfg.access_bits = Some(bits);
+        applied.push("access_bits");
+    }
+    if let Some(g0) = client.get("Groups").and_then(|x| x.as_array()).and_then(|a| a.first()) {
+        let gid = gs(g0, "Id");
+        if !gid.trim().is_empty() {
+            cfg.group_id = gid;
+            cfg.group_password = gs(g0, "Password");
+            applied.push("group");
+        }
+    }
+    if let Some(s0) = client.get("Servers").and_then(|x| x.as_array()).and_then(|a| a.first()) {
+        let host = gs(s0, "Host");
+        if !host.trim().is_empty() {
+            cfg.server_host = host;
+            applied.push("server_host");
+        }
+        let host1 = gs(s0, "Host1");
+        if !host1.trim().is_empty() {
+            cfg.server_host1 = host1;
+            applied.push("server_host1");
+        }
+        if let Some(hs) = s0.get("Hosts").and_then(|x| x.as_array()) {
+            let list: Vec<String> = hs
+                .iter()
+                .filter_map(|x| x.as_str())
+                .map(|s| s.to_string())
+                .collect();
+            if !list.is_empty() {
+                cfg.server_hosts = list;
+                applied.push("server_hosts");
+            }
+        }
+        let uid = gs(s0, "UserId");
+        if !uid.trim().is_empty() {
+            cfg.userid = uid;
+            applied.push("userid");
+        }
+        let sk = gs(s0, "SuperKey");
+        if !sk.is_empty() {
+            cfg.super_key = sk;
+            cfg.super_password = gs(s0, "SuperPassword");
+            applied.push("super");
+        }
+    }
+    applied
 }
 
 /// C# `SignInClientTransfer.GetNewId()`（`12 NewId`）：向服务端要 24 hex 新 Id；

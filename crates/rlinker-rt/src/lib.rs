@@ -6,6 +6,8 @@ pub mod connection;
 pub mod discovery_relay;
 // 目标代理 socket 层（C# `linker.nat\LinkerDstProxy.cs` 的监听/拨号/UDP 回程，第 147 步）
 pub mod dst_proxy;
+// 配置导出跨节点存取客户端（C# `ExportResolver`，`ResolverType = 222`，第 158 步）
+pub mod export_resolver;
 pub mod forward_proxy;
 // 源代理 socket 层（C# `linker.nat\LinkerSrcProxy.cs` 的 accept/拨号/管道，第 145 步）
 pub mod src_proxy;

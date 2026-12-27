@@ -272,8 +272,11 @@ C# 全仓实测：**53 处 `HasAccess(AccessValue.X)` + 22 处 `[Access(AccessVa
 ⑤ 服务端 C# 其余 HTTP 控制器（relay/白名单/access…）的 HTTP 入口与配置导出接口（`ConfigApiController` 的 `Copy/Save/Export/ShareGroup/JoinGroup/Install` + `Export` 权限位 + `OnlyNode` 行为）；
    ✅ **第 157 步部分完成**：`core::config_export`（`ConfigExportInfo` / `assign_access` / `export_json` = `GetConfig`+`Copy`，含 `OnlyNode`/`Single` 行为 /
    `share_group_encode/decode`）+ agent `POST /api/config/{copy,sharegroup,joingroup}` + `Export`(26) 门控；冒烟 `artifacts\s157-export.ps1` → `CONFIGEXPORT157-OK`。
-   **待第 158 步**：`Export`（zip 打包 `:143`）/ `Save`（`exportResolver.Save`）/ `Install` / `InstallCopy` / `InstallSave` / `Get`（`DataVersion` 哈希）+
-   `ExportResolver`（`ResolverType = 222`）；另：服务端其余 HTTP 控制器尚未做；
+   ✅ **第 158 步**：`ExportResolver`（`ResolverType = 222`）全链路 —— core `export_save_info_json`/`export_request_frame`（`[u32 len][MemoryPack 字符串]`）/
+   `export_reply`/`new_guid_string` + signal `control.rs` 222 分支（进程内缓存 10 分钟、`Get` 取走即删）+ rt `export_resolver::{save,get}`
+   + agent `POST /api/config/save` / `POST /api/config/installsave`（`apply_export_json` 套进 `AgentConfig`）；冒烟 `artifacts\s158-exportsave.ps1` → `EXPORTSAVE158-OK`；
+   ★ 不复制 C# `Get` 漏 4 字节长度前缀的缺陷。
+   **剩余（待下一步）**：`Export`（zip 打包 `:143`）/ `Install` / `InstallCopy` / `Get`（`DataVersion` 哈希）；另：服务端其余 HTTP 控制器尚未做；
 ⑥ ~~发现中继地址映射 `maps` 实际为空~~ ✅ 第 155 步已完成
    （`discovery_maps_from_lans` = C# `BuildMaps` + `prepare_address_maps` = C# `PrepareAddressMaps`，已传进 `DiscoveryRelay::start`）。
 （`linker.discovery` 协议层与 socket 层 + `maps` / `linker.nat` 四件套 / `CountryTransfer` / `rapp` / `logger` / `SetMaps` / `Access` 权限位 / 服务端节点属性均已对齐，见上表。）

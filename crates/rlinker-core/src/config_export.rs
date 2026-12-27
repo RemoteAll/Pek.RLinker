@@ -327,6 +327,90 @@ pub fn share_group_decode(b64: &str) -> Option<(String, String)> {
     Some((id, pwd))
 }
 
+// ==================== `ExportResolver`（`ResolverType = 222`，第 158 步） ====================
+
+/// C# `linker.libs\ResolverType.Export` = 222（控制端口按首字节分流）。
+pub const EXPORT_RESOLVER_TYPE: u8 = 222;
+/// C# `ExportSaveType.Save` = 0
+pub const EXPORT_SAVE: u8 = 0;
+/// C# `ExportSaveType.Get` = 1
+pub const EXPORT_GET: u8 = 1;
+
+/// C# `ExportSaveInfo` 的 JSON：`{"Type":0,"Value":"..."}`（`ExportSaveType : byte` → System.Text.Json 写数字）。
+pub fn export_save_info_json(kind: u8, value: &str) -> String {
+    let q = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
+    format!(r#"{{"Type":{},"Value":{}}}"#, kind, q(value))
+}
+
+/// 解析 `ExportSaveInfo` JSON（C# `DeJson<ExportSaveInfo>()`，字段大小写不敏感；`Type` 缺省 0）。
+pub fn parse_export_save_info(json: &str) -> Option<(u8, String)> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let kind = get_ci(&v, "Type").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+    let value = get_ci(&v, "Value")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    Some((kind, value))
+}
+
+/// C# `ISerializer.Serialize<string>`（MemoryPack 字符串）——把 `ExportSaveInfo` JSON 打成载荷。
+pub fn export_save_payload(kind: u8, value: &str) -> Vec<u8> {
+    let mut w = crate::memorypack::MpWriter::new();
+    w.string(Some(&export_save_info_json(kind, value)));
+    w.into_vec()
+}
+
+/// 请求帧：`[u32 LE 长度][载荷]`（= C# `Save` 客户端发的形状）。
+///
+/// ★ C# 的 `Get` 客户端**漏了 4 字节长度前缀**，而它自己的 `Resolve` 又是先读 `[u32 len]` 的 →
+/// 对不上（实测 3s 超时返回空串）。这里**不复制这个缺陷**，`Save` / `Get` 两端统一用本帧。
+pub fn export_request_frame(kind: u8, value: &str) -> Vec<u8> {
+    let payload = export_save_payload(kind, value);
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&payload);
+    out
+}
+
+/// 解析请求帧（从 `[u32 len]` 起）→ `(kind, value)`。
+pub fn parse_export_request(frame: &[u8]) -> Option<(u8, String)> {
+    if frame.len() < 4 {
+        return None;
+    }
+    let len = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+    let payload = frame.get(4..4 + len)?;
+    let mut r = crate::memorypack::MpReader::new(payload);
+    let json = r.string().ok()??;
+    parse_export_save_info(&json)
+}
+
+/// C# 应答：`serializer.Serialize(string)` = MemoryPack 字符串（**无长度前缀**）。
+pub fn export_reply(text: &str) -> Vec<u8> {
+    let mut w = crate::memorypack::MpWriter::new();
+    w.string(Some(text));
+    w.into_vec()
+}
+
+/// 解析 C# 应答（MemoryPack 字符串）；空/坏数据 → `None`。
+pub fn parse_export_reply(bytes: &[u8]) -> Option<String> {
+    let mut r = crate::memorypack::MpReader::new(bytes);
+    r.string().ok().flatten()
+}
+
+/// C# `Guid.NewGuid().ToString()` 形状的缓存键：`8-4-4-4-12` 小写 hex。
+/// （键只在本机缓存里用、不跨 .NET 解释，所以不照 .NET `Guid` 的字段字节序。）
+pub fn new_guid_string(random16: &[u8; 16]) -> String {
+    let h = |s: &[u8]| -> String { s.iter().map(|x| format!("{x:02x}")).collect() };
+    format!(
+        "{}-{}-{}-{}-{}",
+        h(&random16[0..4]),
+        h(&random16[4..6]),
+        h(&random16[6..8]),
+        h(&random16[8..10]),
+        h(&random16[10..16])
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,5 +564,46 @@ mod tests {
         // 键名大小写不敏感 / 坏输入
         assert_eq!(share_group_decode("not-base64!!"), None);
         assert_eq!(share_group_decode(""), None);
+    }
+
+    /// 第 158 步：`ExportResolver` 帧 / 应答 / `ExportSaveInfo` JSON / Guid 形状键。
+    #[test]
+    fn export_resolver_wire_format_roundtrip() {
+        assert_eq!(EXPORT_RESOLVER_TYPE, 222);
+        assert_eq!(
+            export_save_info_json(EXPORT_GET, "abc"),
+            r#"{"Type":1,"Value":"abc"}"#
+        );
+        assert_eq!(
+            parse_export_save_info(r#"{"type":0,"value":"v"}"#),
+            Some((0, "v".to_string()))
+        );
+        assert_eq!(parse_export_save_info("not json"), None);
+
+        // 请求帧：[u32 LE len][MemoryPack 字符串(JSON)]
+        let frame = export_request_frame(EXPORT_SAVE, "hello-世界");
+        let len = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+        assert_eq!(len, frame.len() - 4, "长度前缀 = 载荷长度");
+        assert_eq!(
+            parse_export_request(&frame),
+            Some((EXPORT_SAVE, "hello-世界".to_string()))
+        );
+        assert_eq!(
+            parse_export_request(&export_request_frame(EXPORT_GET, "k-1")),
+            Some((EXPORT_GET, "k-1".to_string()))
+        );
+        // 截断的帧 → None
+        assert_eq!(parse_export_request(&frame[..frame.len() - 1]), None);
+        assert_eq!(parse_export_request(&[]), None);
+
+        // 应答（MemoryPack 字符串，无长度前缀）
+        let r = export_reply("value-1");
+        assert_eq!(parse_export_reply(&r), Some("value-1".to_string()));
+        assert_eq!(parse_export_reply(&[]), None);
+
+        // Guid 形状：8-4-4-4-12 小写 hex
+        let g = new_guid_string(&[0xab; 16]);
+        assert_eq!(g, "abababab-abab-abab-abab-abababababab");
+        assert_eq!(g.len(), 36);
     }
 }

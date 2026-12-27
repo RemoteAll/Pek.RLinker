@@ -115,6 +115,9 @@ const RESOLVER_TYPE_RELAY: u8 = 2;
 /// 首字节：C# `ResolverType.NodeConnection` = 9（主控拨节点后发的 `SignIn` 等节点管理消息；
 /// C# `NodeConnectionResolver` → `messengerResolver.BeginReceiveServer`，与 messenger 同样 TLS + 同套消息）。
 const RESOLVER_TYPE_NODE_CONNECTION: u8 = 9;
+/// 首字节：C# `ResolverType.Export` = 222（`linker.messenger.store.file\ExportResolver`，第 158 步）：
+/// `[u32 LE len][MemoryPack 字符串(ExportSaveInfo JSON)]` → 回 MemoryPack 字符串（Save 回 key / Get 回 value）。
+const RESOLVER_TYPE_EXPORT: u8 = rlinker_core::config_export::EXPORT_RESOLVER_TYPE;
 /// C# `MessengerSender.ValidateTimeout`：<= 0 → 15000ms。
 pub(crate) const SIGNAL_TIMEOUT: Duration = Duration::from_millis(15000);
 
@@ -2288,6 +2291,10 @@ async fn handle_client(stream: TcpStream, peer: SocketAddr, acceptor: TlsAccepto
         RESOLVER_TYPE_RELAY => {
             // 中继节点（C# `RelayServerResolver`）：与 messenger 共用监听端口，首字节 = 2
             state.relay_node().handle_after_first_byte(stream).await;
+        }
+        RESOLVER_TYPE_EXPORT => {
+            // 第 158 步：C# `ExportResolver.Resolve`（`ResolverType = 222`）—— 配置导出的跨节点临时存取
+            export_resolver_resolve(stream, peer).await;
         }
         other => log::warn!("control 连接 {peer} 的 ResolverType 首字节 {other} 未知，断开"),
     }
@@ -6679,9 +6686,142 @@ async fn handle_messenger(
     }
 }
 
+// ---------------- ExportResolver（`ResolverType = 222`，第 158 步） ----------------
+
+type ExportCacheMap = std::collections::HashMap<String, (String, std::time::Instant)>;
+
+/// C# `ExportResolver` 的进程内缓存（`MemoryCache.Set(key, value, TimeSpan.FromMinutes(10))`）。
+fn export_cache() -> &'static std::sync::Mutex<ExportCacheMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ExportCacheMap>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// C# `ExportResolver` 缓存 TTL：10 分钟。
+const EXPORT_CACHE_TTL: Duration = Duration::from_secs(600);
+
+/// C# `linker.messenger.store.file\ExportResolver.Resolve`（`ResolverType = 222`）：
+///
+/// 首字节 222 之后是 `[u32 LE len][MemoryPack 字符串(ExportSaveInfo JSON)]`；
+/// - `Save`(0)：值进内存缓存（键 = `Guid.NewGuid().ToString()` 形状、**10 分钟**过期）→ 回 MemoryPack 字符串（键）；
+/// - `Get`(1)：命中就**取走并删除** → 回 MemoryPack 字符串（值）；未命中不回包（客户端读到 0 字节 → 判失败）；
+/// - `Value` 空白 → 直接断开（C# `if (string.IsNullOrWhiteSpace(info.Value)) { socket.SafeClose(); return; }`）。
+///
+/// ★ 不复制 C# 缺陷：C# 客户端 `Get` 漏发 4 字节长度前缀，与它自己的 `Resolve`（先读 `[u32 len]`）对不上；
+///   这里两端都按 `export_request_frame` 的帧（`Save` / `Get` 一致）。
+async fn export_resolver_resolve(mut stream: TcpStream, peer: SocketAddr) {
+    use tokio::io::AsyncWriteExt;
+    let mut head = [0u8; 4];
+    if tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut head))
+        .await
+        .is_err()
+    {
+        log::warn!("Export resolver（{peer}）：5 秒内没读到 4 字节长度，断开");
+        return;
+    }
+    let len = u32::from_le_bytes(head) as usize;
+    if len == 0 || len > 64 * 1024 * 1024 {
+        log::warn!("Export resolver（{peer}）：载荷长度非法 {len}，断开");
+        return;
+    }
+    let mut payload = vec![0u8; len];
+    match tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut payload)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            log::warn!("Export resolver（{peer}）：读 {len} 字节载荷失败: {e}");
+            return;
+        }
+        Err(_) => {
+            log::warn!("Export resolver（{peer}）：读 {len} 字节载荷超时（5s）");
+            return;
+        }
+    }
+    let mut frame = Vec::with_capacity(4 + len);
+    frame.extend_from_slice(&head);
+    frame.extend_from_slice(&payload);
+    let Some((kind, value)) = rlinker_core::config_export::parse_export_request(&frame) else {
+        log::warn!("Export resolver（{peer}）：ExportSaveInfo 载荷解析失败（{len} 字节），断开");
+        return;
+    };
+    if value.trim().is_empty() {
+        log::debug!("Export resolver（{peer}）：Value 为空白，断开（C# 同）");
+        return;
+    }
+    let reply: Option<String> = if kind == rlinker_core::config_export::EXPORT_SAVE {
+        let rnd = rand::random::<u128>().to_le_bytes();
+        let key = rlinker_core::config_export::new_guid_string(&rnd);
+        let now = std::time::Instant::now();
+        let mut c = export_cache().lock().unwrap();
+        // 顺手清过期（C# 靠 `MemoryCache` 自过期；这份表很小，写入时扫一遍即可）
+        c.retain(|_, (_, t)| now.duration_since(*t) < EXPORT_CACHE_TTL);
+        c.insert(key.clone(), (value.clone(), now));
+        log::info!(
+            "Export resolver（{peer}）：Save 存入 {} 字节，键={key}（10 分钟有效，当前 {} 条）",
+            value.len(),
+            c.len()
+        );
+        Some(key)
+    } else {
+        let mut c = export_cache().lock().unwrap();
+        let hit = c.remove(&value).and_then(|(v, t)| {
+            if t.elapsed() < EXPORT_CACHE_TTL {
+                Some(v)
+            } else {
+                None
+            }
+        });
+        match &hit {
+            Some(v) => log::info!(
+                "Export resolver（{peer}）：Get 命中键={value}（{} 字节，取走即删）",
+                v.len()
+            ),
+            None => log::warn!("Export resolver（{peer}）：Get 未命中键={value}（不存在或已过期），不回包"),
+        }
+        hit
+    };
+    if let Some(text) = reply {
+        let bytes = rlinker_core::config_export::export_reply(&text);
+        if let Err(e) = stream.write_all(&bytes).await {
+            log::warn!("Export resolver（{peer}）：回写应答失败: {e}");
+        }
+        let _ = stream.shutdown().await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 第 158 步：`ResolverType.Export`(222) —— C# `ExportResolver`：
+    /// `Save` 回 36 字符 `Guid` 形状的键；`Get` 取回值并**取走即删**（第二次未命中 → 失败）；
+    /// 空 `Value` → 断开不回包。
+    #[tokio::test]
+    async fn export_resolver_222_save_get_and_consume() {
+        let acceptor = rlinker_rt::tls::acceptor().unwrap();
+        let state = SignalState::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st = state.clone();
+        tokio::spawn(async move {
+            serve(listener, acceptor, st).await;
+        });
+
+        let key = rlinker_rt::export_resolver::save(addr, "hello-export-世界")
+            .await
+            .expect("Save 应成功");
+        assert_eq!(key.len(), 36, "键是 Guid 形状 36 字符：{key:?}");
+        let got = rlinker_rt::export_resolver::get(addr, &key)
+            .await
+            .expect("Get 应命中");
+        assert_eq!(got, "hello-export-世界");
+        let again = rlinker_rt::export_resolver::get(addr, &key).await;
+        assert!(again.is_err(), "取走即删，第二次应失败：{again:?}");
+        // 未命中过的键 → 失败
+        let miss = rlinker_rt::export_resolver::get(addr, "no-such-key").await;
+        assert!(miss.is_err());
+        // 空 Value → 服务端直接断开，客户端报未回包
+        let empty = rlinker_rt::export_resolver::save(addr, "   ").await;
+        assert!(empty.is_err(), "空 Value 应失败：{empty:?}");
+    }
 
     /// 白名单管理消息 `3701 Add` / `3702 Page` / `3703 Del`（C# `WhiteListServerMessenger`）：
     /// - `Add`/`Del` 只有 super 能用（否则回 `[0]`）；`Del` 删不到也回 `[1]`（C# 不看返回值）；
