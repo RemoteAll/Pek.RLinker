@@ -185,4 +185,58 @@
 | `linker.messenger.tuntap` | `TuntapProxy.InputPacket` 广播判定 = `IPV4Broadcast \|\| IPV6Multicast`（`Version==4 && DstIp.IsCast()`）且 `Info.Multicast == false` 才 `SendAll` | 第 138 步已 1:1：`vnet::ipv4_is_broadcast` → `tuntap::is_cast`；出向桥接 `TunPacket::unpack` + `SWITCH_MULTICAST` | **已对齐**（第 138 步） |
 | 其余（`fec`/`forward`/`kcp`/`stun`/`tun`/`upnp`/`route.win`/`memorypack`/`store.file`/`rpolicy`/`messenger.*`） | — | 见 §一 / §二 / §三 | 已对齐或已在 §二 登记偏差 |
 
-**待办（按优先级）**：① `api` 的 `Access` 权限位（现为令牌 + `PanelSession`，形态差异需用户确认是否要对齐）；② `SetMaps` 数据源仍用对端 `peer_infos`（`vnet_lans` 已接，可改本机）；③ 真网卡端到端联调（`wintun.dll`）与 `SrcProxy`/`DstProxy` 真流量实测；④ 全仓 `linker.*` 目录复扫是否还有未登记模块。（`linker.discovery` / `linker.nat` 四件套 / `CountryTransfer` / `rapp` / `logger` 均已对齐，见上表。）
+### 逐目录判定（第 151 步复扫：`Get-ChildItem src -Directory` 共 46 个）
+
+> 上表只列了重点模块，「其余」一行把 20 多个目录糊在一起 —— 这次逐个列清楚，以后新增/漏项一眼可见。
+> 数字是 `文件数/行数`（`Get-ChildItem -Recurse -Filter *.cs` + `Measure-Object -Line`，2026-12-27 实测）。
+
+| C# 目录 | 文件/行 | 判定 | Rust 对应 |
+|---|---|---|---|
+| `linker` | 3/167 | 已对齐（形态不同） | `rlinker-agent/src/main.rs` 入口（C# `Program.Main`：`SetCurrentDirectory` + 两种运行模式） |
+| `linker.app` | 13/807 | 形态不同 | MAUI 壳（`MainActivity` 等）→ 本项目 `src-tauri` + 内嵌 Web 面板 |
+| `linker.discovery` | 29/3320 | 已对齐（简化） | 第 138~140 步 `core::discovery` + `rt::discovery_relay` + agent 接线 |
+| `linker.doc.web` | 0/0 | 空目录 | — |
+| `linker.fec` | 17/5196 | 已对齐 | `core::fec` + `tools/align-cs-fec.ps1`（§一） |
+| `linker.forward` | 8/922 | 已对齐 | `core::forward` + `rt::forward_proxy`（17 字节报头，向量 111 条） |
+| `linker.kcp` | 6/2331 | 已对齐 | `rt` KCP 层 + `tools/smoke-kcp.ps1` |
+| `linker.libs` | 57/9383 | 形态不同（等价） | MemoryPack/定时/加密等基础件 → `dhrust` + `core::mp` |
+| `linker.messenger` | 10/1280 | 已对齐 | `rt::messenger_conn`（裸帧心跳）+ `rlinker-signal/src/control.rs`（`ResolverType` 分流） |
+| `linker.messenger.access` | 5/348 | 已对齐 | 第 88 步 `core::access_signal`（3003~3010）+ signal + agent `/api/access/*`；第 151 步补 `AccessValue` 66 项 + `has_access` |
+| `linker.messenger.action` | 9/726 | 已对齐 | 第 88 步 3601~3604 + agent `/api/action/*` |
+| `linker.messenger.api` | 5/402 | 形态不同（等价 + 第 151 步补权限位） | 自研 HTTP 面板（`x-token` + `PanelSession`）；第 151 步 `has_access`（`AccessValue` 位）接到 logger 端点 |
+| `linker.messenger.channel` | 3/272 | 形态不同（等价） | 通道连接表 = agent `AppState.connections`（`/api/status`）；`/api/channel/remove` = `POST /api/tunnel/remove` |
+| `linker.messenger.decenter` | 7/643 | 已对齐 | 第 12~13 步 `core::decenter_signal` + agent `TuntapDecenter`（`tools/align-cs-decenter.ps1`） |
+| `linker.messenger.entry` | 1/259 | 形态不同（等价） | 组装顺序 = agent `main.rs`（面板先起 → 再登录，见第 121 步） |
+| `linker.messenger.firewall` | 10/625 | 已对齐 | 第 88 步 `core::firewall` + signal 3301~3308 + agent `/api/firewall/*` |
+| `linker.messenger.flow` | 20/2180 | 已对齐（有偏差） | 第 88~90、93 步 `core::flow_signal`/`flow_stats` + signal 13 arm + agent 9 端点 |
+| `linker.messenger.forward` | 8/831 | 已对齐 | 第 81~85 步 2403~2412 + agent `/api/forward/*`（含 `SubscribeTest`/真起监听） |
+| `linker.messenger.listen` | 4/417 | 已对齐（有偏差） | 控制监听 `signal/src/control.rs`；第 147~148 步 `core::country` + `signal/src/country.rs` + 面板国家过滤 |
+| `linker.messenger.logger` | 3/216 | 已对齐（有偏差） | 第 150 步 `core::logger_ring` + agent `logger::LoggerStore` + 4 端点；第 151 步补 `Access` 门控与强制降级 |
+| `linker.messenger.mesh` | 9/578 | 已对齐 | 第 77~80 步 3107/3108 `List<string>` + `AppState.mesh_history` |
+| `linker.messenger.node` | 8/1069 | 已对齐 | 中继/穿透节点表 = 第 51~64 步 `signal/src/relay*.rs` / `reverse.rs`（`NodeReportTransfer`/`NodeTransfer` 语义） |
+| `linker.messenger.plan` | 6/628 | 已对齐 | 第 81 步 3201~3206 `PlanInfo` + `PlanMethod` |
+| `linker.messenger.rapp` | 2/44 | 已对齐（有偏差） | 第 150 步 `core::rapp` + agent `rapp::get()`（`advapi32` FFI）+ `GET /api/rapp`（C# 无调用方） |
+| `linker.messenger.relay` | 22/2094 | 已对齐（有偏差） | 第 19~33、100、105~106 步（`core::relay_signal` + `rt::relay_node` + agent `/api/relay/*`） |
+| `linker.messenger.reverse` | 24/3424 | 已对齐 | 第 51~59 步（`signal/src/reverse*.rs` + `rt::reverse_client` + agent `/api/reverse/*`） |
+| `linker.messenger.rpolicy` | 3/52 | 已对齐 | 第 87 步 `web::route_exclusion_ips`（5 条路由排除策略） |
+| `linker.messenger.serializer.memorypack` | 24/4677 | 已对齐 | `core::mp` + 各 `*_signal` DTO；10 项 `tools/align-cs-*.ps1` 逐行对拍 |
+| `linker.messenger.signin` | 19/1971 | 已对齐（有偏差） | 第 67~73、104 步（登录校验链 + `ReSignIn` + `/api/signin/*`）；偏差见 §二 |
+| `linker.messenger.socks5` | 10/885 | 已对齐（有偏差） | 第 86~87 步（`core::socks5` + `rt::forward_proxy` socks5 模式 + `/api/socks5/*`） |
+| `linker.messenger.store.file` | 62/3573 | 形态不同（等价） | 自生成配置 `rlinker-{agent,signal}.config.json` + `signal.db`（SQLite 代替 LiteDB） |
+| `linker.messenger.sync` | 6/277 | 已对齐 | 第 77~80 步 2507~2510 `SyncInfo` + 同组广播 |
+| `linker.messenger.tunnel` | 14/1707 | 已对齐（有偏差） | 第 74~76、94~97 步（`tunnel_signal` DTO + `rt::transfer` + agent `tunnel_direct` + `/api/tunnel/*`） |
+| `linker.messenger.tuntap` | 22/3627 | 已对齐（有偏差） | 第 14~18、136~139、149~151 步（虚拟网卡 + 租约/VLSM/发现中继/SetNat/SetMaps） |
+| `linker.messenger.updater` | 13/1381 | 已对齐 | 第 60~63 步（`rt::updater` + signal/agent 两侧 + `/api/updater/*`） |
+| `linker.messenger.wakeup` | 6/757 | 已对齐 | 第 81、85~86 步（3401~3412 + `agent::wakeup`：WOL/COM/HID，SetupAPI FFI） |
+| `linker.messenger.wlist` | 9/544 | 已对齐 | 第 64~66 步（`core::white_list` + `signal/src/white_list.rs` + SQLite 持久化） |
+| `linker.nat` | 4/1954 | 已对齐（有偏差） | 第 141~149 步四件套（`LinkerDstMapping`/`Firewall`/`SrcProxy`/`DstProxy`，core+rt+agent）；第 151 步 `SetMaps` 数据源改为本机 `vnet_lans` |
+| `linker.route.win` | 1/38 | 已对齐 | `rt::tun` 的 `add_route`/`remove_route` + `sync_os_routes`（`routeItems` 差异同步） |
+| `linker.snltty.com` | 0/0 | 空目录 | — |
+| `linker.stun` | 18/1217 | 已对齐 | `core::stun`（NAT 行为/`p2p_summary`）+ `rt::stun_client` + signal 信标 |
+| `linker.tray.win` | 0/0 | 空目录 | — |
+| `linker.tun` | 12/2221 | 已对齐（有偏差） | `rt::tun`（设备/路由/ICMP）+ 第 141~151 步包钩子（`Lowest→Highest` 排序） |
+| `linker.tunnel` | 20/5967 | 已对齐（有偏差） | `core::packet`/`rt::transfer`/`port_map`（UDP/TCP 端口映射、P2P、中继回退） |
+| `linker.upnp` | 5/1006 | 已对齐 | `core::portmap`（SSDP/SOAP/NAT-PMP 逐字节）+ agent `portmap` |
+| `linker.web` | 0/0 | 空目录 | — |
+
+**待办（按优先级）**：① 真网卡端到端联调（`wintun.dll`）与 `SrcProxy`/`DstProxy` 真流量实测；② `Access` 权限位目前只接了 logger（`LoggerShow`/`LoggerLevel`）与已有的 `Access`/`Action`/`Firewall`/`Socks5`/`SetApiPassword`/`Flow` 等点位 —— C# 其余 `[Access]` 标注逐条对齐；③ `api` 形态（令牌 + `PanelSession`）与 C# `ApiPassword` + 反射路由的差异保持现状；④ 上表「有偏差」各项按 §二 逐条收。（`linker.discovery` / `linker.nat` 四件套 / `CountryTransfer` / `rapp` / `logger` / `SetMaps` 均已对齐。）

@@ -662,6 +662,8 @@ async fn main() -> anyhow::Result<()> {
     });
     // 虚拟网卡收包任务（TuntapProxy 的 ip_sink → 写设备 / 网对网转发）
     state.spawn_vnet_rx();
+    // 第 151 步：C# `logger\Entry.cs` 的 `UseLoggerClient` —— 没有 `AccessValue.LoggerLevel` 权限 → 级别强制 WARNING + 落盘
+    web::apply_logger_access_guard(&state);
     // 客户端自动升级定时任务（登录成功后才会真正去查：任务内部看 `connected`）
     state.auto_upgrade.spawn(state.clone());
     // 默认组网（第 137 步）：把配置里的 `vnet_auto_connect` 套到 C# `TuntapSwitch.AutoConnect`（位 8）
@@ -2124,6 +2126,8 @@ async fn main() -> anyhow::Result<()> {
                     info.full_access
                 );
                 *state.access_bits.lock().unwrap() = info.access;
+                // 权限位变了：重跑 C# `Entry.cs` 的「无 LoggerLevel 权限 → 级别降 WARNING」守卫
+                web::apply_logger_access_guard(&state);
             }
             SignalEvent::SignInSetName(info) => {
                 // C# `SignInClientMessenger.Name`（客户端收 `3 SetName`）：改本机名/头像 → `ReSignIn()`

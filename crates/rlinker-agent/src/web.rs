@@ -318,6 +318,9 @@ pub struct VnetState {
     /// C# `LinkerDstMapping`（`linker.nat` 的网段映射，第 141 步）：
     /// 网卡读包后 `to_fake_dst`（源地址换假 IP）、写网卡前 `to_real_dst`（目的地址换真 IP）
     pub dst_map: rlinker_core::nat::LinkerDstMapping,
+    /// 本机 `TuntapConfigInfo.Lans` 的快照（第 151 步；C# `TuntapAdapter.SetMaps` 的数据源）：
+    /// `set_maps` 从 `AgentConfig.vnet_lans` 刷新它，再转 `DstMapInfo` → `dst_map.set_dsts`
+    pub local_lans: Vec<rlinker_core::tuntap_signal::LanInfo>,
     /// C# `TuntapInfo.Delay`（本地字段、不上线）：各端的 ICMP 往返毫秒（-1 = 不通）；机 ID → 毫秒。
     /// 由 `ping_peers`（C# `TuntapPingTransfer.Ping`）写、`/api/vnet` 暴露
     pub delays: HashMap<String, i32>,
@@ -349,6 +352,7 @@ impl Default for VnetState {
             lease_info: None,
             vlsm: rlinker_core::tuntap_vlsm::VlsmHook::new(),
             dst_map: rlinker_core::nat::LinkerDstMapping::new(),
+            local_lans: Vec::new(),
             delays: HashMap::new(),
             tuntap_switch: 0,
             rx: Vec::new(),
@@ -1577,32 +1581,37 @@ pub fn apply_peer_tuntap_info(
         .map(|old| *old != info)
         .unwrap_or(true);
     vn.peer_infos.insert(info.machine_id.clone(), info);
-    // C# `TuntapAdapter.SetMaps()`：对端的 `LanInfo`（含 `MapIP`）变了 → 重建网段映射表
-    if changed {
-        refresh_dst_map(vn);
-    }
     changed
 }
 
-/// C# `TuntapAdapter.SetMaps()`：把 `TuntapLanInfo`（有 IP / MapIP、非 Any、未禁用）转成 `DstMapInfo` 并 `SetDsts`。
+/// C# `TuntapAdapter.SetMaps()`：把**本机** `TuntapLanInfo`（有 IP / MapIP、非 Any、未禁用）
+/// 转成 `DstMapInfo`（`FakeIP = IP`、`RealIP = MapIP`、`PrefixLength = MapPrefixLength`）并 `SetDsts`。
 ///
-/// ★ 数据源与 C# 不同（已记审计 §五）：C# 用**本机** `TuntapConfigTransfer.Info.Lans`；
-/// 本项目本机 lans 配置面还没有 `MapIP`（`peer_lans` 只有网段），先从 decenter 同步来的对端
-/// `TuntapInfo.lans`（带 `map_ip`）里收，等本机 lans 配置接上后再改成同一数据源。
+/// 数据源已改为本机 `AgentConfig.vnet_lans`（C# `tuntapConfigTransfer.Info.Lans`）——
+/// 第 141 步曾用对端 `TuntapInfo.lans` 顶替（当时本机 lans 还没有 `MapIP`），第 149 步把 `vnet_lans` 接上后偏移已闭合。
 pub fn refresh_dst_map(vn: &mut VnetState) {
-    let mut maps: Vec<rlinker_core::nat::DstMapInfo> = Vec::new();
-    for i in vn.peer_infos.values() {
-        for m in rlinker_core::nat::dst_maps_from_lans(&i.lans) {
-            if !maps.iter().any(|x| {
-                x.fake_ip == m.fake_ip
-                    && x.real_ip == m.real_ip
-                    && x.prefix_length == m.prefix_length
-            }) {
-                maps.push(m);
-            }
-        }
-    }
+    let maps: Vec<rlinker_core::nat::DstMapInfo> =
+        rlinker_core::nat::dst_maps_from_lans(&vn.local_lans);
     vn.dst_map.set_dsts(&maps);
+}
+
+/// C# `TuntapAdapter.Update()` / `SetupSuccess()` → `SetMaps()`：
+/// 把配置里的本机 `vnet_lans` 刷进 `VnetState.local_lans` 并重建网段映射表。
+pub fn set_maps(state: &AppState) -> usize {
+    let lans: Vec<rlinker_core::tuntap_signal::LanInfo> = {
+        let c = state.config.lock().unwrap();
+        c.vnet_lans.iter().map(|l| l.to_lan_info()).collect()
+    };
+    let mut vn = state.vnet.lock().unwrap();
+    vn.local_lans = lans;
+    refresh_dst_map(&mut vn);
+    rlinker_core::nat::dst_maps_from_lans(&vn.local_lans).len()
+}
+
+/// C# `TuntapAdapter.RemoveMaps()` → `tuntapTransfer.RemoveDstMap()`：清空网段映射表。
+pub fn remove_maps(vn: &mut VnetState) {
+    vn.local_lans.clear();
+    vn.dst_map.set_dsts(&[]);
 }
 
 /// 本机 `TuntapInfo`（C# `TuntapDecenter.GetData()`）：给 decenter 同步用。
@@ -1945,6 +1954,9 @@ pub async fn start_vnet_device(
     if set_nat(state).await {
         log::info!("目标代理已随虚拟网卡启动（C# TuntapAdapter.SetNat）");
     }
+    // 网段映射（第 151 步；C# `TuntapAdapter.SetupSuccess` → `SetMaps()`，数据源=本机 `vnet_lans`）
+    let map_count = set_maps(state);
+    log::debug!("网段映射已重建：{map_count} 条（C# TuntapAdapter.SetMaps）");
     Ok(VnetDeviceInfo {
         kind: dev_kind,
         name: dev_name,
@@ -2222,6 +2234,8 @@ pub fn stop_vnet_device(state: &AppState) -> bool {
     state.src_proxy.shutdown();
     // 目标代理（第 149 步；C# `TuntapAdapter.RemoveNat` → `lanDstProxy.Shutdown()`）
     state.dst_proxy.shutdown();
+    // 网段映射（第 151 步；C# `TuntapAdapter.ShutdownAfter` → `RemoveMaps()`）
+    remove_maps(&mut state.vnet.lock().unwrap());
     let (device, handle) = {
         let mut vn = state.vnet.lock().unwrap();
         let d = vn.device.take();
@@ -3663,6 +3677,8 @@ where
                     }
                 }
                 // 第 149 步：`vnet_lans` / `vnet_disable_nat` 改了 → 重跑 `SetNat`（C# `TuntapAdapter.Update` 也调 `SetNat()`）
+                // 第 151 步：C# `Update()` 同时调 `SetMaps()`（数据源 = 本机 `vnet_lans`）
+                set_maps(&state);
                 {
                     let st = state.clone();
                     tokio::spawn(async move {
@@ -4026,6 +4042,15 @@ where
         if !authorized(&headers, query, &state.token) {
             return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
         }
+        // C# `[Access(AccessValue.LoggerShow)]`（`LoggerApiController.cs:29`）
+        if !has_access(&state, rlinker_core::access_signal::access_value::LOGGER_SHOW as usize) {
+            return respond_json(
+                &mut stream,
+                403,
+                r#"{"ok":false,"error":"no permission","access":"LoggerShow"}"#,
+            )
+            .await;
+        }
         let page = query_param(query, "page")
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(1)
@@ -4084,6 +4109,15 @@ where
     if method == "POST" && path == "/api/logger/config" {
         if !authorized(&headers, query, &state.token) {
             return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        // C# `[Access(AccessValue.LoggerLevel)]`（`LoggerApiController.cs:68`）
+        if !has_access(&state, rlinker_core::access_signal::access_value::LOGGER_LEVEL as usize) {
+            return respond_json(
+                &mut stream,
+                403,
+                r#"{"ok":false,"error":"no permission","access":"LoggerLevel"}"#,
+            )
+            .await;
         }
         let v = match serde_json::from_str::<serde_json::Value>(body.as_str()) {
             Ok(v) => v,
@@ -8474,6 +8508,31 @@ pub fn access_bits_now(state: &AppState) -> rlinker_core::access_signal::BitArra
     }
 }
 
+/// C# `logger\Entry.cs` 的 `UseLoggerClient`：
+/// `if (accessStore.HasAccess(AccessValue.LoggerLevel) == false) { loggerStore.SetLevel(WARNING); loggerStore.Confirm(); }`
+///
+/// 启动时 + 权限位变化（`3003 Access` / `3009 AccessStrUpdate`）后调用；返回是否真的降级过。
+pub fn apply_logger_access_guard(state: &AppState) -> bool {
+    use rlinker_core::access_signal::access_value::LOGGER_LEVEL;
+    use rlinker_core::logger_ring::LOGGER_WARNING;
+    if has_access(state, LOGGER_LEVEL as usize) {
+        return false;
+    }
+    let before = state.logger.logger_type();
+    state.logger.set_logger_type(LOGGER_WARNING);
+    let saved = {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.log_level = LOGGER_WARNING;
+        save_agent_config(&cfg)
+    };
+    log::warn!(
+        "无 AccessValue.LoggerLevel 权限：日志级别 {} → WARNING（照 C# Entry.cs 强制降级；配置落盘 {}）",
+        before,
+        saved.is_ok()
+    );
+    before != LOGGER_WARNING
+}
+
 /// C# `AccessDecenter.GetData()`：`serialize(AccessBitsInfo{MachineId, Access: accessBits})`。
 pub fn access_own_info(
     state: &AppState,
@@ -8607,19 +8666,15 @@ pub fn socks5_find_machine(state: &AppState, ip: u32) -> Option<String> {
 }
 
 /// C# `AccessStore.HasAccess(AccessValue)`：`FullAccess || (bits.Count > idx && bits[idx])`。
+///
+/// 位运算统一走 `rlinker_core::access_signal::has_access`（有单测），这里只负责取本机状态。
 fn has_access(state: &AppState, idx: usize) -> bool {
     use std::sync::atomic::Ordering;
     if state.access_full.load(Ordering::Relaxed) {
         return true;
     }
     let g = state.access_bits.lock().unwrap();
-    match g.as_ref() {
-        Some(b) => {
-            b.len as usize > idx
-                && (*b.words.get(idx / 32).unwrap_or(&0) >> (idx % 32)) & 1 == 1
-        }
-        None => false,
-    }
+    rlinker_core::access_signal::has_access(false, g.as_ref(), idx as i32)
 }
 
 /// 解析 `"ip:port"` 为 IPv4 + 端口（`/api/forward/test` 的入参）。
@@ -9395,5 +9450,62 @@ mod tests {
         assert_eq!(li.prefix_length, 16);
         assert_eq!(li.map_prefix_length, 16, "map_prefix 0 → 取 prefix_length");
         assert_eq!(li.map_ip, Some([0, 0, 0, 0]), "空 map_ip → Any");
+    }
+
+    /// 第 151 步：C# `TuntapAdapter.SetMaps()` —— 数据源是**本机** `Lans`（不是对端），
+    /// 过滤条件 `IP != Any && MapIP != Any && !Disabled`，`FakeIP = IP`、`RealIP = MapIP`。
+    #[test]
+    fn refresh_dst_map_uses_local_lans_like_csharp_setmaps() {
+        use rlinker_core::tuntap_signal::LanInfo;
+        let mut vn = VnetState::default();
+        vn.local_lans = vec![
+            // 有效：192.168.1.0/24 → 10.0.0.0/24（假网段 → 真网段）
+            LanInfo {
+                ip: Some([192, 168, 1, 0]),
+                prefix_length: 24,
+                map_ip: Some([10, 0, 0, 0]),
+                map_prefix_length: 24,
+                ..Default::default()
+            },
+            // MapIP == Any → 跳过
+            LanInfo {
+                ip: Some([192, 168, 2, 0]),
+                prefix_length: 24,
+                map_ip: Some([0, 0, 0, 0]),
+                ..Default::default()
+            },
+            // Disabled → 跳过
+            LanInfo {
+                ip: Some([192, 168, 3, 0]),
+                prefix_length: 24,
+                map_ip: Some([10, 3, 0, 0]),
+                map_prefix_length: 24,
+                disabled: true,
+                ..Default::default()
+            },
+        ];
+        refresh_dst_map(&mut vn);
+        // 命中映射：假 192.168.1.9 → 真 10.0.0.9
+        assert_eq!(
+            vn.dst_map.get_real_dst(Ipv4Addr::new(192, 168, 1, 9)),
+            Ipv4Addr::new(10, 0, 0, 9)
+        );
+        // 未映射的网段原样返回
+        assert_eq!(
+            vn.dst_map.get_real_dst(Ipv4Addr::new(192, 168, 2, 9)),
+            Ipv4Addr::new(192, 168, 2, 9)
+        );
+        assert_eq!(
+            vn.dst_map.get_real_dst(Ipv4Addr::new(192, 168, 3, 9)),
+            Ipv4Addr::new(192, 168, 3, 9)
+        );
+
+        // C# `RemoveMaps()`：停机后映射表清空
+        remove_maps(&mut vn);
+        assert!(vn.local_lans.is_empty());
+        assert_eq!(
+            vn.dst_map.get_real_dst(Ipv4Addr::new(192, 168, 1, 9)),
+            Ipv4Addr::new(192, 168, 1, 9)
+        );
     }
 }
