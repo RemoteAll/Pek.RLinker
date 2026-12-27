@@ -276,7 +276,10 @@ C# 全仓实测：**53 处 `HasAccess(AccessValue.X)` + 22 处 `[Access(AccessVa
    `export_reply`/`new_guid_string` + signal `control.rs` 222 分支（进程内缓存 10 分钟、`Get` 取走即删）+ rt `export_resolver::{save,get}`
    + agent `POST /api/config/save` / `POST /api/config/installsave`（`apply_export_json` 套进 `AgentConfig`）；冒烟 `artifacts\s158-exportsave.ps1` → `EXPORTSAVE158-OK`；
    ★ 不复制 C# `Get` 漏 4 字节长度前缀的缺陷。
-   **剩余（待下一步）**：`Export`（zip 打包 `:143`）/ `Install` / `InstallCopy` / `Get`（`DataVersion` 哈希）；另：服务端其余 HTTP 控制器尚未做；
+   ✅ **第 159 步**：`InstallCopy` / `Install` / `Export`(zip) —— rt `export_resolver::zip_dir`（= `ZipFile.CreateFromDirectory`）+
+   agent `POST /api/config/{installcopy,install,export}` + `AgentConfig.{install,modes}` + `export_zip`/`copy_program_dir`；
+   冒烟 `artifacts\s159-configio.ps1` → `CONFIGIO159-OK`；★ 偏差：导出排除清单更严（不带证书/会话/口令/日志）、`configs/client.json` 明文、entry 用 `/`。
+   **剩余（待下一步）**：`Get`（`DataVersion` 增量同步 `VersionManager` + 4 段 `Common/Client/Server/Running`）；另：服务端其余 HTTP 控制器尚未做；
 ⑥ ~~发现中继地址映射 `maps` 实际为空~~ ✅ 第 155 步已完成
    （`discovery_maps_from_lans` = C# `BuildMaps` + `prepare_address_maps` = C# `PrepareAddressMaps`，已传进 `DiscoveryRelay::start`）。
 （`linker.discovery` 协议层与 socket 层 + `maps` / `linker.nat` 四件套 / `CountryTransfer` / `rapp` / `logger` / `SetMaps` / `Access` 权限位 / 服务端节点属性均已对齐，见上表。）

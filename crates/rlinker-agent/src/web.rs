@@ -176,6 +176,13 @@ pub struct AgentConfig {
     /// C# `ApiClientInfo.ApiPassword`（`ApiStore.SetApiPassword`；空 = 未设置）。
     #[serde(default)]
     pub api_password: String,
+    /// 第 159 步：C# `ConfigCommonInfo.Install`（`ConfigApiController.Install` 跑过一次就置 `true`，
+    /// 之后再来 `Install` 直接返回 true、不覆盖已装好的配置）。
+    #[serde(default)]
+    pub install: bool,
+    /// 第 159 步：C# `ConfigCommonInfo.Modes`（本安装包支持的模式，C# 是 `["client","server"]`；本项目 agent 只有客户端）。
+    #[serde(default)]
+    pub modes: Vec<String>,
 }
 
 /// C# `LinkerFirewallState.Disabled`（= 1；默认恒放行）
@@ -3807,6 +3814,213 @@ where
             }
             Err(e) => {
                 log::warn!("配置导入（InstallSave → ExportResolver 222）失败：目标 {addr} 键 {key}：{e}");
+                let resp = serde_json::json!({"ok": false, "error": e});
+                return respond_json(&mut stream, 200, &resp.to_string()).await;
+            }
+        }
+    }
+    if method == "POST" && path == "/api/config/installcopy" {
+        // C# `ConfigApiController.InstallCopy`（`:85-95`）：`param.Content` 是 base64（`{Client,Common}` JSON）→
+        // `FromBase64String` → `JsonDocument.Parse` → `config.Save(json)`（本项目 = `apply_export_json`）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let text = body.trim();
+        let b64 = if text.starts_with('{') {
+            serde_json::from_str::<serde_json::Value>(text)
+                .ok()
+                .and_then(|v| {
+                    v.get("data")
+                        .or_else(|| v.get("Data"))
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_default()
+        } else {
+            text.to_string()
+        };
+        let Some(raw) = rlinker_core::relay_signal::b64_decode(b64.trim()) else {
+            let resp = serde_json::json!({"ok": false, "error": "不是合法 base64"});
+            return respond_json(&mut stream, 200, &resp.to_string()).await;
+        };
+        let json: serde_json::Value = match serde_json::from_slice(&raw) {
+            Ok(j) => j,
+            Err(e) => {
+                let resp = serde_json::json!({"ok": false, "error": format!("不是合法 JSON：{e}")});
+                return respond_json(&mut stream, 200, &resp.to_string()).await;
+            }
+        };
+        let applied = {
+            let mut c = state.config.lock().unwrap();
+            apply_export_json(&mut c, &json)
+        };
+        if let Some(s2s) = json
+            .get("Client")
+            .and_then(|c| c.get("Updater"))
+            .and_then(|u| u.get("Sync2Server"))
+            .and_then(|x| x.as_bool())
+        {
+            state.updater.set_sync2_server(s2s);
+        }
+        let snapshot = state.config.lock().unwrap().clone();
+        if let Err(e) = save_agent_config(&snapshot) {
+            log::warn!("InstallCopy 后保存配置失败（已套用 {applied:?}）：{e}");
+        }
+        log::info!("配置导入（InstallCopy）：套用了 {} 个字段：{applied:?}", applied.len());
+        let resp = serde_json::json!({"ok": true, "applied": applied});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/config/install" {
+        // C# `ConfigApiController.Install`（`:54-83`）：首次安装包写入（`Common.Install` 已 true → 直接 true、不覆盖）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        if state.config.lock().unwrap().install {
+            let resp = serde_json::json!({"ok": true, "already": true});
+            return respond_json(&mut stream, 200, &resp.to_string()).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let gs = |obj: &serde_json::Value, k: &str| -> String {
+            obj.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+        };
+        let modes: Vec<String> = v
+            .get("Common")
+            .and_then(|c| c.get("Modes"))
+            .and_then(|m| m.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .map(|s| s.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut applied: Vec<&'static str> = Vec::new();
+        if modes.iter().any(|m| m == "client") {
+            let client = v.get("Client").unwrap_or(&serde_json::Value::Null);
+            let name = gs(client, "Name");
+            if !name.trim().is_empty() {
+                applied.push("machine_name");
+            }
+            let gid = gs(client, "GroupId");
+            let gpwd = gs(client, "GroupPassword");
+            let web = client.get("Web").and_then(|x| x.as_i64());
+            let pw = gs(client, "Password");
+            let has_server = client
+                .get("HasServer")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let server = gs(client, "Server");
+            let server1 = gs(client, "Server1");
+            let sk = gs(client, "SuperKey");
+            let sp = gs(client, "SuperPassword");
+            let mut c = state.config.lock().unwrap();
+            if !name.trim().is_empty() {
+                c.machine_name = name;
+            }
+            if !gid.trim().is_empty() {
+                c.group_id = gid;
+                c.group_password = gpwd;
+                applied.push("group");
+            }
+            if let Some(w) = web {
+                if (1..=65535).contains(&w) {
+                    c.web_port = w as u16;
+                    applied.push("web_port");
+                }
+            }
+            if !pw.is_empty() {
+                c.api_password = pw;
+                applied.push("api_password");
+            }
+            if has_server {
+                if !server.trim().is_empty() {
+                    c.server_host = server;
+                    applied.push("server_host");
+                }
+                if !server1.trim().is_empty() {
+                    c.server_host1 = server1;
+                    applied.push("server_host1");
+                }
+                if !sk.is_empty() {
+                    c.super_key = sk;
+                    c.super_password = sp;
+                    applied.push("super");
+                }
+            }
+        }
+        if modes.iter().any(|m| m == "server") {
+            // C# 同进程双角色；本项目 agent 只有客户端角色 → 忽略（记录原因）
+            log::warn!("Install：Modes 含 \"server\"，但 rlinker-agent 只有客户端角色（C# 是 client/server 同进程）→ 忽略 server 段");
+        }
+        {
+            let mut c = state.config.lock().unwrap();
+            c.modes = modes.clone();
+            c.install = true;
+        }
+        let snapshot = state.config.lock().unwrap().clone();
+        if let Err(e) = save_agent_config(&snapshot) {
+            log::warn!("Install 后保存配置失败（modes={modes:?}）：{e}");
+        }
+        log::info!("首次安装包已写入（Install）：modes={modes:?}，套用 {applied:?}，install=true");
+        let resp = serde_json::json!({"ok": true, "applied": applied, "modes": modes});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/config/export" {
+        // C# `ConfigApiController.Export`（`:165-207`，`[Access(Export)]`）：
+        // 复制程序目录（去掉 configs/logs）→ 写 `configs/client.json` + `configs/common.json` →
+        // 打成 `./web/client-node-export.zip` → 删临时目录 → 返回 `client.Id` 是否非空
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let req = rlinker_core::config_export::ConfigExportRequest::from_json(&v);
+        let need_new_id = req.single || state.config.lock().unwrap().only_node;
+        let new_id = if need_new_id {
+            new_machine_id(&state).await
+        } else {
+            String::new()
+        };
+        let src = export_source(&state);
+        let exported = rlinker_core::config_export::export_json(&src, &req, &new_id);
+        match export_zip(&exported) {
+            Ok((zip_path, entries)) => {
+                let id_ok = exported["Client"]["Id"]
+                    .as_str()
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false);
+                log::info!(
+                    "配置导出（Export → zip）：{}（{entries} 个 entry），client.Id 非空={id_ok}",
+                    zip_path.display()
+                );
+                let resp = serde_json::json!({
+                    "ok": id_ok,
+                    "zip": zip_path.display().to_string(),
+                    "entries": entries
+                });
+                return respond_json(&mut stream, 200, &resp.to_string()).await;
+            }
+            Err(e) => {
+                log::warn!("配置导出（Export → zip）失败：{e}");
                 let resp = serde_json::json!({"ok": false, "error": e});
                 return respond_json(&mut stream, 200, &resp.to_string()).await;
             }
@@ -9029,9 +9243,8 @@ fn access_check(
             }
         }
         // `ConfigApiController.cs:121/143/165/303`（Copy / Save / Export / ShareGroup 都标 `[Access(Export)]`）
-        "/api/config/copy" | "/api/config/save" | "/api/config/sharegroup" => {
-            need.push((av::EXPORT, "Export"))
-        }
+        "/api/config/copy" | "/api/config/save" | "/api/config/export"
+        | "/api/config/sharegroup" => need.push((av::EXPORT, "Export")),
         // `SyncApiController.cs:33`（Sync `[Access(Sync)]`）
         "/api/sync/sync" => need.push((av::SYNC, "Sync")),
         // `TunnelApiController.cs:260`（SetTransports `[Access(Transport)]`）
@@ -9707,6 +9920,105 @@ pub fn export_source(state: &AppState) -> rlinker_core::config_export::ExportSou
         only_node: c.only_node,
         updater_sync2_server: state.updater.sync2_server(),
     }
+}
+
+/// 第 159 步：C# `ConfigApiController.Export`（`:165-207`）的打包部分 ——
+/// 1) 把**部署根**下的程序文件复制到 `<base>/web/client-node-export/`；
+///    ★ 与 C# 的偏差：C# 只排 `configs`/`logs`；我们把**运行期状态/密钥**（`Log`、`Config`（证书与会话）、`Upgrade`、
+///      `web`、`*.config.json`、`*.db*`、`*.pem`/`*.key`、`*.log`）也排除 —— 导出包不能带本机证书/会话/口令；
+/// 2) 写 `configs/client.json` + `configs/common.json`（明文 pretty JSON；C# Release 是 `base64(AES(json))`）；
+/// 3) 用 `rlinker_rt::export_resolver::zip_dir` 打成 `<base>/web/client-node-export.zip`；
+/// 4) 删临时目录；返回 `(zip 路径, entry 数)`。
+fn export_zip(exported: &serde_json::Value) -> Result<(std::path::PathBuf, usize), String> {
+    let base = agent_base_dir();
+    let web = base.join("web");
+    std::fs::create_dir_all(&web).map_err(|e| format!("创建 {} 失败：{e}", web.display()))?;
+    let root = web.join("client-node-export");
+    let zip_path = web.join("client-node-export.zip");
+    let _ = std::fs::remove_dir_all(&root);
+    if let Err(e) = std::fs::remove_file(&zip_path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            log::warn!("导出前删除旧 zip {} 失败（继续）：{e}", zip_path.display());
+        }
+    }
+    std::fs::create_dir_all(&root).map_err(|e| format!("创建 {} 失败：{e}", root.display()))?;
+    let copied = copy_program_dir(&base, &root)?;
+    let cfg_dir = root.join("configs");
+    std::fs::create_dir_all(&cfg_dir).map_err(|e| format!("创建 {} 失败：{e}", cfg_dir.display()))?;
+    let client = exported
+        .get("Client")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let common = exported
+        .get("Common")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    for (name, val) in [("client.json", &client), ("common.json", &common)] {
+        let text = serde_json::to_string_pretty(val)
+            .map_err(|e| format!("序列化 configs/{name} 失败：{e}"))?;
+        let p = cfg_dir.join(name);
+        std::fs::write(&p, text).map_err(|e| format!("写 {} 失败：{e}", p.display()))?;
+    }
+    let entries = rlinker_rt::export_resolver::zip_dir(&root, &zip_path)?;
+    let _ = std::fs::remove_dir_all(&root);
+    log::debug!("配置导出 zip 完成：复制 {copied} 个文件，共 {entries} 个 entry");
+    Ok((zip_path, entries))
+}
+
+/// 复制部署根下的程序文件（见 [`export_zip`] 的排除规则）。
+fn copy_program_dir(base: &std::path::Path, dst: &std::path::Path) -> Result<usize, String> {
+    fn skip_dir(name: &str) -> bool {
+        matches!(
+            name,
+            "client-node-export" | "Config" | "configs" | "Log" | "logs" | "Upgrade" | "Update"
+                | "web" | "run" | "target"
+        )
+    }
+    fn skip_file(name: &str) -> bool {
+        let l = name.to_ascii_lowercase();
+        l.ends_with(".config.json")
+            || l.ends_with(".db")
+            || l.ends_with(".db-wal")
+            || l.ends_with(".db-shm")
+            || l.ends_with(".pem")
+            || l.ends_with(".key")
+            || l.ends_with(".log")
+            || l.ends_with(".tmp")
+    }
+    fn walk(src: &std::path::Path, dst: &std::path::Path, n: &mut usize) -> Result<(), String> {
+        let entries = std::fs::read_dir(src).map_err(|e| format!("读 {} 失败：{e}", src.display()))?;
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let from = e.path();
+            let to = dst.join(&name);
+            let meta = match e.metadata() {
+                Ok(m) => m,
+                Err(err) => {
+                    log::warn!("导出时跳过 {}（取元数据失败：{err}）", from.display());
+                    continue;
+                }
+            };
+            if meta.is_dir() {
+                if skip_dir(&name) {
+                    continue;
+                }
+                std::fs::create_dir_all(&to)
+                    .map_err(|err| format!("创建 {} 失败：{err}", to.display()))?;
+                walk(&from, &to, n)?;
+            } else {
+                if skip_file(&name) {
+                    continue;
+                }
+                std::fs::copy(&from, &to)
+                    .map_err(|err| format!("复制 {} → {} 失败：{err}", from.display(), to.display()))?;
+                *n += 1;
+            }
+        }
+        Ok(())
+    }
+    let mut n = 0usize;
+    walk(base, dst, &mut n)?;
+    Ok(n)
 }
 
 /// 第 158 步：C# `ConfigApiController.InstallSave` 里「拿到导出的 `{Client, Common}` JSON 之后套进本机配置」的映射

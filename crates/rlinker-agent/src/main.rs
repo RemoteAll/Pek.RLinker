@@ -102,6 +102,9 @@ fn parse_args() -> AgentConfig {
         access_full: true,
         access_bits: None,
         api_password: String::new(),
+        // 第 159 步：C# `ConfigCommonInfo.Install` / `Modes`
+        install: false,
+        modes: Vec::new(),
     };
     // 运行期配置（面板「保存配置」写的 `rlinker-agent.config.json`，exe 同目录）：
     // 先读文件作默认，下面的命令行参数再覆盖（对齐 C# 启动时读配置 + 命令行优先）。

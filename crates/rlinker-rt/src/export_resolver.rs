@@ -88,8 +88,109 @@ pub fn parse_server_addr(server: &str, default_port: u16) -> Option<SocketAddr> 
     (domain, port).to_socket_addrs().ok()?.next()
 }
 
+/// C# `ZipFile.CreateFromDirectory(rootPath, zipPath)`：把 `src` 目录**递归**打成 zip。
+/// entry 名用 `/` 分隔（C# 在 Windows 写 `\`；我们自己的 `updater` 解压按 `/` 切，跨平台一致）。
+/// 返回写入的 entry 数（含目录 entry）。
+pub fn zip_dir(src: &std::path::Path, zip_path: &std::path::Path) -> Result<usize, String> {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    fn walk(
+        dir: &std::path::Path,
+        prefix: &str,
+        w: &mut zip::ZipWriter<std::fs::File>,
+        opt: SimpleFileOptions,
+        count: &mut usize,
+    ) -> Result<(), String> {
+        let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(dir)
+            .map_err(|e| format!("读目录 {} 失败：{e}", dir.display()))?
+            .filter_map(|e| e.ok())
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            let entry_name = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let meta = e
+                .metadata()
+                .map_err(|err| format!("取 {} 元数据失败：{err}", path.display()))?;
+            if meta.is_dir() {
+                w.add_directory(format!("{entry_name}/"), opt)
+                    .map_err(|err| format!("加入目录 entry {entry_name} 失败：{err}"))?;
+                *count += 1;
+                walk(&path, &entry_name, w, opt, count)?;
+            } else {
+                w.start_file(entry_name.clone(), opt)
+                    .map_err(|err| format!("加入文件 entry {entry_name} 失败：{err}"))?;
+                let data = std::fs::read(&path)
+                    .map_err(|err| format!("读文件 {} 失败：{err}", path.display()))?;
+                w.write_all(&data)
+                    .map_err(|err| format!("写 entry {entry_name} 失败：{err}"))?;
+                *count += 1;
+            }
+        }
+        Ok(())
+    }
+
+    let file = std::fs::File::create(zip_path)
+        .map_err(|e| format!("创建 {} 失败：{e}", zip_path.display()))?;
+    let mut w = zip::ZipWriter::new(file);
+    let opt: SimpleFileOptions =
+        SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let mut count = 0usize;
+    walk(src, "", &mut w, opt, &mut count)?;
+    w.finish()
+        .map_err(|e| format!("收尾 zip {} 失败：{e}", zip_path.display()))?;
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// 第 159 步：`zip_dir` = C# `ZipFile.CreateFromDirectory`（递归、含目录 entry、`/` 分隔）。
+    #[test]
+    fn zip_dir_packs_entries_recursively() {
+        let tmp = std::env::temp_dir().join(format!("rlinker-zipdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("src/configs")).unwrap();
+        std::fs::create_dir_all(tmp.join("src/sub")).unwrap();
+        std::fs::write(tmp.join("src/a.txt"), b"AAA").unwrap();
+        std::fs::write(tmp.join("src/configs/client.json"), b"{\"Id\":\"x\"}").unwrap();
+        std::fs::write(tmp.join("src/sub/b.txt"), b"BBB").unwrap();
+        let zip_path = tmp.join("out.zip");
+        let n = zip_dir(&tmp.join("src"), &zip_path).unwrap();
+        assert_eq!(n, 5, "configs/ + client.json + sub/ + b.txt + a.txt");
+
+        let file = std::fs::File::open(&zip_path).unwrap();
+        let mut ar = zip::ZipArchive::new(file).unwrap();
+        let mut names: Vec<String> = (0..ar.len())
+            .map(|i| {
+                ar.by_index(i)
+                    .unwrap()
+                    .name()
+                    .unwrap()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "a.txt".to_string(),
+                "configs/".to_string(),
+                "configs/client.json".to_string(),
+                "sub/".to_string(),
+                "sub/b.txt".to_string()
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     use super::*;
 
     #[test]
