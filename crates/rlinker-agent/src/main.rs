@@ -79,6 +79,10 @@ fn parse_args() -> AgentConfig {
         vnet_broadcast_pps: web::DEFAULT_BROADCAST_PPS,
         // 源代理（第 146 步；C# `TuntapConfig.SrcProxy`）：默认关（需双方都开）
         vnet_src_proxy: false,
+        // 本机 LAN 列表（第 149 步；C# `TuntapConfigInfo.Lans`）：默认空
+        vnet_lans: Vec::new(),
+        // 禁用 NAT（第 149 步；C# `TuntapSwitch.DisableNat`）：默认关（开着跑 `SetNat`）
+        vnet_disable_nat: false,
     };
     // 运行期配置（面板「保存配置」写的 `rlinker-agent.config.json`，exe 同目录）：
     // 先读文件作默认，下面的命令行参数再覆盖（对齐 C# 启动时读配置 + 命令行优先）。
@@ -601,6 +605,8 @@ async fn main() -> anyhow::Result<()> {
         discovery_relay: rlinker_rt::discovery_relay::DiscoveryRelay::new(),
         // 源代理（第 146 步）：虚拟网卡启停时起/停
         src_proxy: rlinker_rt::src_proxy::SrcProxy::new(),
+        // 目标代理（第 149 步）：虚拟网卡启停时起/停
+        dst_proxy: rlinker_rt::dst_proxy::DstProxy::new(),
         portmap: Mutex::new(web::PortMapState::default()),
         tunnel_direct: Mutex::new(tunnel_direct::TunnelDirectState {
             net: net_state.clone(),
@@ -662,6 +668,13 @@ async fn main() -> anyhow::Result<()> {
             vn.tuntap_switch |= sbit;
         } else {
             vn.tuntap_switch &= !sbit;
+        }
+        // 禁用 NAT（第 149 步）：`vnet_disable_nat` → `TuntapSwitch.DisableNat`（位 32）
+        let dbit = rlinker_core::tuntap_signal::SWITCH_DISABLE_NAT as i32;
+        if config.vnet_disable_nat {
+            vn.tuntap_switch |= dbit;
+        } else {
+            vn.tuntap_switch &= !dbit;
         }
     }
     // 虚拟网卡默认启用（用户口径「虚拟网卡是要默认就启用吧」）：启动即建虚拟网卡并套用配置里的

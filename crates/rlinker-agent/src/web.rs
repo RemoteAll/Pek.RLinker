@@ -127,6 +127,55 @@ pub struct AgentConfig {
     /// 需**双方都开**（C# `TuntapProxy.TestIp` 还要求对端 `TuntapInfo.Switch` 带 `SrcProxy` 位）
     #[serde(default)]
     pub vnet_src_proxy: bool,
+    /// 本机 LAN 列表（第 149 步；C# `TuntapConfigInfo.Lans`）：`/api/vnet` 上报的 `lans`、`SetMaps`（假/真网段
+    /// 映射）、`SetNat`（`LinkerDstProxy` 的目标网段）都用它；`map_ip` 空 / `0.0.0.0` = 不映射
+    #[serde(default)]
+    pub vnet_lans: Vec<VnetLanCfg>,
+    /// 禁用 NAT（第 149 步；C# `TuntapSwitch.DisableNat = 32`）：true → `SetNat` 不启目标代理（`LinkerDstProxy`）
+    #[serde(default)]
+    pub vnet_disable_nat: bool,
+}
+
+/// 本机 LAN 配置项（第 149 步；对应 C# `TuntapLanInfo` 的 `IP/PrefixLength/Disabled/MapIP/MapPrefixLength/Remark`）。
+/// `ip`/`map_ip` 写 IPv4 字符串（如 `192.168.1.0`）；空或 `0.0.0.0` = `IPAddress.Any`。
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct VnetLanCfg {
+    pub ip: String,
+    pub prefix_length: u8,
+    pub disabled: bool,
+    pub map_ip: String,
+    pub map_prefix_length: u8,
+    pub remark: String,
+}
+
+impl VnetLanCfg {
+    /// 转成 core 的 `LanInfo`（C# `TuntapLanInfo`；解析不了的 IP → `0.0.0.0` = Any）
+    pub fn to_lan_info(&self) -> rlinker_core::tuntap_signal::LanInfo {
+        let p = |s: &str| {
+            s.trim()
+                .parse::<Ipv4Addr>()
+                .ok()
+                .map(|v| v.octets())
+                .unwrap_or([0, 0, 0, 0])
+        };
+        let pl = if self.prefix_length == 0 { 24 } else { self.prefix_length };
+        let mpl = if self.map_prefix_length == 0 {
+            pl
+        } else {
+            self.map_prefix_length
+        };
+        rlinker_core::tuntap_signal::LanInfo {
+            ip: Some(p(&self.ip)),
+            prefix_length: pl,
+            disabled: self.disabled,
+            exists: false,
+            error: String::new(),
+            map_ip: Some(p(&self.map_ip)),
+            map_prefix_length: mpl,
+            remark: self.remark.clone(),
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -1040,6 +1089,35 @@ fn query_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
+/// 第 149 步：`/api/vnet` 响应补上「本机 LAN 配置 + 目标代理状态」
+/// （C# `TuntapApiController` 的 `Lans` / `TuntapTransfer.AppNat` / `TuntapConfig.DisableNat`）。
+fn vnet_extra_json(state: &Arc<AppState>, j: &mut serde_json::Value) {
+    let Some(o) = j.as_object_mut() else { return };
+    o.insert(
+        "app_nat".to_string(),
+        serde_json::json!(state.dst_proxy.is_running()),
+    );
+    let (disable, lans) = {
+        let c = state.config.lock().unwrap();
+        (c.vnet_disable_nat, c.vnet_lans.clone())
+    };
+    o.insert("disable_nat".to_string(), serde_json::json!(disable));
+    let arr: Vec<serde_json::Value> = lans
+        .iter()
+        .map(|l| {
+            serde_json::json!({
+                "ip": l.ip.trim(),
+                "prefix_length": l.prefix_length,
+                "disabled": l.disabled,
+                "map_ip": l.map_ip.trim(),
+                "map_prefix_length": l.map_prefix_length,
+                "remark": l.remark,
+            })
+        })
+        .collect();
+    o.insert("lans".to_string(), serde_json::json!(arr));
+}
+
 fn vnet_json(vn: &VnetState, discoverys: &[DiscoverySaveCfg]) -> serde_json::Value {
     serde_json::json!({
         "ok": true,
@@ -1521,13 +1599,19 @@ pub fn own_tuntap_info(state: &AppState, my_id: &str) -> rlinker_core::tuntap_si
         DiscoveryInfo, LanInfo, TuntapInfo, STATUS_RUNNING,
     };
 
-    let (vip, prefix, lans) = {
+    let (vip, prefix) = {
         let vn = state.vnet.lock().unwrap();
-        (
-            vn.my_vip,
-            vn.my_prefix,
-            vn.peer_lans.get(my_id).cloned().unwrap_or_default(),
-        )
+        (vn.my_vip, vn.my_prefix)
+    };
+    // 第 149 步：本机 LAN 上报改走 `AgentConfig.vnet_lans`（C# `TuntapDecenter.GetData()` 的
+    // `Info.Lans.Where(c => c.IP != null && !c.IP.Equals(Any))`；之前是拿 `peer_lans[my_id]` 顶替的）
+    let lans: Vec<LanInfo> = {
+        let c = state.config.lock().unwrap();
+        c.vnet_lans
+            .iter()
+            .map(|l| l.to_lan_info())
+            .filter(|l| l.ip.map(|a| a != [0, 0, 0, 0]).unwrap_or(false))
+            .collect()
     };
     let ip = match vip {
         Some(IpAddr::V4(v4)) => Some(v4.octets()),
@@ -1546,20 +1630,26 @@ pub fn own_tuntap_info(state: &AppState, my_id: &str) -> rlinker_core::tuntap_si
                 .collect(),
         })
         .collect();
+    // C# `TuntapDecenter.GetData()`：`Switch` 随上报；`AppNat` 位按 `tuntapTransfer.AppNat`
+    // （= `lanDstProxy.Running`）回写；其余位（AutoConnect/Multicast/SrcProxy/DisableNat…）取 `vn.tuntap_switch`
+    let switch = {
+        let mut s = state.vnet.lock().unwrap().tuntap_switch;
+        let abit = rlinker_core::tuntap_signal::SWITCH_APP_NAT as i32;
+        if state.dst_proxy.is_running() {
+            s |= abit;
+        } else {
+            s &= !abit;
+        }
+        s
+    };
     TuntapInfo {
         machine_id: my_id.to_string(),
         status: STATUS_RUNNING,
         ip,
         prefix_length: prefix,
-        lans: lans
-            .into_iter()
-            .map(|(net, p)| LanInfo {
-                ip: Some(net.octets()),
-                prefix_length: p,
-                ..Default::default()
-            })
-            .collect(),
+        lans,
         discoverys,
+        switch,
         ..Default::default()
     }
 }
@@ -1722,27 +1812,16 @@ pub async fn start_vnet_device(
                 }
             };
             let mut pkt = buf[..n].to_vec();
-            // C# `LinkerTunPacketHookLanMap.Read`（ReadLevel = Highest，先于 Vlsm）：
-            // 网卡读出的包，源地址在 NAT 表里 → 换回假 IP（回程能对得上）
-            {
-                let mut vn = st.vnet.lock().unwrap();
-                vn.dst_map.to_fake_dst(&mut pkt);
+            // 读钩子顺序照 C# `AddHooks`（`OrderBy(ReadLevel)` **升序**，`Lowest = int.MinValue` 最早）：
+            //   DstProxy(Lowest) → SrcProxy(Low9) → Vlsm/Firewall(Normal) → Map(Highest)
+            // 1) C# `LinkerTunPacketHookLanDstProxy.Read`（`ReadLevel = Lowest`）：
+            //    网卡读出的回包源地址在映射表里 → 还原成原目标（`LinkerDstProxy.Read`；不改 flags）
+            if st.dst_proxy.is_running() {
+                st.dst_proxy.read(&mut pkt);
             }
-            // C# `LinkerTunPacketHookVlsm.Read`：只有 `OneWay && enable_sub` 时记录出向五元组（供回程 NAT 放行）
-            {
-                let mut vn = st.vnet.lock().unwrap();
-                let _ = vn.vlsm.read(&pkt, now_ms());
-            }
-            // C# `TuntapFirewallHook.Read`（ReadLevel = Normal）：本机发起的连接记 Out（回程放行）
-            {
-                let mut fw = st.firewall.lock().unwrap();
-                if fw.is_enabled() {
-                    fw.add_allow(&pkt, now_ms().max(0) as u64);
-                }
-            }
-            // C# `LinkerTunPacketHookLanSrcProxy.Read`（`ReadLevel = Low9`）：
-            // `LinkerSrcProxy.Read` 命中（返回 `false` = 已改写）→ 钩子 `(WriteBack, Next | Send)`
-            // → 回写网卡（本机 TCP 栈接住改写后的包）+ 不再进隧道
+            // 2) C# `LinkerTunPacketHookLanSrcProxy.Read`（`ReadLevel = Low9`）：
+            //    `LinkerSrcProxy.Read` 命中（返回 `false` = 已改写）→ 钩子 `(WriteBack, Next | Send)`
+            //    → 回写网卡（本机 TCP 栈接住改写后的包）+ 不再进隧道
             if st.src_proxy.is_running() && !st.src_proxy.read(&mut pkt) {
                 let dev = { st.vnet.lock().unwrap().device.clone() };
                 match dev {
@@ -1754,6 +1833,24 @@ pub async fn start_vnet_device(
                     None => log::debug!("源代理：包已改写但虚拟网卡设备未启动，丢弃"),
                 }
                 continue;
+            }
+            // 3) C# `LinkerTunPacketHookVlsm.Read`：只有 `OneWay && enable_sub` 时记录出向五元组（供回程 NAT 放行）
+            {
+                let mut vn = st.vnet.lock().unwrap();
+                let _ = vn.vlsm.read(&pkt, now_ms());
+            }
+            // 4) C# `TuntapFirewallHook.Read`（ReadLevel = Normal）：本机发起的连接记 Out（回程放行）
+            {
+                let mut fw = st.firewall.lock().unwrap();
+                if fw.is_enabled() {
+                    fw.add_allow(&pkt, now_ms().max(0) as u64);
+                }
+            }
+            // 5) C# `LinkerTunPacketHookLanMap.Read`（`ReadLevel = Highest` → 读钩子最后一个）：
+            //    网卡读出的包，源地址在 NAT 表里 → 换回假 IP（回程能对得上）
+            {
+                let mut vn = st.vnet.lock().unwrap();
+                vn.dst_map.to_fake_dst(&mut pkt);
             }
             // C# `TuntapProxy.InputPacket`：
             //   if ((packet.IPV4Broadcast || packet.IPV6Multicast) && tuntapConfigTransfer.Info.Multicast == false)
@@ -1827,6 +1924,10 @@ pub async fn start_vnet_device(
     // 无论 `SrcProxy` 开关都无条件起监听，开关只在 `TestIp` 里判定）
     if start_src_proxy(state).await {
         log::info!("源代理已随虚拟网卡启动（C# LinkerSrcProxy.Setup）");
+    }
+    // 目标代理（第 149 步；C# `TuntapAdapter.SetupSuccess` → `SetNat()`）
+    if set_nat(state).await {
+        log::info!("目标代理已随虚拟网卡启动（C# TuntapAdapter.SetNat）");
     }
     Ok(VnetDeviceInfo {
         kind: dev_kind,
@@ -1984,12 +2085,127 @@ pub async fn start_src_proxy(state: &Arc<AppState>) -> bool {
     state.src_proxy.setup(tun_ip, prefix).await
 }
 
+/// C# `TuntapAdapter.SetNat()` 的筛选部分（纯函数，可测）：`DisableNat == true` → 空；
+/// 否则取 `Lans` 里「IP 非空/非 Any、`MapIP != null`、未禁用」的项：
+/// `MapIP == Any` 用 `(IP, PrefixLength)`，否则 `(MapIP, MapPrefixLength)`。
+pub fn nat_items_from_lans(lans: &[VnetLanCfg], disable_nat: bool) -> Vec<(Ipv4Addr, u8)> {
+    if disable_nat {
+        return Vec::new();
+    }
+    let mut items: Vec<(Ipv4Addr, u8)> = Vec::new();
+    for l in lans {
+        let li = l.to_lan_info();
+        if li.disabled {
+            continue;
+        }
+        let (Some(ip), Some(map_ip)) = (li.ip, li.map_ip) else {
+            continue;
+        };
+        if ip == [0, 0, 0, 0] {
+            continue;
+        }
+        if map_ip == [0, 0, 0, 0] {
+            items.push((Ipv4Addr::from(ip), li.prefix_length));
+        } else {
+            items.push((Ipv4Addr::from(map_ip), li.map_prefix_length));
+        }
+    }
+    items
+}
+
+/// C# `TuntapAdapter.SetNat()`（第 149 步）：`DisableNat == false` 时取 `Lans` 里「有 IP、非 Any、未禁用」的项，
+/// `MapIP == Any` 用 `IP/PrefixLength`，否则用 `MapIP/MapPrefixLength` → `dst_proxy.setup(my_vip, items)`。
+///
+/// C# `LinkerTunPacketHookLanDstProxy.Setup`：**仅 Windows**（非 Windows 直接 return）；
+/// `my_vip` 空/Any 或前缀 0 → 报错不起（C# `"DstProxy need CIDR,like 10.18.18.0/24"`）；
+/// `Get-NetNat` 输出里已有同网段 NAT → 不重复起。
+pub async fn set_nat(state: &Arc<AppState>) -> bool {
+    if !cfg!(windows) {
+        log::debug!("目标代理：仅 Windows 启用（C# LinkerTunPacketHookLanDstProxy.Setup 直接 return）");
+        return false;
+    }
+    let (disable_nat, lans) = {
+        let c = state.config.lock().unwrap();
+        (c.vnet_disable_nat, c.vnet_lans.clone())
+    };
+    if disable_nat {
+        // C# `if (tuntapConfigTransfer.Info.DisableNat == false) { ... }` —— 否则什么都不做（不关旧监听）
+        log::debug!("目标代理：DisableNat 已开，跳过 SetNat");
+        return false;
+    }
+    let (vip, vprefix) = {
+        let vn = state.vnet.lock().unwrap();
+        (vn.my_vip, vn.my_prefix)
+    };
+    let Some(IpAddr::V4(vip)) = vip else {
+        log::debug!("目标代理 SetNat：还没有虚拟 IP，跳过");
+        return false;
+    };
+    // C#：`c.IP != null && !c.IP.Equals(Any) && c.MapIP != null && !c.Disabled`
+    let items = nat_items_from_lans(&lans, disable_nat);
+    if items.is_empty() {
+        return false;
+    }
+    // C# hook：`address == null || address.Equals(Any) || prefixLength == 0` → error
+    if vip.is_unspecified() || vprefix == 0 {
+        log::warn!(
+            "目标代理 SetNat：虚拟 IP/前缀无效（{vip}/{vprefix}），C# 会报 \"DstProxy need CIDR,like 10.18.18.0/24\""
+        );
+        return false;
+    }
+    let network = Ipv4Addr::from(
+        rlinker_core::tuntap::to_value(&vip.octets())
+            & rlinker_core::tuntap::to_prefix_value(vprefix),
+    );
+    let cidr = format!("{network}/{vprefix}");
+    if netnat_contains(&cidr).await {
+        log::info!("目标代理 SetNat：系统 Get-NetNat 已有 {cidr}，跳过（C# 同款检查）");
+        return false;
+    }
+    let ok = state.dst_proxy.setup(vip, &items).await;
+    if ok {
+        log::info!(
+            "目标代理已启动：{} 个目标网段（C# TuntapAdapter.SetNat / LinkerDstProxy.Setup）",
+            items.len()
+        );
+    }
+    ok
+}
+
+/// C# `CommandHelper.PowerShell("Get-NetNat", ...)` 的输出里是否已含 `{network}/{prefix}`。
+/// 8s 超时；执行失败/超时 → 当没有（返回 `false`）。
+async fn netnat_contains(needle: &str) -> bool {
+    let fut = tokio::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", "Get-NetNat"])
+        .output();
+    match tokio::time::timeout(Duration::from_secs(8), fut).await {
+        Ok(Ok(out)) => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let hit = text.contains(needle);
+            if hit {
+                log::debug!("Get-NetNat 输出命中 {needle}");
+            }
+            hit
+        }
+        Ok(Err(e)) => {
+            log::debug!("Get-NetNat 执行失败（{e}）→ 当没有");
+            false
+        }
+        Err(_) => {
+            log::warn!("Get-NetNat 8s 超时 → 当没有");
+            false
+        }
+    }
+}
+
 /// 关闭当前虚拟网卡设备与桥接任务；返回是否有关闭掉的设备。
 pub fn stop_vnet_device(state: &AppState) -> bool {
     // 局域网发现中继（第 140 步；C# `TuntapDiscoveryTransfer.ShutdownSuccess` → `StopRelay()`）
     state.discovery_relay.stop();
     // 源代理（第 146 步；C# `LinkerTunDeviceAdapter.Shutdown` → `lanSrcProxy.Shutdown()`）
     state.src_proxy.shutdown();
+    // 目标代理（第 149 步；C# `TuntapAdapter.RemoveNat` → `lanDstProxy.Shutdown()`）
+    state.dst_proxy.shutdown();
     let (device, handle) = {
         let mut vn = state.vnet.lock().unwrap();
         let d = vn.device.take();
@@ -2078,6 +2294,8 @@ pub struct AppState {
     pub discovery_relay: Arc<rlinker_rt::discovery_relay::DiscoveryRelay>,
     /// 源代理（第 146 步；C# `linker.nat\LinkerSrcProxy` 的 socket 层）
     pub src_proxy: Arc<rlinker_rt::src_proxy::SrcProxy>,
+    /// 目标代理（第 149 步；C# `linker.nat\LinkerDstProxy` 的 socket 层）
+    pub dst_proxy: Arc<rlinker_rt::dst_proxy::DstProxy>,
     /// 端口映射（UPnP IGD / NAT-PMP）状态
     pub portmap: Mutex<PortMapState>,
     /// 更新客户端（C# `UpdaterClientTransfer`：`/api/updater/*` 与 2615/2620 状态机，第 62 步）
@@ -2715,6 +2933,13 @@ impl AppState {
                     // C# 写钩子返回 `(None, Next | Write)` → 继续按普通 IP 包走（写网卡/转发）
                     pkt.drain(..4);
                 }
+                // C# `LinkerTunPacketHookLanDstProxy.WriteAsync`（`WriteLevel = Highest` → 写钩子最后一个）：
+                // 写网卡前把「发往目标网段」的包改写成 `tunIp:proxyPort`；返回 `false` = 丢（ICMP 探活不通）
+                // ★ 位置偏差：C# 是逐钩子跑完再写设备，这里在路由前就改写（改完 `dst = tunIp` → 走本机写设备分支）
+                if st.dst_proxy.is_running() && !st.dst_proxy.write(&mut pkt) {
+                    log::debug!("目标代理：ICMP 探活不通，丢弃写网卡的包（from={from_peer}）");
+                    continue;
+                }
                 let src = vnet::ipv4_src(&pkt).map(|i| i.to_string());
                 let dst = vnet::ipv4_dest(&pkt).map(|i| i.to_string());
                 let payload_hex = vnet::ipv4_payload(&pkt).map(to_hex).unwrap_or_default();
@@ -3345,12 +3570,52 @@ where
                     if let Some(b) = v.get("vnet_src_proxy").and_then(|x| x.as_bool()) {
                         cfg.vnet_src_proxy = b;
                     }
+                    // 本机 LAN 列表（第 149 步）：C# `TuntapConfigInfo.Lans`
+                    if let Some(arr) = v.get("vnet_lans").and_then(|x| x.as_array()) {
+                        let mut out: Vec<VnetLanCfg> = Vec::new();
+                        for e in arr {
+                            let s = |k: &str| {
+                                e.get(k)
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string()
+                            };
+                            let n = |k: &str, d: u8| {
+                                e.get(k)
+                                    .and_then(|x| x.as_u64())
+                                    .map(|v| v.min(255) as u8)
+                                    .unwrap_or(d)
+                            };
+                            out.push(VnetLanCfg {
+                                ip: s("ip"),
+                                prefix_length: n("prefix_length", 24),
+                                disabled: e
+                                    .get("disabled")
+                                    .and_then(|x| x.as_bool())
+                                    .unwrap_or(false),
+                                map_ip: s("map_ip"),
+                                map_prefix_length: n("map_prefix_length", 24),
+                                remark: s("remark"),
+                            });
+                        }
+                        cfg.vnet_lans = out;
+                    }
+                    // 禁用 NAT（第 149 步）：C# `TuntapSwitch.DisableNat`
+                    if let Some(b) = v.get("vnet_disable_nat").and_then(|x| x.as_bool()) {
+                        cfg.vnet_disable_nat = b;
+                    }
                 };
-                // 默认组网 / 多播 / 源代理开关热更新：同步 C# `TuntapSwitch` 的位
+                // 默认组网 / 多播 / 源代理 / 禁用NAT 开关热更新：同步 C# `TuntapSwitch` 的位
                 {
-                    let (on, mcast, srcp) = {
+                    let (on, mcast, srcp, dnat) = {
                         let c = state.config.lock().unwrap();
-                        (c.vnet_auto_connect, c.vnet_multicast, c.vnet_src_proxy)
+                        (
+                            c.vnet_auto_connect,
+                            c.vnet_multicast,
+                            c.vnet_src_proxy,
+                            c.vnet_disable_nat,
+                        )
                     };
                     let mut vn = state.vnet.lock().unwrap();
                     let bit = rlinker_core::tuntap_signal::SWITCH_AUTO_CONNECT as i32;
@@ -3371,6 +3636,20 @@ where
                     } else {
                         vn.tuntap_switch &= !sbit;
                     }
+                    // 第 149 步：`vnet_disable_nat` → `TuntapSwitch.DisableNat`（位 32）
+                    let dbit = rlinker_core::tuntap_signal::SWITCH_DISABLE_NAT as i32;
+                    if dnat {
+                        vn.tuntap_switch |= dbit;
+                    } else {
+                        vn.tuntap_switch &= !dbit;
+                    }
+                }
+                // 第 149 步：`vnet_lans` / `vnet_disable_nat` 改了 → 重跑 `SetNat`（C# `TuntapAdapter.Update` 也调 `SetNat()`）
+                {
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        set_nat(&st).await;
+                    });
                 }
                 // 自动升级配置热更新（不重启就按新周期/新地址查）
                 {
@@ -3972,7 +4251,10 @@ where
         let resp = {
             let vn = state.vnet.lock().unwrap();
             let ds = effective_discoverys(&state.config.lock().unwrap());
-            vnet_json(&vn, &ds)
+            let mut j = vnet_json(&vn, &ds);
+            drop(vn);
+            vnet_extra_json(&state, &mut j);
+            j
         };
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
@@ -4179,6 +4461,8 @@ where
             if !route_errors.is_empty() {
                 j["route_errors"] = serde_json::json!(route_errors);
             }
+            drop(vn);
+            vnet_extra_json(&state, &mut j);
             j
         };
         return respond_json(&mut stream, 200, &resp.to_string()).await;
@@ -8910,5 +9194,45 @@ mod tests {
         assert_eq!(a, src_proxy_hash("NODE-A"), "同机 ID 稳定");
         // 空机 ID 也不能回 0
         assert_ne!(src_proxy_hash(""), 0);
+    }
+
+    #[test]
+    fn vnet_lans_and_nat_items_match_csharp_setnat_filter() {
+        // DisableNat → 空
+        assert!(nat_items_from_lans(&[], true).is_empty());
+        let mk = |ip: &str, p: u8, map: &str, mp: u8, disabled: bool| VnetLanCfg {
+            ip: ip.to_string(),
+            prefix_length: p,
+            disabled,
+            map_ip: map.to_string(),
+            map_prefix_length: mp,
+            remark: String::new(),
+        };
+        let lans = vec![
+            mk("192.168.1.0", 24, "", 0, false),        // MapIP = Any → 用 IP/PrefixLength
+            mk("10.0.0.0", 8, "172.16.0.0", 12, false), // MapIP 非 Any → 用 MapIP/MapPrefixLength
+            mk("0.0.0.0", 24, "", 0, false),            // IP = Any → 跳过
+            mk("", 24, "", 0, false),                   // 空 → Any → 跳过
+            mk("192.168.2.0", 24, "", 0, true),         // Disabled → 跳过
+        ];
+        let items = nat_items_from_lans(&lans, false);
+        assert_eq!(
+            items,
+            vec![
+                (Ipv4Addr::new(192, 168, 1, 0), 24),
+                (Ipv4Addr::new(172, 16, 0, 0), 12),
+            ]
+        );
+        // to_lan_info：前缀 0 → 24；map_prefix 缺省取 prefix
+        let li = VnetLanCfg {
+            ip: "10.1.2.0".into(),
+            prefix_length: 16,
+            ..Default::default()
+        }
+        .to_lan_info();
+        assert_eq!(li.ip, Some([10, 1, 2, 0]));
+        assert_eq!(li.prefix_length, 16);
+        assert_eq!(li.map_prefix_length, 16, "map_prefix 0 → 取 prefix_length");
+        assert_eq!(li.map_ip, Some([0, 0, 0, 0]), "空 map_ip → Any");
     }
 }

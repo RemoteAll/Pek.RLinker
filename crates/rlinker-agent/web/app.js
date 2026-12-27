@@ -1179,6 +1179,7 @@ async function loadConfig() {
   $('cfg-upauto').checked = j.upgrade_auto !== false;
   $('cfg-autoconn').checked = j.vnet_auto_connect !== false;
   $('cfg-srcproxy').checked = !!j.vnet_src_proxy;
+  $('cfg-disablenat').checked = !!j.vnet_disable_nat;
   $('cfg-meta').textContent = '机 ID ' + (j.machine_id || '') + ' · 机名 ' + (j.machine_name || '（默认）') + ' · 分组 ' + (j.group_id || '');
   loadTls();
   loadUpgradeStatus();
@@ -1230,6 +1231,7 @@ function renderConfig() {
     </div>
     <div class="form-group"><label><input id="cfg-autoconn" type="checkbox"> <b>自动连接（默认组网）</b>：同组在线设备自动打洞建隧道（= C# TuntapSwitch.AutoConnect；关掉则只对已有隧道的对端通信）</label></div>
     <div class="form-group"><label><input id="cfg-srcproxy" type="checkbox"> <b>源代理</b>：把本机→对端的 TCP 连接拦下走本机代理端口（= C# TuntapConfig.SrcProxy / Switch 位 1024；<b>需双方都开</b>）</label></div>
+    <div class="form-group"><label><input id="cfg-disablenat" type="checkbox"> <b>禁用 NAT</b>（= C# TuntapSwitch.DisableNat / 位 32）：开 → 不启动目标代理（<code>LinkerDstProxy</code>；需在配置 json 的 <code>vnet_lans</code> 里配本机 LAN 才会启动）</label></div>
     <div class="form-group"><label><input id="cfg-kcp" type="checkbox"> UDP 隧道启用 KCP 可靠层</label></div>
     <div class="form-group"><label><input id="cfg-fec" type="checkbox"> UDP 隧道启用块级 FEC（优先于 KCP）</label></div>
     <div class="form-group"><label><input id="cfg-relay" type="checkbox"> P2P 失败时回退服务端中继</label></div>
@@ -1296,7 +1298,8 @@ async function saveConfig() {
     upgrade_interval: Number(($('cfg-upint').value || '1800')),
     upgrade_auto: $('cfg-upauto').checked,
     vnet_auto_connect: $('cfg-autoconn').checked,
-    vnet_src_proxy: $('cfg-srcproxy').checked
+    vnet_src_proxy: $('cfg-srcproxy').checked,
+    vnet_disable_nat: $('cfg-disablenat').checked
   };
   const j = await api('/api/config', { method: 'POST', body: JSON.stringify(body) });
   if (j && j.ok) { toast(j.note || '已保存', 'success'); loadConfig(); }
