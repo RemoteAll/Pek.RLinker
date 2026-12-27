@@ -86,10 +86,15 @@
 3. **flow 统计残留偏差**：
    - ~~`TunnelFlowItemInfo.Direction/Mode` 恒 0~~ ✅ 第 93 步已修（`TunnelConn` 加 `direction/mode/type_` 并在 `Transfer` 四个建连出口回填）；
      `Mesh`（Type=2）本项目无对应传输；
-   - agent 侧 `Reverse` 恒 0（客户端没有 `ReverseProxy` 实例）；
+   - ~~agent 侧 `Reverse` 恒 0（客户端没有 `ReverseProxy` 实例）~~ **第 152 步核实：不是缺口** ——
+     C# 把 `ReverseProxy`/`FlowReverseProxy` 注册在同一个 `Entry`（`linker.messenger.entry` 的 `Entry.cs:22/83`），
+     但那是**穿透服务端**的数据面（`FlowReverseProxy : ReverseProxy`）；纯客户端进程没有实例 → C# 客户端同样是 0。
+     我们 signal 侧已按步 59/88 记账，agent 侧恒 0 与 C# 一致。
    - ~~C# 的 `RelayReportFlow` / `FlowExternal` 两个 `IFlow` 在本项目 signal 没有对应 resolver~~ ✅ 第 106 步补上（`ResolverType.Wan`(0) TCP+UDP、`ResolverType.RelayReport`(7) → 转 messenger；`2701 List` 增两项）；
    - `FlowReverse` 的 `flow_key` = 端口串（HTTP 用域名）、`group_id` 取 `ReverseAddInfo.group_id`。
-4. **时间**：`FlowInfo.Start/Now` 已按 C# 用 **Local kind**（`rt::tz::local_tz_offset_seconds`）；其它个别处仍用 UTC（例如月度流量重置按 UTC 月）。
+4. **时间**：`FlowInfo.Start/Now` 已按 C# 用 **Local kind**（`rt::tz::local_tz_offset_seconds`）；
+   月度流量重置的「当前月」第 152 步已改**本地月**（`reverse.rs current_month()` 加本机时区偏移，
+   单测 `month_of_utc_secs_uses_local_timezone_like_csharp` 实测：UTC `2026-01-31 20:00` + 东八区 → 2 月）。
 5. ~~**开关走环境变量而非配置文件**（C# 是 `server.json` / `client.json`）~~ ✅ 第 117 步：服务端新增 `{exe}\rlinker-signal.config.json`
    （自生成/自愈，命令行 > 文件 > 默认），`sign_in_enabled/sign_in_anonymous/flow_report` 等全部可配且服务端面板可视化修改；
    旧环变量 `RLINKER_SIGNIN_ENABLED` / `RLINKER_SIGNIN_ANONYMOUS` / `RLINKER_FLOW_REPORT` 仍兼容覆盖。
@@ -239,4 +244,20 @@
 | `linker.upnp` | 5/1006 | 已对齐 | `core::portmap`（SSDP/SOAP/NAT-PMP 逐字节）+ agent `portmap` |
 | `linker.web` | 0/0 | 空目录 | — |
 
-**待办（按优先级）**：① 真网卡端到端联调（`wintun.dll`）与 `SrcProxy`/`DstProxy` 真流量实测；② `Access` 权限位目前只接了 logger（`LoggerShow`/`LoggerLevel`）与已有的 `Access`/`Action`/`Firewall`/`Socks5`/`SetApiPassword`/`Flow` 等点位 —— C# 其余 `[Access]` 标注逐条对齐；③ `api` 形态（令牌 + `PanelSession`）与 C# `ApiPassword` + 反射路由的差异保持现状；④ 上表「有偏差」各项按 §二 逐条收。（`linker.discovery` / `linker.nat` 四件套 / `CountryTransfer` / `rapp` / `logger` / `SetMaps` 均已对齐。）
+### `Access` 权限位覆盖（第 152 步）
+
+C# 全仓实测：**53 处 `HasAccess(AccessValue.X)` + 22 处 `[Access(AccessValue.X)]`**。
+
+| 层 | C# 依据 | 我们的实现 |
+|---|---|---|
+| plugin 级 | `linker.messenger.api\Entry.cs:21`（`HasAccess(Web)` 才注册 API 插件）+ `WebServer.cs:66`（`HasAccess(int) = HasAccess(Api) && HasAccess((AccessValue)access)`） | `web::access_check` 对所有 `/api/*`（除 `/api/panel/*`、`/api/tls*`）先要 `Web` + `Api` |
+| 方法级（第 152 步新增，集中门控） | `ForwardApiController.cs:41/44/69/72/92/96`、`ReverseApiController.cs:56/60/84/87/107/110/129/133/152/156`、`WakeupApiController.cs:41/44/69/72/92/96/166/171`、`TuntapApiController.cs:121/129/181/186/321`、`SignInApiController.cs:59/66/93/112/37/41/81`、`SyncApiController.cs:33`、`TunnelApiController.cs:260`、`ChannelApiController.cs:46`、`FlowApiController.cs:150/177/204/227/254`、`LoggerApiController.cs:28/64` | `access_check` 表：`ForwardShowSelf/Other`(forward list, reverse list)、`ForwardSelf/Other`(forward 写, reverse 写)、`WakeupSelf/Other`、`TuntapStatusSelf/Other`(run/stop)、`TuntapChangeSelf/Other`(tuntap update, `POST /api/vnet`)、`Lease`(`POST /api/lease/network`)、`RenameSelf`(setname)、`Config`(`/api/signin/delete`、`POST /api/config`)、`Group`(`POST /api/config` 带分组字段)、`Sync`(`/api/sync/sync`)、`Transport`(`/api/tunnel/settransports`)、`TunnelRemove`(`/api/tunnel/remove`)、`ForwardFlow`/`Socks5Flow`(flow 两端点)、`LoggerShow`/`LoggerLevel`；`Self`/`Other` 按目标机 ID 分档（`request_target_is_self`） |
+| 方法级（既有内联，保持） | `AccessApiController.cs:63/91/97`、`ActionApiController.cs:34/45/69`、`FirewallApiController.cs:42~119`、`Socks5ApiController.cs:72~132`、`FlowApiController.cs:150/204` | 对应的 inline `has_access(&state, N)`（`Access` 27、`Action` 29、`Firewall*` 44/45、`Socks5*` 36~39、`SetApiPassword*` 41/42、`ReverseFlow` 30、`RelayFlow` 31） |
+| 未覆盖（无对应 HTTP 端点） | `Export`(26，`ConfigApiController.cs:121/143/165/303`) —— 本项目未移植 C# 配置导出接口；`TunnelFlow`(52，`GetTunnelFlows`) —— 本项目无该端点 | 记入待办 A4 |
+
+**待办（按优先级）**：
+① 真网卡端到端联调（`wintun.dll`）与 `SrcProxy`/`DstProxy` 真流量实测；
+② `linker.discovery` 的 socket 层简化（组播每 LAN 各发一次、`RequesterResponseSocket` 每 LAN ≤512）—— 需重写 `rt::discovery_relay` 的 socket 结构（`DiscoveryRelaySession.cs` 29 文件/3320 行逐段读）；
+③ 配置面结构调整（需用户口径）：子系统配置统一进 `rlinker-*.config.json`、服务端 `RelayServerNodeInfo` 其余属性面板可配 + `Url/Logo` 默认值、`group_id` 是否按 C# 随机 Guid 写盘、`Servers[]` 数组形态；
+④ 服务端 C# 其余 HTTP 控制器（relay/白名单/access…）的 HTTP 入口与配置导出接口（`Export` 权限位随之接上）。
+（`linker.discovery` 协议层 / `linker.nat` 四件套 / `CountryTransfer` / `rapp` / `logger` / `SetMaps` / `Access` 权限位均已对齐，见上表。）

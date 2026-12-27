@@ -200,13 +200,21 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round_ties_even() / 100.0
 }
 
-/// C# `DateTime.Now.Month`（本地时间）；本项目无时区库 → 用 UTC（月界最多差几小时）。
+/// C# `DateTime.Now.Month`（**本地时间**月）。
+///
+/// 第 152 步：之前按 UTC 算（偏差已登记）；现加本机时区偏移（`rt::tz::local_tz_offset_seconds`），
+/// 与 C# 的 `DateTime.Now.Month` 同口径。
 fn current_month() -> i32 {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    month_from_days(secs.div_euclid(86_400))
+    month_of_utc_secs(secs, rlinker_rt::tz::local_tz_offset_seconds())
+}
+
+/// UTC 秒 + 时区偏移（秒）→ 本地月份 1..12（抽出来为了能单测）。
+fn month_of_utc_secs(secs: i64, tz_offset_secs: i64) -> i32 {
+    month_from_days((secs + tz_offset_secs).div_euclid(86_400))
 }
 
 /// 1970-01-01 起的天数 → 月份 1..12（Howard Hinnant `civil_from_days`）。
@@ -2429,6 +2437,31 @@ mod tests {
         assert_eq!(month_from_days(0), 1, "1970-01-01");
         assert_eq!(month_from_days(18_321), 2, "2020-02-29");
         assert_eq!(month_from_days(20_811), 12, "2026-12-24");
+    }
+
+    /// 第 152 步：`current_month` 改为**本地月**（C# `DateTime.Now.Month`）。
+    ///
+    /// 日数基准（与 `month_from_days_matches_calendar` 的 20_811 = 2026-12-24 同源）：
+    /// 2026-01-31 = 20_484、2026-02-01 = 20_485。
+    #[test]
+    fn month_of_utc_secs_uses_local_timezone_like_csharp() {
+        const DAY_2026_01_31: i64 = 20_484;
+        const DAY_2026_02_01: i64 = 20_485;
+        assert_eq!(month_from_days(DAY_2026_01_31), 1, "基准日应为 1 月 31 日");
+        assert_eq!(month_from_days(DAY_2026_02_01), 2, "基准日应为 2 月 1 日");
+
+        // UTC `2026-01-31 20:00` → 东八区本地 `2026-02-01 04:00`：月 = 2（按 UTC 会得 1）
+        let utc_20h: i64 = DAY_2026_01_31 * 86_400 + 20 * 3600;
+        assert_eq!(month_of_utc_secs(utc_20h, 0), 1, "UTC 口径 → 1 月");
+        assert_eq!(
+            month_of_utc_secs(utc_20h, 8 * 3600),
+            2,
+            "东八区 → 本地已跨月（2 月），与 C# DateTime.Now.Month 同口径"
+        );
+        // UTC `2026-02-01 00:30` → 西五区本地 `2026-01-31 19:30`：月 = 1
+        let utc_0030: i64 = DAY_2026_02_01 * 86_400 + 30 * 60;
+        assert_eq!(month_of_utc_secs(utc_0030, 0), 2);
+        assert_eq!(month_of_utc_secs(utc_0030, -5 * 3600), 1);
     }
 
     /// C# `NodeTransfer.AddTrafficCache` / `AddBytes` / `ResetNodeBytes`：

@@ -3432,6 +3432,21 @@ where
         return respond_action(&mut stream, state.panel.me(&ctx)).await;
     }
 
+    // ---------------- 第 152 步：C# Access 权限位集中门控 ----------------
+    // 照 C# `Entry.cs:21`（无 `Web` 不注册 API 插件）+ `WebServer.cs:66`（`Api && X`）+ 各控制器方法级权限位。
+    // `/api/panel/*` 已在上方先返回；证书管理 `/api/tls*` 不设门（C# 无对应接口）。
+    if path.starts_with("/api/") && !path.starts_with("/api/tls") {
+        if let Some(name) = access_check(&state, method, path, query, body.as_str()) {
+            log::debug!("拒绝 {method} {path}：缺少 AccessValue.{name}");
+            return respond_json(
+                &mut stream,
+                403,
+                &format!(r#"{{"ok":false,"error":"no permission","access":"{name}"}}"#),
+            )
+            .await;
+        }
+    }
+
     // 路由
     if method == "GET" && (path == "/" || path == "/index.html") {
         return respond_html(&mut stream, INDEX_HTML).await;
@@ -4042,15 +4057,8 @@ where
         if !authorized(&headers, query, &state.token) {
             return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
         }
-        // C# `[Access(AccessValue.LoggerShow)]`（`LoggerApiController.cs:29`）
-        if !has_access(&state, rlinker_core::access_signal::access_value::LOGGER_SHOW as usize) {
-            return respond_json(
-                &mut stream,
-                403,
-                r#"{"ok":false,"error":"no permission","access":"LoggerShow"}"#,
-            )
-            .await;
-        }
+        // C# `[Access(AccessValue.LoggerShow)]`（`LoggerApiController.cs:28`）已由请求分发前的
+        // 集中门控（`access_check`）判过
         let page = query_param(query, "page")
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(1)
@@ -4110,15 +4118,7 @@ where
         if !authorized(&headers, query, &state.token) {
             return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
         }
-        // C# `[Access(AccessValue.LoggerLevel)]`（`LoggerApiController.cs:68`）
-        if !has_access(&state, rlinker_core::access_signal::access_value::LOGGER_LEVEL as usize) {
-            return respond_json(
-                &mut stream,
-                403,
-                r#"{"ok":false,"error":"no permission","access":"LoggerLevel"}"#,
-            )
-            .await;
-        }
+        // C# `[Access(AccessValue.LoggerLevel)]`（`LoggerApiController.cs:64`）已由集中门控判过
         let v = match serde_json::from_str::<serde_json::Value>(body.as_str()) {
             Ok(v) => v,
             Err(e) => {
@@ -8506,6 +8506,164 @@ pub fn access_bits_now(state: &AppState) -> rlinker_core::access_signal::BitArra
     } else {
         rlinker_core::access_signal::BitArrayWire::from_bits(n as i32, &[])
     }
+}
+
+/// 请求体/查询里的「目标机 ID」（C# 各控制器的 `MachineId`/`Target`/`Id`）。
+/// 空 / 没给 / 等于本机 ID → 视为**自己**（C# 的 `Self` 分档）；否则是「其它设备」（`Other` 分档）。
+fn request_target_is_self(state: &AppState, query: &str, body: &str) -> bool {
+    let my_id = state.config.lock().unwrap().machine_id.clone();
+    let mut target = String::new();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+        for k in [
+            "Target", "target", "MachineId", "machine_id", "Peer", "peer", "Id", "id",
+        ] {
+            if let Some(s) = v.get(k).and_then(|x| x.as_str()) {
+                let s = s.trim();
+                if !s.is_empty() {
+                    target = s.to_string();
+                    break;
+                }
+            }
+        }
+    }
+    if target.is_empty() {
+        for k in ["target", "machine_id", "peer", "id"] {
+            if let Some(s) = query_param(query, k) {
+                let s = s.trim();
+                if !s.is_empty() {
+                    target = s.to_string();
+                    break;
+                }
+            }
+        }
+    }
+    target.is_empty() || target == my_id
+}
+
+/// 第 152 步：C# 权限位的**集中门控**（`[Access(AccessValue.X)]` 与 `accessStore.HasAccess(...)` 的逐条映射）。
+///
+/// 规则照 C#：
+/// - `linker.messenger.api\Entry.cs:21`：`HasAccess(AccessValue.Web)` 才注册 API 插件 → 无 `Web` 不提供 `/api/*`；
+/// - `linker.messenger.api\WebServer.cs:66`：`HasAccess(int access) = HasAccess(Api) && HasAccess((AccessValue)access)`
+///   → 方法级权限之外还必须有 `Api`；
+/// - 各控制器方法内的 `if (HasAccess(Self) == false) return …; else if (HasAccess(Other) == false) return …;`
+///   → 按目标机 ID 在 `Self` / `Other` 两个位之间选一个（`request_target_is_self`）。
+///
+/// 返回 `Some(权限名)` = 拒绝（调用方回 403 + `no permission`）；`None` = 放行。
+fn access_check(
+    state: &AppState,
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &str,
+) -> Option<&'static str> {
+    use rlinker_core::access_signal::access_value as av;
+    let is_self = request_target_is_self(state, query, body);
+    let pick = |s: i32, sn: &'static str, o: i32, on: &'static str| -> (i32, &'static str) {
+        if is_self {
+            (s, sn)
+        } else {
+            (o, on)
+        }
+    };
+    // 全局：`Web`（不注册 API 插件） + `Api`（`WebServer.HasAccess` 的第一个条件）
+    let mut need: Vec<(i32, &'static str)> = vec![(av::WEB, "Web"), (av::API, "Api")];
+    match path {
+        // `ForwardApiController.cs:41/44`（Get）：`ForwardShowSelf` / `ForwardShowOther`
+        "/api/forward/list" | "/api/forwards" => need.push(pick(
+            av::FORWARD_SHOW_SELF,
+            "ForwardShowSelf",
+            av::FORWARD_SHOW_OTHER,
+            "ForwardShowOther",
+        )),
+        // `ForwardApiController.cs:69/72/92/96`（Add/Remove）
+        "/api/forward" | "/api/forward/add" | "/api/forward/remove" | "/api/forward/close"
+        | "/api/forward/udp" | "/api/forward/test" | "/api/forward/subtest" => need.push(pick(
+            av::FORWARD_SELF,
+            "ForwardSelf",
+            av::FORWARD_OTHER,
+            "ForwardOther",
+        )),
+        // `ReverseApiController.cs:56/60`（Get）、`:84/87/107/110/129/133/152/156`（AddClient/RemoveClient/Start/Stop）
+        // —— C# 反代控制器复用的是 `Forward` 系列权限位
+        "/api/reverse/list" => need.push(pick(
+            av::FORWARD_SHOW_SELF,
+            "ForwardShowSelf",
+            av::FORWARD_SHOW_OTHER,
+            "ForwardShowOther",
+        )),
+        "/api/reverse/add" | "/api/reverse/remove" | "/api/reverse/start" | "/api/reverse/stop"
+        | "/api/reverse/test" => need.push(pick(
+            av::FORWARD_SELF,
+            "ForwardSelf",
+            av::FORWARD_OTHER,
+            "ForwardOther",
+        )),
+        // `WakeupApiController.cs:41/44/69/72/92/96/166/171`
+        "/api/wakeup/list" | "/api/wakeup/add" | "/api/wakeup/remove" | "/api/wakeup/send" => {
+            need.push(pick(
+                av::WAKEUP_SELF,
+                "WakeupSelf",
+                av::WAKEUP_OTHER,
+                "WakeupOther",
+            ))
+        }
+        // `TuntapApiController.cs:121/129`（Run/Stop）
+        "/api/tuntap/run" | "/api/tuntap/stop" => need.push(pick(
+            av::TUNTAP_STATUS_SELF,
+            "TuntapStatusSelf",
+            av::TUNTAP_STATUS_OTHER,
+            "TuntapStatusOther",
+        )),
+        // `TuntapApiController.cs:181/186`（Update）；`POST /api/vnet` 就是本项目的「更新虚拟网卡配置」
+        "/api/tuntap/update" => need.push(pick(
+            av::TUNTAP_CHANGE_SELF,
+            "TuntapChangeSelf",
+            av::TUNTAP_CHANGE_OTHER,
+            "TuntapChangeOther",
+        )),
+        "/api/vnet" if method == "POST" => need.push(pick(
+            av::TUNTAP_CHANGE_SELF,
+            "TuntapChangeSelf",
+            av::TUNTAP_CHANGE_OTHER,
+            "TuntapChangeOther",
+        )),
+        // `TuntapApiController.cs:321`（AddNetwork `[Access(Lease)]`）
+        "/api/lease/network" if method == "POST" => need.push((av::LEASE, "Lease")),
+        // `SignInApiController.cs:59/66`（SetName 两支都只查 `RenameSelf`）
+        "/api/signin/setname" => need.push((av::RENAME_SELF, "RenameSelf")),
+        // `SignInApiController.cs:112`（Del `[Access(Config)]`）
+        "/api/signin/delete" => need.push((av::CONFIG, "Config")),
+        // `SignInApiController.cs:93`（SetServers `[Access(Config)]`）；分组段见 `:37/41/81`（`Group`）
+        "/api/config" if method == "POST" => {
+            need.push((av::CONFIG, "Config"));
+            if body.contains("\"group_id\"")
+                || body.contains("\"group_password\"")
+                || body.contains("\"groups\"")
+            {
+                need.push((av::GROUP, "Group"));
+            }
+        }
+        // `SyncApiController.cs:33`（Sync `[Access(Sync)]`）
+        "/api/sync/sync" => need.push((av::SYNC, "Sync")),
+        // `TunnelApiController.cs:260`（SetTransports `[Access(Transport)]`）
+        "/api/tunnel/settransports" => need.push((av::TRANSPORT, "Transport")),
+        // `ChannelApiController.cs:46`（Remove `[Access(TunnelRemove)]`）
+        "/api/tunnel/remove" => need.push((av::TUNNEL_REMOVE, "TunnelRemove")),
+        // `FlowApiController.cs:177/227`（GetForwardFlows / GetSocks5Flows）
+        "/api/flow/getforwardflows" => need.push((av::FORWARD_FLOW, "ForwardFlow")),
+        "/api/flow/getsocks5flows" => need.push((av::SOCKS5_FLOW, "Socks5Flow")),
+        // `LoggerApiController.cs:28/64`（`[Access(LoggerShow)]` / `[Access(LoggerLevel)]`）
+        "/api/logger/get" => need.push((av::LOGGER_SHOW, "LoggerShow")),
+        "/api/logger/config" if method == "POST" => need.push((av::LOGGER_LEVEL, "LoggerLevel")),
+        _ => {}
+    }
+    for (v, name) in need {
+        if !has_access(state, v as usize) {
+            return Some(name);
+        }
+    }
+    None
 }
 
 /// C# `logger\Entry.cs` 的 `UseLoggerClient`：
