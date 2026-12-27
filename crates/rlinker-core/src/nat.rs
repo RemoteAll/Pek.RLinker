@@ -690,25 +690,12 @@ impl<'a> SrcProxyPacketView<'a> {
             self.buf[p + 11],
         ])
     }
-    fn data_offset(&self) -> u8 {
-        let p = self.ihl();
-        (self.buf[p + 12] >> 4) & 0x0f
-    }
-    fn head_length(&self) -> usize {
-        (self.data_offset() as usize) * 4
-    }
     fn flag(&self) -> u8 {
         self.buf[self.ihl() + 13]
     }
     fn window_size(&self) -> u16 {
         let p = self.ihl();
         u16::from_be_bytes([self.buf[p + 14], self.buf[p + 15]])
-    }
-    fn is_only_syn(&self) -> bool {
-        self.flag() == SRC_FLAG_SYN
-    }
-    fn is_fin_or_rst(&self) -> bool {
-        self.flag() & (SRC_FLAG_FIN | SRC_FLAG_RST) != 0
     }
     fn nat_key(&self) -> SrcNatKey {
         SrcNatKey {
@@ -1059,6 +1046,149 @@ impl LinkerSrcProxy {
     pub fn clear_expired(&mut self, now_ms: u64) {
         self.src_map
             .retain(|c| !(c.fin && now_ms.saturating_sub(c.last_time) > 60 * 1000));
+    }
+
+    /// C# `connections.TryRemove(key, out _)`（连接收尾 / `HandleRst`）。返回是否真的摘掉了。
+    pub fn remove_connection(&mut self, key: &SrcNatKey) -> bool {
+        self.connections.remove(key).is_some()
+    }
+}
+
+// ==================== LinkerSrcProxyReadPacket（C# `linker.nat\LinkerSrcProxy.cs` 的读包） ====================
+
+/// C# `LinkerSrcProxyReadPacket.HeaderSize` = **4 字节长度前缀 + IPv4 头 20 + TCP 头 20**。
+///
+/// ★ C# 构造里 `ptr = (byte*)handle.Pointer + 4`：**IP 包从偏移 4 起**；`buffer` 的空间按 `HeaderSize` 算，
+/// 而 `Rcver` 把 socket 数据读进 `buffer[44..]` —— 所以载荷从 44 起。
+pub const SRC_READ_HEADER_SIZE: usize = 44;
+
+/// C# `LinkerSrcProxyReadPacket`：发给对端的「读包」帧（44 字节头 + 载荷）。
+///
+/// 字节布局（照 C# 构造函数 + `TotalLength` setter）：
+/// - `[0..2]` = 长度前缀（`length - 2` = 载荷 + 42，大端）
+/// - `[2..4]` = 0
+/// - `[4..24]` = IPv4 头：`Version = 4`、`IPHeadLength = 20`（`0x45`）、`Dscp = 0`、`Identification = 0`、
+///   `IpFlags = 0`、`FragmentOffset = 0`、`Ttl = 64`、`Protocol = TCP`、**`IPChecksum = 1`（照抄，不算校验和）**、
+///   `SrcAddr`(+12) / `DstAddr`(+16)
+/// - `[24..44]` = TCP 头：`SrcPort` / `DstPort` / `Seq = 0` / `Cq = 0` / `HeadLength = 20`（DataOffset 5）/
+///   `Reserved = 0` / **`Flags = Syn`** / `WindowSize = 65535` / **`PayloadChecksum = 1`** / `UrgentPointer = 0`
+/// - `[44..]` = 载荷
+#[derive(Clone, Debug)]
+pub struct SrcReadPacket {
+    buf: Vec<u8>,
+    /// C# `HashCode`（发给哪个对端隧道；`CallbackPacket` 失败时会被 `test_ip` 的结果改写）
+    pub hash_code: i32,
+}
+
+impl Default for SrcReadPacket {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SrcReadPacket {
+    /// 照 C# 构造函数初始化好固定字段（IPv4/TCP/Ttl 64/Checksum 1/Syn/Window 65535）。
+    pub fn new() -> Self {
+        let mut buf = vec![0u8; SRC_READ_HEADER_SIZE];
+        buf[4] = 0x45; // Version = 4 | IPHeadLength = 20
+        buf[4 + 8] = 64; // Ttl
+        buf[4 + 9] = 6; // ProtocolType.Tcp
+        buf[4 + 10..4 + 12].copy_from_slice(&1u16.to_be_bytes()); // IPChecksum = 1
+        buf[4 + 20 + 12] = 0x50; // HeadLength = 20 → DataOffset = 5
+        buf[4 + 20 + 13] = SRC_FLAG_SYN;
+        buf[4 + 20 + 14..4 + 20 + 16].copy_from_slice(&65535u16.to_be_bytes()); // WindowSize
+        buf[4 + 20 + 16..4 + 20 + 18].copy_from_slice(&1u16.to_be_bytes()); // PayloadChecksum = 1
+        Self { buf, hash_code: 0 }
+    }
+
+    fn set_u16(&mut self, off: usize, v: u16) {
+        self.buf[4 + off..4 + off + 2].copy_from_slice(&v.to_be_bytes());
+    }
+
+    /// C# `SrcAddr = value`（IPv4 头 +12）
+    pub fn set_src_addr(&mut self, v: u32) {
+        self.buf[4 + 12..4 + 16].copy_from_slice(&v.to_be_bytes());
+    }
+    /// C# `DstAddr = value`（IPv4 头 +16）
+    pub fn set_dst_addr(&mut self, v: u32) {
+        self.buf[4 + 16..4 + 20].copy_from_slice(&v.to_be_bytes());
+    }
+    pub fn src_addr(&self) -> u32 {
+        u32::from_be_bytes([
+            self.buf[4 + 12],
+            self.buf[4 + 13],
+            self.buf[4 + 14],
+            self.buf[4 + 15],
+        ])
+    }
+    pub fn dst_addr(&self) -> u32 {
+        u32::from_be_bytes([
+            self.buf[4 + 16],
+            self.buf[4 + 17],
+            self.buf[4 + 18],
+            self.buf[4 + 19],
+        ])
+    }
+    /// C# `SrcPort = value`（TCP 头 +0）
+    pub fn set_src_port(&mut self, v: u16) {
+        self.set_u16(20, v);
+    }
+    /// C# `DstPort = value`（TCP 头 +2）
+    pub fn set_dst_port(&mut self, v: u16) {
+        self.set_u16(22, v);
+    }
+    /// C# `Flags = value`（TCP 头 +13）
+    pub fn set_flags(&mut self, v: u8) {
+        self.buf[4 + 20 + 13] = v;
+    }
+    pub fn flags(&self) -> u8 {
+        self.buf[4 + 20 + 13]
+    }
+    /// C# `WindowSize = value`（TCP 头 +14）
+    pub fn set_window_size(&mut self, v: u16) {
+        self.set_u16(34, v);
+    }
+    pub fn window_size(&self) -> u16 {
+        u16::from_be_bytes([self.buf[4 + 20 + 14], self.buf[4 + 20 + 15]])
+    }
+
+    /// C# `TotalLength = value`：`length = value + 44`；前缀写 `length - 2`、`buffer[2..4] = 0`、
+    /// IP 头总长写 `length - 4`（= `value + 40`）。
+    pub fn set_total_length(&mut self, payload_len: usize) {
+        let length = payload_len + SRC_READ_HEADER_SIZE;
+        self.buf[0..2].copy_from_slice(&((length - 2) as u16).to_be_bytes());
+        self.buf[2] = 0;
+        self.buf[3] = 0;
+        self.buf[4 + 2..4 + 4].copy_from_slice(&((length - 4) as u16).to_be_bytes());
+    }
+
+    /// 设置载荷（同时 `TotalLength = payload.len()`）。
+    pub fn set_payload(&mut self, payload: &[u8]) {
+        self.buf.truncate(SRC_READ_HEADER_SIZE);
+        self.buf.extend_from_slice(payload);
+        self.set_total_length(payload.len());
+    }
+
+    /// 用连接状态填 `HashCode` / `SrcAddr` / `DstAddr` / `SrcPort` / `DstPort`，并清空载荷
+    /// （C# `ConnectAsync`/`HandleSyn` 里对这一组字段的赋值 + `TotalLength = 0`）。
+    /// `Flags` 由调用方再设（`Syn` / `SynAck` / `Psh` / `Rst`）。
+    pub fn apply_conn(&mut self, st: &SrcConnState) {
+        self.hash_code = st.hash_code;
+        self.set_src_addr(st.read_src_addr);
+        self.set_dst_addr(st.read_dst_addr);
+        self.set_src_port(st.read_src_port);
+        self.set_dst_port(st.read_dst_port);
+        self.set_payload(&[]);
+    }
+
+    /// 整帧（44 字节头 + 载荷）—— C# `ReadPacket.Memory`。
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf
+    }
+
+    /// 载荷部分（`[44..]`）。
+    pub fn payload(&self) -> &[u8] {
+        &self.buf[SRC_READ_HEADER_SIZE..]
     }
 }
 
@@ -1713,5 +1843,75 @@ mod src_proxy_tests {
         assert!(!st.need_resume(), "正好 128K 不算 <（C# `Received < 128 * 1024`）");
         st.received = 128 * 1024 - 1;
         assert!(st.need_resume());
+    }
+
+    #[test]
+    fn read_packet_header_layout_matches_csharp() {
+        let p = SrcReadPacket::new();
+        let b = p.as_bytes();
+        assert_eq!(b.len(), SRC_READ_HEADER_SIZE);
+        // 4 字节前缀在 TotalLength 设置前是 0
+        assert_eq!(&b[0..4], &[0, 0, 0, 0]);
+        // IPv4 头（ptr = buf+4）
+        assert_eq!(b[4], 0x45, "Version=4 / IPHeadLength=20");
+        assert_eq!(b[4 + 1], 0, "Dscp");
+        assert_eq!(&b[4 + 4..4 + 8], &[0, 0, 0, 0], "Identification/Flags/FragOffset");
+        assert_eq!(b[4 + 8], 64, "Ttl");
+        assert_eq!(b[4 + 9], 6, "ProtocolType.Tcp");
+        assert_eq!(&b[4 + 10..4 + 12], &[0x00, 0x01], "IPChecksum = 1");
+        // TCP 头
+        assert_eq!(&b[4 + 20 + 4..4 + 20 + 12], &[0u8; 8], "Seq = 0 / Cq = 0");
+        assert_eq!(b[4 + 20 + 12], 0x50, "HeadLength = 20（DataOffset 5）");
+        assert_eq!(b[4 + 20 + 13], SRC_FLAG_SYN, "Flags = Syn");
+        assert_eq!(&b[4 + 20 + 14..4 + 20 + 16], &[0xff, 0xff], "WindowSize = 65535");
+        assert_eq!(&b[4 + 20 + 16..4 + 20 + 18], &[0x00, 0x01], "PayloadChecksum = 1");
+
+        // TotalLength = 0 → 前缀 42、IP 总长 40
+        let mut p = SrcReadPacket::new();
+        p.set_payload(&[]);
+        assert_eq!(&p.as_bytes()[0..2], &42u16.to_be_bytes());
+        assert_eq!(&p.as_bytes()[2..4], &[0, 0]);
+        assert_eq!(&p.as_bytes()[6..8], &40u16.to_be_bytes());
+
+        // 带 5 字节载荷 → 前缀 47(0x2F)、IP 总长 45
+        p.set_payload(b"hello");
+        let b = p.as_bytes();
+        assert_eq!(b.len(), SRC_READ_HEADER_SIZE + 5);
+        assert_eq!(&b[0..2], &(42u16 + 5).to_be_bytes());
+        assert_eq!(&b[6..8], &(40u16 + 5).to_be_bytes());
+        assert_eq!(p.payload(), b"hello");
+    }
+
+    #[test]
+    fn read_packet_apply_conn_and_callback_retest_fields() {
+        let st = SrcConnState {
+            hash_code: 7,
+            read_src_addr: u([10, 18, 18, 7]),
+            read_dst_addr: u([10, 18, 18, 2]),
+            read_src_port: 5201,
+            read_dst_port: 11111,
+            flags: SRC_FLAG_SYN_ACK,
+            sending: true,
+            receiving: true,
+            received: 0,
+            acked: false,
+        };
+        let mut p = SrcReadPacket::new();
+        p.set_payload(b"stale");
+        p.apply_conn(&st);
+        p.set_flags(SRC_FLAG_SYN_ACK);
+        assert_eq!(p.hash_code, 7);
+        assert_eq!(p.src_addr(), u([10, 18, 18, 7]));
+        assert_eq!(p.dst_addr(), u([10, 18, 18, 2]));
+        assert_eq!(&p.as_bytes()[4 + 20..4 + 20 + 2], &5201u16.to_be_bytes());
+        assert_eq!(&p.as_bytes()[4 + 20 + 2..4 + 20 + 4], &11111u16.to_be_bytes());
+        assert_eq!(p.flags(), SRC_FLAG_SYN_ACK);
+        assert!(p.payload().is_empty(), "apply_conn 清空载荷");
+        assert_eq!(&p.as_bytes()[0..2], &42u16.to_be_bytes());
+        // WindowSize 单独设（SendWindow）
+        p.set_window_size(0);
+        assert_eq!(p.window_size(), 0);
+        p.set_window_size(1);
+        assert_eq!(p.window_size(), 1);
     }
 }

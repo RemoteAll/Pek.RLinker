@@ -5,6 +5,8 @@ pub mod connection;
 // 局域网发现中继（C# `linker.discovery` 的 `DiscoveryRelayTransfer`/`Session`，第 140 步）
 pub mod discovery_relay;
 pub mod forward_proxy;
+// 源代理 socket 层（C# `linker.nat\LinkerSrcProxy.cs` 的 accept/拨号/管道，第 145 步）
+pub mod src_proxy;
 pub mod icmp;
 pub mod messenger_conn;
 pub mod net;
