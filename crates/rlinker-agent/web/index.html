@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Pek.RLinker 管理面板</title>
-<link rel="stylesheet" href="/assets/app.css?v=5">
+<link rel="stylesheet" href="/assets/app.css?v=6">
 </head>
 <body>
 
@@ -35,8 +35,7 @@
 </header>
 
 <nav id="nav-bar" class="glass">
- <a data-panel="overview" class="active">🏠 首页</a>
- <a data-panel="config">⚙ 配置</a>
+ <a data-panel="overview" class="active">🏠 首页</a><a data-panel="logs">📜 日志</a> <a data-panel="config">⚙ 配置</a>
 </nav>
 
 <main>
@@ -48,6 +47,7 @@
 <div id="panel-portmap" class="panel"></div>
 <div id="panel-relay" class="panel"></div>
 <div id="panel-flow" class="panel"></div>
+<div id="panel-logs" class="panel"></div>
 <div id="panel-config" class="panel"></div>
 </main>
 </div>
@@ -120,6 +120,6 @@
 
 <div id="toast" class="toast"></div>
 
-<script src="/assets/app.js?v=5"></script>
+<script src="/assets/app.js?v=6"></script>
 </body>
 </html>

@@ -12,6 +12,7 @@ let token = '';
 let pollTimer = null;
 let curPanel = 'overview';
 let statusData = null;
+const logState = { file: '', level: '', count: 200, auto: true };
 
 /* ── 基础工具 ─────────────────────────────────────────── */
 function esc(s) {
@@ -182,14 +183,16 @@ function enterApp() {
   switchPanel(panelFromHash());
   if (pollTimer) clearInterval(pollTimer);
   pollTimer = setInterval(() => {
-    if ((curPanel === 'overview' || curPanel === 'nodes') && !document.hidden) loadStatus(true);
+    if (document.hidden) return;
+    if (curPanel === 'overview' || curPanel === 'nodes') loadStatus(true);
+    else if (curPanel === 'logs' && logState.auto) loadLogs(true);
   }, 3000);
 }
 
 /* ── 导航 / 主题 ───────────────────────────────────────── */
 function panelFromHash() {
   const h = (location.hash || '').replace('#', '');
-  const ok = ['overview', 'nodes', 'config'];
+  const ok = ['overview', 'nodes', 'logs', 'upgrade', 'config'];
   return ok.includes(h) ? h : 'overview';
 }
 function bindNav() {
@@ -207,7 +210,195 @@ function refreshAll() {
   if (!token) return;
   if (curPanel === 'overview') loadStatus();
   else if (curPanel === 'nodes') loadStatus();
+  else if (curPanel === 'logs') { if (!statusData) loadStatus(true); loadLogs(); }
+  else if (curPanel === 'upgrade') loadUpgrade();
   else if (curPanel === 'config') loadConfig();
+}
+
+/* ── 日志（读 {部署根}/Log/*.log，后端 /api/logs）──────── */
+async function loadLogs(quiet) {
+  let q = '?count=' + logState.count;
+  if (logState.file) q += '&file=' + encodeURIComponent(logState.file);
+  if (logState.level) q += '&level=' + encodeURIComponent(logState.level);
+  const j = await api('/api/logs' + q);
+  if (!j) return;
+  if (j.ok === false) { if (!quiet) toast('读取日志失败：' + (j.error || '未知原因'), 'error'); return; }
+  renderLogs(j);
+}
+function renderLogs(j) {
+  const box = $('panel-logs');
+  if (!box) return;
+  const files = j.files || [];
+  const opts = files.map(f => '<option value="' + esc(f.name) + '"' + (f.name === j.file ? ' selected' : '') + '>'
+    + esc(f.name) + '（' + Math.max(1, Math.round((f.size || 0) / 1024)) + ' KB）</option>').join('');
+  const levels = ['', 'ERROR', 'WARN', 'INFO', 'DEBUG'];
+  const lvOpts = levels.map(v => '<option value="' + v + '"' + (v === logState.level ? ' selected' : '') + '>'
+    + (v || '全部级别') + '</option>').join('');
+  const cnts = [200, 500, 1000, 2000];
+  const cOpts = cnts.map(v => '<option value="' + v + '"' + (v === logState.count ? ' selected' : '') + '>'
+    + ('最近 ' + v + ' 行') + '</option>').join('');
+  const lines = (j.lines || []);
+  box.innerHTML = '<div class="card">'
+    + '<h2>📜 运行日志</h2>'
+    + '<div class="log-toolbar">'
+    + '<select id="log-file" class="log-sel">' + (opts || '<option value="">（无日志文件）</option>') + '</select>'
+    + '<select id="log-level" class="log-sel">' + lvOpts + '</select>'
+    + '<select id="log-count" class="log-sel">' + cOpts + '</select>'
+    + '<button class="btn btn-secondary btn-sm" id="log-refresh">刷新</button>'
+    + '<label class="log-chk"><input type="checkbox" id="log-auto"' + (logState.auto ? ' checked' : '') + '> 自动刷新</label>'
+    + '</div>'
+    + '<div class="log-meta">目录：' + esc(j.dir || '') + ' · 文件：' + esc(j.file || '（无）')
+    + ' · 共 ' + lines.length + ' 行</div>'
+    + '<pre class="log-view" id="log-view">' + (lines.length ? esc(lines.join('\n')) : '（无日志内容）') + '</pre>'
+    + '</div>';
+  const sel = $('log-file');
+  if (sel) sel.onchange = () => { logState.file = sel.value; loadLogs(); };
+  const lv = $('log-level');
+  if (lv) lv.onchange = () => { logState.level = lv.value; loadLogs(); };
+  const cn = $('log-count');
+  if (cn) cn.onchange = () => { logState.count = Number(cn.value) || 200; loadLogs(); };
+  const rf = $('log-refresh');
+  if (rf) rf.onclick = () => loadLogs();
+  const au = $('log-auto');
+  if (au) au.onchange = () => { logState.auto = au.checked; };
+  const pv = $('log-view');
+  if (pv) pv.scrollTop = pv.scrollHeight;
+}
+
+/* ── 升级包（第 134 步：拖拽上传「客户端升级包」与「服务端升级包」）────── */
+let upInfo = null;
+let upFiles = { agent: null, server: null };
+async function loadUpgrade() {
+  const j = await api('/api/upgrade/info');
+  if (!j) return;
+  if (j.ok === false) { toast('读取升级信息失败：' + (j.error || '未知原因'), 'error'); return; }
+  upInfo = j;
+  renderUpgrade();
+}
+function guessPlatformOfWindowsName(name) {
+  const n = String(name || '').toLowerCase();
+  if (n.indexOf('linux') >= 0) return 'linux-x64';
+  if (n.indexOf('win') >= 0 || n.endsWith('.exe')) return 'win-x64';
+  return '';
+}
+function guessVersionOfName(name) {
+  const m = String(name || '').match(/(\d+\.\d+\.\d+)/);
+  return m ? m[1] : '';
+}
+function renderUpgrade() {
+  const box = $('panel-upgrade');
+  if (!box || !upInfo) return;
+  const j = upInfo;
+  const pkgs = j.agent_packages || [];
+  const srv = j.server_files || [];
+  const pkgRows = pkgs.map(p => '<tr>'
+    + '<td class="mono">' + esc(p.version) + '</td>'
+    + '<td>' + esc(p.platform) + '</td>'
+    + '<td class="mono">' + esc(p.file) + '</td>'
+    + '<td>' + Math.max(1, Math.round((p.size || 0) / 1024)) + ' KB</td>'
+    + '<td>' + esc(p.uploadedAt || '') + '</td>'
+    + '<td>' + esc(p.notes || '') + '</td>'
+    + '<td><button class="btn btn-danger btn-sm" onclick="delUpgrade(\'agent\',\'' + esc(p.file) + '\')">删除</button></td>'
+    + '</tr>').join('');
+  const srvRows = srv.map(f => '<tr>'
+    + '<td class="mono">' + esc(f.name) + '</td>'
+    + '<td>' + Math.max(1, Math.round((f.size || 0) / 1024)) + ' KB</td>'
+    + '<td><button class="btn btn-danger btn-sm" onclick="delUpgrade(\'server\',\'' + esc(f.name) + '\')">删除</button></td>'
+    + '</tr>').join('');
+  box.innerHTML = '<div class="card">'
+    + '<h2>⬆️ 升级包管理</h2>'
+    + '<div class="muted" style="margin-bottom:14px">服务端 v' + esc(j.app_version) + '（平台 ' + esc(j.platform) + '）· 客户端升级包目录：<span class="mono">' + esc(j.agent_dir) + '</span> · 服务端升级目录：<span class="mono">' + esc(j.server_dir) + '</span></div>'
+    + '<div class="up-grid">'
+    + '<div>'
+    + '<div class="section-title">客户端升级包（rlinker-agent）</div>'
+    + '<div class="up-card" id="up-zone-agent"><span class="up-icon">📦</span>把客户端发布 zip / rlinker-agent 拖到这里（或点击选文件）<div class="up-file" id="up-file-agent">未选择文件</div></div>'
+    + '<input type="file" id="up-input-agent" style="display:none">'
+    + '<div class="up-row">'
+    + '<label>版本</label><input class="up-input" id="up-ver-agent" placeholder="自动识别">'
+    + '<label>平台</label><select class="log-sel" id="up-plat-agent"><option value="">自动</option><option value="win-x64">win-x64</option><option value="linux-x64">linux-x64</option></select>'
+    + '</div>'
+    + '<div class="up-row"><label>说明</label><input class="up-input" style="width:320px" id="up-notes-agent" placeholder="可选，如：修复 xxx"></div>'
+    + '<div class="up-row"><button class="btn btn-primary" id="up-go-agent">上传客户端升级包</button></div>'
+    + '<div class="up-hint">客户端会定时（默认 30 分钟）拉 <span class="mono">/upgrade/agent/catalog</span>；发现比本机新的版本就下载 → 放进自己的 <span class="mono">Upgrade/</span> → 5 秒内自检通过自动替换重启。</div>'
+    + '</div>'
+    + '<div>'
+    + '<div class="section-title">服务端升级包（rlinker-signal）</div>'
+    + '<div class="up-card" id="up-zone-server"><span class="up-icon">🛠️</span>把服务端发布 zip / rlinker-signal 拖到这里（或点击选文件）<div class="up-file" id="up-file-server">未选择文件</div></div>'
+    + '<input type="file" id="up-input-server" style="display:none">'
+    + '<div class="up-row"><label>版本</label><input class="up-input" id="up-ver-server" placeholder="自动识别"></div>'
+    + '<div class="up-row"><button class="btn btn-primary" id="up-go-server">上传服务端升级包</button></div>'
+    + '<div class="up-hint">上传即写入 <span class="mono">Upgrade/</span> → 5 秒内自检（<span class="mono">-selftest</span>）通过 → 原子替换 → 自己交接重启（无需停服）。只接受与本机同平台（' + esc(j.platform) + '）的可执行包。</div>'
+    + '<div class="section-title" style="margin-top:16px">Upgrade/ 目录</div>'
+    + (srvRows ? '<table class="svc-table"><tr><th>文件</th><th>大小</th><th>操作</th></tr>' + srvRows + '</table>' : '<div class="muted">（空）</div>')
+    + '</div>'
+    + '</div>'
+    + '<div class="section-title" style="margin-top:20px">已上传的客户端升级包</div>'
+    + (pkgRows ? '<table class="svc-table"><tr><th>版本</th><th>平台</th><th>文件</th><th>大小</th><th>上传时间</th><th>说明</th><th>操作</th></tr>' + pkgRows + '</table>' : '<div class="muted">（还没有上传过客户端升级包）</div>')
+    + '</div>';
+  bindUpZone('up-zone-agent', 'agent');
+  bindUpZone('up-zone-server', 'server');
+  const ga = $('up-go-agent');
+  if (ga) ga.onclick = () => submitUpgrade('agent');
+  const gs = $('up-go-server');
+  if (gs) gs.onclick = () => submitUpgrade('server');
+}
+function bindUpZone(zoneId, kind) {
+  const z = $(zoneId);
+  if (!z) return;
+  const inp = $('up-input-' + kind);
+  z.onclick = () => { if (inp) inp.click(); };
+  if (inp) inp.onchange = () => { if (inp.files && inp.files[0]) pickUpFile(kind, inp.files[0]); };
+  z.ondragover = e => { e.preventDefault(); z.classList.add('drop-active'); };
+  z.ondragleave = () => z.classList.remove('drop-active');
+  z.ondrop = e => {
+    e.preventDefault();
+    z.classList.remove('drop-active');
+    const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) pickUpFile(kind, f);
+  };
+}
+function pickUpFile(kind, f) {
+  upFiles[kind] = f;
+  const lab = $('up-file-' + kind);
+  if (lab) lab.textContent = f.name + '（' + Math.max(1, Math.round(f.size / 1024)) + ' KB）';
+  const ver = $('up-ver-' + kind);
+  if (ver && !ver.value) ver.value = guessVersionOfName(f.name);
+  if (kind === 'agent') {
+    const plat = $('up-plat-agent');
+    if (plat && !plat.value) plat.value = guessPlatformOfWindowsName(f.name);
+  }
+}
+async function submitUpgrade(kind) {
+  const f = upFiles[kind];
+  if (!f) { toast('请先拖入或选择升级包文件', 'info'); return; }
+  const q = new URLSearchParams();
+  q.set('kind', kind);
+  q.set('name', f.name);
+  const ver = ($('up-ver-' + kind).value || '').trim();
+  if (ver) q.set('version', ver);
+  if (kind === 'agent') {
+    const plat = ($('up-plat-agent').value || '').trim();
+    if (plat) q.set('platform', plat);
+    const notes = ($('up-notes-agent').value || '').trim();
+    if (notes) q.set('notes', notes);
+  }
+  toast('正在上传 ' + f.name + '（' + Math.max(1, Math.round(f.size / 1024)) + ' KB）…', 'info');
+  const j = await api('/api/upgrade/upload?' + q.toString(), { method: 'POST', body: f });
+  if (j && j.ok) {
+    toast(j.message || '上传成功', 'success');
+    upFiles[kind] = null;
+    loadUpgrade();
+  } else {
+    toast('上传失败：' + ((j && j.error) || '未知原因'), 'error');
+  }
+}
+async function delUpgrade(kind, file) {
+  const ok = await dlgConfirm('删除升级包', '确定删除 ' + file + ' 吗？', '删除', true);
+  if (!ok) return;
+  const q = '?kind=' + encodeURIComponent(kind) + '&file=' + encodeURIComponent(file);
+  const j = await api('/api/upgrade/delete' + q, { method: 'POST' });
+  if (j && j.ok) { toast('已删除', 'success'); loadUpgrade(); }
+  else { toast('删除失败：' + ((j && j.error) || '未知原因'), 'error'); }
 }
 function toggleTheme() {
   const cur = document.documentElement.classList.contains('light') ? 'light' : 'dark';
@@ -232,7 +423,9 @@ function renderHeader() {
   const s = statusData || {};
   $('status-dot-header').className = 'dot ' + (s.ok ? 'on' : 'off');
   $('header-meta').textContent = '控制 ' + (s.host || '') + ':' + (s.control_port || '')
-    + ' · 在线 ' + (s.online || 0) + ' / ' + (s.total || 0);
+    + ' · 在线 ' + (s.online || 0) + ' / ' + (s.total || 0)
+    + (s.app_version ? (' · 程序 v' + s.app_version) : '')
+    + (s.protocol_version ? (' · 协议 ' + s.protocol_version) : '');
 }
 function renderOverview() {
   const s = statusData || {};

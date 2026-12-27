@@ -162,7 +162,7 @@ where
 {
     // 读请求头
     let mut raw: Vec<u8> = Vec::new();
-    let mut tmp = [0u8; 4096];
+    let mut tmp = [0u8; 16384];
     let mut header_end: Option<usize> = None;
     for _ in 0..64 {
         let n = match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp)).await {
@@ -201,7 +201,16 @@ where
         }
         raw.extend_from_slice(&tmp[..n]);
     }
-    let body = String::from_utf8_lossy(&raw[he + 4..raw.len().min(he + 4 + content_length)]).to_string();
+    if content_length > 200 * 1024 * 1024 {
+        return respond_json(
+            &mut stream,
+            400,
+            r#"{"ok":false,"error":"请求体过大（上限 200MB）"}"#,
+        )
+        .await;
+    }
+    let body_bytes: Vec<u8> = raw[he + 4..raw.len().min(he + 4 + content_length)].to_vec();
+    let body = String::from_utf8_lossy(&body_bytes).to_string();
 
     let mut lines = head.lines();
     let req_line = lines.next().unwrap_or("");
@@ -228,6 +237,36 @@ where
     }
     if method == "GET" && path == "/api/panel/me" {
         return respond_action(&mut stream, web.panel.me(&ctx)).await;
+    }
+
+    // ---------------- 客户端升级包分发（第 134 步，**免鉴权**）----------------
+    // 客户端（rlinker-agent）定时 GET 目录 → 有比本机新的版本 → 下载 → 写进自己的
+    // `{部署根}/Upgrade/` → `rlinker_rt::self_upgrade` 5 秒内自检 → 替换 → 交接重启。
+    if method == "GET" && path == "/upgrade/agent/catalog" {
+        let store = agent_pkg_store();
+        let pkgs: Vec<serde_json::Value> =
+            store.list().into_iter().map(|p| p.to_json()).collect();
+        let body = serde_json::json!({
+            "ok": true,
+            "app": "rlinker-agent",
+            "app_version": env!("CARGO_PKG_VERSION"),
+            "packages": pkgs,
+        });
+        return respond_json(&mut stream, 200, &body.to_string()).await;
+    }
+    if method == "GET" && path == "/upgrade/agent/download" {
+        let file = query_param(query, "file").unwrap_or_default();
+        let store = agent_pkg_store();
+        match store.read(&file) {
+            Ok(data) => {
+                return respond_download(&mut stream, &file, "application/octet-stream", &data)
+                    .await
+            }
+            Err(e) => {
+                let body = serde_json::json!({"ok": false, "error": format!("读升级包失败：{e}")});
+                return respond_json(&mut stream, 404, &body.to_string()).await;
+            }
+        }
     }
 
     // ---------------- 静态资源 ----------------
@@ -310,6 +349,263 @@ where
             "super_is_default": cfg.super_key == "snltty" && cfg.super_password == "snltty",
         });
         return respond_json(&mut stream, 200, &body.to_string()).await;
+    }
+
+    // ---- 日志查看（第 134 步；参考生态 Pek.RAgent `webpanel` 的 `/api/logs`：读 `{部署根}/Log/*.log` 尾部）----
+    if method == "GET" && path == "/api/logs" {
+        if !authorized(&headers, query, &web.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let log_dir = base_dir().join("Log");
+        // 文件列表（dhrust::logs 按天 `YYYY_MM_DD.log`；文件名倒序 = 最新在前）
+        let mut files: Vec<(String, u64, u64)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&log_dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().to_string();
+                if !name.to_ascii_lowercase().ends_with(".log") {
+                    continue;
+                }
+                let meta = e.metadata().ok();
+                let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let mtime = meta
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                files.push((name, size, mtime));
+            }
+        }
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        let want = query_param(query, "file").unwrap_or_default();
+        let want = want.trim().to_string();
+        let chosen: Option<String> = if want.is_empty() {
+            files.first().map(|(n, _, _)| n.clone())
+        } else {
+            // 安全：只取文件名部分（防目录穿越），且必须在上面的列表里
+            let leaf = std::path::Path::new(&want)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if files.iter().any(|(n, _, _)| *n == leaf) {
+                Some(leaf)
+            } else {
+                None
+            }
+        };
+        let count = query_param(query, "count")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(200)
+            .clamp(1, 2000);
+        let level = query_param(query, "level")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_uppercase();
+        let mut lines: Vec<String> = match &chosen {
+            Some(f) => dhrust::io::read_tail(log_dir.join(f), count),
+            None => Vec::new(),
+        };
+        if !level.is_empty() {
+            lines.retain(|l| l.to_ascii_uppercase().contains(&level));
+        }
+        let files_json: Vec<serde_json::Value> = files
+            .iter()
+            .map(|(n, s, t)| serde_json::json!({"name": n, "size": s, "mtime": t}))
+            .collect();
+        let body = serde_json::json!({
+            "ok": true,
+            "dir": log_dir.display().to_string(),
+            "file": chosen.unwrap_or_default(),
+            "count": lines.len(),
+            "lines": lines,
+            "files": files_json,
+        });
+        return respond_json(&mut stream, 200, &body.to_string()).await;
+    }
+
+    // ---- 升级包管理（第 134 步：面板拖拽上传客户端包 / 服务端自身包）----
+    if method == "GET" && path == "/api/upgrade/info" {
+        if !authorized(&headers, query, &web.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let store = agent_pkg_store();
+        let pkgs: Vec<serde_json::Value> =
+            store.list().into_iter().map(|p| p.to_json()).collect();
+        let up_dir = server_upgrade_dir();
+        let mut server_files: Vec<serde_json::Value> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&up_dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().to_string();
+                let meta = e.metadata().ok();
+                server_files.push(serde_json::json!({
+                    "name": name,
+                    "size": meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                    "mtime": meta.and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs()).unwrap_or(0),
+                }));
+            }
+        }
+        server_files.reverse();
+        let cfg = web.cfg.lock().unwrap().clone();
+        let body = serde_json::json!({
+            "ok": true,
+            "app_version": env!("CARGO_PKG_VERSION"),
+            "platform": platform_tag(),
+            "agent_dir": store.dir().display().to_string(),
+            "server_dir": up_dir.display().to_string(),
+            "agent_packages": pkgs,
+            "server_files": server_files,
+            "catalog_port": cfg.web_port,
+        });
+        return respond_json(&mut stream, 200, &body.to_string()).await;
+    }
+    if method == "POST" && path == "/api/upgrade/upload" {
+        if !authorized(&headers, query, &web.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let kind = query_param(query, "kind").unwrap_or_default();
+        let kind = kind.trim().to_ascii_lowercase();
+        let name = query_param(query, "name").unwrap_or_default();
+        let explicit_ver = query_param(query, "version").unwrap_or_default();
+        let notes = query_param(query, "notes").unwrap_or_default();
+        let platform_q = query_param(query, "platform").unwrap_or_default();
+        let kind_for_log = kind.clone();
+        let name_for_log = name.clone();
+        let data = body_bytes.clone();
+        // 解包 / 版本 / 平台 是 CPU/磁盘活 → 丢进 blocking 线程（避免卡住面板其它请求）
+        let res: Result<serde_json::Value, String> = tokio::task::spawn_blocking(move || {
+            if kind != "agent" && kind != "server" {
+                return Err(format!("kind 参数非法（只能是 agent / server，收到 {kind:?}）"));
+            }
+            let names: &[&str] = if kind == "agent" {
+                &["rlinker-agent.exe", "rlinker-agent"]
+            } else {
+                &["rlinker-signal.exe", "rlinker-signal"]
+            };
+            let prog = rlinker_rt::self_upgrade::program_from_package(&data, names)?;
+            let version = resolve_upload_version(&explicit_ver, &name, &prog)?;
+            if kind == "agent" {
+                let platform = {
+                    let q = platform_q.trim().to_string();
+                    if !q.is_empty() {
+                        q
+                    } else {
+                        detect_platform(&name, "win-x64")
+                    }
+                };
+                let store = agent_pkg_store();
+                let pkg = store.save(&version, &platform, &prog, &notes)?;
+                log::info!(
+                    "升级包：客户端包已保存 {}（版本 {} / 平台 {} / {} 字节）",
+                    pkg.file,
+                    pkg.version,
+                    pkg.platform,
+                    pkg.size
+                );
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "kind": "agent",
+                    "package": pkg.to_json(),
+                    "message": format!("客户端升级包 {}（版本 {} / {}）已保存，客户端下次定时检查将自动升级", pkg.file, pkg.version, pkg.platform),
+                }))
+            } else {
+                // 服务端自身：放进 `{部署根}/Upgrade/` → 现有 self_upgrade 轮询 5s 自检 → 替换 → 重启
+                if !dhrust::upgrade::is_executable(&prog) {
+                    return Err(
+                        "服务端升级包不是可执行程序（缺 MZ/ELF 魔数）——请上传对应平台的发布 zip 或程序本体"
+                            .to_string(),
+                    );
+                }
+                let dir = server_upgrade_dir();
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| format!("创建升级目录失败（{}）：{e}", dir.display()))?;
+                let ext = if cfg!(windows) { ".exe" } else { "" };
+                let file = format!("rlinker-signal-{version}{ext}");
+                let path = dir.join(&file);
+                std::fs::write(&path, &prog)
+                    .map_err(|e| format!("写入升级包失败（{}）：{e}", path.display()))?;
+                log::info!(
+                    "升级包：服务端包已落盘 {}（版本 {} / {} 字节）→ 5 秒内自检并自动重启",
+                    path.display(),
+                    version,
+                    prog.len()
+                );
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "kind": "server",
+                    "file": file,
+                    "version": version,
+                    "size": prog.len(),
+                    "message": format!("服务端升级包 {file} 已写入 Upgrade/，5 秒内自检通过后自动重启（当前 v{}）", env!("CARGO_PKG_VERSION")),
+                }))
+            }
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("内部任务失败：{e}")));
+        return match res {
+            Ok(v) => respond_json(&mut stream, 200, &v.to_string()).await,
+            Err(e) => {
+                log::warn!(
+                    "升级包上传被拒（kind={kind_for_log}, name={name_for_log}）：{e}"
+                );
+                let body = serde_json::json!({"ok": false, "error": e});
+                respond_json(&mut stream, 400, &body.to_string()).await
+            }
+        };
+    }
+    if method == "POST" && path == "/api/upgrade/delete" {
+        if !authorized(&headers, query, &web.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let kind = query_param(query, "kind").unwrap_or_default();
+        let file = query_param(query, "file").unwrap_or_default();
+        if kind == "agent" {
+            let store = agent_pkg_store();
+            return match store.delete(&file) {
+                Ok(()) => respond_json(&mut stream, 200, r#"{"ok":true}"#).await,
+                Err(e) => {
+                    let body = serde_json::json!({"ok": false, "error": e});
+                    respond_json(&mut stream, 400, &body.to_string()).await
+                }
+            };
+        }
+        if kind == "server" {
+            let dir = server_upgrade_dir();
+            let leaf = std::path::Path::new(file.trim())
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let path = dir.join(&leaf);
+            if leaf.is_empty() || !path.is_file() {
+                return respond_json(
+                    &mut stream,
+                    404,
+                    r#"{"ok":false,"error":"升级文件不存在"}"#,
+                )
+                .await;
+            }
+            return match std::fs::remove_file(&path) {
+                Ok(()) => respond_json(&mut stream, 200, r#"{"ok":true}"#).await,
+                Err(e) => {
+                    let body = serde_json::json!({"ok": false, "error": format!("删除失败：{e}")});
+                    respond_json(&mut stream, 400, &body.to_string()).await
+                }
+            };
+        }
+        return respond_json(
+            &mut stream,
+            400,
+            r#"{"ok":false,"error":"kind 只能是 agent / server"}"#,
+        )
+        .await;
     }
 
     // ---------------- 配置读写 ----------------
@@ -676,6 +972,179 @@ where
     );
     stream.write_all(resp.as_bytes()).await?;
     stream.shutdown().await
+}
+
+// ───────────────────────── 升级包助手（第 134 步）─────────────────────────
+
+/// 当前运行平台标签（与 `tools\pack.ps1` 的 zip 名一致：`win-x64` / `linux-x64`）。
+pub fn platform_tag() -> &'static str {
+    if cfg!(target_os = "windows") {
+        if cfg!(target_arch = "x86_64") {
+            "win-x64"
+        } else {
+            "win-arm64"
+        }
+    } else if cfg!(target_os = "linux") {
+        if cfg!(target_arch = "x86_64") {
+            "linux-x64"
+        } else {
+            "linux-arm64"
+        }
+    } else if cfg!(target_os = "macos") {
+        "osx-x64"
+    } else {
+        "any"
+    }
+}
+
+/// 客户端升级包仓库：`{部署根}/ClientUpgrade/`（`dhrust::upgrade::PackageStore`：包体 + 同名 `.json`）。
+pub fn agent_pkg_store() -> dhrust::upgrade::PackageStore {
+    dhrust::upgrade::PackageStore::new(base_dir().join("ClientUpgrade"), "rlinker-agent")
+}
+
+/// 服务端自身升级落包目录：`{部署根}/Upgrade/`（由 `rlinker_rt::self_upgrade` 轮询 5 秒自检 → 替换 → 重启）。
+pub fn server_upgrade_dir() -> PathBuf {
+    base_dir().join("Upgrade")
+}
+
+/// 从上传文件名猜平台标签（`rlinker-0.1.5-win-x64-client.zip` → `win-x64`）；猜不到用 `fallback`。
+fn detect_platform(name: &str, fallback: &str) -> String {
+    let n = name.to_ascii_lowercase();
+    for tag in [
+        "win-x64", "win-arm64", "linux-x64", "linux-arm64", "linux-musl", "osx-x64",
+    ] {
+        if n.contains(tag) {
+            return tag.to_string();
+        }
+    }
+    if n.contains("linux") {
+        return "linux-x64".to_string();
+    }
+    if n.contains("win") || n.ends_with(".exe") {
+        return "win-x64".to_string();
+    }
+    fallback.to_string()
+}
+
+/// 从文件名里扫 `X.Y.Z`（至少三段数字；`v` 前缀可有可无）。
+fn scan_version_in_name(name: &str) -> Option<String> {
+    let b: Vec<char> = name.chars().collect();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit() {
+            let start = i;
+            let mut j = i;
+            let mut dots = 0;
+            while j < b.len() && (b[j].is_ascii_digit() || b[j] == '.') {
+                if b[j] == '.' {
+                    dots += 1;
+                }
+                j += 1;
+            }
+            let mut s: String = b[start..j].iter().collect();
+            while s.ends_with('.') {
+                s.pop();
+            }
+            if dots >= 2 && !s.is_empty() && dhrust::upgrade::valid_version(&s) {
+                return Some(s);
+            }
+            i = j.max(start + 1);
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// 上传包的版本号：面板填的 > 文件名里的 > `-selftest` 探测；全都没有 → 明确报错（带下一步怎么办）。
+fn resolve_upload_version(explicit: &str, name: &str, prog: &[u8]) -> Result<String, String> {
+    let e = explicit.trim().trim_start_matches('v');
+    if !e.is_empty() {
+        if dhrust::upgrade::valid_version(e) {
+            return Ok(e.to_string());
+        }
+        return Err(format!("面板填的版本号非法（{explicit:?}）：只允许字母数字与 . _ + -"));
+    }
+    if let Some(v) = scan_version_in_name(name) {
+        return Ok(v);
+    }
+    if let Some(v) = probe_selftest_version(prog) {
+        return Ok(v);
+    }
+    Err(format!(
+        "识别不到版本号（文件名 {name:?} 里没有 X.Y.Z，-selftest 也没回版本）——请把包名改成含版本号（如 rlinker-0.1.5-win-x64-client.zip），或在面板填写版本号"
+    ))
+}
+
+/// 把程序落到临时文件跑 `-selftest`（`<程序名> <版本> selftest ok`），读出里面的版本号（≤3 秒，超时杀）。
+fn probe_selftest_version(prog: &[u8]) -> Option<String> {
+    let dir = base_dir().join("Upgrade");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return None;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut path = dir.join(format!(".probe-{stamp}"));
+    if cfg!(windows) {
+        let mut p = path.into_os_string();
+        p.push(".exe");
+        path = PathBuf::from(p);
+    }
+    std::fs::write(&path, prog).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+    }
+    // 带 3 秒上限（避免错包/挂起把上传请求拖死）：spawn → try_wait 轮询 → 超时 kill
+    let mut child = std::process::Command::new(&path)
+        .arg("-selftest")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut waited = 0u32;
+    let mut done = false;
+    while waited < 3000 {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                done = true;
+                break;
+            }
+            Ok(None) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                waited += 50;
+            }
+            Err(_) => break,
+        }
+    }
+    if !done {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let text = if done {
+        use std::io::Read;
+        let mut s = String::new();
+        if let Some(mut o) = child.stdout.take() {
+            let _ = o.read_to_string(&mut s);
+        }
+        s
+    } else {
+        String::new()
+    };
+    let _ = std::fs::remove_file(&path);
+    // 输出形如 `rlinker-agent 0.1.5 selftest ok` → 带 `.` 且是合法版本号的那个词
+    let ver = text
+        .split_whitespace()
+        .find(|w| w.contains('.') && dhrust::upgrade::valid_version(w))
+        .map(|s| s.trim_start_matches('v').to_string());
+    match ver {
+        Some(v) if dhrust::upgrade::valid_version(&v) => Some(v),
+        _ => None,
+    }
 }
 
 /// 服务端面板静态资源（同生态面板范式）。

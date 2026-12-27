@@ -134,6 +134,100 @@ pub fn check_once(base: &Path, bin_name: &str, env_base: &str, args: &[String]) 
     }
 }
 
+/// 从**上传/下载的包字节**里取出程序本体（第 134 步：面板拖拽升级包 / 客户端自动升级共用）。
+///
+/// - zip（`PK\x03\x04`）：内存里遍历条目，取 basename（忽略大小写）命中 `names`（按顺序优先）的那项；
+/// - 其它：必须是可执行文件（MZ/ELF 魔数），原样返回。
+pub fn program_from_package(data: &[u8], names: &[&str]) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    if data.is_empty() {
+        return Err("上传内容为空（0 字节）".to_string());
+    }
+    if data.starts_with(b"PK\x03\x04") {
+        let mut ar = zip::ZipArchive::new(std::io::Cursor::new(data))
+            .map_err(|e| format!("解析 zip 失败：{e}"))?;
+        for want in names {
+            for i in 0..ar.len() {
+                let mut f = ar
+                    .by_index(i)
+                    .map_err(|e| format!("读 zip 第 {i} 个条目失败：{e}"))?;
+                if f.is_dir() {
+                    continue;
+                }
+                let base = f
+                    .name()
+                    .map_err(|e| format!("读 zip 第 {i} 个条目的文件名失败：{e}"))?
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                if base.eq_ignore_ascii_case(want) {
+                    let mut buf = Vec::with_capacity(f.size() as usize);
+                    f.read_to_end(&mut buf)
+                        .map_err(|e| format!("读 zip 里的 {want} 失败：{e}"))?;
+                    return Ok(buf);
+                }
+            }
+        }
+        return Err(format!(
+            "zip 包里没有找到程序文件（找过：{}）——请使用发布 zip（如 rlinker-0.1.5-win-x64-client.zip）",
+            names.join(" / ")
+        ));
+    }
+    if dhrust::upgrade::is_executable(data) {
+        return Ok(data.to_vec());
+    }
+    Err(
+        "既不是 zip 也不是可执行文件（缺 PK/MZ/ELF 魔数）——请上传发布 zip 或程序本体"
+            .to_string(),
+    )
+}
+
+/// 极简异步 HTTP(S) GET（客户端自动升级拉「目录」与「升级包」用；自签证书也接受）。
+pub async fn http_get_bytes(url: &str, timeout: Duration, max: usize) -> Result<Vec<u8>, String> {
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .timeout(timeout)
+        .build()
+        .map_err(|e| format!("建 HTTP 客户端失败：{e}"))?;
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("GET {url} 失败：{e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!(
+            "GET {url} 返回 HTTP {}（响应片段：{}）",
+            status.as_u16(),
+            resp.text()
+                .await
+                .unwrap_or_default()
+                .chars()
+                .take(200)
+                .collect::<String>()
+        ));
+    }
+    if let Some(len) = resp.content_length() {
+        if len as usize > max {
+            return Err(format!(
+                "GET {url} 响应体 {len} 字节超过上限 {max} 字节，已拒绝"
+            ));
+        }
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("读 {url} 响应体失败：{e}"))?;
+    if bytes.len() > max {
+        return Err(format!(
+            "GET {url} 响应体 {} 字节超过上限 {max} 字节，已拒绝",
+            bytes.len()
+        ));
+    }
+    Ok(bytes.to_vec())
+}
+
 /// 起后台周期任务：`base` = 部署根，`bin_name` = 本程序文件名（如 `rlinker-agent.exe`），
 /// `env_base` = 本程序的基础目录环境变量名（自检子进程带它，避免把暂存位置当程序目录）。
 pub fn spawn_watch(

@@ -204,13 +204,14 @@ function enterApp() {
     if (document.hidden) return;
     if (devCtx.open) refreshDevTab();
     else if (curPanel === 'overview') loadStatus(true);
+    else if (curPanel === 'logs' && logState.auto) loadLogs(true);
   }, 3000);
 }
 
 /* ── 导航 / 主题 ───────────────────────────────────────── */
 function panelFromHash() {
   const h = (location.hash || '').replace('#', '');
-  const ok = ['overview', 'config'];
+  const ok = ['overview', 'config', 'logs'];
   return ok.includes(h) ? h : 'overview';
 }
 function bindNav() {
@@ -219,7 +220,7 @@ function bindNav() {
   });
 }
 function switchPanel(name) {
-  if (name !== 'overview' && name !== 'config') name = 'overview';
+  if (name !== 'overview' && name !== 'config' && name !== 'logs') name = 'overview';
   curPanel = name;
   document.querySelectorAll('#nav-bar a').forEach(a => a.classList.toggle('active', a.dataset.panel === name));
   document.querySelectorAll('main .panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + name));
@@ -229,7 +230,59 @@ function refreshAll() {
   if (!token) return;
   if (devCtx.open) { refreshDevTab(); return; }
   if (curPanel === 'overview') loadStatus();
+  else if (curPanel === 'logs') { if (!statusData) loadStatus(true); loadLogs(); }
   else if (curPanel === 'config') loadConfig();
+}
+
+/* ── 日志（读 {部署根}/Log/*.log，后端 /api/logs）──────── */
+const logState = { file: '', level: '', count: 200, auto: true };
+async function loadLogs(quiet) {
+  let q = '?count=' + logState.count;
+  if (logState.file) q += '&file=' + encodeURIComponent(logState.file);
+  if (logState.level) q += '&level=' + encodeURIComponent(logState.level);
+  const j = await api('/api/logs' + q);
+  if (!j) return;
+  if (j.ok === false) { if (!quiet) toast('读取日志失败：' + (j.error || '未知原因'), 'error'); return; }
+  renderLogs(j);
+}
+function renderLogs(j) {
+  const box = $('panel-logs');
+  if (!box) return;
+  const files = j.files || [];
+  const opts = files.map(f => '<option value="' + esc(f.name) + '"' + (f.name === j.file ? ' selected' : '') + '>'
+    + esc(f.name) + '（' + Math.max(1, Math.round((f.size || 0) / 1024)) + ' KB）</option>').join('');
+  const levels = ['', 'ERROR', 'WARN', 'INFO', 'DEBUG'];
+  const lvOpts = levels.map(v => '<option value="' + v + '"' + (v === logState.level ? ' selected' : '') + '>'
+    + (v || '全部级别') + '</option>').join('');
+  const cnts = [200, 500, 1000, 2000];
+  const cOpts = cnts.map(v => '<option value="' + v + '"' + (v === logState.count ? ' selected' : '') + '>'
+    + ('最近 ' + v + ' 行') + '</option>').join('');
+  const lines = (j.lines || []);
+  box.innerHTML = '<div class="card">'
+    + '<h2>📜 运行日志</h2>'
+    + '<div class="log-toolbar">'
+    + '<select id="log-file" class="log-sel">' + (opts || '<option value="">（无日志文件）</option>') + '</select>'
+    + '<select id="log-level" class="log-sel">' + lvOpts + '</select>'
+    + '<select id="log-count" class="log-sel">' + cOpts + '</select>'
+    + '<button class="btn btn-secondary btn-sm" id="log-refresh">刷新</button>'
+    + '<label class="log-chk"><input type="checkbox" id="log-auto"' + (logState.auto ? ' checked' : '') + '> 自动刷新</label>'
+    + '</div>'
+    + '<div class="log-meta">目录：' + esc(j.dir || '') + ' · 文件：' + esc(j.file || '（无）')
+    + ' · 共 ' + lines.length + ' 行</div>'
+    + '<pre class="log-view" id="log-view">' + (lines.length ? esc(lines.join('\n')) : '（无日志内容）') + '</pre>'
+    + '</div>';
+  const sel = $('log-file');
+  if (sel) sel.onchange = () => { logState.file = sel.value; loadLogs(); };
+  const lv = $('log-level');
+  if (lv) lv.onchange = () => { logState.level = lv.value; loadLogs(); };
+  const cn = $('log-count');
+  if (cn) cn.onchange = () => { logState.count = Number(cn.value) || 200; loadLogs(); };
+  const rf = $('log-refresh');
+  if (rf) rf.onclick = () => loadLogs();
+  const au = $('log-auto');
+  if (au) au.onchange = () => { logState.auto = au.checked; };
+  const pv = $('log-view');
+  if (pv) pv.scrollTop = pv.scrollHeight;
 }
 function toggleTheme() {
   const cur = document.documentElement.classList.contains('light') ? 'light' : 'dark';
@@ -1101,8 +1154,31 @@ async function loadConfig() {
   $('cfg-relayonly').checked = !!j.relay_only;
   $('cfg-tls').checked = !!j.web_tls;
   $('cfg-tls-sans').value = (j.web_tls_sans || []).join(',');
+  $('cfg-upurl').value = j.upgrade_url || '';
+  $('cfg-upint').value = j.upgrade_interval || 1800;
+  $('cfg-upauto').checked = j.upgrade_auto !== false;
   $('cfg-meta').textContent = '机 ID ' + (j.machine_id || '') + ' · 机名 ' + (j.machine_name || '（默认）') + ' · 分组 ' + (j.group_id || '');
   loadTls();
+  loadUpgradeStatus();
+}
+/* 自动升级状态（/api/status.upgrade）+ 立即检查（POST /api/upgrade/check） */
+async function loadUpgradeStatus() {
+  const el = $('up-meta');
+  if (!el) return;
+  const st = await api('/api/status').catch(() => null);
+  if (!st || !st.upgrade) { el.textContent = '（未取到升级状态）'; return; }
+  const u = st.upgrade;
+  el.innerHTML = '本机 v' + esc(st.app_version) + '（平台 ' + esc(u.platform) + '）'
+    + ' · 状态：' + (u.enabled ? '已启用' : '已关闭')
+    + ' · 周期：' + esc(u.interval) + ' 秒'
+    + ' · 升级源：<span class="mono">' + esc(u.url || '（未推导）') + '</span>'
+    + (u.last_check ? ('<br>最近检查：' + esc(u.last_check) + (u.message ? (' · ' + esc(u.message)) : '')) : '');
+}
+async function checkUpgradeNow() {
+  toast('正在向服务端检查新版本…', 'info');
+  const j = await api('/api/upgrade/check', { method: 'POST', body: '{}' });
+  if (j && j.ok) { toast(j.note || '检查完成', 'success'); loadUpgradeStatus(); }
+  else { toast('检查失败：' + ((j && j.error) || '未知原因'), 'error'); }
 }
 function renderConfig() {
   if ($('panel-config').innerHTML) return;
@@ -1144,6 +1220,20 @@ function renderConfig() {
     <div class="muted">端口提示：客户端无需手开端口（出站 + 程序自动 UPnP/NAT-PMP 映射）；本面板端口 61804 仅远程访问时才需开放（本机 127.0.0.1 不用）；服务端对外必开 TCP 61802、UDP+TCP 61803。</div>
   </div>
   <div class="card">
+    <div class="section-title">客户端自动升级（定时查服务端「客户端升级包」）</div>
+    <div class="muted mb-16" id="up-meta">读取中…</div>
+    <div class="row-2">
+      <div class="form-group"><label>升级源地址（服务端面板，如 http://1.2.3.4:61805；空 = 按信令服务器地址 + 61805 推导）</label><input id="cfg-upurl" type="text" placeholder="留空 = http://<信令服务器>:61805"></div>
+      <div class="form-group"><label>检查周期（秒，默认 1800）</label><input id="cfg-upint" type="number" placeholder="1800"></div>
+    </div>
+    <div class="form-group"><label><input id="cfg-upauto" type="checkbox"> 启用自动升级（有新版本就下载 → Upgrade/ → 自检替换重启）</label></div>
+    <div class="toolbar">
+      <button class="btn btn-secondary" onclick="checkUpgradeNow()">立即检查升级</button>
+      <button class="btn btn-ghost" onclick="loadUpgradeStatus()">刷新状态</button>
+    </div>
+    <div class="muted">流程：定时 GET 服务端 <span class="mono">/upgrade/agent/catalog</span> → 比版本 → 下载并校 SHA-256 → 落 <span class="mono">{部署根}/Upgrade/</span> → 5 秒内自检通过自动替换重启（无需停服）。</div>
+  </div>
+  <div class="card">
     <div class="section-title">面板 TLS 证书（自签 · /api/tls）</div>
     <div class="muted mb-16" id="tls-meta">读取中…</div>
     <div class="toolbar">
@@ -1177,7 +1267,10 @@ async function saveConfig() {
     kcp: $('cfg-kcp').checked, fec: $('cfg-fec').checked,
     relay: $('cfg-relay').checked, relay_only: $('cfg-relayonly').checked,
     web_tls: $('cfg-tls').checked,
-    web_tls_sans: ($('cfg-tls-sans').value || '').split(',').map(s => s.trim()).filter(s => s)
+    web_tls_sans: ($('cfg-tls-sans').value || '').split(',').map(s => s.trim()).filter(s => s),
+    upgrade_url: ($('cfg-upurl').value || '').trim(),
+    upgrade_interval: Number(($('cfg-upint').value || '1800')),
+    upgrade_auto: $('cfg-upauto').checked
   };
   const j = await api('/api/config', { method: 'POST', body: JSON.stringify(body) });
   if (j && j.ok) { toast(j.note || '已保存', 'success'); loadConfig(); }

@@ -3,6 +3,7 @@
 //! 嵌入式/服务器/桌面共用：连接信令服务、与其他 agent 打洞、建立隧道并回显验证；
 //! 同时启动 Web 配置面板（HTTP）供浏览器 / Tauri / 手机端统一配置。
 
+mod auto_upgrade;
 mod tunnel_direct;
 mod updater;
 mod web;
@@ -64,6 +65,10 @@ fn parse_args() -> AgentConfig {
         vnet_vip: String::new(),
         vnet_prefix: 24,
         vnet_name: String::new(),
+        // 客户端自动升级（第 134 步）：默认启用；URL 空 = 按 server_host:61805 推导
+        upgrade_url: String::new(),
+        upgrade_interval: 1800,
+        upgrade_auto: true,
     };
     // 运行期配置（面板「保存配置」写的 `rlinker-agent.config.json`，exe 同目录）：
     // 先读文件作默认，下面的命令行参数再覆盖（对齐 C# 启动时读配置 + 命令行优先）。
@@ -128,6 +133,15 @@ fn parse_args() -> AgentConfig {
             "--group-password" => cfg.group_password = args.next().unwrap_or(cfg.group_password),
             "--userid" => cfg.userid = args.next().unwrap_or(cfg.userid),
             "--avatar" => cfg.avatar = args.next().unwrap_or(cfg.avatar),
+            // 客户端自动升级（第 134 步）：--upgrade-url http://host:61805 / --upgrade-interval 1800 / --no-upgrade
+            "--upgrade-url" => cfg.upgrade_url = args.next().unwrap_or(cfg.upgrade_url),
+            "--upgrade-interval" => {
+                cfg.upgrade_interval = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(cfg.upgrade_interval)
+            }
+            "--no-upgrade" => cfg.upgrade_auto = false,
             _ => {}
         }
     }
@@ -506,6 +520,13 @@ async fn main() -> anyhow::Result<()> {
     ));
     forward_proxy.set_flow_stats(flow_forward.clone());
     socks5_proxy.set_flow_stats(flow_socks5.clone());
+    // 客户端自动升级（第 134 步）：定时问服务端「客户端升级包」，有新版本 → 下载 → `Upgrade/` → 自动替换重启
+    let auto_upgrade = Arc::new(auto_upgrade::AutoUpgrade::new(web::agent_base_dir()));
+    auto_upgrade.set_cfg(
+        &config.upgrade_url,
+        config.upgrade_interval,
+        config.upgrade_auto,
+    );
     let state = Arc::new(AppState {
         config: Mutex::new(config.clone()),
         // C# `IRelayClientStore`（`DefaultNodeId` / `DefaultProtocol`）：
@@ -583,10 +604,13 @@ async fn main() -> anyhow::Result<()> {
         firewall_rules: Mutex::new(Vec::new()),
         firewall_state: std::sync::atomic::AtomicI32::new(1),
         firewall_checked: Mutex::new(std::collections::HashSet::new()),
+        auto_upgrade: auto_upgrade.clone(),
         token,
     });
     // 虚拟网卡收包任务（TuntapProxy 的 ip_sink → 写设备 / 网对网转发）
     state.spawn_vnet_rx();
+    // 客户端自动升级定时任务（登录成功后才会真正去查：任务内部看 `connected`）
+    state.auto_upgrade.spawn(state.clone());
     // 虚拟网卡默认启用（用户口径「虚拟网卡是要默认就启用吧」）：启动即建虚拟网卡并套用配置里的
     // `vnet_vip` / `vnet_prefix` / `vnet_name`（`rlinker-agent.config.json`），免每次手动点「启动」；
     // `vnet_auto=false` 或环境变量 `RLINKER_VNET_AUTO=0` 可关。

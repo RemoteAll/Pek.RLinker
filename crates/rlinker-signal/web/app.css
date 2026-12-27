@@ -369,3 +369,21 @@ html.light .ai-msg pre{background:rgba(0,0,0,0.05)}
 .mono{font-family:var(--font-mono);font-size:12px}
 .ok-txt{color:var(--green)}
 .bad-txt{color:var(--red)}
+
+/* ── 日志查看 + 升级包（第 134 步）───────────────────────── */
+.log-sel{padding:6px 10px;border-radius:var(--radius-sm);border:1px solid var(--border-default);background:var(--surface-2);color:var(--text-primary);font:12px var(--font-body);max-width:280px}
+.log-sel:focus{outline:none;border-color:var(--brand-500)}
+.log-chk{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer}
+.log-meta{font-size:12px;color:var(--text-tertiary);margin-bottom:8px;word-break:break-all}
+.log-view{margin:0;padding:12px 14px;border-radius:var(--radius-md);border:1px solid var(--border-subtle);background:var(--surface-1);color:var(--text-secondary);font:12px/1.55 var(--font-mono);max-height:62vh;overflow:auto;white-space:pre-wrap;word-break:break-all}
+.log-view::selection{background:rgba(91,91,255,.35)}
+.up-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+@media (max-width:900px){.up-grid{grid-template-columns:1fr}}
+.up-card{border:1px dashed var(--border-strong);border-radius:var(--radius-md);padding:16px;text-align:center;color:var(--text-secondary);cursor:pointer;transition:all var(--duration-fast)}
+.up-card:hover,.up-card.drop-active{border-color:var(--brand-500);background:rgba(91,91,255,.06);color:var(--text-primary)}
+.up-card .up-icon{font-size:26px;display:block;margin-bottom:6px}
+.up-card .up-file{margin-top:8px;font:12px var(--font-mono);color:var(--text-primary);word-break:break-all}
+.up-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:12px}
+.up-row label{font-size:12px;color:var(--text-tertiary)}
+.up-input{padding:6px 10px;border-radius:var(--radius-sm);border:1px solid var(--border-default);background:var(--surface-2);color:var(--text-primary);font:12px var(--font-body);width:130px}
+.up-hint{font-size:12px;color:var(--text-tertiary);margin-top:8px;line-height:1.6}

@@ -96,10 +96,23 @@ pub struct AgentConfig {
     /// 虚拟网卡名（C# `TuntapConfigInfo.Name`，默认 `rlinker`）
     #[serde(default)]
     pub vnet_name: String,
+    /// 客户端自动升级（第 134 步）：**服务端面板地址**（如 `http://1.2.3.4:61805`）；
+    /// 空 = 按 `server_host` + 服务端面板默认端口 `61805` 推导
+    #[serde(default)]
+    pub upgrade_url: String,
+    /// 自动升级检查周期（秒，默认 1800）
+    #[serde(default = "default_upgrade_interval")]
+    pub upgrade_interval: u64,
+    /// 是否启用自动升级（默认 true：定时问服务端「客户端升级包」有无新版本，有就下载 → `Upgrade/` → 自动替换重启）
+    #[serde(default = "default_true")]
+    pub upgrade_auto: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+fn default_upgrade_interval() -> u64 {
+    1800
 }
 fn default_vnet_prefix() -> u8 {
     24
@@ -1493,6 +1506,8 @@ pub struct AppState {
     /// C# `RelayClientTestTransfer.lastTicksManager`（毫秒）：`/api/relay/subscribe` 时刷新，
     /// 3s 任务只在「最近 3s 有人看」或「表为空」时才去拉节点（`DiffLessEqual(3000) || Nodes.Count <= 0`）
     pub relay_subscribe_ms: std::sync::atomic::AtomicU64,
+    /// 客户端自动升级（第 134 步）：定时问服务端要「客户端升级包」，有新版本就下载 → `Upgrade/` → 自动替换重启
+    pub auto_upgrade: Arc<crate::auto_upgrade::AutoUpgrade>,
     pub token: String,
 }
 
@@ -2620,7 +2635,26 @@ where
                             t.relay_only = b;
                         }
                     }
+                    // 客户端自动升级（第 134 步）
+                    if let Some(s) = v.get("upgrade_url").and_then(|x| x.as_str()) {
+                        cfg.upgrade_url = s.trim().to_string();
+                    }
+                    if let Some(n) = v.get("upgrade_interval").and_then(|x| x.as_u64()) {
+                        if n >= 10 {
+                            cfg.upgrade_interval = n;
+                        }
+                    }
+                    if let Some(b) = v.get("upgrade_auto").and_then(|x| x.as_bool()) {
+                        cfg.upgrade_auto = b;
+                    }
                 };
+                // 自动升级配置热更新（不重启就按新周期/新地址查）
+                {
+                    let c = state.config.lock().unwrap().clone();
+                    state
+                        .auto_upgrade
+                        .set_cfg(&c.upgrade_url, c.upgrade_interval, c.upgrade_auto);
+                }
                 let cfg_path = agent_config_path();
                 let cfg_snapshot = state.config.lock().unwrap().clone();
                 if let Err(e) = save_agent_config(&cfg_snapshot) {
@@ -2851,6 +2885,17 @@ where
             // = `APP_VERSION` = C# `VersionHelper.Version` `v2.0.22`；C# 服务端拒 `< v1.9.8`）
             "app_version": env!("CARGO_PKG_VERSION"),
             "protocol_version": rlinker_core::signin_signal::APP_VERSION,
+            // 客户端自动升级状态（第 134 步）
+            "upgrade": {
+                "enabled": cfg.upgrade_auto,
+                "url": state.auto_upgrade.url_of(&cfg.server_host),
+                "url_configured": cfg.upgrade_url,
+                "interval": cfg.upgrade_interval,
+                "platform": crate::auto_upgrade::platform_tag(),
+                "last_check": state.auto_upgrade.status.lock().unwrap().last_check.clone(),
+                "latest": state.auto_upgrade.status.lock().unwrap().latest.clone(),
+                "message": state.auto_upgrade.status.lock().unwrap().message.clone(),
+            },
             "connected": state.is_signal_connected(),
             "server": format!("{}:{}", cfg.server_host, cfg.control_port),
             "beacon_port": cfg.beacon_port,
@@ -2880,6 +2925,105 @@ where
             // 面板本机行要显示自己的 socks5 监听就得从这里回退。
             "socks5_own": socks5_info_json(&socks5_own_info(&state, &cfg.machine_id)),
         });
+        return respond_json(&mut stream, 200, &body.to_string()).await;
+    }
+    // ---- 日志查看（第 134 步；参考生态 Pek.RAgent `webpanel` 的 `/api/logs`：读 `{部署根}/Log/*.log` 尾部）----
+    if method == "GET" && path == "/api/logs" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let log_dir = agent_base_dir().join("Log");
+        let mut files: Vec<(String, u64, u64)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&log_dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().to_string();
+                if !name.to_ascii_lowercase().ends_with(".log") {
+                    continue;
+                }
+                let meta = e.metadata().ok();
+                let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let mtime = meta
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                files.push((name, size, mtime));
+            }
+        }
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        let want = query_param(query, "file").unwrap_or_default();
+        let want = want.trim().to_string();
+        let chosen: Option<String> = if want.is_empty() {
+            files.first().map(|(n, _, _)| n.clone())
+        } else {
+            let leaf = std::path::Path::new(&want)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if files.iter().any(|(n, _, _)| *n == leaf) {
+                Some(leaf)
+            } else {
+                None
+            }
+        };
+        let count = query_param(query, "count")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(200)
+            .clamp(1, 2000);
+        let level = query_param(query, "level")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_uppercase();
+        let mut lines: Vec<String> = match &chosen {
+            Some(f) => dhrust::io::read_tail(log_dir.join(f), count),
+            None => Vec::new(),
+        };
+        if !level.is_empty() {
+            lines.retain(|l| l.to_ascii_uppercase().contains(&level));
+        }
+        let files_json: Vec<serde_json::Value> = files
+            .iter()
+            .map(|(n, s, t)| serde_json::json!({"name": n, "size": s, "mtime": t}))
+            .collect();
+        let body = serde_json::json!({
+            "ok": true,
+            "dir": log_dir.display().to_string(),
+            "file": chosen.unwrap_or_default(),
+            "count": lines.len(),
+            "lines": lines,
+            "files": files_json,
+        });
+        return respond_json(&mut stream, 200, &body.to_string()).await;
+    }
+    // ---- 客户端自动升级：手动检查一次（第 134 步；定时任务见 `auto_upgrade::AutoUpgrade::spawn`）----
+    if method == "POST" && path == "/api/upgrade/check" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let host = state.config.lock().unwrap().server_host.clone();
+        let body = match state.auto_upgrade.check_once(&host).await {
+            Ok(Some(v)) => serde_json::json!({
+                "ok": true,
+                "new_version": v,
+                "note": format!("发现新版本 v{v}：已下载到 Upgrade/，5 秒内自检通过后自动替换重启"),
+            }),
+            Ok(None) => serde_json::json!({
+                "ok": true,
+                "new_version": "",
+                "note": format!("已是最新（本机 v{}）", env!("CARGO_PKG_VERSION")),
+            }),
+            Err(e) => {
+                log::warn!(
+                    "自动升级：手动检查失败（源 {}，服务端主机 {host}）：{e}",
+                    state.auto_upgrade.url_of(&host)
+                );
+                serde_json::json!({ "ok": false, "error": e })
+            }
+        };
         return respond_json(&mut stream, 200, &body.to_string()).await;
     }
     if method == "GET" && path == "/api/info" {

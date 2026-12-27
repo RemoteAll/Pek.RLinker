@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Pek.RLinker 服务端面板</title>
-<link rel="stylesheet" href="/assets/app.css?v=1">
+<link rel="stylesheet" href="/assets/app.css?v=3">
 </head>
 <body>
 
@@ -37,12 +37,16 @@
 <nav id="nav-bar" class="glass">
 <a data-panel="overview" class="active">📊 概览</a>
 <a data-panel="nodes">👥 登录节点</a>
+<a data-panel="logs">📜 日志</a>
+<a data-panel="upgrade">⬆️ 升级</a>
 <a data-panel="config">⚙ 配置</a>
 </nav>
 
 <main>
 <div id="panel-overview" class="panel active"></div>
 <div id="panel-nodes" class="panel"></div>
+<div id="panel-logs" class="panel"></div>
+<div id="panel-upgrade" class="panel"></div>
 <div id="panel-config" class="panel"></div>
 </main>
 </div>
@@ -62,6 +66,6 @@
 
 <div id="toast" class="toast"></div>
 
-<script src="/assets/app.js?v=1"></script>
+<script src="/assets/app.js?v=3"></script>
 </body>
 </html>
