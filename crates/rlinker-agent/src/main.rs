@@ -927,6 +927,17 @@ async fn main() -> anyhow::Result<()> {
     // + `updateInfo.Update()`
     state.updater.spawn_update_task(signal.clone());
     state.updater.touch();
+    // 自动申请虚拟 IP（第 136 步，对齐 C# `TuntapConfigTransfer.RefreshIPAsync`：登录后自动 `GetNetwork` + `LeaseIP`）
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            match web::auto_lease_ip(&st, "登录成功").await {
+                Ok(Some((v4, p))) => log::info!("自动租约：已拿到虚拟 IP {v4}/{p}"),
+                Ok(None) => {}
+                Err(e) => log::warn!("自动租约（登录成功）失败：{e}；60s 内无 IP 会继续重试"),
+            }
+        });
+    }
 
     // 可选：按命令行启动虚拟网卡（--vnet-ip 10.0.0.1/24 [--vnet-route 10.0.1.0/24=B]）
     if let Some(cli) = parse_vnet_cli() {
@@ -1317,6 +1328,7 @@ async fn main() -> anyhow::Result<()> {
         });
     }
     // 租约续期（C# `LeaseClientTreansfer.LeaseExpTask`：每 60s 发一次 `LeaseExp`）
+    // 第 136 步：本机还没拿到虚拟 IP（首次失败/服务端网段刚配好）→ 顺带自动重试一次租约
     {
         let st = state.clone();
         let t = transfer.clone();
@@ -1328,6 +1340,12 @@ async fn main() -> anyhow::Result<()> {
                 }
                 if !t.signal.lease_exp().await {
                     log::debug!("LeaseExp 未得到 OK 响应");
+                }
+                let no_vip = st.vnet.lock().unwrap().my_vip.is_none();
+                if no_vip {
+                    if let Err(e) = web::auto_lease_ip(&st, "无 VIP 重试").await {
+                        log::warn!("自动租约（60s 重试）失败：{e}");
+                    }
                 }
             }
         });
@@ -1385,39 +1403,13 @@ async fn main() -> anyhow::Result<()> {
             SignalEvent::Fail { from, .. } => log::warn!("对端 {from} 打洞失败"),
             SignalEvent::LeaseChange => {
                 // C# `TuntapClientMessenger.LeaseChange`（2211）→ `tuntapConfigTransfer.RefreshIP()`：重新申请 IP
-                let t = transfer.clone();
+                // 第 136 步：改走 `auto_lease_ip`（同一条自动租约链路，本机没 VIP 时也能拿到）
                 let st = state.clone();
                 tokio::spawn(async move {
-                    let my_id = st.config.lock().unwrap().machine_id.clone();
-                    let (vip, prefix) = {
-                        let vn = st.vnet.lock().unwrap();
-                        (vn.my_vip, vn.my_prefix)
-                    };
-                    let Some(IpAddr::V4(v4)) = vip else {
-                        log::info!("LeaseChange：本机未配置 vip，忽略");
-                        return;
-                    };
-                    let req = rlinker_core::tuntap_signal::LeaseInfo {
-                        ip: Some(v4.octets()),
-                        prefix_length: prefix,
-                        ..Default::default()
-                    };
-                    match t.signal.lease_ip(&req).await {
-                        Some(got) => {
-                            if let Some([a, b, c, d]) = got.ip {
-                                let new_ip = std::net::Ipv4Addr::new(a, b, c, d);
-                                if new_ip != v4 && !new_ip.is_unspecified() {
-                                    let mut vn = st.vnet.lock().unwrap();
-                                    vn.my_vip = Some(IpAddr::V4(new_ip));
-                                    vn.my_prefix = got.prefix_length;
-                                    web::derive_lan_routes(&mut vn, &my_id);
-                                    log::info!("LeaseChange：重新申请到新 IP {new_ip}");
-                                } else {
-                                    log::info!("LeaseChange：IP 不变（{v4}）");
-                                }
-                            }
-                        }
-                        None => log::warn!("LeaseChange：重新申请 IP 无响应"),
+                    match web::auto_lease_ip(&st, "LeaseChange").await {
+                        Ok(Some((v4, p))) => log::info!("LeaseChange：重新申请到 {v4}/{p}"),
+                        Ok(None) => {}
+                        Err(e) => log::warn!("LeaseChange：重新申请 IP 失败：{e}"),
                     }
                 });
             }

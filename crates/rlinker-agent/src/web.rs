@@ -263,6 +263,147 @@ pub fn resolve_peer(vn: &VnetState, dst: Ipv4Addr) -> Option<String> {
     Some(entries[idx].2.to_string())
 }
 
+/// 内置**默认虚拟网段**（第 136 步）：服务端本分组还没配过网段时，客户端自动把它推上去，
+/// 从而「零配置就自动分到 IP」（C# 是管理员在「配置本组的网络」里配一次，或客户端用本机
+/// `Leases[group]` 兜底；本项目首次没有任何存档，就用这个默认值；可在「配置本组的网络」里改）。
+pub const DEFAULT_VNET_NETWORK: ([u8; 4], u8) = ([10, 18, 18, 1], 24);
+
+/// 自动申请虚拟 IP（对齐 C# `TuntapConfigTransfer.LeaseIP()` / `RefreshIPAsync()`）：
+/// 1. `LeaseGetNetwork` 取本分组网段；服务端没配过 → 推一个网段上去（默认 `10.18.18.1/24`）；
+/// 2. `LeaseIP` 申请地址（带本机当前 IP/前缀/网卡名，C# 同参）→ 写 `vnet.my_vip`；
+/// 3. 持久化到 `rlinker-agent.config.json`，并把新地址配到运行中的系统虚拟网卡 + 同步系统路由。
+///
+/// 调用点：登录成功、`LeaseChange`、以及每 60s 租约续期循环里「本机还没拿到 IP」时重试。
+pub async fn auto_lease_ip(
+    state: &Arc<AppState>,
+    reason: &str,
+) -> Result<Option<(Ipv4Addr, u8)>, String> {
+    use rlinker_core::tuntap_signal::LeaseInfo;
+    let Some(t) = state.get_transfer() else {
+        return Err("尚未连接信令".to_string());
+    };
+    let my_id = state.config.lock().unwrap().machine_id.clone();
+    // 1) 取本分组网段（C# `GetNetwork`）
+    let mut net = t.signal.lease_get_network().await;
+    let missing = match &net {
+        Some(i) => matches!(i.ip, None | Some([0, 0, 0, 0])),
+        None => true,
+    };
+    if missing {
+        let mut def = LeaseInfo::default();
+        def.ip = Some(DEFAULT_VNET_NETWORK.0);
+        def.prefix_length = DEFAULT_VNET_NETWORK.1;
+        def.name = match state.config.lock().unwrap().vnet_name.trim() {
+            "" => "rlinker".to_string(),
+            n => n.to_string(),
+        };
+        def.subs = Vec::new();
+        let sent = t.signal.lease_add_network(&def).await;
+        log::info!(
+            "自动租约（{reason}）：服务端本分组还没有网段 → 已推送默认网段 10.18.18.1/24（send_ok={sent}；可在「配置本组的网络」里改）"
+        );
+        net = Some(def);
+        // `LeaseAddNetwork` 是 SendOnly：给服务端一点处理时间再 LeaseIP
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    if let Some(n) = &net {
+        let mut vn = state.vnet.lock().unwrap();
+        vn.lease_info = Some(n.clone());
+        derive_lan_routes(&mut vn, &my_id);
+    }
+    // 2) 申请 IP（C# `LeaseIp(Info.IP, Info.PrefixLength, Info.NetworkName, Info.Name, Mtu, MssFix, VlsmStatus)`）
+    let (cur_vip, cur_prefix) = {
+        let vn = state.vnet.lock().unwrap();
+        (vn.my_vip, vn.my_prefix)
+    };
+    let dev_name_cfg = state.config.lock().unwrap().vnet_name.clone();
+    let mut req = net.clone().unwrap_or_default();
+    req.ip = match cur_vip {
+        Some(IpAddr::V4(v4)) => Some(v4.octets()),
+        _ => Some([0, 0, 0, 0]),
+    };
+    req.prefix_length = if (16..32).contains(&cur_prefix) {
+        cur_prefix
+    } else {
+        DEFAULT_VNET_NETWORK.1
+    };
+    req.name = match dev_name_cfg.trim() {
+        "" => "rlinker".to_string(),
+        n => n.to_string(),
+    };
+    req.subs = Vec::new();
+    let Some(got) = t.signal.lease_ip(&req).await else {
+        return Err("LeaseIP 无响应（信令超时）".to_string());
+    };
+    let ip_bytes = match got.ip {
+        Some(b) if b != [0, 0, 0, 0] => b,
+        _ => {
+            log::warn!(
+                "自动租约（{reason}）：服务端返回 IP=0.0.0.0（分组网段 {:?}），本次拿不到地址",
+                got.ip
+            );
+            return Ok(None);
+        }
+    };
+    let v4 = Ipv4Addr::new(ip_bytes[0], ip_bytes[1], ip_bytes[2], ip_bytes[3]);
+    let prefix = if (16..32).contains(&got.prefix_length) {
+        got.prefix_length
+    } else {
+        req.prefix_length
+    };
+    let changed = {
+        let mut vn = state.vnet.lock().unwrap();
+        let changed = vn.my_vip != Some(IpAddr::V4(v4)) || vn.my_prefix != prefix;
+        vn.my_vip = Some(IpAddr::V4(v4));
+        vn.my_prefix = prefix;
+        vn.lease_info = Some(got.clone());
+        derive_lan_routes(&mut vn, &my_id);
+        changed
+    };
+    // 3) 持久化（下次启动 `vnet_auto` 直接套用地址）
+    {
+        let snap = {
+            let mut cfg = state.config.lock().unwrap();
+            let s = v4.to_string();
+            if cfg.vnet_vip != s || cfg.vnet_prefix != prefix {
+                cfg.vnet_vip = s;
+                cfg.vnet_prefix = prefix;
+                Some(cfg.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(c) = snap {
+            if let Err(e) = save_agent_config(&c) {
+                log::warn!(
+                    "自动租约：保存虚拟网卡地址到配置失败（{}）：{e}",
+                    agent_config_path().display()
+                );
+            }
+        }
+    }
+    // 4) 系统虚拟网卡在跑 → 把新地址配到网卡上 + 同步系统路由（C# 由 tuntapAdapter 刷新地址）
+    if changed {
+        let (running, dev_name) = {
+            let vn = state.vnet.lock().unwrap();
+            (vn.device.is_some(), vn.device_name.clone())
+        };
+        if running {
+            if let Some(dn) = dev_name {
+                if let Err(e) = rlinker_rt::tun::configure_address(&dn, v4, prefix).await {
+                    log::warn!("自动租约：把 {v4}/{prefix} 配到虚拟网卡 {dn} 失败：{e}");
+                }
+            }
+            let _ = sync_os_routes(state).await;
+        }
+        log::info!("自动租约（{reason}）：本机虚拟 IP → {v4}/{prefix}（已持久化{}）",
+            if running { " + 已配到虚拟网卡" } else { "" });
+    } else {
+        log::debug!("自动租约（{reason}）：本机虚拟 IP 未变（{v4}/{prefix}）");
+    }
+    Ok(Some((v4, prefix)))
+}
+
 /// JSON → `LeaseInfo`（租约管理入口用）。
 fn lease_info_from_json(v: &serde_json::Value) -> rlinker_core::tuntap_signal::LeaseInfo {
     use rlinker_core::tuntap_signal::{LeaseInfo, LeaseSubInfo};
@@ -7811,7 +7952,7 @@ where
     S: tokio::io::AsyncWrite + Unpin,
 {
     let resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         html.len(),
         html
     );

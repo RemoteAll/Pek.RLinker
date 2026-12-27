@@ -418,8 +418,8 @@ html.light .ai-msg pre{background:rgba(0,0,0,0.05)}
 .net-info td:first-child{color:#666;text-align:right;width:96px}
 .net-info td:last-child{color:#222;text-align:left;padding-left:44px}
 /* ── 与[x]的链接（C# 管理端弹窗）── */
-.csl-dot-btn{cursor:pointer}
-.csl-dot-btn:hover{box-shadow:0 0 0 3px rgba(46,204,64,.25)}
+.csl-dot-btn{cursor:pointer;width:11px;height:11px;min-width:11px}
+.csl-dot-btn:hover{box-shadow:0 0 0 4px rgba(46,204,64,.28)}
 .csl-ipclick{cursor:pointer}
 .conn-box{max-width:820px !important;width:820px !important;background:#fff;color:#222}
 .conn-box .modal-head h3{font-size:18px;margin:2px 0 12px;color:#222}

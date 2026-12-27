@@ -434,7 +434,7 @@ function renderOverview() {
       const ipCell = `<div style="display:flex;align-items:center;gap:4px">`
         + `<span class="csl-dot csl-dot-btn${p2p ? '' : ' off'}" title="${p2p ? 'P2P 打洞成功：点击查看与 ' + esc(name) + ' 的链接' : '暂无隧道连接（点击查看链接）'}" onclick="openConnDialog('${idq}')"></span>`
         + (ip ? `<span class="csl-ip csl-ipclick" title="点击配置本组的网络" onclick="openNetDialog()">${esc(ip)}</span>`
-              : '<span class="csl-sub csl-ipclick" title="点击配置本组的网络" onclick="openNetDialog()">点击配置网络</span>')
+              : '<span class="csl-sub csl-ipclick" title="点击配置本组的网络" onclick="openNetDialog()">—</span>')
         + '</div>'
         + ((delay !== undefined && delay !== null) ? `<div class="csl-ms${delay < 0 ? ' bad' : ''}">${delay < 0 ? '不通' : delay + 'ms'}</div>` : '');
       // 代理转发（点击 → SOCKS5 弹窗）
