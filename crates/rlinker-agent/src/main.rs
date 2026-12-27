@@ -623,6 +623,8 @@ async fn main() -> anyhow::Result<()> {
         action_arg: Mutex::new(String::new()),
         action_dyn_arg: Mutex::new(String::new()),
         firewall_rules: Mutex::new(Vec::new()),
+        // 防火墙规则引擎（第 142 步）：默认 Disabled，规则/状态一变就重建
+        firewall: Mutex::new(rlinker_core::firewall::Firewall::new()),
         firewall_state: std::sync::atomic::AtomicI32::new(1),
         firewall_checked: Mutex::new(std::collections::HashSet::new()),
         auto_upgrade: auto_upgrade.clone(),

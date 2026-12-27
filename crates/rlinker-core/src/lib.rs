@@ -18,6 +18,7 @@ pub mod crypto;
 pub mod decenter_signal;
 pub mod discovery;
 pub mod fec_linker;
+pub mod firewall;
 pub mod forward;
 pub mod flow_signal;
 pub mod flow_stats;

@@ -1726,6 +1726,13 @@ pub async fn start_vnet_device(
                 let mut vn = st.vnet.lock().unwrap();
                 let _ = vn.vlsm.read(&pkt, now_ms());
             }
+            // C# `TuntapFirewallHook.Read`（ReadLevel = Normal）：本机发起的连接记 Out（回程放行）
+            {
+                let mut fw = st.firewall.lock().unwrap();
+                if fw.is_enabled() {
+                    fw.add_allow(&pkt, now_ms().max(0) as u64);
+                }
+            }
             // C# `TuntapProxy.InputPacket`：
             //   if ((packet.IPV4Broadcast || packet.IPV6Multicast) && tuntapConfigTransfer.Info.Multicast == false)
             //       return SendAll(packet);
@@ -2014,6 +2021,8 @@ pub struct AppState {
     pub action_dyn_arg: Mutex<String>,
     /// C# `IFirewallClientStore`（规则表）
     pub firewall_rules: Mutex<Vec<rlinker_core::firewall_signal::FirewallRuleInfo>>,
+    /// 防火墙规则引擎（第 142 步；C# `linker.nat\LinkerFirewall`）
+    pub firewall: Mutex<rlinker_core::firewall::Firewall>,
     /// C# `IFirewallClientStore.State`（`LinkerFirewallState`：0 Enabled / 1 Disabled）
     pub firewall_state: std::sync::atomic::AtomicI32,
     /// C# `FirewallRuleInfo.Checked`（`FirewallCheckInfo` 批量选中）
@@ -2613,6 +2622,18 @@ impl AppState {
                     if !allow_write {
                         log::debug!(
                             "VLSM 钩子拦下写入网卡的包（from={from_peer}, dst={dst4}, {} 字节）",
+                            pkt.len()
+                        );
+                        continue;
+                    }
+                    // C# `TuntapFirewallHook.WriteAsync`（WriteLevel = Normal）：入向包过防火墙规则，不许就不写网卡
+                    let fw_allowed = {
+                        let mut fw = st.firewall.lock().unwrap();
+                        fw.check_packet(&from_peer, &pkt, now_ms().max(0) as u64)
+                    };
+                    if !fw_allowed {
+                        log::debug!(
+                            "防火墙拦下写入网卡的包（from={from_peer}, dst={dst4}, {} 字节）",
                             pkt.len()
                         );
                         continue;
@@ -7494,6 +7515,8 @@ pub fn firewall_add(
             rand::random::<u32>(),
         );
         g.push(rule);
+        drop(g);
+        firewall_rebuild_rules(state);
         return true;
     }
     let mut hit = false;
@@ -7512,23 +7535,48 @@ pub fn firewall_add(
             hit = true;
         }
     }
+    drop(g);
+    if hit {
+        firewall_rebuild_rules(state);
+    }
     hit
+}
+
+/// C# `FirewallTransfer.Add/Remove/State` 共同的后续：`linkerFirewall.BuildRules(rules)` + `SetState(state)`。
+pub fn firewall_rebuild_rules(state: &AppState) {
+    use std::sync::atomic::Ordering;
+    let rules = state.firewall_rules.lock().unwrap().clone();
+    let st = state.firewall_state.load(Ordering::Relaxed);
+    let mut fw = state.firewall.lock().unwrap();
+    fw.build_rules(&rules);
+    fw.set_state(st);
+    log::info!(
+        "防火墙规则引擎重建：{} 条规则，state={st}（0=Enabled / 1=Disabled）",
+        rules.len()
+    );
 }
 
 /// C# `FirewallClientStore.Remove(string id)`：删到才 true。
 pub fn firewall_remove(state: &AppState, id: &str) -> bool {
-    let mut g = state.firewall_rules.lock().unwrap();
-    let before = g.len();
-    g.retain(|c| c.id != id);
-    g.len() != before
+    let removed = {
+        let mut g = state.firewall_rules.lock().unwrap();
+        let before = g.len();
+        g.retain(|c| c.id != id);
+        g.len() != before
+    };
+    if removed {
+        firewall_rebuild_rules(state);
+    }
+    removed
 }
 
-/// C# `FirewallTransfer.State(state)`：记状态（C# 另 `BuildRules` + `linkerFirewall.SetState`，规则引擎未移植）。
+/// C# `FirewallTransfer.State(state)`：`FirewallClientStore.State` 记状态 + `State` 消息（`linkerFirewall.SetState`）。
 pub fn firewall_set_state(state: &AppState, st: i32) -> bool {
     state
         .firewall_state
         .store(st, std::sync::atomic::Ordering::Relaxed);
-    log::info!("Firewall State：{st}（0=Enabled / 1=Disabled；规则引擎未移植，仅记状态）");
+    // C# `FirewallTransfer.State`：`BuildRules` + `SetState`（两个都做）
+    firewall_rebuild_rules(state);
     true
 }
 
