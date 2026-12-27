@@ -290,7 +290,8 @@ function renderLogs(j) {
     + '<div class="log-meta">目录：' + esc(j.dir || '') + ' · 文件：' + esc(j.file || '（无）')
     + ' · 共 ' + lines.length + ' 行</div>'
     + '<pre class="log-view" id="log-view">' + (lines.length ? esc(lines.join('\n')) : '（无日志内容）') + '</pre>'
-    + '</div>';
+    + '</div>'
+    + '<div id="ring-box"></div>';
   const sel = $('log-file');
   if (sel) sel.onchange = () => { logState.file = sel.value; loadLogs(); };
   const lv = $('log-level');
@@ -303,6 +304,89 @@ function renderLogs(j) {
   if (au) au.onchange = () => { logState.auto = au.checked; };
   const pv = $('log-view');
   if (pv) pv.scrollTop = pv.scrollHeight;
+  loadRingLogs(true);
+}
+
+/* ── 内存环形日志（第 150 步；C# `linker.messenger.logger.LoggerApiController`）────────
+   `/api/logger/get?page=&size=&type=` / `POST /api/logger/clear` / `GET|POST /api/logger/config` */
+const RING_TYPES = [[-1, '全部级别'], [0, 'DEBUG'], [1, 'INFO'], [2, 'WARNING'], [3, 'ERROR'], [4, 'FATAL']];
+const ringState = { page: 1, size: 20, type: -1, level: 1, cfgSize: 100, buffered: 0, data: null };
+function ringTime(t) {
+  // time 已是本地墙钟（UTC 毫秒 + 本机时区偏移），取 UTC 呈现即为墙钟
+  try { return new Date(t).toISOString().slice(0, 19).replace('T', ' '); } catch (e) { return String(t); }
+}
+async function loadRingLogs(quiet) {
+  const q = '?page=' + ringState.page + '&size=' + ringState.size + '&type=' + ringState.type;
+  const j = await api('/api/logger/get' + q);
+  if (!j || j.ok === false) {
+    if (!quiet) toast('读取内存日志失败：' + ((j && j.error) || '未知原因'), 'error');
+    return;
+  }
+  const c = await api('/api/logger/config');
+  if (c && c.ok !== false) { ringState.level = c.logger_type; ringState.cfgSize = c.size; ringState.buffered = c.buffered || 0; }
+  ringState.data = j;
+  renderRingLogs();
+}
+function renderRingLogs() {
+  const box = $('ring-box');
+  if (!box) return;
+  const j = ringState.data || { count: 0, list: [], page: 1, size: 20 };
+  const tOpts = RING_TYPES.map(([v, n]) => '<option value="' + v + '"' + (v === ringState.type ? ' selected' : '') + '>' + n + '</option>').join('');
+  const sOpts = [10, 20, 50, 100, 200].map(v => '<option value="' + v + '"' + (v === ringState.size ? ' selected' : '') + '>' + v + ' 条/页</option>').join('');
+  const lOpts = RING_TYPES.slice(1).map(([v, n]) => '<option value="' + v + '"' + (v === ringState.level ? ' selected' : '') + '>' + n + '</option>').join('');
+  const rows = (j.list || []).map(e => '<tr>'
+    + '<td class="ring-lv ring-lv-' + e.type + '">' + (RING_TYPES[e.type + 1] ? RING_TYPES[e.type + 1][1] : e.type) + '</td>'
+    + '<td class="ring-tm">' + esc(ringTime(e.time)) + '</td>'
+    + '<td class="ring-ct">' + esc(e.content) + '</td>'
+    + '</tr>').join('');
+  const pages = Math.max(1, Math.ceil((j.count || 0) / ringState.size));
+  box.innerHTML = '<div class="card">'
+    + '<h2>🧠 内存日志（环形 · C# LoggerApiController）</h2>'
+    + '<div class="log-toolbar">'
+    + '<select id="ring-type" class="log-sel">' + tOpts + '</select>'
+    + '<select id="ring-size" class="log-sel">' + sOpts + '</select>'
+    + '<button class="btn btn-secondary btn-sm" id="ring-refresh">刷新</button>'
+    + '<button class="btn btn-secondary btn-sm" id="ring-clear">清空</button>'
+    + '<span class="log-meta">第 ' + (j.page || 1) + '/' + pages + ' 页 · 命中 ' + (j.count || 0) + ' 条 · 缓冲 ' + ringState.buffered + ' 条</span>'
+    + '</div>'
+    + '<div class="log-toolbar">'
+    + '<span class="log-meta">日志级别</span><select id="ring-lv" class="log-sel">' + lOpts + '</select>'
+    + '<span class="log-meta">缓冲条数</span><input id="ring-cfgsize" class="log-sel" style="width:90px" value="' + esc(String(ringState.cfgSize)) + '">'
+    + '<button class="btn btn-primary btn-sm" id="ring-save">保存</button>'
+    + '<button class="btn btn-secondary btn-sm" id="ring-prev">上一页</button>'
+    + '<button class="btn btn-secondary btn-sm" id="ring-next">下一页</button>'
+    + '</div>'
+    + (rows ? '<table class="csl-table ring-table"><thead><tr><th style="width:90px">级别</th><th style="width:170px">时间</th><th>内容</th></tr></thead><tbody>' + rows + '</tbody></table>'
+      : '<div class="log-meta">（内存缓冲为空：没有达到当前级别的日志，或已被清空）</div>')
+    + '</div>';
+  const ty = $('ring-type');
+  if (ty) ty.onchange = () => { ringState.type = Number(ty.value); ringState.page = 1; loadRingLogs(); };
+  const sz = $('ring-size');
+  if (sz) sz.onchange = () => { ringState.size = Number(sz.value) || 20; ringState.page = 1; loadRingLogs(); };
+  const rf = $('ring-refresh');
+  if (rf) rf.onclick = () => loadRingLogs();
+  const cl = $('ring-clear');
+  if (cl) cl.onclick = async () => {
+    if (!await dlgConfirm('清空内存日志？', '只是清掉内存环形缓冲，磁盘上的 Log/ 文件不受影响。')) return;
+    const r = await api('/api/logger/clear', { method: 'POST', body: '{}' });
+    if (!r || r.ok === false) { toast('清空失败：' + ((r && r.error) || '未知原因'), 'error'); return; }
+    ringState.page = 1;
+    loadRingLogs();
+  };
+  const lv = $('ring-lv');
+  if (lv) lv.onchange = () => { ringState.level = Number(lv.value); };
+  const sv = $('ring-save');
+  if (sv) sv.onclick = async () => {
+    const size = Number(($('ring-cfgsize') || {}).value) || 0;
+    const r = await api('/api/logger/config', { method: 'POST', body: JSON.stringify({ logger_type: ringState.level, size: size }) });
+    if (!r || r.ok === false) { toast('保存失败：' + ((r && r.error) || '未知原因'), 'error'); return; }
+    toast('日志设置已保存（级别 ' + (RING_TYPES[ringState.level + 1] || ['', '?'])[1] + '，缓冲 ' + r.size + ' 条）');
+    loadRingLogs();
+  };
+  const pv = $('ring-prev');
+  if (pv) pv.onclick = () => { if (ringState.page > 1) { ringState.page--; loadRingLogs(); } };
+  const nx = $('ring-next');
+  if (nx) nx.onclick = () => { if (ringState.page < pages) { ringState.page++; loadRingLogs(); } };
 }
 function toggleTheme() {
   const cur = document.documentElement.classList.contains('light') ? 'light' : 'dark';

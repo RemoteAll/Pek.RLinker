@@ -134,6 +134,14 @@ pub struct AgentConfig {
     /// 禁用 NAT（第 149 步；C# `TuntapSwitch.DisableNat = 32`）：true → `SetNat` 不启目标代理（`LinkerDstProxy`）
     #[serde(default)]
     pub vnet_disable_nat: bool,
+    /// 日志级别（第 150 步；C# `ConfigCommonInfo.LoggerType` = `LoggerTypes` 数值 0~4）。
+    /// **-1 = 未设置**：按环境变量 `RUST_LOG` / 默认 Info 推导（dhrust `level_from_env()`）；
+    /// ★ 偏差：C# 默认 Release=WARNING、Debug=DEBUG，这里默认 Info。
+    #[serde(default = "default_logger_type")]
+    pub log_level: i32,
+    /// 内存环形日志条数上限（第 150 步；C# `ConfigCommonInfo.LoggerSize`，默认 100）
+    #[serde(default = "default_logger_size")]
+    pub log_size: usize,
 }
 
 /// 本机 LAN 配置项（第 149 步；对应 C# `TuntapLanInfo` 的 `IP/PrefixLength/Disabled/MapIP/MapPrefixLength/Remark`）。
@@ -180,6 +188,14 @@ impl VnetLanCfg {
 
 fn default_true() -> bool {
     true
+}
+/// 日志级别未设置（→ 按 `RUST_LOG` / 默认 Info 推导）
+fn default_logger_type() -> i32 {
+    -1
+}
+/// C# `ConfigCommonInfo.LoggerSize` 默认 100
+fn default_logger_size() -> usize {
+    rlinker_core::logger_ring::DEFAULT_LOGGER_SIZE
 }
 fn default_upgrade_interval() -> u64 {
     1800
@@ -2258,6 +2274,8 @@ const RESIGN_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_sec
 
 pub struct AppState {
     pub config: Mutex<AgentConfig>,
+    /// 内存环形日志（第 150 步；C# `linker.messenger.logger`：`LoggerApiController.loggers` + `ILoggerStore`）
+    pub logger: Arc<crate::logger::LoggerStore>,
     /// 面板账号会话（C# 只有共享口令 `ApiPassword`；账号体系是生态增强，
     /// 复用 `dhrust::net::panel::PanelSession`：登录→会话令牌、登录限流、会话落盘）
     pub panel: Arc<dhrust::net::panel::PanelSession>,
@@ -3999,6 +4017,149 @@ where
             "count": lines.len(),
             "lines": lines,
             "files": files_json,
+        });
+        return respond_json(&mut stream, 200, &body.to_string()).await;
+    }
+    // ---- 内存环形日志（第 150 步；C# `linker.messenger.logger.LoggerApiController` 的 4 个入口）----
+    // `Get`：Type >= 0 过滤 → Time 降序 → Skip((Page-1)*Size).Take(Size)
+    if method == "GET" && path == "/api/logger/get" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let page = query_param(query, "page")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1);
+        let size = query_param(query, "size")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(20)
+            .clamp(1, 1000);
+        let type_filter = query_param(query, "type")
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(-1);
+        let p = state.logger.page(page, size, type_filter);
+        let list: Vec<serde_json::Value> = p
+            .list
+            .iter()
+            .map(|e| {
+                serde_json::json!({
+                    "type": e.level,
+                    "time": e.time,
+                    "content": e.content,
+                })
+            })
+            .collect();
+        let body = serde_json::json!({
+            "ok": true,
+            "page": p.page,
+            "size": p.size,
+            "type": p.type_,
+            "count": p.count,
+            "list": list,
+        });
+        return respond_json(&mut stream, 200, &body.to_string()).await;
+    }
+    // `Clear`：清空内存缓冲
+    if method == "POST" && path == "/api/logger/clear" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        state.logger.clear();
+        return respond_json(&mut stream, 200, r#"{"ok":true}"#).await;
+    }
+    // `GetConfig`：`LoggerSetParamInfo{ LoggerType, Size }`
+    if method == "GET" && path == "/api/logger/config" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let body = serde_json::json!({
+            "ok": true,
+            "logger_type": state.logger.logger_type(),
+            "size": state.logger.size(),
+            "buffered": state.logger.len(),
+        });
+        return respond_json(&mut stream, 200, &body.to_string()).await;
+    }
+    // `SetConfig`：`SetLevel` + `SetSize` + `Confirm`（这里 Confirm = 写回 `rlinker-agent.config.json`）
+    if method == "POST" && path == "/api/logger/config" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v = match serde_json::from_str::<serde_json::Value>(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &serde_json::json!({"ok": false, "error": format!("请求体不是 JSON：{e}")})
+                        .to_string(),
+                )
+                .await;
+            }
+        };
+        let new_type = v
+            .get("logger_type")
+            .or_else(|| v.get("loggerType"))
+            .and_then(|x| x.as_i64());
+        let new_size = v.get("size").and_then(|x| x.as_i64());
+        if new_type.is_none() && new_size.is_none() {
+            return respond_json(
+                &mut stream,
+                400,
+                r#"{"ok":false,"error":"缺少 logger_type / size"}"#,
+            )
+            .await;
+        }
+        if let Some(t) = new_type {
+            let t = (t as i32).clamp(0, 4);
+            state.logger.set_logger_type(t);
+            state.config.lock().unwrap().log_level = t;
+        }
+        if let Some(s) = new_size {
+            let s = s.clamp(0, 100_000) as usize;
+            state.logger.set_size(s);
+            state.config.lock().unwrap().log_size = s;
+        }
+        // C# `loggerStore.Confirm()`：落盘（这里 = 写回 exe 同目录的 `rlinker-agent.config.json`）
+        let saved = {
+            let cfg = state.config.lock().unwrap().clone();
+            save_agent_config(&cfg)
+        };
+        let body = serde_json::json!({
+            "ok": true,
+            "logger_type": state.logger.logger_type(),
+            "size": state.logger.size(),
+            "saved": saved,
+        });
+        return respond_json(&mut stream, 200, &body.to_string()).await;
+    }
+    // ---- 远程应用清单（第 150 步；C# `linker.messenger.rapp.RemoteAppTransfer.Get()`，读注册表）----
+    // ★ C# 侧该模块没有任何调用方（无信令 id / 无 HTTP 入口），这里按模块 1:1 提供只读查询。
+    if method == "GET" && path == "/api/rapp" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let list = crate::rapp::get();
+        let items: Vec<serde_json::Value> = list
+            .iter()
+            .map(|a| {
+                // C# `RemoteAppInfo` 的 PascalCase 字段（与 C# JSON 序列化同名）
+                serde_json::json!({
+                    "Name": a.name,
+                    "Path": a.path,
+                    "IconPath": a.icon_path,
+                    "IconIndex": a.icon_index,
+                    "VPath": a.v_path,
+                    "ShowInTSWA": a.show_in_tswa,
+                    "CommandLineSetting": a.command_line_setting,
+                })
+            })
+            .collect();
+        let body = serde_json::json!({
+            "ok": true,
+            "path": rlinker_core::rapp::RAPP_REG_PATH,
+            "count": items.len(),
+            "list": items,
         });
         return respond_json(&mut stream, 200, &body.to_string()).await;
     }

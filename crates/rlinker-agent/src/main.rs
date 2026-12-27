@@ -4,6 +4,8 @@
 //! 同时启动 Web 配置面板（HTTP）供浏览器 / Tauri / 手机端统一配置。
 
 mod auto_upgrade;
+mod logger;
+mod rapp;
 mod tunnel_direct;
 mod updater;
 mod web;
@@ -83,6 +85,10 @@ fn parse_args() -> AgentConfig {
         vnet_lans: Vec::new(),
         // 禁用 NAT（第 149 步；C# `TuntapSwitch.DisableNat`）：默认关（开着跑 `SetNat`）
         vnet_disable_nat: false,
+        // 日志级别（第 150 步；C# `ConfigCommonInfo.LoggerType`）：-1 = 未设置（按 `RUST_LOG`/默认 Info）
+        log_level: -1,
+        // 内存环形日志条数上限（第 150 步；C# `LoggerSize` 默认 100）
+        log_size: rlinker_core::logger_ring::DEFAULT_LOGGER_SIZE,
     };
     // 运行期配置（面板「保存配置」写的 `rlinker-agent.config.json`，exe 同目录）：
     // 先读文件作默认，下面的命令行参数再覆盖（对齐 C# 启动时读配置 + 命令行优先）。
@@ -339,8 +345,14 @@ fn staragent_cli() -> Option<i32> {
 async fn main() -> anyhow::Result<()> {
     // 日志：走项目自己的 `dhrust::logs`（控制台 + `Log/` 按天文件，`log` 门面桥接；级别 `RUST_LOG`，默认 Info）
     // —— 与其它 Rust 项目同一套（2026-12-04 规范）；不再用 env_logger，也不照 C# `LoggerHelper` 的级别处理。
+    // 第 150 步：在既有两路输出之外再挂一路**内存环形**（C# `linker.messenger.logger`：
+    // `LoggerApiController` 的 `loggers` 列表 + `ILoggerStore{LoggerType,LoggerSize}`），给 `/api/logger/*` 用。
     let log_base = web::agent_base_dir();
-    dhrust::logs::bridge::init(log_base.join("Log"), true, dhrust::logs::level_from_env());
+    let logger_store = logger::LoggerStore::new(
+        logger::logger_type_of(dhrust::logs::level_from_env()),
+        rlinker_core::logger_ring::DEFAULT_LOGGER_SIZE,
+    );
+    logger::init(log_base.join("Log"), logger_store.clone());
     // 升级交接的「重启助手」（`dhrust::upgrade::handoff` 在 Windows 拉起）：
     // `--restart-helper <旧PID> [原参数…]` → 等旧进程退出后以原参数拉起新版本并退出。必须先于一切业务处理。
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
@@ -366,6 +378,11 @@ async fn main() -> anyhow::Result<()> {
     // 统一锚在**部署根**（影子目录模式下也是真实部署根，`dhrust::io::app_base_dir`）。
     let _ = std::env::set_current_dir(web::agent_base_dir());
     let mut config = parse_args();
+    // 第 150 步：配置里的日志级别/条数覆盖启动默认值（`log_level = -1` = 保留 `RUST_LOG`/默认推导）
+    if config.log_level >= 0 {
+        logger_store.set_logger_type(config.log_level);
+    }
+    logger_store.set_size(config.log_size);
     // 自升级（不依赖星尘）：把新版 exe 丢进 `{部署根}/Upgrade/` 即自动自检→替换→重启
     {
         let bin = std::env::current_exe()
@@ -556,6 +573,7 @@ async fn main() -> anyhow::Result<()> {
     );
     let state = Arc::new(AppState {
         config: Mutex::new(config.clone()),
+        logger: logger_store.clone(),
         // C# `IRelayClientStore`（`DefaultNodeId` / `DefaultProtocol`）：
         // 持久化在 `rlinker-agent.config.json`，启动时从配置载入
         relay_default: Mutex::new((
