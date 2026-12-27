@@ -4026,6 +4026,54 @@ where
             }
         }
     }
+    if method == "POST" && path == "/api/config/get" {
+        // 第 160 步：C# `ConfigApiController.Get`（`:39-52`）——
+        // `{HashCode, HashCode1}` → 对得上的段回 `null`（客户端保留旧值），否则回该段；同时回最新的两个版本号
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value =
+            serde_json::from_str(body.as_str()).unwrap_or(serde_json::Value::Null);
+        let hash = v
+            .get("HashCode")
+            .or_else(|| v.get("hash_code"))
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        let hash1 = v
+            .get("HashCode1")
+            .or_else(|| v.get("hash_code1"))
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        let ver = config_data_version();
+        let ver1 = running_data_version();
+        let eq = hash == ver;
+        let eq1 = hash1 == ver1;
+        let cfg = state.config.lock().unwrap().clone();
+        let cfg_json = serde_json::to_value(&cfg).unwrap_or(serde_json::Value::Null);
+        let running = serde_json::json!({
+            // C# `RunningConfigInfo`（`forward\Config.cs` / `firewall\Config.cs` / `socks5\Config.cs`）
+            "Forwards": cfg.forward_items,
+            "Firewall": {"State": cfg.firewall_state},
+            "Socks5": {"Port": cfg.socks5_port},
+        });
+        let list = serde_json::json!({
+            "Common": if eq { serde_json::Value::Null } else { serde_json::json!({"Install": cfg.install, "Modes": cfg.modes}) },
+            // ★ 偏差：C# `Client` 是 `ConfigClientInfo`（PascalCase 分子段）；这里是扁平 `AgentConfig`（snake_case）
+            "Client": if eq { serde_json::Value::Null } else { cfg_json },
+            // ★ 偏差：C# `config.Data.Server` 是服务端段；本项目 agent 无 server 段 → 恒 null
+            "Server": serde_json::Value::Null,
+            "Running": if eq1 { serde_json::Value::Null } else { running },
+        });
+        log::debug!(
+            "配置增量拉取（Get）：入参 HashCode={hash} HashCode1={hash1} → 现版本 {ver}/{ver1}（eq={eq} eq1={eq1}）"
+        );
+        let resp = serde_json::json!({
+            "List": list,
+            "HashCode": ver,
+            "HashCode1": ver1,
+        });
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
     if method == "GET" && path == "/api/config" {
         if !authorized(&headers, query, &state.token) {
             return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
@@ -9881,7 +9929,36 @@ pub(crate) fn save_agent_config(cfg: &AgentConfig) -> Result<std::path::PathBuf,
     let path = agent_config_path();
     let text = serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败：{e}"))?;
     std::fs::write(&path, text).map_err(|e| format!("写 {} 失败：{e}", path.display()))?;
+    // 第 160 步：C# `config.Data.Update()` —— 配置每写一次 `DataVersion`（`VersionManager`）+1
+    bump_config_data_version();
     Ok(path)
+}
+
+/// 第 160 步：C# `FileConfig.Data.DataVersion`（`VersionManager`，`linker.libs\VersionManager.cs`）。
+/// `ConfigApiController.Get` 用它做「自上次拉取后有没有变」的判别（`Eq(hash)` → 没变的那段回 `null`）。
+static CONFIG_DATA_VERSION: AtomicU64 = AtomicU64::new(1);
+/// 第 160 步：C# `RunningConfigInfo.DataVersion`（运行期段：forward / firewall / socks5 …）。
+static RUNNING_DATA_VERSION: AtomicU64 = AtomicU64::new(1);
+
+/// C# `VersionManager.Value`
+pub fn config_data_version() -> u64 {
+    CONFIG_DATA_VERSION.load(Ordering::Relaxed)
+}
+pub fn running_data_version() -> u64 {
+    RUNNING_DATA_VERSION.load(Ordering::Relaxed)
+}
+fn bump_config_data_version() {
+    // C# `Increment`：`Interlocked.Increment` 超出 `ulong.MaxValue - ushort.MaxValue` 就回 1（这里同）
+    let prev = CONFIG_DATA_VERSION.fetch_add(1, Ordering::Relaxed);
+    if prev >= u64::MAX - u16::MAX as u64 {
+        CONFIG_DATA_VERSION.store(1, Ordering::Relaxed);
+    }
+}
+fn bump_running_data_version() {
+    let prev = RUNNING_DATA_VERSION.fetch_add(1, Ordering::Relaxed);
+    if prev >= u64::MAX - u16::MAX as u64 {
+        RUNNING_DATA_VERSION.store(1, Ordering::Relaxed);
+    }
 }
 
 /// 第 157 步：C# `ConfigApiController.GetConfig` 里用到的「本机客户端配置」快照
@@ -10223,6 +10300,8 @@ pub fn flush_subsystems(state: &AppState) -> bool {
     };
     match save_agent_config(&snapshot) {
         Ok(path) => {
+            // 第 160 步：子系统的落盘字段就是 C# 的「运行期段」（`RunningConfigInfo`：Forwards/Firewall/Socks5）→ 运行期版本 +1
+            bump_running_data_version();
             log::debug!("子系统配置已落盘：{}", path.display());
             true
         }
@@ -10681,6 +10760,22 @@ mod tests {
             vn.dst_map.get_real_dst(Ipv4Addr::new(192, 168, 1, 9)),
             Ipv4Addr::new(192, 168, 1, 9)
         );
+    }
+
+    /// 第 160 步：C# `VersionManager`（`linker.libs\VersionManager.cs`）—— 配置/运行期各一个单调计数，
+    /// `Eq(hash)` 就是 `hash == 当前值`（`ConfigApiController.Get` 的增量判别靠它）。
+    #[test]
+    fn data_version_counters_bump_monotonically() {
+        let c0 = config_data_version();
+        let r0 = running_data_version();
+        bump_config_data_version();
+        assert_eq!(config_data_version(), c0 + 1, "配置版本 +1");
+        assert_eq!(running_data_version(), r0, "只动配置版本，运行期版本不变");
+        bump_running_data_version();
+        assert_eq!(running_data_version(), r0 + 1, "运行期版本 +1");
+        // `Eq(hash)` 语义：等于当前值才算「没变」
+        assert_eq!(config_data_version() == c0, false);
+        assert_eq!(config_data_version() == c0 + 1, true);
     }
 
     /// 第 156 步：子系统配置统一落盘 —— 旧配置缺字段回落 C# 默认值；写→读字段不丢。
