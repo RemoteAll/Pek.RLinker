@@ -142,6 +142,50 @@ pub struct AgentConfig {
     /// 内存环形日志条数上限（第 150 步；C# `ConfigCommonInfo.LoggerSize`，默认 100）
     #[serde(default = "default_logger_size")]
     pub log_size: usize,
+    // ==================== 第 156 步：子系统配置统一落盘 ====================
+    // C# 这些分别落在 LiteDB 的集合（`configs/db.db`：`forward`/`firewall`/`wakeup`/`plan`）
+    // 或 `configs/client.json`（`AccessBits`/`FullAccess`/`CApi.ApiPassword`/`Socks5.Port`/`Action.Arg`）；
+    // 本项目统一并进 `rlinker-agent.config.json`（**文件格式不互通**，偏差已登记）。
+    /// C# `ForwardClientStore`（LiteDB `forward`）：端口转发项（2403~2412）。
+    #[serde(default)]
+    pub forward_items: Vec<rlinker_core::forward_signal::ForwardItemInfo>,
+    /// C# `FirewallClientStore`（LiteDB `firewall`）：防火墙规则。
+    #[serde(default)]
+    pub firewall_rules: Vec<rlinker_core::firewall_signal::FirewallRuleInfo>,
+    /// C# `RunningConfigInfo.Firewall.State`（`LinkerFirewallState`，默认 1 = Disabled 恒放行）。
+    #[serde(default = "default_firewall_state")]
+    pub firewall_state: i32,
+    /// C# `WakeupClientStore`（LiteDB `wakeup`）：唤醒项（WOL/COM/HID）。
+    #[serde(default)]
+    pub wakeups: Vec<rlinker_core::wakeup_signal::WakeupInfo>,
+    /// C# `PlanStore`（LiteDB `plan`）：计划任务。
+    #[serde(default)]
+    pub plans: Vec<rlinker_core::plan_signal::PlanInfo>,
+    /// C# `client.Action.Arg`（`ActionClientStore.SetActionDynamicArg`）：动作动态参数。
+    #[serde(default)]
+    pub action_arg: String,
+    /// C# `Socks5ConfigInfo.Port`（`socks5/Config.cs:11`，默认 **1805**）。
+    #[serde(default = "default_socks5_port")]
+    pub socks5_port: i32,
+    /// C# `ConfigClientInfo.FullAccess`（`api/Config.cs`，默认 `true`）。
+    #[serde(default = "default_true")]
+    pub access_full: bool,
+    /// C# `ConfigClientInfo.AccessBits`（`BitArray`；本项目存 `{len, words}`）。
+    #[serde(default)]
+    pub access_bits: Option<rlinker_core::access_signal::BitArrayWire>,
+    /// C# `ApiClientInfo.ApiPassword`（`ApiStore.SetApiPassword`；空 = 未设置）。
+    #[serde(default)]
+    pub api_password: String,
+}
+
+/// C# `LinkerFirewallState.Disabled`（= 1；默认恒放行）
+fn default_firewall_state() -> i32 {
+    1
+}
+
+/// C# `Socks5ConfigInfo.Port` 默认 1805
+fn default_socks5_port() -> i32 {
+    1805
 }
 
 /// 本机 LAN 配置项（第 149 步；对应 C# `TuntapLanInfo` 的 `IP/PrefixLength/Disabled/MapIP/MapPrefixLength/Remark`）。
@@ -2689,10 +2733,16 @@ impl AppState {
                 x.group_id = info.group_id.clone();
             }
             // C# `UpdateMany` 匹配 0 行时什么都不做（仍返回 true）
+            drop(g);
+            // 第 156 步：改了字段也落盘
+            flush_subsystems(self);
             return true;
         }
         info.id = g.iter().map(|c| c.id).max().unwrap_or(0) + 1;
         g.push(info);
+        drop(g);
+        // 第 156 步：端口转发项落盘（C# `ForwardClientStore.Add` → `liteCollection.Insert`）
+        flush_subsystems(self);
         true
     }
 
@@ -2970,6 +3020,8 @@ impl AppState {
         let old_port = *self.socks5_port.lock().unwrap();
         *self.socks5_port.lock().unwrap() = info.port;
         *self.socks5_lans.lock().unwrap() = info.lans.clone();
+        // 第 156 步：`Socks5.Port` 落盘
+        flush_subsystems(self);
         let running = self.socks5_running.load(Ordering::Relaxed);
         let listening = (1..=65535).contains(&info.port)
             && self
@@ -7091,12 +7143,16 @@ where
         let my_id = state.config.lock().unwrap().machine_id.clone();
         let plan_id_for_resp;
         let ok = if target.is_empty() || target == my_id {
-            let mut g = state.plans.lock().unwrap();
-            if plan.id <= 0 {
-                plan.id = g.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+            {
+                let mut g = state.plans.lock().unwrap();
+                if plan.id <= 0 {
+                    plan.id = g.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+                }
+                plan_id_for_resp = plan.id;
+                g.push(plan);
             }
-            plan_id_for_resp = plan.id;
-            g.push(plan);
+            // 第 156 步：子系统配置立即落盘（C# `PlanStore.Add` → `liteCollection.Insert`）
+            flush_subsystems(&state);
             true
         } else {
             plan_id_for_resp = plan.id;
@@ -7131,10 +7187,16 @@ where
         let plan_id = v.get("plan_id").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
         let my_id = state.config.lock().unwrap().machine_id.clone();
         let ok = if target.is_empty() || target == my_id {
-            let mut g = state.plans.lock().unwrap();
-            let before = g.len();
-            g.retain(|p| p.id != plan_id);
-            g.len() != before
+            let changed = {
+                let mut g = state.plans.lock().unwrap();
+                let before = g.len();
+                g.retain(|p| p.id != plan_id);
+                g.len() != before
+            };
+            if changed {
+                flush_subsystems(&state);
+            }
+            changed
         } else {
             match state.get_transfer() {
                 Some(t) => t.signal.plan_remove_forward(&target, plan_id).await,
@@ -7200,6 +7262,7 @@ where
         let my_id = state.config.lock().unwrap().machine_id.clone();
         let ok = if key.is_empty() || key == my_id {
             *state.action_arg.lock().unwrap() = value;
+            flush_subsystems(&state);
             true
         } else {
             match state.get_transfer() {
@@ -7769,6 +7832,8 @@ where
                 false
             } else {
                 *state.api_password.lock().unwrap() = Some(password);
+                // 第 156 步：`CApi.ApiPassword` 落盘
+                flush_subsystems(&state);
                 true
             }
         } else {
@@ -7857,10 +7922,16 @@ where
         let id = v.get("Id").or_else(|| v.get("id")).and_then(|x| x.as_i64()).unwrap_or(0) as i32;
         let my_id = state.config.lock().unwrap().machine_id.clone();
         let ok = if target.is_empty() || target == my_id {
-            let mut g = state.forward_items.lock().unwrap();
-            let before = g.len();
-            g.retain(|f| f.id != id as i64);
-            g.len() != before
+            let changed = {
+                let mut g = state.forward_items.lock().unwrap();
+                let before = g.len();
+                g.retain(|f| f.id != id as i64);
+                g.len() != before
+            };
+            if changed {
+                flush_subsystems(&state);
+            }
+            changed
         } else {
             match state.get_transfer() {
                 Some(t) => t.signal.forward_remove_forward(&target, id).await,
@@ -8019,6 +8090,7 @@ where
         let my_id = state.config.lock().unwrap().machine_id.clone();
         let ok = if target.is_empty() || target == my_id {
             state.wakeups.lock().unwrap().push(info.clone());
+            flush_subsystems(&state);
             true
         } else {
             match state.get_transfer() {
@@ -8048,10 +8120,16 @@ where
         let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
         let my_id = state.config.lock().unwrap().machine_id.clone();
         let ok = if target.is_empty() || target == my_id {
-            let mut g = state.wakeups.lock().unwrap();
-            let before = g.len();
-            g.retain(|w| w.id != id);
-            g.len() != before
+            let changed = {
+                let mut g = state.wakeups.lock().unwrap();
+                let before = g.len();
+                g.retain(|w| w.id != id);
+                g.len() != before
+            };
+            if changed {
+                flush_subsystems(&state);
+            }
+            changed
         } else {
             match state.get_transfer() {
                 Some(t) => t.signal.wakeup_remove_forward(&target, &id).await,
@@ -8251,6 +8329,9 @@ pub fn firewall_rebuild_rules(state: &AppState) {
     let mut fw = state.firewall.lock().unwrap();
     fw.build_rules(&rules);
     fw.set_state(st);
+    drop(fw);
+    // 第 156 步：规则/状态一变就落盘（`Add`/`Remove`/`State` 三个入口的公共后续）
+    flush_subsystems(state);
     log::info!(
         "防火墙规则引擎重建：{} 条规则，state={st}（0=Enabled / 1=Disabled）",
         rules.len()
@@ -9336,6 +9417,124 @@ pub(crate) fn save_agent_config(cfg: &AgentConfig) -> Result<std::path::PathBuf,
     Ok(path)
 }
 
+/// C# 各 `*ClientStore` 里「运行时状态 = 落盘数据」的子系统（第 156 步）：
+/// 启动时从 `AgentConfig` 灌进运行时（C# 构造时 `liteCollection.FindAll()` / `config.Data.Client.X`），
+/// 变更后写回配置并落盘（C# 每次 `Insert/Update/UpdateMany` + `runningConfig.Data.Update()`）。
+///
+/// 覆盖：`forward_items`（LiteDB `forward`）、`firewall_rules`+`firewall_state`（LiteDB `firewall` +
+/// `RunningConfigInfo.Firewall.State`）、`wakeups`（LiteDB `wakeup`）、`plans`（LiteDB `plan`）、
+/// `action_arg`（`client.Action.Arg`）、`socks5_port`（`Socks5.Port`）、
+/// `access_bits`+`access_full`（`AccessStore`）、`api_password`（`CApi.ApiPassword`）。
+pub fn load_subsystems(state: &AppState) {
+    use std::sync::atomic::Ordering;
+    let c = state.config.lock().unwrap().clone();
+    *state.forward_items.lock().unwrap() = c.forward_items.clone();
+    *state.firewall_rules.lock().unwrap() = c.firewall_rules.clone();
+    state.firewall_state.store(c.firewall_state, Ordering::Relaxed);
+    *state.wakeups.lock().unwrap() = c.wakeups.clone();
+    *state.plans.lock().unwrap() = c.plans.clone();
+    *state.action_arg.lock().unwrap() = c.action_arg.clone();
+    *state.socks5_port.lock().unwrap() = c.socks5_port;
+    state.access_full.store(c.access_full, Ordering::Relaxed);
+    *state.access_bits.lock().unwrap() = c.access_bits.clone();
+    *state.api_password.lock().unwrap() = if c.api_password.is_empty() {
+        None
+    } else {
+        Some(c.api_password.clone())
+    };
+    // C# `FirewallTransfer` 起手就把规则灌进引擎（`linkerFirewall.BuildRules` + `SetState`）
+    firewall_rebuild_rules(state);
+    log::info!(
+        "子系统配置已载入：forward_items={} firewall_rules={} state={} wakeups={} plans={} socks5_port={}",
+        c.forward_items.len(),
+        c.firewall_rules.len(),
+        c.firewall_state,
+        c.wakeups.len(),
+        c.plans.len(),
+        c.socks5_port
+    );
+}
+
+/// 把运行时子系统状态写回 `AgentConfig` 并落盘；**没有变化时立即返回 `false`、不写盘**
+/// （每 5s 由 `spawn_subsystem_persist` 兜底调用，HTTP 端点变更后也会直接调一次）。
+pub fn flush_subsystems(state: &AppState) -> bool {
+    use std::sync::atomic::Ordering;
+    // 先把运行时的值取出来（各自短暂上锁，**不在持有它们时**去拿 `config` 锁）
+    let forward_items = state.forward_items.lock().unwrap().clone();
+    let firewall_rules = state.firewall_rules.lock().unwrap().clone();
+    let firewall_state = state.firewall_state.load(Ordering::Relaxed);
+    let wakeups = state.wakeups.lock().unwrap().clone();
+    let plans = state.plans.lock().unwrap().clone();
+    let action_arg = state.action_arg.lock().unwrap().clone();
+    let socks5_port = *state.socks5_port.lock().unwrap();
+    let access_full = state.access_full.load(Ordering::Relaxed);
+    let access_bits = state.access_bits.lock().unwrap().clone();
+    let api_password = state
+        .api_password
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_default();
+
+    let snapshot = {
+        let mut c = state.config.lock().unwrap();
+        if c.forward_items == forward_items
+            && c.firewall_rules == firewall_rules
+            && c.firewall_state == firewall_state
+            && c.wakeups == wakeups
+            && c.plans == plans
+            && c.action_arg == action_arg
+            && c.socks5_port == socks5_port
+            && c.access_full == access_full
+            && c.access_bits == access_bits
+            && c.api_password == api_password
+        {
+            return false;
+        }
+        c.forward_items = forward_items;
+        c.firewall_rules = firewall_rules;
+        c.firewall_state = firewall_state;
+        c.wakeups = wakeups;
+        c.plans = plans;
+        c.action_arg = action_arg;
+        c.socks5_port = socks5_port;
+        c.access_full = access_full;
+        c.access_bits = access_bits;
+        c.api_password = api_password;
+        c.clone()
+    };
+    match save_agent_config(&snapshot) {
+        Ok(path) => {
+            log::debug!("子系统配置已落盘：{}", path.display());
+            true
+        }
+        Err(e) => {
+            // 失败也要说清三要素：做什么 / 为什么 / 关键上下文
+            log::warn!(
+                "保存子系统配置失败（forward_items={} firewall={} wakeups={} plans={}）：{e}",
+                snapshot.forward_items.len(),
+                snapshot.firewall_rules.len(),
+                snapshot.wakeups.len(),
+                snapshot.plans.len()
+            );
+            false
+        }
+    }
+}
+
+/// 第 156 步：5s 一次的兜底落盘（只在真的变了才写盘）—— 覆盖没走 HTTP 端点的变更路径
+/// （信令事件 `ForwardNotify`/`WakeupNotify`/`PlanAdd`/`AccessBitsUpdate` 等，C# 那边是直接写库）。
+/// 每轮只做**内存比对**，无磁盘读、无网络；没变化时不写盘。
+pub fn spawn_subsystem_persist(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        loop {
+            tick.tick().await;
+            flush_subsystems(&state);
+        }
+    });
+}
+
 fn authorized(headers: &str, query: &str, token: &str) -> bool {
     if token.is_empty() {
         return true;
@@ -9764,5 +9963,96 @@ mod tests {
             vn.dst_map.get_real_dst(Ipv4Addr::new(192, 168, 1, 9)),
             Ipv4Addr::new(192, 168, 1, 9)
         );
+    }
+
+    /// 第 156 步：子系统配置统一落盘 —— 旧配置缺字段回落 C# 默认值；写→读字段不丢。
+    #[test]
+    fn agent_config_subsystem_fields_roundtrip() {
+        // 旧配置（只有 5 个必填字段）→ 新字段回落默认
+        let old = r#"{"machine_id":"","server_host":"127.0.0.1","control_port":61802,
+            "beacon_port":61803,"web_port":61804}"#;
+        let c: AgentConfig = serde_json::from_str(old).expect("旧配置应能解析");
+        assert!(c.forward_items.is_empty());
+        assert!(c.firewall_rules.is_empty());
+        assert_eq!(c.firewall_state, 1, "C# `LinkerFirewallState.Disabled` = 1（恒放行）");
+        assert!(c.wakeups.is_empty());
+        assert!(c.plans.is_empty());
+        assert_eq!(c.action_arg, "");
+        assert_eq!(c.socks5_port, 1805, "C# `Socks5ConfigInfo.Port` 默认 1805");
+        assert!(c.access_full, "C# `ConfigClientInfo.FullAccess` 默认 true");
+        assert!(c.access_bits.is_none());
+        assert_eq!(c.api_password, "");
+
+        // 写→读：四张表 + 标量字段逐项比对
+        let mut c = c;
+        c.forward_items.push(rlinker_core::forward_signal::ForwardItemInfo {
+            id: 7,
+            name: "rdp".into(),
+            machine_id: "NODE-B".into(),
+            group_id: "default".into(),
+            machine_name: "B".into(),
+            bind_ip_address: Some([0, 0, 0, 0]),
+            port: 3389,
+            target_ep: Some(([192, 168, 1, 9], 3389)),
+            started: true,
+            buffer_size: 3,
+            msg: String::new(),
+            target_msg: String::new(),
+        });
+        c.firewall_rules.push(rlinker_core::firewall_signal::FirewallRuleInfo {
+            id: "r1".into(),
+            src_id: "NODE-A".into(),
+            src_name: "A".into(),
+            group_id: "default".into(),
+            dst_cidr: "10.18.18.0/24".into(),
+            dst_port: "80".into(),
+            protocol: rlinker_core::firewall_signal::FIREWALL_PROTOCOL_TCP,
+            action: 1,
+            disabled: false,
+            order_by: 1,
+            remark: "web".into(),
+        });
+        c.firewall_state = 0;
+        c.wakeups.push(rlinker_core::wakeup_signal::WakeupInfo {
+            id: "w1".into(),
+            kind: 1,
+            name: "pc".into(),
+            value: "00:11:22:33:44:55".into(),
+            content: String::new(),
+            remark: String::new(),
+            running: false,
+        });
+        c.plans.push(rlinker_core::plan_signal::PlanInfo {
+            id: 3,
+            category: "ping".into(),
+            key: "k".into(),
+            handle: "h".into(),
+            value: "v".into(),
+            disabled: false,
+            trigger_handle: "t".into(),
+            method: 1,
+            rule: "*/5 * * * *".into(),
+        });
+        c.action_arg = "arg-1".into();
+        c.socks5_port = 1806;
+        c.access_full = false;
+        c.access_bits = Some(rlinker_core::access_signal::BitArrayWire::from_bits(
+            66,
+            &[0, 1, 25],
+        ));
+        c.api_password = "pw".into();
+
+        let text = serde_json::to_string(&c).expect("序列化应成功");
+        let back: AgentConfig = serde_json::from_str(&text).expect("反序列化应成功");
+        assert_eq!(back.forward_items, c.forward_items);
+        assert_eq!(back.firewall_rules, c.firewall_rules);
+        assert_eq!(back.firewall_state, 0);
+        assert_eq!(back.wakeups, c.wakeups);
+        assert_eq!(back.plans, c.plans);
+        assert_eq!(back.action_arg, "arg-1");
+        assert_eq!(back.socks5_port, 1806);
+        assert!(!back.access_full);
+        assert_eq!(back.access_bits, c.access_bits);
+        assert_eq!(back.api_password, "pw");
     }
 }

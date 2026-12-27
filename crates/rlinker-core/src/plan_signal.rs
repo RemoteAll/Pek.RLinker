@@ -30,7 +30,8 @@ pub const PLAN_METHOD_CRON: u8 = 8;
 pub const PLAN_METHOD_TRIGGER: u8 = 16;
 
 /// 对应 C# `linker.messenger.plan.PlanInfo`（`PlanInfoFormatter`，9 成员）。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// 第 156 步：加 `serde` 派生（子系统配置落盘，`plans`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PlanInfo {
     pub id: i32,
     pub category: String,

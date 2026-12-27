@@ -33,7 +33,8 @@ pub const WAKEUP_TYPE_COM: u8 = 2;
 pub const WAKEUP_TYPE_HID: u8 = 4;
 
 /// 对应 C# `WakeupInfo`（7 成员）。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// 第 156 步：加 `serde` 派生（子系统配置落盘，`wakeups`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WakeupInfo {
     pub id: String,
     /// C# `WakeupType`（byte）

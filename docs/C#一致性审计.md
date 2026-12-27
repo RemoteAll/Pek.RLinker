@@ -135,8 +135,13 @@
       `/api/relay/syncdefault` 与 `ConfigSync "RelayDefault"` 均持久化（C# `RelayClientStore.SetDefault* + Confirm()`）；
       ★ 但 C# `OnlyNode` 唯一用途在 `ConfigApiController.GetConfig`（配置导出时决定 `Id` 是否新生成 / 是否带 `ApiPassword`），
       本项目**没有移植 C# 的配置导出接口**，所以这里只做了字段与持久化，行为层未接；
-    - C# 把 socks5 / forward / tunnel / tuntap / updater / wlist 各段配置都放在 `client.json` / `server.json`，
-      本项目这些配置项多数只在内存或各自 `/api/*` 端点，未统一进 `rlinker-*.config.json`；
+    - ~~C# 把 socks5 / forward / tunnel / tuntap / updater / wlist 各段配置都放在 `client.json` / `server.json`，
+      本项目这些配置项多数只在内存或各自 `/api/*` 端点，未统一进 `rlinker-*.config.json`~~ ✅ **第 156 步**（agent 侧）：
+      `AgentConfig` 增 `forward_items` / `firewall_rules` / `firewall_state` / `wakeups` / `plans` / `action_arg` / `socks5_port` /
+      `access_full` / `access_bits` / `api_password` + `load_subsystems` / `flush_subsystems` / `spawn_subsystem_persist`（5s 变化即写盘），
+      冒烟 `artifacts\s156-persist.ps1` → `SUBSYS156-OK`；★ 偏差：C# 是 LiteDB 集合 + `configs/*.json` 分文件，这里统一进
+      `rlinker-agent.config.json`（文件格式不互通）；`AccessBits` 存 `{len, words}`（C# JSON 是 bool 数组）；
+      信令事件驱动的变更最多 5s 后落盘（HTTP 端点立即）；**`tunnel`/`tuntap` 各段多数已在前面的步骤进配置（第 127~138 步），仍有零散段落只在内存**；
     - 服务端 `RelayServerNodeInfo` 其余属性（`Protocol/Connections/Bandwidth/DataEachMonth/DataRemain/Public/Url/Logo/DataMonth`）
       未做成面板可配（当前走转发消息 `2140/2141 Update` 与白名单）；`RelayServerNodeInfo.Url/Logo` 默认仍指 `linker.snltty.com`；
     - C# 的 `SignInClientGroupInfo.Id/Password` 在 Release 默认随机 Guid 并写盘；本项目 `group_id` 默认 `default`、`group_password` 默认空
@@ -261,7 +266,8 @@ C# 全仓实测：**53 处 `HasAccess(AccessValue.X)` + 22 处 `[Access(AccessVa
 ③ ~~服务端 `RelayServerNodeInfo` 其余属性面板可配 + `Url/Logo` 默认值~~ ✅ 第 154 步已完成
    （`relay_protocol/connections/bandwidth/data_each_month/data_remain/url/logo` 进 `rlinker-signal.config.json`、面板可改、热生效）；
    `group_id` 随机 Guid 与 `Servers[]` 数组 **口径决定：保持现状**（见 `docs/决策记录.md` 第 154 节，理由：默认同组互通 / 功能等价）；
-④ 子系统配置统一落盘（`ForwardItemInfo` / `FirewallRule` / `WakeupInfo` / `PlanInfo` 等 core DTO 需加 serde）；
+④ ~~子系统配置统一落盘（`ForwardItemInfo` / `FirewallRule` / `WakeupInfo` / `PlanInfo` 等 core DTO 需加 serde）~~ ✅ 第 156 步已完成
+   （core 5 个类型加 serde 派生；agent `AgentConfig` 10 个落盘字段 + `load_subsystems`/`flush_subsystems`/5s 兜底；冒烟 `SUBSYS156-OK`）；
 ⑤ 服务端 C# 其余 HTTP 控制器（relay/白名单/access…）的 HTTP 入口与配置导出接口（`ConfigApiController` 的 `Copy/Save/Export/ShareGroup/JoinGroup/Install` + `Export` 权限位 + `OnlyNode` 行为）；
 ⑥ ~~发现中继地址映射 `maps` 实际为空~~ ✅ 第 155 步已完成
    （`discovery_maps_from_lans` = C# `BuildMaps` + `prepare_address_maps` = C# `PrepareAddressMaps`，已传进 `DiscoveryRelay::start`）。

@@ -616,20 +616,27 @@ pub struct RelayInfo {
 }
 
 impl RelayInfo {
-    /// 序列化成 C# `ToJson()` 的形状：`{"NodeId":"N1","MasterId":"M","Node":"1.2.3.4:1802","Host":"h"}`。
+    /// 序列化成 C# `ToJson()` 的形状：`{"Host":"h","MasterId":"M","Node":"1.2.3.4:1802","NodeId":"N1"}`。
+    ///
+    /// ★ 第 156 步改：**不能依赖 `serde_json::Map` 的遍历顺序**。workspace 里别的 crate 开了
+    /// `serde_json/preserve_order`，`cargo test -p rlinker-core -p rlinker-agent` 这类联合构建下
+    /// feature 统一会让 `Map` 从 `BTreeMap`（键排序）变成 `IndexMap`（插入序），
+    /// 于是同一份代码「单测过、联编后输出顺序就变了」（第 156 步实测：单跑 core 212 ok，
+    /// 联合跑 `relay_info_json_matches_csharp_shape` 失败）。这里按 C# `System.Text.Json`
+    /// 的键排序（`Host`/`MasterId`/`Node`/`NodeId`）手工拼，值仍走 `serde_json::to_string` 保证转义。
     pub fn to_csharp_json(&self) -> String {
-        let mut m = serde_json::Map::new();
-        m.insert("NodeId".into(), serde_json::Value::String(self.node_id.clone()));
-        m.insert("MasterId".into(), serde_json::Value::String(self.master_id.clone()));
-        m.insert(
-            "Node".into(),
-            match &self.node {
-                Some(s) => serde_json::Value::String(s.clone()),
-                None => serde_json::Value::Null,
-            },
-        );
-        m.insert("Host".into(), serde_json::Value::String(self.host.clone()));
-        serde_json::Value::Object(m).to_string()
+        let q = |v: &str| serde_json::to_string(v).unwrap_or_else(|_| "\"\"".to_string());
+        let node = match &self.node {
+            Some(s) => q(s),
+            None => "null".to_string(),
+        };
+        format!(
+            r#"{{"Host":{},"MasterId":{},"Node":{},"NodeId":{}}}"#,
+            q(&self.host),
+            q(&self.master_id),
+            node,
+            q(&self.node_id)
+        )
     }
 
     /// C# `TransportRelay.GetEndpoint(relay)`（节点地址解析）：

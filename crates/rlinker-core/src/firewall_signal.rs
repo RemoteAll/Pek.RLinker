@@ -39,7 +39,8 @@ pub const FIREWALL_STATE_ENABLED: i32 = 0;
 pub const FIREWALL_STATE_DISABLED: i32 = 1;
 
 /// 对应 C# `FirewallRuleInfo`（11 个上线成员；C# 的 `Checked` 不在 formatter 里）。
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// 第 156 步：加 `serde` 派生（子系统配置落盘，`firewall_rules`）。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FirewallRuleInfo {
     pub id: String,
     pub src_id: String,

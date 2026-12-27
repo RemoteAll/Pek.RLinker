@@ -82,7 +82,8 @@ pub(crate) fn read_end_point(r: &mut MpReader) -> Result<Option<([u8; 4], u16)>,
 }
 
 /// 对应 C# `ForwardInfo`（12 个成员；C# 的 `Proxy` 不在序列化器里）。
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// 第 156 步：加 `serde` 派生（子系统配置落盘到 `rlinker-agent.config.json`，`forward_items`）。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ForwardItemInfo {
     pub id: i64,
     pub name: String,

@@ -190,7 +190,8 @@ pub fn has_access(full_access: bool, bits: Option<&BitArrayWire>, value: i32) ->
 }
 
 /// .NET `BitArray` 的线格式对应物（`len` + 有效 word；写时按 C# 的 4 倍字数补 0）。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// 第 156 步：加 `serde` 派生（C# `ConfigClientInfo.AccessBits` 落盘 → 这里存成 `{len, words}`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BitArrayWire {
     pub len: i32,
     /// 有效 word（`ceil(len/32)` 个）

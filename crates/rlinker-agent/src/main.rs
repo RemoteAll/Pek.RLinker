@@ -89,6 +89,19 @@ fn parse_args() -> AgentConfig {
         log_level: -1,
         // 内存环形日志条数上限（第 150 步；C# `LoggerSize` 默认 100）
         log_size: rlinker_core::logger_ring::DEFAULT_LOGGER_SIZE,
+        // 第 156 步：子系统配置统一落盘（默认空表 / C# 默认值；落盘以配置文件为准）
+        forward_items: Vec::new(),
+        firewall_rules: Vec::new(),
+        // C# `LinkerFirewallState.Disabled` = 1（默认恒放行）
+        firewall_state: 1,
+        wakeups: Vec::new(),
+        plans: Vec::new(),
+        action_arg: String::new(),
+        // C# `Socks5ConfigInfo.Port` 默认 1805
+        socks5_port: 1805,
+        access_full: true,
+        access_bits: None,
+        api_password: String::new(),
     };
     // 运行期配置（面板「保存配置」写的 `rlinker-agent.config.json`，exe 同目录）：
     // 先读文件作默认，下面的命令行参数再覆盖（对齐 C# 启动时读配置 + 命令行优先）。
@@ -664,6 +677,10 @@ async fn main() -> anyhow::Result<()> {
     state.spawn_vnet_rx();
     // 第 151 步：C# `logger\Entry.cs` 的 `UseLoggerClient` —— 没有 `AccessValue.LoggerLevel` 权限 → 级别强制 WARNING + 落盘
     web::apply_logger_access_guard(&state);
+    // 第 156 步：子系统配置统一落盘 —— 启动时从 `rlinker-agent.config.json` 灌回运行时
+    // （C# 各 `*ClientStore` 构造时 `FindAll()` / `config.Data.Client.X`），之后 5s 变化即写盘
+    web::load_subsystems(&state);
+    web::spawn_subsystem_persist(state.clone());
     // 客户端自动升级定时任务（登录成功后才会真正去查：任务内部看 `connected`）
     state.auto_upgrade.spawn(state.clone());
     // 默认组网（第 137 步）：把配置里的 `vnet_auto_connect` 套到 C# `TuntapSwitch.AutoConnect`（位 8）
@@ -1977,6 +1994,8 @@ async fn main() -> anyhow::Result<()> {
                         let before = g.len();
                         g.retain(|f| f.id != rid as i64);
                         log::info!("Forward Remove：id={rid}（删掉 {} 条）", before - g.len());
+                        drop(g);
+                        web::flush_subsystems(&state);
                     } else {
                         log::warn!("Forward Remove 载荷长度不足：{} 字节", payload.len());
                     }
@@ -2043,6 +2062,7 @@ async fn main() -> anyhow::Result<()> {
                     {
                         log::info!("Wakeup Add：id={} type={} name={:?}", info.id, info.kind, info.name);
                         state.wakeups.lock().unwrap().push(info);
+                        web::flush_subsystems(&state);
                     }
                 } else if id == rlinker_core::wakeup_signal::WAKEUP_REMOVE {
                     if let Ok(id_str) =
@@ -2052,6 +2072,8 @@ async fn main() -> anyhow::Result<()> {
                         let before = g.len();
                         g.retain(|w| w.id != id_str);
                         log::info!("Wakeup Remove：id={id_str}（删掉 {} 条）", before - g.len());
+                        drop(g);
+                        web::flush_subsystems(&state);
                     }
                 } else if id == rlinker_core::wakeup_signal::WAKEUP_SEND {
                     match rlinker_core::wakeup_signal::WakeupSendInfo::deserialize(&payload) {
@@ -2078,32 +2100,39 @@ async fn main() -> anyhow::Result<()> {
             SignalEvent::PlanAdd { info, respond } => {
                 // C# `PlanClientMessenger.AddClient` → `planTransfer.Add(info.Plan)` → `[1]`
                 if let Some(mut plan) = info.plan.map(|p| *p) {
-                    let mut g = state.plans.lock().unwrap();
-                    if plan.id <= 0 {
-                        plan.id = g.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+                    {
+                        let mut g = state.plans.lock().unwrap();
+                        if plan.id <= 0 {
+                            plan.id = g.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+                        }
+                        log::info!(
+                            "Plan Add：id={} category={:?} handle={:?}",
+                            plan.id,
+                            plan.category,
+                            plan.handle
+                        );
+                        g.push(plan);
                     }
-                    log::info!(
-                        "Plan Add：id={} category={:?} handle={:?}",
-                        plan.id,
-                        plan.category,
-                        plan.handle
-                    );
-                    g.push(plan);
+                    web::flush_subsystems(&state);
                 }
                 let _ = respond.send(Some(rlinker_core::tunnel_signal::HELPER_TRUE.to_vec()));
             }
             SignalEvent::PlanRemove { info, respond } => {
                 // C# `PlanClientMessenger.RemoveClient` → `planTransfer.Remove(info.PlanId)` → `[1]`
-                let mut g = state.plans.lock().unwrap();
-                let before = g.len();
-                g.retain(|p| p.id != info.plan_id);
-                log::info!("Plan Remove：id={}（删掉 {} 条）", info.plan_id, before - g.len());
+                {
+                    let mut g = state.plans.lock().unwrap();
+                    let before = g.len();
+                    g.retain(|p| p.id != info.plan_id);
+                    log::info!("Plan Remove：id={}（删掉 {} 条）", info.plan_id, before - g.len());
+                }
+                web::flush_subsystems(&state);
                 let _ = respond.send(Some(rlinker_core::tunnel_signal::HELPER_TRUE.to_vec()));
             }
             SignalEvent::SetApiPassword { password } => {
                 // C# `AccessClientMessenger.SetApiPassword` → `apiStore.SetApiPassword` + `apiServer.SetPassword`
                 log::info!("Access SetApiPassword：收到新的 API 口令（{} 字符）", password.len());
                 *state.api_password.lock().unwrap() = Some(password);
+                web::flush_subsystems(&state);
             }
             SignalEvent::AccessBitsUpdate { info } => {
                 // C# `AccessClientMessenger.AccessStrUpdate` → `accessStore.SetAccess(info)`：
@@ -2128,6 +2157,8 @@ async fn main() -> anyhow::Result<()> {
                 *state.access_bits.lock().unwrap() = info.access;
                 // 权限位变了：重跑 C# `Entry.cs` 的「无 LoggerLevel 权限 → 级别降 WARNING」守卫
                 web::apply_logger_access_guard(&state);
+                // 第 156 步：`FullAccess`/`AccessBits` 落盘（C# `AccessStore.SetAccess` + `Update()`）
+                web::flush_subsystems(&state);
             }
             SignalEvent::SignInSetName(info) => {
                 // C# `SignInClientMessenger.Name`（客户端收 `3 SetName`）：改本机名/头像 → `ReSignIn()`
