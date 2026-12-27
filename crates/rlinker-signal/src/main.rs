@@ -305,6 +305,8 @@ async fn main() -> anyhow::Result<()> {
     // 中继节点身份/主密钥（C# `RelayServerConfigInfo.{NodeId,Name,MasterKey}`）：
     // 持久化在配置里，重启后 shareKey 不变（之前每次启动随机 → 主控/客户端导入的 key 一重启就失效）
     state.set_relay_identity(&cfg.relay_node_id, &cfg.relay_name, &cfg.relay_master_key);
+    // 第 154 步：C# `RelayServerNodeInfo` 其余属性（Protocol/Connections/Bandwidth/DataEachMonth/DataRemain/Url/Logo）
+    state.set_relay_node_config(crate::config::relay_node_cfg_of(&cfg));
     // C# `ConfigServerInfo.Hosts`（`17 Exp` 下发给客户端的备用信令地址）
     state.set_hosts(cfg.hosts.clone());
     // 国家过滤（第 148 步；C# `IListenStore.GeoRegistry`）

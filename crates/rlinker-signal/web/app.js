@@ -485,6 +485,8 @@ function renderOverview() {
       <tr><td class="svc-name">中继节点 / 穿透 HTTP</td><td class="mono">${s.relay_port || 0} / ${s.reverse_web_port || 0}${(s.relay_port || s.reverse_web_port) ? '' : '（关）'}</td></tr>
       <tr><td class="svc-name">中继节点 ID</td><td class="mono">${esc(s.relay_node_id || '')}</td></tr>
       <tr><td class="svc-name">中继节点名</td><td class="mono">${esc(s.relay_name || '')}</td></tr>
+      <tr><td class="svc-name">节点属性（协议/连接/带宽/月流量GB/剩余字节）</td><td class="mono">${s.relay_protocol || 1} / ${s.relay_connections || 0} / ${s.relay_bandwidth || 0} / ${s.relay_data_each_month || 0} / ${s.relay_data_remain || 0}</td></tr>
+      <tr><td class="svc-name">节点 Url / Logo</td><td class="mono">${esc(s.relay_url || '')} · ${esc(s.relay_logo || '')}</td></tr>
       <tr><td class="svc-name">中继主密钥 MasterKey</td><td class="mono">${esc(s.relay_master_key || '')}</td></tr>
       <tr><td class="svc-name">shareKey（给主控/客户端导入）</td><td class="mono">${esc(s.relay_share_key || '（未开 relay_port，不生成）')}</td></tr>
       <tr><td class="svc-name">shareKeyManager（含 MasterKey）</td><td class="mono">${esc(s.relay_share_key_manager || '（未开 relay_port，不生成）')}</td></tr>
@@ -567,8 +569,13 @@ async function loadConfig() {
   $('cfg-relay-port').value = j.relay_port || 0;
   $('cfg-relay-nodeid').value = j.relay_node_id || '';
   $('cfg-relay-name').value = j.relay_name || '';
-  $('cfg-relay-mkey').value = j.relay_master_key || '';
-  $('cfg-revweb-port').value = j.reverse_web_port || 0;
+  $('cfg-relay-mkey').value = j.relay_master_key || '';    $('cfg-relay-proto').value = (j.relay_protocol === undefined ? 1 : j.relay_protocol);
+    $('cfg-relay-conns').value = j.relay_connections || 0;
+    $('cfg-relay-bw').value = j.relay_bandwidth || 0;
+    $('cfg-relay-data').value = j.relay_data_each_month || 0;
+    $('cfg-relay-remain').value = j.relay_data_remain || 0;
+    $('cfg-relay-url').value = j.relay_url || '';
+    $('cfg-relay-logo').value = j.relay_logo || '';  $('cfg-revweb-port').value = j.reverse_web_port || 0;
   $('cfg-db').value = j.db || '';
   $('cfg-cleandays').value = j.sign_clean_days != null ? j.sign_clean_days : 7;
   $('cfg-superkey').value = j.super_key || '';
@@ -610,6 +617,13 @@ function renderConfig() {
       <div class="form-group"><label>中继节点 ID（relay_node_id）</label><input id="cfg-relay-nodeid" type="text"></div>
       <div class="form-group"><label>中继节点名（relay_name）</label><input id="cfg-relay-name" type="text" placeholder="default"></div>
       <div class="form-group"><label>中继主密钥（relay_master_key；改后旧 shareKey 失效）</label><div class="inp-row"><input id="cfg-relay-mkey" type="text"><button class="btn btn-ghost btn-sm" type="button" onclick="genSecret('cfg-relay-mkey', 32)">生成</button><button class="btn btn-ghost btn-sm" type="button" onclick="copyField('cfg-relay-mkey')">复制</button></div></div>
+      <div class="form-group"><label>节点协议（relay_protocol：1=Tcp 2=Udp）</label><input id="cfg-relay-proto" type="number" min="1" max="255" placeholder="1"></div>
+      <div class="form-group"><label>并发连接上限（relay_connections，0=不限）</label><input id="cfg-relay-conns" type="number" min="0" placeholder="0"></div>
+      <div class="form-group"><label>带宽上限 MB/s（relay_bandwidth，0=不限）</label><input id="cfg-relay-bw" type="number" min="0" placeholder="0"></div>
+      <div class="form-group"><label>每月流量 GB（relay_data_each_month，0=不限）</label><input id="cfg-relay-data" type="number" min="0" placeholder="0"></div>
+      <div class="form-group"><label>本月剩余字节（relay_data_remain）</label><input id="cfg-relay-remain" type="number" min="0" placeholder="0"></div>
+      <div class="form-group"><label>节点文档链接（relay_url）</label><input id="cfg-relay-url" type="text" placeholder="https://linker.snltty.com"></div>
+      <div class="form-group"><label>节点 Logo（relay_logo）</label><input id="cfg-relay-logo" type="text" placeholder="https://linker.snltty.com/img/logo.png"></div>
       <div class="form-group"><label>内网穿透 HTTP 端口（reverse_web_port，0=关）</label><input id="cfg-revweb-port" type="number" placeholder="0"></div>
       <div class="form-group"><label>SQLite 数据库（db）</label><input id="cfg-db" type="text" placeholder="signal.db"></div>
       <div class="form-group"><label>离线记录清理天数（sign_clean_days）</label><input id="cfg-cleandays" type="number" placeholder="7"></div>
@@ -700,6 +714,13 @@ async function saveConfig() {
     relay_node_id: ($('cfg-relay-nodeid').value || '').trim(),
     relay_name: ($('cfg-relay-name').value || '').trim(),
     relay_master_key: ($('cfg-relay-mkey').value || '').trim(),
+    relay_protocol: Number($('cfg-relay-proto').value) || 1,
+    relay_connections: Number($('cfg-relay-conns').value) || 0,
+    relay_bandwidth: Number($('cfg-relay-bw').value) || 0,
+    relay_data_each_month: Number($('cfg-relay-data').value) || 0,
+    relay_data_remain: Number($('cfg-relay-remain').value) || 0,
+    relay_url: ($('cfg-relay-url').value || '').trim(),
+    relay_logo: ($('cfg-relay-logo').value || '').trim(),
     reverse_web_port: num('cfg-revweb-port'),
     db: ($('cfg-db').value || '').trim(),
     sign_clean_days: num('cfg-cleandays'),

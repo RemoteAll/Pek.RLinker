@@ -29,6 +29,20 @@ pub struct SignalConfig {
     /// 中继主密钥（C# `RelayServerConfigInfo.MasterKey`，32 位小写 hex；空 → 首次启动随机生成并落盘）
     /// 节点对外分享的 `shareKey` / `shareKeyManager` 由它 + node_id + host 推导（改密钥后旧 shareKey 失效）
     pub relay_master_key: String,
+    /// C# `RelayServerNodeInfo.Protocol`（`TunnelProtocolType`：1=Tcp、2=Udp；默认 1）
+    pub relay_protocol: u8,
+    /// C# `RelayServerNodeInfo.Connections`（并发连接数上限；0 = 不限）
+    pub relay_connections: i32,
+    /// C# `RelayServerNodeInfo.Bandwidth`（带宽上限 MB/s；0 = 不限）
+    pub relay_bandwidth: i32,
+    /// C# `RelayServerNodeInfo.DataEachMonth`（每月流量 GB；0 = 不限）
+    pub relay_data_each_month: i32,
+    /// C# `RelayServerNodeInfo.DataRemain`（本月剩余字节）
+    pub relay_data_remain: i64,
+    /// C# `RelayServerNodeInfo.Url`（默认 `https://linker.snltty.com`）
+    pub relay_url: String,
+    /// C# `RelayServerNodeInfo.Logo`（默认 `https://linker.snltty.com/img/logo.png`）
+    pub relay_logo: String,
     /// 内网穿透 HTTP Host 路由端口（C# `WebPort`；0 = 不启用）
     pub reverse_web_port: u16,
     /// SQLite 文件（登录记录 + 白名单；默认 `signal.db`）
@@ -78,6 +92,14 @@ impl Default for SignalConfig {
             relay_node_id: String::new(),
             relay_name: "default".to_string(),
             relay_master_key: String::new(),
+            // C# `RelayServerNodeInfo` 的类默认值（Protocol = Tcp、Url/Logo 指 snltty.com）
+            relay_protocol: 1,
+            relay_connections: 0,
+            relay_bandwidth: 0,
+            relay_data_each_month: 0,
+            relay_data_remain: 0,
+            relay_url: "https://linker.snltty.com".to_string(),
+            relay_logo: "https://linker.snltty.com/img/logo.png".to_string(),
             reverse_web_port: 0,
             db: "signal.db".to_string(),
             sign_clean_days: crate::sign_store::DEFAULT_CLEAN_DAYS,
@@ -111,6 +133,20 @@ impl Default for SignalConfig {
 pub fn config_path() -> PathBuf {
     crate::web::base_dir().join("rlinker-signal.config.json")
 }
+
+/// 第 154 步：把 `SignalConfig` 的 `relay_*` 映射成 `RelayMaster` 用的节点属性（C# `RelayServerNodeInfo`）。
+pub fn relay_node_cfg_of(cfg: &SignalConfig) -> crate::control::RelayNodeCfg {
+    crate::control::RelayNodeCfg {
+        protocol: cfg.relay_protocol,
+        connections: cfg.relay_connections,
+        bandwidth: cfg.relay_bandwidth,
+        data_each_month: cfg.relay_data_each_month,
+        data_remain: cfg.relay_data_remain,
+        url: cfg.relay_url.clone(),
+        logo: cfg.relay_logo.clone(),
+    }
+}
+
 
 /// 读配置（自愈）：
 /// - 文件不存在 → 内置默认值；解析失败 → 告警 + 默认值；
@@ -229,6 +265,25 @@ mod tests {
         // 对齐 C# Release：默认不写死超管口令（由 load_or_init 随机生成）
         assert_eq!(c.super_key, "");
         assert_eq!(c.super_password, "");
+        // 第 154 步：C# `RelayServerNodeInfo` 的类默认值（Protocol = Tcp(1)、Url/Logo 指 snltty.com、其余 0）
+        assert_eq!(c.relay_protocol, 1, "TunnelProtocolType.Tcp");
+        assert_eq!(c.relay_connections, 0);
+        assert_eq!(c.relay_bandwidth, 0);
+        assert_eq!(c.relay_data_each_month, 0);
+        assert_eq!(c.relay_data_remain, 0);
+        assert_eq!(c.relay_url, "https://linker.snltty.com");
+        assert_eq!(c.relay_logo, "https://linker.snltty.com/img/logo.png");
+        // 映射到 `RelayMaster` 的节点属性
+        let n = relay_node_cfg_of(&c);
+        assert_eq!(n.protocol, 1);
+        assert_eq!(n.url, "https://linker.snltty.com");
+        assert_eq!(n.logo, "https://linker.snltty.com/img/logo.png");
+        // 旧配置文件（没有 relay_* 新字段）→ 自动补默认值
+        let old: SignalConfig =
+            serde_json::from_str(r#"{"relay_name":"n1","relay_port":18080}"#).unwrap();
+        assert_eq!(old.relay_name, "n1");
+        assert_eq!(old.relay_protocol, 1);
+        assert_eq!(old.relay_url, "https://linker.snltty.com");
     }
 
     #[test]

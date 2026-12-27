@@ -284,6 +284,35 @@ pub struct RelayMaster {
     wl: WhiteListStore,
 }
 
+/// C# `RelayServerNodeInfo` 的其余属性（第 154 步）。
+///
+/// 默认值照 C# 类默认：`Protocol = Tcp(1)`、`Url = https://linker.snltty.com`、`Logo = …/img/logo.png`、
+/// 其余 0（= C# `int/long` 默认 0，业务上 0 = 不限）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayNodeCfg {
+    pub protocol: u8,
+    pub connections: i32,
+    pub bandwidth: i32,
+    pub data_each_month: i32,
+    pub data_remain: i64,
+    pub url: String,
+    pub logo: String,
+}
+
+impl Default for RelayNodeCfg {
+    fn default() -> Self {
+        Self {
+            protocol: rlinker_core::relay_signal::TUNNEL_PROTOCOL_TCP,
+            connections: 0,
+            bandwidth: 0,
+            data_each_month: 0,
+            data_remain: 0,
+            url: "https://linker.snltty.com".to_string(),
+            logo: "https://linker.snltty.com/img/logo.png".to_string(),
+        }
+    }
+}
+
 struct RelayMasterInner {
     /// C# `relayServerNodeReportTransfer.Config.NodeId`
     node_id: String,
@@ -302,6 +331,9 @@ struct RelayMasterInner {
     /// `ShareKeyManager`（含 MasterKey）
     share_key: String,
     share_key_manager: String,
+    /// C# `RelayServerNodeInfo` 的其余属性（第 154 步，来自 `rlinker-signal.config.json` 的 `relay_*`）：
+    /// 写进本机节点表项，上报/节点列表里的 `Protocol/Connections/Bandwidth/DataEachMonth/DataRemain/Url/Logo`
+    node_cfg: RelayNodeCfg,
     /// 节点表（C# `RelayServerNodeStore`，LiteDB 语义；本项目进程内）：NodeId → 节点条目
     nodes: HashMap<String, RelayServerNodeStoreInfo>,
     /// 节点 / Master 边连接表（本机作为**节点**时，主控拨进来的 Master 边）
@@ -358,6 +390,7 @@ impl RelayMaster {
                 master_key,
                 share_key: String::new(),
                 share_key_manager: String::new(),
+                node_cfg: RelayNodeCfg::default(),
                 nodes: HashMap::new(),
                 node_conns: HashMap::new(),
                 node_edges: HashMap::new(),
@@ -469,6 +502,26 @@ impl RelayMaster {
         self.inner.lock().unwrap().name.clone()
     }
 
+    /// 第 154 步：C# `RelayServerConfigInfo` 的其余节点属性（`Protocol/Connections/Bandwidth/
+    /// DataEachMonth/DataRemain/Url/Logo`）：记到 `node_cfg`，已设 host 时重建本机节点表项。
+    pub fn set_node_config(&self, cfg: RelayNodeCfg) {
+        let had_host;
+        {
+            let mut g = self.inner.lock().unwrap();
+            let changed = g.node_cfg != cfg;
+            g.node_cfg = cfg;
+            had_host = changed && !g.host.is_empty();
+        }
+        if had_host {
+            self.apply_host();
+        }
+    }
+
+    /// 当前节点属性（面板 `/api/status` 用）。
+    pub fn node_config(&self) -> RelayNodeCfg {
+        self.inner.lock().unwrap().node_cfg.clone()
+    }
+
     pub fn master_key(&self) -> String {
         self.inner.lock().unwrap().master_key.clone()
     }
@@ -514,10 +567,15 @@ impl RelayMaster {
             share_key: share_key_manager,
             master_key: g.master_key.clone(),
             manageable: true,
-            // C# `RelayServerNodeStoreInfo` / `RelayServerNodeInfo` 的类默认值
-            protocol: TUNNEL_PROTOCOL_TCP,
-            url: "https://linker.snltty.com".to_string(),
-            logo: "https://linker.snltty.com/img/logo.png".to_string(),
+            // C# `RelayServerNodeInfo` 的字段（第 154 步：从配置来，不再是写死的默认值）
+            protocol: g.node_cfg.protocol,
+            connections: g.node_cfg.connections,
+            bandwidth: g.node_cfg.bandwidth,
+            data_each_month: g.node_cfg.data_each_month,
+            data_remain: g.node_cfg.data_remain,
+            url: g.node_cfg.url.clone(),
+            logo: g.node_cfg.logo.clone(),
+            // C# `RelayServerNodeStoreInfo.BandwidthEach` 默认 50（节点表项属性，不在 `RelayServerConfigInfo`）
             bandwidth_each: 50,
             ..Default::default()
         };
@@ -1472,6 +1530,16 @@ impl SignalState {
     /// 应用配置的中继节点身份（`relay_node_id` / `relay_name` / `relay_master_key`）。
     pub fn set_relay_identity(&self, node_id: &str, name: &str, master_key: &str) {
         self.relay_master.set_identity(node_id, name, master_key);
+    }
+
+    /// 第 154 步：C# `RelayServerConfigInfo` 的其余节点属性（从 `rlinker-signal.config.json` 的 `relay_*` 来）。
+    pub fn set_relay_node_config(&self, cfg: RelayNodeCfg) {
+        self.relay_master.set_node_config(cfg);
+    }
+
+    /// 当前节点属性（面板展示用）。
+    pub fn relay_node_config(&self) -> RelayNodeCfg {
+        self.relay_master.node_config()
     }
 
     /// 中继节点身份与密钥（服务端面板展示/下发用）：`(node_id, name, master_key, share_key, share_key_manager)`。

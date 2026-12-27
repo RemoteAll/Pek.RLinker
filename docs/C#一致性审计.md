@@ -258,6 +258,9 @@ C# 全仓实测：**53 处 `HasAccess(AccessValue.X)` + 22 处 `[Access(AccessVa
 **待办（按优先级）**：
 ① 真网卡端到端联调（`wintun.dll`）与 `SrcProxy`/`DstProxy` 真流量实测；
 ② ~~`linker.discovery` 的 socket 层简化（组播每 LAN 各发一次、`RequesterResponseSocket` 每 LAN ≤512）~~ ✅ 第 153 步已完成；
-②' 配置面结构调整（需用户口径）：子系统配置统一进 `rlinker-*.config.json`、服务端 `RelayServerNodeInfo` 其余属性面板可配 + `Url/Logo` 默认值、`group_id` 是否按 C# 随机 Guid 写盘、`Servers[]` 数组形态；
-④ 服务端 C# 其余 HTTP 控制器（relay/白名单/access…）的 HTTP 入口与配置导出接口（`Export` 权限位随之接上）。
-（`linker.discovery` 协议层 / `linker.nat` 四件套 / `CountryTransfer` / `rapp` / `logger` / `SetMaps` / `Access` 权限位均已对齐，见上表。）
+③ ~~服务端 `RelayServerNodeInfo` 其余属性面板可配 + `Url/Logo` 默认值~~ ✅ 第 154 步已完成
+   （`relay_protocol/connections/bandwidth/data_each_month/data_remain/url/logo` 进 `rlinker-signal.config.json`、面板可改、热生效）；
+   `group_id` 随机 Guid 与 `Servers[]` 数组 **口径决定：保持现状**（见 `docs/决策记录.md` 第 154 节，理由：默认同组互通 / 功能等价）；
+④ 子系统配置统一落盘（`ForwardItemInfo` / `FirewallRule` / `WakeupInfo` / `PlanInfo` 等 core DTO 需加 serde）；
+⑤ 服务端 C# 其余 HTTP 控制器（relay/白名单/access…）的 HTTP 入口与配置导出接口（`ConfigApiController` 的 `Copy/Save/Export/ShareGroup/JoinGroup/Install` + `Export` 权限位 + `OnlyNode` 行为）。
+（`linker.discovery` 协议层与 socket 层 / `linker.nat` 四件套 / `CountryTransfer` / `rapp` / `logger` / `SetMaps` / `Access` 权限位 / 服务端节点属性均已对齐，见上表。）

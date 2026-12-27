@@ -287,6 +287,7 @@ where
         }
         let cfg = web.cfg.lock().unwrap().clone();
         let relay_id = web.state.relay_identity();
+    let relay_node = web.state.relay_node_config();
         let records = web.state.sign_records();
         let online = records.iter().filter(|r| r.connected).count();
         let nodes = records
@@ -335,6 +336,14 @@ where
             "relay_master_key": relay_id.2,
             "relay_share_key": relay_id.3,
             "relay_share_key_manager": relay_id.4,
+            // 第 154 步：C# `RelayServerNodeInfo` 其余属性（面板可改）
+            "relay_protocol": relay_node.protocol,
+            "relay_connections": relay_node.connections,
+            "relay_bandwidth": relay_node.bandwidth,
+            "relay_data_each_month": relay_node.data_each_month,
+            "relay_data_remain": relay_node.data_remain,
+            "relay_url": relay_node.url,
+            "relay_logo": relay_node.logo,
             "reverse_web_port": cfg.reverse_web_port,
             "db": cfg.db,
             "web_port": cfg.web_port,
@@ -649,6 +658,9 @@ where
             &saved_cfg.relay_name,
             &saved_cfg.relay_master_key,
         );
+        // 第 154 步：节点其余属性（Protocol/Connections/Bandwidth/DataEachMonth/DataRemain/Url/Logo）热生效
+        web.state
+            .set_relay_node_config(crate::config::relay_node_cfg_of(&saved_cfg));
         web.state.set_hosts(saved_cfg.hosts.clone());
         // 国家过滤（第 148 步；C# `IListenStore.GeoRegistry` 热生效）
         web.state.set_geo_registry(saved_cfg.geo_registry.clone());
@@ -802,6 +814,30 @@ fn apply_config_patch(cfg: &mut SignalConfig, v: &serde_json::Value) {
         if !s.is_empty() {
             cfg.relay_master_key = s.to_string();
         }
+    }
+    // 第 154 步：C# `RelayServerNodeInfo` 其余属性（`Protocol/Connections/Bandwidth/DataEachMonth/DataRemain/Url/Logo`）
+    if let Some(p) = v.get("relay_protocol").and_then(|x| x.as_u64()) {
+        if p <= 255 {
+            cfg.relay_protocol = p as u8;
+        }
+    }
+    if let Some(n) = v.get("relay_connections").and_then(|x| x.as_i64()) {
+        cfg.relay_connections = n.clamp(0, i32::MAX as i64) as i32;
+    }
+    if let Some(n) = v.get("relay_bandwidth").and_then(|x| x.as_i64()) {
+        cfg.relay_bandwidth = n.clamp(0, i32::MAX as i64) as i32;
+    }
+    if let Some(n) = v.get("relay_data_each_month").and_then(|x| x.as_i64()) {
+        cfg.relay_data_each_month = n.clamp(0, i32::MAX as i64) as i32;
+    }
+    if let Some(n) = v.get("relay_data_remain").and_then(|x| x.as_i64()) {
+        cfg.relay_data_remain = n.max(0);
+    }
+    if let Some(s) = v.get("relay_url").and_then(|x| x.as_str()) {
+        cfg.relay_url = s.trim().to_string();
+    }
+    if let Some(s) = v.get("relay_logo").and_then(|x| x.as_str()) {
+        cfg.relay_logo = s.trim().to_string();
     }
     if let Some(p) = v.get("reverse_web_port").and_then(|x| x.as_u64()) {
         if p <= 65535 {
