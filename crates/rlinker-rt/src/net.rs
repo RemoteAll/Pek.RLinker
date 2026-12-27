@@ -252,6 +252,36 @@ pub fn local_ipv6s() -> Vec<Ipv6Addr> {
     out
 }
 
+/// 纯函数：`ip | !mask`（C# `DiscoveryProtocolHelper.GetBroadcastAddress` 的逐字节算法）。
+pub fn broadcast_from_mask(ip: Ipv4Addr, mask: Ipv4Addr) -> Ipv4Addr {
+    let (a, m) = (ip.octets(), mask.octets());
+    Ipv4Addr::new(a[0] | !m[0], a[1] | !m[1], a[2] | !m[2], a[3] | !m[3])
+}
+
+/// 本机某 IPv4 对应网卡的掩码（`if-addrs` 的 `netmask`）。查不到 → `None`。
+///
+/// 对齐 C# `DiscoveryProtocolHelper.GetBroadcastAddress` / `GetNetworkRange`（两者都读 `unicast.IPv4Mask`）。
+pub fn local_ipv4_mask(ip: Ipv4Addr) -> Option<Ipv4Addr> {
+    let list = if_addrs::get_if_addrs().ok()?;
+    for a in list {
+        if let if_addrs::IfAddr::V4(v4) = &a.addr {
+            if v4.ip == ip {
+                return Some(v4.netmask);
+            }
+        }
+    }
+    None
+}
+
+/// C# `DiscoveryProtocolHelper.GetBroadcastAddress(address)`：
+/// 找到该地址所在网卡 → `ip | ~mask`；**找不到 → `255.255.255.255`**（照抄回落）。
+pub fn local_broadcast(ip: Ipv4Addr) -> Ipv4Addr {
+    match local_ipv4_mask(ip) {
+        Some(mask) => broadcast_from_mask(ip, mask),
+        None => Ipv4Addr::BROADCAST,
+    }
+}
+
 /// 本机所有非回环 IPv4。对应 C# `NetworkHelper.GetIPV4()`：
 /// `InterNetwork` + 去 `IsIPv4MappedToIPv6` + 去 `IPAddress.Loopback` + 去重（保持发现顺序）。
 pub fn local_ipv4s() -> Vec<Ipv4Addr> {

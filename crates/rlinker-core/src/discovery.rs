@@ -533,9 +533,15 @@ impl DiscoveryHandler {
         Self::PayloadHash
     }
 
-    /// C# `ReceiveLanResponsesOnForwardSockets`（mDNS=false，其余=true）。
+    /// C# `ReceiveLanResponsesOnForwardSockets`：只有 `Llmnr/Nbns/Sadp/Ssdp/Ws` 覆写为 `true`
+    /// （`IDiscoveryProtocolHandler.cs:8` 默认 `false`；`Mdns` 显式 false；`PayloadHash` **不覆写** → false）。
+    ///
+    /// 第 153 步修正：之前写成 `!matches!(self, Self::Mdns)` → 把 `PayloadHash`(SADP 外的哈希类) 误判为 true。
     pub fn receive_lan_responses_on_forward_sockets(self) -> bool {
-        !matches!(self, Self::Mdns)
+        matches!(
+            self,
+            Self::Llmnr | Self::Nbns | Self::Sadp | Self::Ssdp | Self::WsDiscovery
+        )
     }
 
     /// C# `AllowRecentResponseFallback`（只有 `DiscoveryProtocolHandlerPayloadHash` 为 true）。
@@ -1351,6 +1357,12 @@ mod tests {
         // `ReceiveLanResponsesOnForwardSockets` / `AllowRecentResponseFallback`
         assert!(!DiscoveryHandler::Mdns.receive_lan_responses_on_forward_sockets());
         assert!(DiscoveryHandler::Llmnr.receive_lan_responses_on_forward_sockets());
+        assert!(DiscoveryHandler::Nbns.receive_lan_responses_on_forward_sockets());
+        assert!(DiscoveryHandler::Sadp.receive_lan_responses_on_forward_sockets());
+        assert!(DiscoveryHandler::Ssdp.receive_lan_responses_on_forward_sockets());
+        assert!(DiscoveryHandler::WsDiscovery.receive_lan_responses_on_forward_sockets());
+        // `DiscoveryProtocolHandlerPayloadHash.cs` 不覆写 → C# 接口默认 false
+        assert!(!DiscoveryHandler::PayloadHash.receive_lan_responses_on_forward_sockets());
         assert!(DiscoveryHandler::PayloadHash.allow_recent_response_fallback());
         assert!(!DiscoveryHandler::Mdns.allow_recent_response_fallback());
     }

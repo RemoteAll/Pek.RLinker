@@ -11,12 +11,18 @@
 //! - LAN 侧应答按 `QueryTracker`（key TTL **30s** / recent **5s**）**单播**回请求方；查不到才发到 tun 目标；
 //! - `DiscoveryHandler::PayloadHash`（含 SADP）允许 recent fallback（C# `AllowRecentResponseFallback`）。
 //!
-//! ## 已知简化（下一步再对齐）
-//! - 组播只发一次（用一个 `lan_sock` + `set_multicast_if_v4(第一个 LAN IP)`）；C# 是每个 LAN 网卡各发一次。
-//! - 不实现 C# 的 `RequesterResponseSocket`（每 LAN ≤512 个应答 socket）—— 应答直接从 `lan_sock` 收。
+//! ## 第 153 步对齐（原「已知简化」两条已清零）
+//! - **每个 LAN 网卡各发一次**：`LanIface{ ip, broadcast, target }`，`target` = C# `GetLanTarget`
+//!   （广播协议且 `Address` 为 Any/255.255.255.255 → 该网卡子网广播；否则 → `Address`）；
+//!   组播且走共享 socket 时**串行**设 `IP_MULTICAST_IF` 再发（C# `_lanSendGate`，否则多网卡可能从错网卡出去）；
+//! - **`RequesterResponseSocket`**：`handler.receive_lan_responses_on_forward_sockets()` 为真
+//!   （LLMNR / NBNS / SADP / SSDP / WS-Discovery）时，按 `(LAN 网卡, 请求方 endpoint)` 建一条绑 `(lanIp, 0)` 的
+//!   应答 socket（组播带 TTL/loopback/接口），查询**从它发出**，它的接收循环把 LAN 应答直接回给该请求方
+//!   （C# `boundDestination`）；每 LAN **≤512** 条，超了摘最久未用的，30s 未用即摘。
 
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -28,6 +34,7 @@ use rlinker_core::discovery::{
 };
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
+use tokio::sync::Mutex as AsyncMutex;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -40,6 +47,8 @@ fn now_ms() -> u64 {
 pub const QUERY_TTL_MS: u64 = 30_000;
 pub const RECENT_FALLBACK_TTL_MS: u64 = 5_000;
 pub const SENT_CACHE_TTL_MS: u64 = 2_000;
+/// C# `DiscoveryRelaySession.MaxRequesterResponseSocketsPerLan`。
+pub const MAX_REQUESTER_RESPONSE_SOCKETS_PER_LAN: usize = 512;
 
 /// C# `DiscoveryRelaySession.CreateSocket`：`SO_REUSEADDR` + 广播 + 非阻塞，绑 `0.0.0.0:<port>`。
 fn bind_lan_socket(port: u16, group: Option<Ipv4Addr>, lan_ips: &[Ipv4Addr], ttl: u8) -> std::io::Result<Socket> {
@@ -55,9 +64,8 @@ fn bind_lan_socket(port: u16, group: Option<Ipv4Addr>, lan_ips: &[Ipv4Addr], ttl
     if let Some(group) = group {
         sock.set_multicast_ttl_v4(ttl as u32)?;
         sock.set_multicast_loop_v4(true)?;
-        if let Some(first) = lan_ips.first() {
-            let _ = sock.set_multicast_if_v4(first);
-        }
+        // 第 153 步：`IP_MULTICAST_IF` 改为**每次发送前按目标网卡设**（C# 在 `_lanSendGate` 里设），
+        // 这里不再固定成第一个网卡
         let mut joined = false;
         for ip in lan_ips {
             if sock.join_multicast_v4(&group, ip).is_ok() {
@@ -88,19 +96,100 @@ fn bind_tun_socket(tun_ip: Ipv4Addr, port: u16, group: Option<Ipv4Addr>, ttl: u8
     Ok(sock)
 }
 
+/// C# `DiscoveryRelaySession.CreateLanResponseSocket`：绑 `(lanIp, 0)`，按该网卡设组播选项。
+fn bind_lan_response_socket(
+    protocol: &DiscoveryProtocolInfo,
+    lan_ip: Ipv4Addr,
+) -> std::io::Result<Socket> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    if protocol.type_ == DiscoveryProtocolType::Broadcast {
+        sock.set_broadcast(true)?;
+    }
+    sock.set_nonblocking(true)?;
+    sock.bind(&SocketAddrV4::new(lan_ip, 0).into())?;
+    if protocol.type_ == DiscoveryProtocolType::Multicast {
+        sock.set_multicast_ttl_v4(protocol.ttl as u32)?;
+        sock.set_multicast_loop_v4(true)?;
+        let _ = sock.set_multicast_if_v4(&lan_ip);
+    }
+    Ok(sock)
+}
+
+/// C# `DiscoveryRelaySession.LanInterface`：一个 LAN 网卡一份。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LanIface {
+    /// 本机该网卡的 IPv4（`lanIps` 之一）
+    ip: Ipv4Addr,
+    /// `DiscoveryProtocolHelper.GetBroadcastAddress(lanIp)`（`ip | !mask`；查不到 = 255.255.255.255）
+    broadcast: Ipv4Addr,
+    /// `DiscoveryProtocolHelper.GetLanTarget(protocol, broadcast)`
+    target: SocketAddrV4,
+}
+
+/// C# `DiscoveryProtocolHelper.GetLanTarget(protocol, broadcastAddress)`：
+/// - `Broadcast` 协议且 `Address` 是 Any / 255.255.255.255 → 用**该网卡的子网广播**；
+/// - 其余 → `protocol.Address`（组播地址，或 `Broadcast` + `Address` 为 Any 时的 255.255.255.255）。
+fn lan_target_for(protocol: &DiscoveryProtocolInfo, broadcast: Ipv4Addr) -> SocketAddrV4 {
+    let is_broadcast = protocol.type_ == DiscoveryProtocolType::Broadcast;
+    let addr_any =
+        rlinker_core::discovery::is_any(protocol.address) || protocol.address == Ipv4Addr::BROADCAST;
+    if is_broadcast && addr_any {
+        return SocketAddrV4::new(broadcast, protocol.port);
+    }
+    let target = if is_broadcast && rlinker_core::discovery::is_any(protocol.address) {
+        Ipv4Addr::BROADCAST
+    } else {
+        protocol.address
+    };
+    SocketAddrV4::new(target, protocol.port)
+}
+
+/// C# `DiscoveryRelaySession.RequesterResponseSocket`：绑 `(lanIp, 0)` 的「请求方专用应答 socket」。
+struct RequesterSock {
+    sock: Arc<UdpSocket>,
+    /// C# `RequesterResponseSocket.Requester`：这个 socket 只把应答回给它
+    requester: SocketAddr,
+    /// C# `LastUsedUtc`（毫秒）
+    last_used_ms: AtomicU64,
+    /// 应答 socket 的接收任务（摘除时 abort）
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl RequesterSock {
+    fn touch(&self) {
+        self.last_used_ms.store(now_ms(), Ordering::Relaxed);
+    }
+    fn last_used(&self) -> u64 {
+        self.last_used_ms.load(Ordering::Relaxed)
+    }
+    fn abort(&self) {
+        if let Some(h) = self.task.lock().unwrap().take() {
+            h.abort();
+        }
+    }
+}
+
 /// 一个协议的运行期会话。
 struct Session {
     protocol: DiscoveryProtocolInfo,
     handler: DiscoveryHandler,
     lan_sock: Arc<UdpSocket>,
     tun_sock: Arc<UdpSocket>,
-    lan_targets: Vec<SocketAddr>,
+    /// 每个 LAN 网卡一个（`lanIps`）
+    lan_ifaces: Vec<LanIface>,
     tun_targets: Vec<SocketAddr>,
+    /// C# `_receiveLanResponsesOnForwardSockets`（LLMNR/NBNS/SADP/SSDP/WS = true；mDNS/PayloadHash = false）
+    receive_on_forward: bool,
+    /// C# `_lanSendGate`：共享 socket 上「设组播接口 + 发」必须串行（否则可能从错网卡发出）
+    send_gate: AsyncMutex<()>,
+    /// C# `LanInterface.ResponseSockets`：`(网卡下标, 请求方) → 应答 socket`
+    resp_socks: Mutex<HashMap<(usize, SocketAddr), Arc<RequesterSock>>>,
     to_tun_maps: Vec<DiscoveryAddressMapEntry>,
     to_lan_maps: Vec<DiscoveryAddressMapEntry>,
     sent_to_lan: Mutex<RecentPacketCache>,
     sent_to_tun: Mutex<RecentPacketCache>,
     tracker: Mutex<QueryTracker>,
+    stop: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -129,7 +218,10 @@ impl Session {
     }
 
     /// LAN 侧收到报文 → 重写 → 发给 vnet（按 key 单播回请求方；查不到就发 tun 目标）。
-    async fn lan_to_tun(&self, payload: Vec<u8>, remote: SocketAddr) {
+    ///
+    /// `bound` = `RequesterResponseSocket` 的情形：C# `TryResolveTunDestinationsForLanResponse`
+    /// 的 `boundDestination` 非空时**直接用那个请求方**（不查 `QueryTracker`）。
+    async fn lan_to_tun(&self, payload: Vec<u8>, bound: Option<SocketAddr>) {
         let hash = packet_hash(&payload);
         {
             let cache = self.sent_to_tun.lock().unwrap();
@@ -137,16 +229,22 @@ impl Session {
                 return;
             }
         }
-        let mut keys: Vec<String> = Vec::new();
-        self.handler.response_keys(&payload, &mut keys);
-        let dests: Vec<DiscoveryEndpoint> = {
-            let t = self.tracker.lock().unwrap();
-            let now = now_ms();
-            let mut d = t.get_destinations(&keys, now);
-            if d.is_empty() && self.handler.allow_recent_response_fallback() {
-                d = t.get_recent_destinations(now);
+        let dests: Vec<DiscoveryEndpoint> = match bound {
+            Some(b) => match b.ip() {
+                std::net::IpAddr::V4(ip) => vec![DiscoveryEndpoint(ip, b.port())],
+                _ => Vec::new(),
+            },
+            None => {
+                let mut keys: Vec<String> = Vec::new();
+                self.handler.response_keys(&payload, &mut keys);
+                let t = self.tracker.lock().unwrap();
+                let now = now_ms();
+                let mut d = t.get_destinations(&keys, now);
+                if d.is_empty() && self.handler.allow_recent_response_fallback() {
+                    d = t.get_recent_destinations(now);
+                }
+                d
             }
-            d
         };
         let out = match self.rewrite_inner(true, &payload) {
             Some(v) => v,
@@ -166,13 +264,141 @@ impl Session {
             for ep in dests {
                 let addr = SocketAddr::new(std::net::IpAddr::V4(ep.0), ep.1);
                 let _ = self.tun_sock.send_to(&out, addr).await;
-                let _ = remote; // 单播目标来自 QueryTracker（请求方），不一定是本次 remote
             }
         }
     }
 
-    /// vnet 侧收到报文（都是查询）→ 记 QueryTracker → 重写 → 发给 LAN。
-    async fn tun_to_lan(&self, payload: Vec<u8>, remote: SocketAddr) {
+    /// C# `GetOrCreateRequesterResponseSocket`：按 `(网卡, 请求方)` 取或建应答 socket。
+    ///
+    /// 新建时立刻起接收循环（C# `RunLanResponseReceiveAsync`）；先 `Prune`（30s 未用即摘）再 `EnsureCapacity`（≤512）。
+    fn get_or_create_requester_sock(
+        self: &Arc<Self>,
+        lan_idx: usize,
+        requester: SocketAddr,
+    ) -> Option<Arc<RequesterSock>> {
+        if self.stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        let iface = self.lan_ifaces.get(lan_idx)?.clone();
+        let mut map = self.resp_socks.lock().unwrap();
+        // Prune：30s 未用 → 摘（C# `PruneRequesterResponseSockets`）
+        let now = now_ms();
+        let stale: Vec<(usize, SocketAddr)> = map
+            .iter()
+            .filter(|((i, _), s)| *i == lan_idx && now.saturating_sub(s.last_used()) > QUERY_TTL_MS)
+            .map(|(k, _)| *k)
+            .collect();
+        for k in stale {
+            if let Some(s) = map.remove(&k) {
+                s.abort();
+            }
+        }
+        let key = (lan_idx, requester);
+        if let Some(existing) = map.get(&key) {
+            existing.touch();
+            return Some(existing.clone());
+        }
+        // 容量：`while (Count >= 512) 摘最久未用`（C# `EnsureRequesterResponseSocketCapacity`）
+        loop {
+            let count = map.keys().filter(|(i, _)| *i == lan_idx).count();
+            if count < MAX_REQUESTER_RESPONSE_SOCKETS_PER_LAN {
+                break;
+            }
+            let oldest = map
+                .iter()
+                .filter(|((i, _), _)| *i == lan_idx)
+                .min_by_key(|(_, s)| s.last_used())
+                .map(|(k, _)| *k);
+            match oldest {
+                Some(k) => {
+                    if let Some(s) = map.remove(&k) {
+                        s.abort();
+                    }
+                }
+                None => break,
+            }
+        }
+        let sock = match bind_lan_response_socket(&self.protocol, iface.ip) {
+            Ok(s) => match UdpSocket::from_std(s.into()) {
+                Ok(u) => Arc::new(u),
+                Err(e) => {
+                    log::warn!(
+                        "发现中继（{}）：请求方应答 socket 注册失败（lan={}）: {e}",
+                        self.protocol.name,
+                        iface.ip
+                    );
+                    return None;
+                }
+            },
+            Err(e) => {
+                log::warn!(
+                    "发现中继（{}）：请求方应答 socket 绑定失败（lan={}）: {e}",
+                    self.protocol.name,
+                    iface.ip
+                );
+                return None;
+            }
+        };
+        let rs = Arc::new(RequesterSock {
+            sock: sock.clone(),
+            requester,
+            last_used_ms: AtomicU64::new(now_ms()),
+            task: Mutex::new(None),
+        });
+        // C# `RunLanResponseReceiveAsync`：这个 socket 收到的 LAN 应答直接回给 `requester`
+        let me = self.clone();
+        let rs2 = rs.clone();
+        let handle = tokio::spawn(async move {
+            let mut buf = vec![0u8; 65535];
+            loop {
+                if me.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                match rs2.sock.recv_from(&mut buf).await {
+                    Ok((n, remote)) if n > 0 => {
+                        if me.is_own_lan_echo(remote, packet_hash(&buf[..n])) {
+                            continue;
+                        }
+                        rs2.touch();
+                        me.lan_to_tun(buf[..n].to_vec(), Some(rs2.requester)).await;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        log::debug!("发现中继（{}）应答 socket 接收错误: {e}", me.protocol.name);
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        });
+        *rs.task.lock().unwrap() = Some(handle);
+        map.insert(key, rs.clone());
+        Some(rs)
+    }
+
+    /// C# `IsOwnLanEcho`：本机 LAN 网卡来的、且是自己刚发出去的同包 → 丢掉。
+    fn is_own_lan_echo(&self, remote: SocketAddr, hash: u64) -> bool {
+        let std::net::IpAddr::V4(ip) = remote.ip() else {
+            return false;
+        };
+        self.lan_ifaces.iter().any(|i| i.ip == ip)
+            && self.sent_to_lan.lock().unwrap().contains(hash, now_ms())
+    }
+
+    /// C# `IsOwnTunEcho`：TUN 地址来的、且是自己刚发给 vnet 的同包 → 丢掉。
+    fn is_own_tun_echo(&self, remote: SocketAddr, hash: u64) -> bool {
+        self.tun_sock
+            .local_addr()
+            .map(|a| a.ip() == remote.ip())
+            .unwrap_or(false)
+            && self.sent_to_tun.lock().unwrap().contains(hash, now_ms())
+    }
+
+    /// vnet 侧收到报文（都是查询）→ 记 QueryTracker → 重写 → **对每个 LAN 网卡各发一次**。
+    ///
+    /// 走哪条 socket 照 C#：
+    /// - `receive_on_forward` → 用 `(该网卡, 请求方)` 的 `RequesterResponseSocket` 发（应答也从它收）；
+    /// - 否则：组播协议 → 在 `send_gate` 里设 `IP_MULTICAST_IF=该网卡` 后用 `lan_sock` 发；广播协议 → 直接 `lan_sock` 发。
+    async fn tun_to_lan(self: &Arc<Self>, payload: Vec<u8>, remote: SocketAddr) {
         let hash = packet_hash(&payload);
         {
             let cache = self.sent_to_lan.lock().unwrap();
@@ -195,8 +421,42 @@ impl Session {
             cache.add(hash, now_ms());
             cache.add(packet_hash(&out), now_ms());
         }
-        for target in &self.lan_targets {
-            let _ = self.lan_sock.send_to(&out, target).await;
+        let is_multicast = self.protocol.type_ == DiscoveryProtocolType::Multicast;
+        for (idx, iface) in self.lan_ifaces.iter().enumerate() {
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let target = SocketAddr::V4(iface.target);
+            if self.receive_on_forward {
+                // C# `RelayTunToLanAsync`：`GetOrCreateRequesterResponseSocket` 返回 null → 整个方法 return
+                let Some(rs) = self.get_or_create_requester_sock(idx, remote) else {
+                    return;
+                };
+                if let Err(e) = rs.sock.send_to(&out, target).await {
+                    log::debug!(
+                        "发现中继（{}）：经应答 socket 发往 {target} 失败: {e}",
+                        self.protocol.name
+                    );
+                }
+            } else if is_multicast {
+                // C# `_lanSendGate`：共享 socket 的 `MulticastInterface` 是 socket 级选项，必须串行设+发
+                let _g = self.send_gate.lock().await;
+                let sref = socket2::SockRef::from(&*self.lan_sock);
+                let _ = sref.set_multicast_if_v4(&iface.ip);
+                if let Err(e) = self.lan_sock.send_to(&out, target).await {
+                    log::debug!(
+                        "发现中继（{}）：组播发往 {target}（网卡 {}）失败: {e}",
+                        self.protocol.name,
+                        iface.ip
+                    );
+                }
+            } else if let Err(e) = self.lan_sock.send_to(&out, target).await {
+                log::debug!(
+                    "发现中继（{}）：广播发往 {target}（网卡 {}）失败: {e}",
+                    self.protocol.name,
+                    iface.ip
+                );
+            }
         }
     }
 }
@@ -325,17 +585,29 @@ impl DiscoveryRelay {
                 }
             };
 
-            // LAN 侧目标：组播 → 组播组；广播 → 第一个 LAN 网卡的子网广播（拿不到掩码就用 255.255.255.255）
-            let lan_targets: Vec<SocketAddr> = match protocol.type_ {
-                DiscoveryProtocolType::Multicast => vec![SocketAddr::new(
-                    std::net::IpAddr::V4(protocol.address),
-                    protocol.port,
-                )],
-                DiscoveryProtocolType::Broadcast => vec![SocketAddr::new(
-                    std::net::IpAddr::V4(Ipv4Addr::BROADCAST),
-                    protocol.port,
-                )],
-            };
+            // 每个 LAN 网卡一份（C# `_lanInterfaces`）：广播地址 + 该网卡的目标 endpoint
+            let mut lan_ifaces: Vec<LanIface> = Vec::new();
+            for ip in &iface_ips {
+                if lan_ifaces.iter().any(|i| i.ip == *ip) {
+                    continue;
+                }
+                let broadcast = crate::net::local_broadcast(*ip);
+                lan_ifaces.push(LanIface {
+                    ip: *ip,
+                    broadcast,
+                    target: lan_target_for(protocol, broadcast),
+                });
+            }
+            // 没有可用网卡 → 保留一个兜底项（C# 的 `GetBroadcastAddress` 回退 255.255.255.255），
+            // 发送时由 `lan_sock` 的默认路由出去
+            if lan_ifaces.is_empty() {
+                let broadcast = Ipv4Addr::BROADCAST;
+                lan_ifaces.push(LanIface {
+                    ip: Ipv4Addr::UNSPECIFIED,
+                    broadcast,
+                    target: lan_target_for(protocol, broadcast),
+                });
+            }
             // TUN 侧目标：组播 → 同一个组播组（走 TUN 网卡出去）；广播 → vnet 子网广播
             let tun_targets: Vec<SocketAddr> = match protocol.type_ {
                 DiscoveryProtocolType::Multicast => vec![SocketAddr::new(
@@ -366,8 +638,11 @@ impl DiscoveryRelay {
                 handler,
                 lan_sock: lan_sock.clone(),
                 tun_sock: tun_sock.clone(),
-                lan_targets,
+                lan_ifaces: lan_ifaces.clone(),
                 tun_targets,
+                receive_on_forward: handler.receive_lan_responses_on_forward_sockets(),
+                send_gate: AsyncMutex::new(()),
+                resp_socks: Mutex::new(HashMap::new()),
                 to_tun_maps,
                 to_lan_maps,
                 sent_to_lan: Mutex::new(RecentPacketCache::new(SENT_CACHE_TTL_MS)),
@@ -376,6 +651,7 @@ impl DiscoveryRelay {
                     QUERY_TTL_MS,
                     RECENT_FALLBACK_TTL_MS,
                 )),
+                stop: stop.clone(),
             });
 
             // LAN → TUN 循环
@@ -390,7 +666,11 @@ impl DiscoveryRelay {
                         }
                         match s.lan_sock.recv_from(&mut buf).await {
                             Ok((n, remote)) if n > 0 => {
-                                s.lan_to_tun(buf[..n].to_vec(), remote).await;
+                                // C# 接收循环里的 `IsOwnLanEcho`（本机网卡来的自己刚发的包）
+                                if s.is_own_lan_echo(remote, packet_hash(&buf[..n])) {
+                                    continue;
+                                }
+                                s.lan_to_tun(buf[..n].to_vec(), None).await;
                             }
                             Ok(_) => {}
                             Err(e) => {
@@ -413,6 +693,9 @@ impl DiscoveryRelay {
                         }
                         match s.tun_sock.recv_from(&mut buf).await {
                             Ok((n, remote)) if n > 0 => {
+                                if s.is_own_tun_echo(remote, packet_hash(&buf[..n])) {
+                                    continue;
+                                }
                                 s.tun_to_lan(buf[..n].to_vec(), remote).await;
                             }
                             Ok(_) => {}
@@ -425,15 +708,20 @@ impl DiscoveryRelay {
                 }));
             }
             log::info!(
-                "发现中继已启动：{} {}:{}（handler={:?}, lan_ips={:?}, maps={}）",
+                "发现中继已启动：{} {}:{}（handler={:?}, lan={:?}, 每网卡目标={:?}, 应答 socket={}, maps={}）",
                 protocol.name,
                 protocol.address,
                 protocol.port,
                 handler,
-                iface_ips
+                lan_ifaces
                     .iter()
-                    .map(|i| i.to_string())
+                    .map(|i| format!("{}/{}", i.ip, i.broadcast))
                     .collect::<Vec<_>>(),
+                lan_ifaces
+                    .iter()
+                    .map(|i| i.target.to_string())
+                    .collect::<Vec<_>>(),
+                handler.receive_lan_responses_on_forward_sockets(),
                 maps.len()
             );
             started += 1;
@@ -468,6 +756,63 @@ mod tests {
         assert_eq!(
             subnet_broadcast(Ipv4Addr::new(10, 18, 18, 2), 32),
             Ipv4Addr::new(10, 18, 18, 2)
+        );
+    }
+
+    fn proto(type_: DiscoveryProtocolType, address: Ipv4Addr, port: u16) -> DiscoveryProtocolInfo {
+        DiscoveryProtocolInfo {
+            name: "T".to_string(),
+            address,
+            port,
+            type_,
+            ttl: 1,
+            disabled: false,
+            lan_ips: Vec::new(),
+            remark: String::new(),
+        }
+    }
+
+    /// 第 153 步：C# `DiscoveryProtocolHelper.GetLanTarget` + `GetBroadcastAddress`（`ip | ~mask`）。
+    #[test]
+    fn lan_target_for_matches_csharp_get_lan_target() {
+        let lan = Ipv4Addr::new(192, 168, 1, 10);
+        let bcast = crate::net::broadcast_from_mask(lan, Ipv4Addr::new(255, 255, 255, 0));
+        assert_eq!(bcast, Ipv4Addr::new(192, 168, 1, 255), "ip | ~mask");
+
+        // 广播协议 + Address = Any/255.255.255.255 → 该网卡的子网广播
+        let p_any = proto(DiscoveryProtocolType::Broadcast, Ipv4Addr::UNSPECIFIED, 137);
+        assert_eq!(
+            lan_target_for(&p_any, bcast),
+            SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 255), 137)
+        );
+        let p_all = proto(
+            DiscoveryProtocolType::Broadcast,
+            Ipv4Addr::BROADCAST,
+            137,
+        );
+        assert_eq!(
+            lan_target_for(&p_all, bcast),
+            SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 255), 137)
+        );
+        // 广播协议 + 具体地址 → protocol.Address 本身
+        let p_spec = proto(
+            DiscoveryProtocolType::Broadcast,
+            Ipv4Addr::new(10, 0, 0, 5),
+            137,
+        );
+        assert_eq!(
+            lan_target_for(&p_spec, bcast),
+            SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 5), 137)
+        );
+        // 组播协议 → 组播地址（与网卡广播无关）
+        let p_mc = proto(
+            DiscoveryProtocolType::Multicast,
+            Ipv4Addr::new(224, 0, 0, 251),
+            5353,
+        );
+        assert_eq!(
+            lan_target_for(&p_mc, bcast),
+            SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 251), 5353)
         );
     }
 
