@@ -49,6 +49,43 @@ pub fn mesh_nodes_order(list: Vec<MeshNodeInfo>, prefer_node_id: &str) -> Vec<Me
     hit.into_iter().chain(rest).collect()
 }
 
+/// C# `linker.messenger.mesh\MeshInfo`（`transport\TransportMesh.cs:206`）——
+/// `TunnelTransportInfo.Configure["mesh"]` 的 JSON（`NodeId` / `Key` / `TId`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MeshInfo {
+    pub node_id: String,
+    pub key: String,
+    pub t_id: String,
+}
+
+impl MeshInfo {
+    /// C# `new MeshInfo{…}.ToJson()`（`System.Text.Json` 默认：PascalCase、属性声明序 `NodeId/Key/TId`）。
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"NodeId\":\"{}\",\"Key\":\"{}\",\"TId\":\"{}\"}}",
+            crate::net_info::escape_json(&self.node_id),
+            crate::net_info::escape_json(&self.key),
+            crate::net_info::escape_json(&self.t_id)
+        )
+    }
+
+    /// C# `json.DeJson<MeshInfo>()`。
+    pub fn from_json(s: &str) -> Option<Self> {
+        let v: Value = serde_json::from_str(s).ok()?;
+        let gs = |k: &str| {
+            v.get(k)
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        Some(Self {
+            node_id: gs("NodeId"),
+            key: gs("Key"),
+            t_id: gs("TId"),
+        })
+    }
+}
+
 /// C# `linker.messenger.mesh.MeshConnectInfo`（`MeshApiController.cs:42`）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MeshConnectInfo {
@@ -81,10 +118,11 @@ impl MeshConnectInfo {
             ("flag".to_string(), "mesh".to_string()),
             (
                 "mesh".to_string(),
-                format!(
-                    "{{\"NodeId\":\"{}\",\"Key\":\"\",\"TId\":\"\"}}",
-                    crate::net_info::escape_json(&self.node_id)
-                ),
+                MeshInfo {
+                    node_id: self.node_id.clone(),
+                    ..Default::default()
+                }
+                .to_json(),
             ),
         ]
     }
@@ -204,5 +242,25 @@ mod tests {
             )
         );
         assert_eq!(info.mesh_key("me"), "me@m1@t1");
+    }
+
+    /// 第 164 步：`MeshInfo`（C# `TransportMesh.cs:206`）的 JSON 形态与往返。
+    #[test]
+    fn mesh_info_json_matches_csharp_serializer() {
+        let m = MeshInfo {
+            node_id: "n1".to_string(),
+            key: "A@B@t1".to_string(),
+            t_id: "t1".to_string(),
+        };
+        assert_eq!(
+            m.to_json(),
+            r#"{"NodeId":"n1","Key":"A@B@t1","TId":"t1"}"#
+        );
+        assert_eq!(MeshInfo::from_json(&m.to_json()).unwrap(), m);
+        // 默认值给空串（C# `string NodeId = string.Empty`）
+        let d = MeshInfo::default();
+        assert_eq!(d.to_json(), r#"{"NodeId":"","Key":"","TId":""}"#);
+        // 坏 JSON → None
+        assert!(MeshInfo::from_json("not-json").is_none());
     }
 }

@@ -4,8 +4,8 @@ $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 $fail = 0
-$minCore = 220
-$minRt = 66
+$minCore = 221
+$minRt = 70
 $minAgent = 27
 $minSignal = 58
 

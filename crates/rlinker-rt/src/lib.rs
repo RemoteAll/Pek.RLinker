@@ -12,6 +12,8 @@ pub mod forward_proxy;
 // 源代理 socket 层（C# `linker.nat\LinkerSrcProxy.cs` 的 accept/拨号/管道，第 145 步）
 pub mod src_proxy;
 pub mod icmp;
+// 节点中继（`TunnelType.Mesh`）的对扣数据面：C# `MeshSwapTransfer` + `SpeedLimit`（第 164 步）
+pub mod mesh_swap;
 pub mod messenger_conn;
 pub mod net;
 pub mod port_map;
