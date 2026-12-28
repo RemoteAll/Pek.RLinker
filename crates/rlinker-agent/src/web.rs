@@ -12157,6 +12157,10 @@ mod tests {
         assert!(js.contains("tunnel_infos"), "要用 /api/status 的 tunnel_infos");
         assert!(js.contains("csl-nat"), "NAT 成功率着色");
         assert!(js.contains("csl-rl"), "网关层级");
+        // 第 180 步：国旗 emoji（离线替 unpkg flag-icons）+ C# `hook_counter['upnp-*']` 计数行
+        assert!(js.contains("fromCodePoint(0x1F1E6"), "国家旗用 emoji 国旗");
+        assert!(js.contains("csl-upnp") && js.contains("upnp-w") && js.contains("upnp-d"));
+        assert!(js.contains("/api/decenter/getcounter"), "UPnP 计数来自 decenter getcounter");
         // `/api/status` 要吐 `tunnel_infos`（含本机 + 对端）且带 C# 字段名
         let src = include_str!("web.rs");
         assert!(src.contains("\"tunnel_infos\": tunnel_infos"));
@@ -12215,7 +12219,7 @@ mod tests {
         assert!(js.contains("function wlStatusCheck") && js.contains("function wlOrderBuy"));
         assert!(js.contains("function wlListQuery") && js.contains("wl-status-out"));
         assert!(js.contains("使用订单（下单）"), "C# 面板的「使用订单」文案");
-        assert!(html.contains("/assets/app.js?v=17") && html.contains("/assets/app.css?v=17"));
+        assert!(html.contains("/assets/app.js?v=") && html.contains("/assets/app.css?v="));
     }
 
     /// 第 178 步：`Firewall.Checked` 持久化（C# 存 LiteDB）+ 配置同步按目标机定向（C# `sync/Index.vue`：

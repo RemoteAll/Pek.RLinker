@@ -148,6 +148,8 @@
 
 | 白名单面板 6/6 + 默认走服务器中转（第 179 步） | ① 管理页白名单补最后 3 个入口（C# `WhiteListApiController` 6/6）：`wlStatusCheck` → `/api/wlist/status {Key,Value:本机}`（`Enabled` 时「使用订单」→ `wlOrderBuy` → `/api/wlist/addorder`；有 `Info.Id` 时「删除权益」）、`wlListQuery` → `/api/wlist/list {Key,Value:[ids]}`（表格 `键 / 节点=带宽`）；资产 v17；新单测 `panel_wlist_entries_cover_all_six_endpoints` → agent **36**。② **「打洞不成功 → 自动走服务器中转」按 C# 对齐**：C# `Channel.ConnectTunnel` 是 `DoRelay` 与 `DoP2P` **并发**、无开关；此前本项目 `AgentConfig.relay` 默认 **false**（默认根本不试中继），且 `relay_node_addr` 缺 C# `TransportRelay.GetEndpoint` 的「Node 为 Any/Loopback → 回落 `signInClientState.Connection.Address`」，fallback 还硬编码 1802（本项目控制端口默认 61802 且中继节点监听在那）→ `relay: false → true`、`TunnelShare.control_port` + `Transfer::set_control_port/relay_fallback()`（信令 IP + 控制端口）、`relay_node_addr` 回环回落、`web.rs` 两处 `set_server` 一并 `set_control_port`；新 rt 单测 `relay_node_addr_falls_back_on_loopback_like_csharp` → rt **76**（`$minRt=76`）；实测默认参数 `relay=True` + 自动组网 `UdpPortMap type=0`；★ 仍差：C# 是并发（本项目先 P2P 再中继顺序）、无 `StartBackground` 中继→P2P 升级、设备列表白名单徽标未做 |
 
+| 面板「网络」列补国旗 + UPnP 计数（第 180 步） | `app.js` `loadStatus` 多取 `POST /api/decenter/getcounter {0}` → `statusData._counter[mid][key]`；网络列：国家旗用 **emoji 国旗**（`CountryCode` → `String.fromCodePoint(0x1F1E6+…)`，离线替 C# unpkg flag-icons）、网关层级后加 UPnP 计数 `l-r`（`upnp-w/d/l/r`，`w>0&&d>0` 绿 / 任一 >0 黄 / 否则灰，悬停 4 行 ✅/❌ = C# `Tunnel.vue` 的 `hook_counter`）；`.csl-upnp` 样式；资产 v18；`panel_network_column_matches_csharp_tunnel_vue` 补断言 → agent **36**（不变）；★ 仍缺：ISP 图标、设备列表白名单徽标（C# `hook_wlist`）、同步目标机穿梭框、`Servers[]` 数组形态 |
+
 ## 常用命令
 
 ```powershell

@@ -424,13 +424,26 @@ function refreshSigninList() {
 async function loadStatus(silent) {
   try {
     refreshSigninList();
-    const [st, vn, sk, fw] = await Promise.all([
+    const [st, vn, sk, fw, cnt] = await Promise.all([
       api('/api/status'),
       api('/api/vnet').catch(() => null),
       api('/api/socks5/get').catch(() => null),
-      api('/api/forward/list').catch(() => null)
+      api('/api/forward/list').catch(() => null),
+      api('/api/decenter/getcounter', { method: 'POST', body: '0' }).catch(() => null)
     ]);
     statusData = st || {};
+    // 第 180 步：C# `hook_counter`（`counter.list[机器ID]`）—— `{key: {mid: value}}` 反推成 `{mid: {key: value}}`
+    const cm = {};
+    if (cnt && cnt.List) {
+      for (const k of Object.keys(cnt.List)) {
+        const m = cnt.List[k] || {};
+        for (const mid of Object.keys(m)) {
+          if (!cm[mid]) cm[mid] = {};
+          cm[mid][k] = m[mid];
+        }
+      }
+    }
+    statusData._counter = cm;
     // C# 管理端设备列表的数据：登录名单（缓存）+ 对端 TuntapInfo（网卡IP）+ socks5 列表 + 转发项
     statusData._list = _listCache;
     statusData._names = _listCache.map(x => ({
@@ -521,15 +534,29 @@ function renderOverview() {
       const rlTxt = ti ? String((ti.RouteLevel || 0) + '+' + (ti.RouteLevelPlus || 0)) : '';
       const rlCls = (ti && ti.NeedReboot) ? ' yellow' : '';
       const ispTxt = (tiNet && tiNet.Isp) ? tiNet.Isp : '';
+      // 第 180 步：C# `tunnel/Tunnel.vue` 的国家旗（离线面板用 emoji 国旗，不用 unpkg svg）
+      const cc = ((tiNet && tiNet.CountryCode) || '').toUpperCase();
+      const flag = (cc.length === 2)
+        ? String.fromCodePoint(0x1F1E6 + cc.charCodeAt(0) - 65, 0x1F1E6 + cc.charCodeAt(1) - 65)
+        : '';
+      // 第 180 步：C# `hook_counter['upnp-*']`（`upnp-w` 公网 IP / `upnp-d` 设备 / `upnp-l` 本地映射 / `upnp-r` 远端映射）
+      const ctr = (s._counter || {})[n.machine_id] || {};
+      const upw = ctr['upnp-w'] || 0, upd = ctr['upnp-d'] || 0, upl = ctr['upnp-l'] || 0, upr = ctr['upnp-r'] || 0;
+      const upCls = (upw > 0 && upd > 0) ? ' green' : ((upw > 0 || upd > 0) ? ' yellow' : '');
+      const upTitle = 'UPnP\n1、公网IP(upnp-w) : ' + upw + (upw > 0 ? ' ✅' : ' ❌')
+        + '\n2、设备(upnp-d) : ' + upd + (upd > 0 ? ' ✅' : ' ❌')
+        + '\n3、本地映射(upnp-l) : ' + upl + (upl > 0 ? ' ✅' : ' ❌')
+        + '\n4、远端映射(upnp-r) : ' + upr + (upr > 0 ? ' ✅' : ' ❌');
       const netCell = `<div class="csl-cell" title="点击进入打洞/连接" onclick="openDevice('${idq}','connect')">`
         + (n.connected ? '<div class="csl-sub"><span class="csl-dot"></span>在线</div>' : '<div class="csl-sub"><span class="csl-dot off"></span>离线</div>')
         + (ti ? ('<div class="csl-net">'
+            + (flag ? `<span title="${esc(cc)}">${flag}</span>` : '')
             + `<span class="csl-nat ${natCls}" title="${esc(nat.text)}">${nat.n}%</span>`
             + `<span class="csl-rl${rlCls}" title="${esc(((ti.Net && ti.Net.City) || '') + (ti.Mesh && ti.Mesh.Enabled ? ' · 节点中继已启用' : ''))}">${esc(rlTxt)}</span>`
+            + `<span class="csl-upnp${upCls}" title="${esc(upTitle)}">${upl}-${upr}</span>`
             + (ispTxt ? `<span class="csl-sub">${esc(ispTxt)}</span>` : '')
-            + (tiNet && tiNet.CountryCode ? `<span class="csl-tip">${esc(tiNet.CountryCode)}</span>` : '')
             + '</div>')
-          : '<div class="csl-sub">—</div>')
+          : `<div class="csl-sub">—${flag ? ' ' + flag : ''}</div>`)
         + '</div>';
       // 网卡IP（点击 → 「配置本组的网络」弹窗，照 C#）
       let ip = '';
