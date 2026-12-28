@@ -12239,11 +12239,14 @@ mod tests {
         );
         assert!(src.contains("c.firewall_checked = firewall_checked;"), "flush_subsystems 要写回配置");
         assert!(src.contains("state.firewall_checked.lock().unwrap().remove(id)"), "删规则要清勾选");
-        // 面板：每项一个「同步」按钮 → 选目标机弹窗 → 发 Ids
-        assert!(js.contains("function sysSyncAsk") && js.contains("ac-synctarget"));
+        // 面板：每项一个「同步」按钮 → 选目标机弹窗（第 182 步改成 C# 的穿梭框）→ 发 Ids
+        assert!(js.contains("function sysSyncAsk") && js.contains("tr-wrap"));
+        assert!(js.contains("syncTrAdd") && js.contains("syncTrDel") && js.contains("syncTrMove"));
         assert!(js.contains("Names: [name], Ids: ids"), "要按 C# 一次同步一个名字 + 目标机 Ids");
         assert!(js.contains("/api/signin/names"), "目标机列表来自 14 Names");
-        assert!(js.contains("不勾选 = 发给同组全部在线端"));
+        assert!(js.contains("一个也不选 = 发给同组全部在线端"));
+        // 第 182 步：ISP 徽标（离线替 C# 的 isp svg）
+        assert!(js.contains("function ispLabel") && js.contains("csl-isp"));
     }
 
     /// 第 175 步：面板「系统」页（更新 / 权限 / 动作参数）接线 + `GET /api/access/values` 载荷。

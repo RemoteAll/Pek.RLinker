@@ -413,6 +413,16 @@ html.light .ai-msg pre{background:rgba(0,0,0,0.05)}
 .csl-wl{font-size:11px;font-weight:700}
 .csl-wl.ok{color:#1f8a2e}
 .csl-wl.bad{color:#c22}
+.csl-isp{display:inline-block;margin-right:4px;padding:0 4px;border-radius:3px;background:#eef2f7;color:#44536b;font-size:11px;font-weight:700}
+/* 第 182 步：配置同步目标机穿梭框（= C# sync/Index.vue 的 el-transfer） */
+.tr-wrap{display:flex;gap:8px;align-items:stretch;margin-top:8px}
+.tr-pane{flex:1;min-width:0;border:1px solid #d6dae0;border-radius:4px;display:flex;flex-direction:column}
+.tr-title{background:#f3f4f6;padding:4px 8px;font-size:12px;color:#444;border-bottom:1px solid #d6dae0}
+.tr-list{height:32vh;overflow:auto;padding:4px}
+.tr-item{padding:4px 6px;border-radius:3px;cursor:pointer;font-size:13px}
+.tr-item:hover{background:#eef6ff}
+.tr-item.pick{background:#dbeafe}
+.tr-mid{display:flex;flex-direction:column;justify-content:center;gap:6px}
 .csl-flag{display:inline-block;width:16px;height:11px;border-radius:2px;background:#e33;position:relative}
 .csl-flag.cn{background:#de2910}
 .csl-flag.cn::after{content:'';position:absolute;left:2px;top:2px;width:4px;height:4px;border-radius:50%;background:#ffde00}

@@ -152,6 +152,8 @@
 
 | 设备列表白名单徽标（第 181 步） | 对齐 C# `wlist/wlist.js` + `Device.vue` 的 `hook_wlist`：`loadStatus` 调 `POST /api/wlist/list {Key:'Relay', Value:[同组机器ID]}` → `statusData._wlist`；「显示项」列加一行徽标 `中继禁止`（<0，红）/ `中继不限`（==0，绿）/ `中继限速 N Mbps`（>0，绿），无条目不显示；`.csl-wl` 样式；资产 v19；`panel_network_column_matches_csharp_tunnel_vue` 补断言 → agent **36**（不变）；★ 仍缺：ISP 图标、同步目标机穿梭框、`Servers[]` 数组形态 |
 
+| ISP 徽标 + 同步穿梭框（第 182 步） | `ispLabel(isp)`（映射表照 C# `Tunnel.vue` 的 `imgMap`）→ 网络列 ISP 前加 `.csl-isp` 短字徽标（电信/联通/移动/华为/AWS/阿里/京东/CF；离线无 svg）；`sysSyncAsk(name)` 弹窗改 C# `sync/Index.vue` 的**穿梭框**（`#tr-left` 未选 / `#tr-right` 已选 + `syncTrAdd`/`syncTrDel`/`syncTrMove`，双击移栏；确定取 `#tr-right .tr-item` 的 `data-id` 作 `Ids`；文案「一个也不选 = 发给同组全部在线端」）；`.tr-*` 样式；资产 v20；`firewall_checked_persists_and_sync_targets_match_csharp` 断言更新 → agent **36**（不变）；★ 仅剩 `Servers[]` 多服务器数组形态 |
+
 ## 常用命令
 
 ```powershell

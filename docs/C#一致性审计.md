@@ -111,6 +111,7 @@
     ✅ **第 174 步**：新增「管理」页（`panel-manage`）—— 白名单（`/api/wlist/{page,add,del}` 分页/新增/删除）、
     网络唤醒（`/api/wakeup/{list,add,remove,send}`）、防火墙（`/api/firewall/{get,add,remove,state}`）已给入口（浏览器实测全通）；
     ✅ **第 175 步**：新增「系统」页（`panel-sys`）—— 更新（`/api/updater/*` 13 端点）、权限（`/api/access/{getaccesss,setaccess,setapipassword,refresh}` + 自加的只读 `/api/access/values`）、动作参数（`/api/action/{setargs,getserverargs,setserverargs}`）已给入口（跨机改权限实测 403 生效）；白名单 `addorder/status/list` 三端点、防火墙 `check` 仍没入口。
+    ✅ **第 182 步**：面板小项收尾 —— ISP 短字徽标（离线替 C# `Tunnel.vue` 的 `imgMap` svg：电信/联通/移动/华为/AWS/阿里/京东/CF）、配置同步目标机弹窗改 C# `sync/Index.vue` 的穿梭框样式（左未选/右已选/→←/双击移栏）；语义不变（`Ids` 空 = 同组全部）。
     ✅ **第 181 步**：设备列表行补白名单徽标（= C# `wlist/Device.vue` 的 `hook_wlist`：`/api/wlist/list` → `m_<机器Id>` 的值 `<0` 禁止 / `==0` 不限 / `>0` 限速 N Mbps，文字徽标）；仍缺：ISP 图标、同步目标机穿梭框样式、`Servers[]` 数组形态。
     ✅ **第 180 步**：面板「网络」列补国家旗 emoji（离线替 unpkg flag-icons）+ UPnP 计数行 `l-r`（绿/黄/灰 + 悬停 4 行 ✅/❌，数据来自 `/api/decenter/getcounter` 的 `upnp-w/d/l/r`，= C# `hook_counter`）；仍缺 ISP 图标、设备列表白名单徽标（`hook_wlist`）。
     ✅ **第 179 步**：白名单面板补齐 `Status`(3704)/`AddOrder`(3705)/`List`(3706)（C# `WhiteListApiController` 6/6 都有入口）；**「打洞失败自动走服务器中转」默认对齐 C#**：`AgentConfig.relay` 默认 `false → true`，`TunnelShare.control_port` + `Transfer::relay_fallback()` = 信令 IP + 控制端口，`relay_node_addr` 按 C# `TransportRelay.GetEndpoint` 把 Any/Loopback 回落（主控自注册节点是 `127.0.0.1`，不回落的话远端连自己的回环）→ rt 76 / agent 36；实测默认参数：`relay=True` + 自动组网 UdpPortMap P2P `type=0`。

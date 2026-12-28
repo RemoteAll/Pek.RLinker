@@ -487,6 +487,19 @@ function natParse(nat) {
     + '\n成功几率 : ' + n + '%';
   return { n: n, text: text };
 }
+/* 第 182 步：C# `tunnel/Tunnel.vue` 的 `imgMap`（ISP → 本地 svg）；离线面板没有那些 svg → 用短字徽标代替 */
+function ispLabel(isp) {
+  const s = String(isp || '').toLowerCase();
+  if (!s) return '';
+  const map = [
+    ['china telecom', '电信'], ['chinanet', '电信'], ['china169', '电信'],
+    ['china unicom', '联通'], ['china mobile', '移动'],
+    ['huawei', '华为'], ['amazon', 'AWS'], ['aliyun', '阿里'], ['alibaba', '阿里'],
+    ['jdcom', '京东'], ['cloudflare', 'CF'],
+  ];
+  for (const [k, v] of map) { if (s.indexOf(k) >= 0) return v; }
+  return '';
+}
 function renderOverview() {
   // 对齐 C# 管理端「设备列表」：设备名 | 版本 | 网络 | 网卡IP | 代理转发 | 显示项 | 操作
   const s = statusData || {};
@@ -543,6 +556,7 @@ function renderOverview() {
       const rlTxt = ti ? String((ti.RouteLevel || 0) + '+' + (ti.RouteLevelPlus || 0)) : '';
       const rlCls = (ti && ti.NeedReboot) ? ' yellow' : '';
       const ispTxt = (tiNet && tiNet.Isp) ? tiNet.Isp : '';
+      const ispBadge = ispLabel(ispTxt);
       // 第 180 步：C# `tunnel/Tunnel.vue` 的国家旗（离线面板用 emoji 国旗，不用 unpkg svg）
       const cc = ((tiNet && tiNet.CountryCode) || '').toUpperCase();
       const flag = (cc.length === 2)
@@ -563,7 +577,7 @@ function renderOverview() {
             + `<span class="csl-nat ${natCls}" title="${esc(nat.text)}">${nat.n}%</span>`
             + `<span class="csl-rl${rlCls}" title="${esc(((ti.Net && ti.Net.City) || '') + (ti.Mesh && ti.Mesh.Enabled ? ' · 节点中继已启用' : ''))}">${esc(rlTxt)}</span>`
             + `<span class="csl-upnp${upCls}" title="${esc(upTitle)}">${upl}-${upr}</span>`
-            + (ispTxt ? `<span class="csl-sub">${esc(ispTxt)}</span>` : '')
+            + (ispTxt ? `<span class="csl-sub">${ispBadge ? `<span class="csl-isp">${esc(ispBadge)}</span>` : ''}${esc(ispTxt)}</span>` : '')
             + '</div>')
           : `<div class="csl-sub">—${flag ? ' ' + flag : ''}</div>`)
         + '</div>';
@@ -1941,19 +1955,23 @@ async function sysSyncAsk(name) {
   if (!j || j.ok === false) { toast('读取设备列表失败：' + ((j && j.error) || '尚未连接信令'), 'error'); return; }
   const me = (statusData && statusData.machine_id) || '';
   const list = (j.list || []).filter(x => x.machine_id !== me);
-  const rows = list.length
-    ? list.map(x => `<label style="display:flex;gap:6px;align-items:center;font-size:13px;cursor:pointer">`
-      + `<input type="checkbox" class="ac-synctarget" value="${esc(x.machine_id)}" style="width:auto">`
-      + `<span>${esc((x.machine_name || '').trim() || x.machine_id)} <span class="muted mono">${esc(x.machine_id)}</span>`
-      + `${x.online ? '' : ' <span class="muted">（离线）</span>'}</span></label>`).join('')
-    : '<div class="muted">同组没有其它设备</div>';
+  // 第 182 步：C# `sync/Index.vue` 的 `el-transfer` 形态（左：未选 / 右：已选，中间 → ←）
+  const item = x => `<div class="tr-item" data-id="${esc(x.machine_id)}" onclick="syncTrPick(this)" ondblclick="syncTrMove('${esc(x.machine_id)}')">`
+    + `<span>${esc((x.machine_name || '').trim() || x.machine_id)}</span>`
+    + `<span class="muted mono" style="font-size:11px"> ${esc(x.machine_id)}</span>`
+    + (x.online ? '' : '<span class="muted"> （离线）</span>') + '</div>';
   dialogOpen({
     title: '同步【' + name + '】到…',
     okLabel: '同步',
-    body: `<div class="muted">勾选要接收的目标机（<b>不勾选 = 发给同组全部在线端</b>）：</div>`
-      + `<div style="margin-top:8px;max-height:44vh;overflow:auto">${rows}</div>`,
+    body: `<div class="muted">把要接收的设备选到右边（<b>一个也不选 = 发给同组全部在线端</b>）；双击条目可快速移栏</div>`
+      + '<div class="tr-wrap">'
+      + `<div class="tr-pane"><div class="tr-title">未选</div><div id="tr-left" class="tr-list">${list.length ? list.map(item).join('') : '<div class="muted">同组没有其它设备</div>'}</div></div>`
+      + '<div class="tr-mid"><button type="button" class="btn btn-ghost btn-sm" onclick="syncTrAdd()">→</button>'
+      + '<button type="button" class="btn btn-ghost btn-sm" onclick="syncTrDel()">←</button></div>'
+      + '<div class="tr-pane"><div class="tr-title">已选</div><div id="tr-right" class="tr-list"></div></div>'
+      + '</div>',
     onOk: async () => {
-      const ids = [...document.querySelectorAll('#dlg-body .ac-synctarget')].filter(el => el.checked).map(el => el.value);
+      const ids = [...document.querySelectorAll('#tr-right .tr-item')].map(el => el.dataset.id);
       const r = await api('/api/sync/sync', { method: 'POST', body: JSON.stringify({ Names: [name], Ids: ids }) });
       if (r && r.ok) {
         toast(ids.length ? ('已发给 ' + ids.join(', ')) : '已发给同组全部在线端', 'success');
@@ -1962,6 +1980,25 @@ async function sysSyncAsk(name) {
       throw new Error('发送失败：' + ((r && r.error) || '尚未连接信令'));
     },
   });
+}
+function syncTrPick(el) { el.classList.toggle('pick'); }
+function syncTrMove(id) {
+  const l = document.getElementById('tr-left'), r = document.getElementById('tr-right');
+  if (!l || !r) return;
+  const inL = [...l.querySelectorAll('.tr-item')].find(x => x.dataset.id === id);
+  if (inL) { inL.classList.remove('pick'); r.appendChild(inL); return; }
+  const inR = [...r.querySelectorAll('.tr-item')].find(x => x.dataset.id === id);
+  if (inR) { inR.classList.remove('pick'); l.appendChild(inR); }
+}
+function syncTrAdd() {
+  const l = document.getElementById('tr-left'), r = document.getElementById('tr-right');
+  if (!l || !r) return;
+  [...l.querySelectorAll('.tr-item.pick')].forEach(el => { el.classList.remove('pick'); r.appendChild(el); });
+}
+function syncTrDel() {
+  const l = document.getElementById('tr-left'), r = document.getElementById('tr-right');
+  if (!l || !r) return;
+  [...r.querySelectorAll('.tr-item.pick')].forEach(el => { el.classList.remove('pick'); l.appendChild(el); });
 }
 /* ---- 更新 ---- */
 async function loadSysUpdater() {
