@@ -35,8 +35,33 @@ pub async fn relay_connect_initiator(
     remote_id: &str,
     master_id: &str,
 ) -> Result<ClientTls<TcpStream>, String> {
+    let sock = relay_ask_handshake(node, flow_id, local_id, remote_id, master_id).await?;
+    relay_tls_client(node, sock).await
+}
+
+/// 发起方第一步（C# `TransportRelay.ConnectNodeServer`）：连中继节点 → 发 `Type = Ask` 握手 → 等 `0x01`。
+///
+/// 第 172 步修正：C# 的顺序是 **先** `ConnectNodeServer`（把 Ask 侧登记进节点的 `relayDic`）
+/// **再** `SendConnectBegin`（对端据此去连节点做 Answer 握手）；本项目原来先发 Begin 再握手 →
+/// 对端的 Answer 常比 Ask 早到 2ms、节点按 C# 语义直接关连接（`relayDic.TryRemove` 失败 → close），
+/// 中继连接随机失败。这里拆成两步，调用方按 C# 顺序串起来。
+pub async fn relay_ask_handshake(
+    node: SocketAddr,
+    flow_id: u64,
+    local_id: &str,
+    remote_id: &str,
+    master_id: &str,
+) -> Result<TcpStream, String> {
     let msg = relay_msg(RELAY_TYPE_ASK, flow_id, local_id, remote_id, master_id);
-    let sock = crate::relay_node::relay_handshake(node, &msg).await?;
+    crate::relay_node::relay_handshake(node, &msg).await
+}
+
+/// 发起方第三步（C# `TransportRelay.ConnectAsync` 的 `AuthenticateAsClientAsync`）：
+/// 在同一条已握手的 TCP 上做 TLS 客户端握手（不校链）。
+pub async fn relay_tls_client(
+    node: SocketAddr,
+    sock: TcpStream,
+) -> Result<ClientTls<TcpStream>, String> {
     let connector = crate::tls::connector().map_err(|e| format!("建 TLS 客户端配置失败: {e}"))?;
     match tokio::time::timeout(
         TLS_TIMEOUT,

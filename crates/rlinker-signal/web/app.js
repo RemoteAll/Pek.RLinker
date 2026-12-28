@@ -571,6 +571,7 @@ async function loadConfig() {
   $('cfg-relay-name').value = j.relay_name || '';
   $('cfg-relay-mkey').value = j.relay_master_key || '';    $('cfg-relay-proto').value = (j.relay_protocol === undefined ? 1 : j.relay_protocol);
     $('cfg-relay-conns').value = j.relay_connections || 0;
+    $('cfg-relay-public').checked = j.relay_public !== false;
     $('cfg-relay-bw').value = j.relay_bandwidth || 0;
     $('cfg-relay-data').value = j.relay_data_each_month || 0;
     $('cfg-relay-remain').value = j.relay_data_remain || 0;
@@ -621,6 +622,7 @@ function renderConfig() {
       <div class="form-group"><label>中继节点名（relay_name）</label><input id="cfg-relay-name" type="text" placeholder="default"></div>
       <div class="form-group"><label>中继主密钥（relay_master_key；改后旧 shareKey 失效）</label><div class="inp-row"><input id="cfg-relay-mkey" type="text"><button class="btn btn-ghost btn-sm" type="button" onclick="genSecret('cfg-relay-mkey', 32)">生成</button><button class="btn btn-ghost btn-sm" type="button" onclick="copyField('cfg-relay-mkey')">复制</button></div></div>
       <div class="form-group"><label>节点协议（relay_protocol：1=Tcp 2=Udp）</label><input id="cfg-relay-proto" type="number" min="1" max="255" placeholder="1"></div>
+      <div class="form-group"><label>节点公开（relay_public：非 super 客户端能否看到本节点；C# 是管理员 2140 置位）</label><input id="cfg-relay-public" type="checkbox" style="width:auto"></div>
       <div class="form-group"><label>并发连接上限（relay_connections，0=不限）</label><input id="cfg-relay-conns" type="number" min="0" placeholder="0"></div>
       <div class="form-group"><label>带宽上限 MB/s（relay_bandwidth，0=不限）</label><input id="cfg-relay-bw" type="number" min="0" placeholder="0"></div>
       <div class="form-group"><label>每月流量 GB（relay_data_each_month，0=不限）</label><input id="cfg-relay-data" type="number" min="0" placeholder="0"></div>
@@ -724,6 +726,7 @@ async function saveConfig() {
     relay_master_key: ($('cfg-relay-mkey').value || '').trim(),
     relay_protocol: Number($('cfg-relay-proto').value) || 1,
     relay_connections: Number($('cfg-relay-conns').value) || 0,
+    relay_public: $('cfg-relay-public').checked,
     relay_bandwidth: Number($('cfg-relay-bw').value) || 0,
     relay_data_each_month: Number($('cfg-relay-data').value) || 0,
     relay_data_remain: Number($('cfg-relay-remain').value) || 0,

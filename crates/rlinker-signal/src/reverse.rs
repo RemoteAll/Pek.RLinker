@@ -196,7 +196,7 @@ fn limit_from_bandwidth(mbps: f64) -> u32 {
 }
 
 /// C# `Math.Round(v, 2)`：银行家舍入（.5 进偶数）。
-fn round2(v: f64) -> f64 {
+pub(crate) fn round2(v: f64) -> f64 {
     (v * 100.0).round_ties_even() / 100.0
 }
 
@@ -204,7 +204,7 @@ fn round2(v: f64) -> f64 {
 ///
 /// 第 152 步：之前按 UTC 算（偏差已登记）；现加本机时区偏移（`rt::tz::local_tz_offset_seconds`），
 /// 与 C# 的 `DateTime.Now.Month` 同口径。
-fn current_month() -> i32 {
+pub(crate) fn current_month() -> i32 {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)

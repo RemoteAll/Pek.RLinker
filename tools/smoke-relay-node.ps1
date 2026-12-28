@@ -61,13 +61,15 @@ try {
 } catch { Write-Output ("ASK-ERR: " + $_.Exception.Message); $ok = $false }
 
 try {
-    # 2112 GetCache：Ask 之后主控应能按 `{from}->{to}->{flow}` 取到许可（C# `Bandwidth = Super ? 0 : -1`；
-    # 本 agent 登录 args 默认带 super 凭据（snltty/snltty）→ super=true → 0.0）
+    # 2112 GetCache：Ask 之后主控应能按 `{from}->{to}->{flow}` 取到许可
+    # （C# `RelayServerMasterTransfer.TryGetRelayCache`：无白名单命中时 `cache.Bandwidth = cache.Super ? 0 : -1`；
+    #  本冒烟不传 super 凭据 → super=false → -1.0；带超管凭据才是 0.0。第 172 步按 C# 校正断言。）
     $nodeId = [regex]::Match($ask, '"node_id":"([^"]+)"').Groups[1].Value
     $gc = PostApi 18790 '/api/relay/getcache' ('{"key":"A->B->7","node":"' + $nodeId + '"}')
     Write-Output ("GETCACHE: " + $gc)
     if ($gc -notlike '*"ok":true*' -or $gc -notlike '*"from_id":"A"*' -or $gc -notlike '*"to_id":"B"*') { Write-Output 'GETCACHE-HIT-FAIL'; $ok = $false }
-    if ($gc -notlike '*"bandwidth":0.0*') { Write-Output 'GETCACHE-BANDWIDTH-FAIL'; $ok = $false }
+    $wantBw = if ($gc -match '"super":true') { '*"bandwidth":0.0*' } else { '*"bandwidth":-1.0*' }
+    if ($gc -notlike $wantBw) { Write-Output ('GETCACHE-BANDWIDTH-FAIL want=' + $wantBw); $ok = $false }
     $gcBad = PostApi 18790 '/api/relay/getcache' ('{"key":"A->B->7","node":"wrong-node"}')
     Write-Output ("GETCACHE-BADNODE: " + $gcBad)
     if ($gcBad -notlike '*"ok":false*') { Write-Output 'GETCACHE-BADNODE-FAIL'; $ok = $false }

@@ -31,6 +31,11 @@ pub struct SignalConfig {
     pub relay_master_key: String,
     /// C# `RelayServerNodeInfo.Protocol`（`TunnelProtocolType`：1=Tcp、2=Udp；默认 1）
     pub relay_protocol: u8,
+    /// 第 172 步：C# `RelayServerNodeStoreInfo.Public`（节点是否公开给非 super 客户端）
+    ///
+    /// C# 只能由管理员经 `2140 UpdateForward` 置位（默认 false → 非 super `GetNodes` 恒空）；
+    /// 本项目默认 **true**（主控与节点同进程，开箱即能中继），可在面板/配置关掉。
+    pub relay_public: bool,
     /// C# `RelayServerNodeInfo.Connections`（并发连接数上限；0 = 不限）
     pub relay_connections: i32,
     /// C# `RelayServerNodeInfo.Bandwidth`（带宽上限 MB/s；0 = 不限）
@@ -39,6 +44,8 @@ pub struct SignalConfig {
     pub relay_data_each_month: i32,
     /// C# `RelayServerNodeInfo.DataRemain`（本月剩余字节）
     pub relay_data_remain: i64,
+    /// 第 172 步：C# `RelayServerConfigInfo.DataMonth`（上次结算的月份 1..12，0 = 未结算过）
+    pub relay_data_month: i32,
     /// C# `RelayServerNodeInfo.Url`（默认 `https://linker.snltty.com`）
     pub relay_url: String,
     /// C# `RelayServerNodeInfo.Logo`（默认 `https://linker.snltty.com/img/logo.png`）
@@ -104,10 +111,12 @@ impl Default for SignalConfig {
             relay_master_key: String::new(),
             // C# `RelayServerNodeInfo` 的类默认值（Protocol = Tcp、Url/Logo 指 snltty.com）
             relay_protocol: 1,
+            relay_public: true,
             relay_connections: 0,
             relay_bandwidth: 0,
             relay_data_each_month: 0,
             relay_data_remain: 0,
+            relay_data_month: 0,
             relay_url: "https://linker.snltty.com".to_string(),
             relay_logo: "https://linker.snltty.com/img/logo.png".to_string(),
             reverse_web_port: 0,
@@ -151,10 +160,12 @@ pub fn config_path() -> PathBuf {
 pub fn relay_node_cfg_of(cfg: &SignalConfig) -> crate::control::RelayNodeCfg {
     crate::control::RelayNodeCfg {
         protocol: cfg.relay_protocol,
+        public: cfg.relay_public,
         connections: cfg.relay_connections,
         bandwidth: cfg.relay_bandwidth,
         data_each_month: cfg.relay_data_each_month,
         data_remain: cfg.relay_data_remain,
+        data_month: cfg.relay_data_month,
         url: cfg.relay_url.clone(),
         logo: cfg.relay_logo.clone(),
     }

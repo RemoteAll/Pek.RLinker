@@ -335,6 +335,7 @@ async fn main() -> anyhow::Result<()> {
 
     // 服务端管理面板（对齐 agent 面板范式：`PanelSession` 登录会话 + `panel_cert` 自签证书；
     // 默认 61805，同端口 HTTP/HTTPS；配置全落 `rlinker-signal.config.json`）
+    let web_state: std::sync::Arc<web::WebState>;
     {
         let token = std::env::var("RLINKER_TOKEN")
             .unwrap_or_default()
@@ -381,15 +382,19 @@ async fn main() -> anyhow::Result<()> {
         if cfg.sign_in_anonymous {
             log::warn!("安全提示：当前允许匿名登录（sign_in_anonymous=true），任何人都可登录本服务端；可在面板「配置」页关闭");
         }
-        let web_state = std::sync::Arc::new(web::WebState {
+        let ws = std::sync::Arc::new(web::WebState {
             cfg: std::sync::Mutex::new(cfg.clone()),
             state: state.clone(),
             panel: std::sync::Arc::new(session),
             token,
             web_tls_active: std::sync::atomic::AtomicBool::new(false),
         });
-        tokio::spawn(web::serve(web_state));
+        web_state = ws.clone();
+        tokio::spawn(web::serve(ws));
     }
+
+    // 第 172 步：中继节点流量结算（C# `NodeTransfer.TrafficTask`，3s 一轮：扣 DataRemain / 跨月重置 / 落盘）
+    control::spawn_relay_traffic_task(state.clone(), web_state.clone());
 
     // 主控→节点拨号（C# `NodeReportTransfer.SignInTask`，10s 一轮）+ 节点上报（C# `ReportTask`，5s 一轮）
     control::spawn_node_dialer(state.clone());

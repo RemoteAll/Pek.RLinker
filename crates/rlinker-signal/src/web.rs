@@ -338,10 +338,13 @@ where
             "relay_share_key_manager": relay_id.4,
             // 第 154 步：C# `RelayServerNodeInfo` 其余属性（面板可改）
             "relay_protocol": relay_node.protocol,
+            "relay_public": relay_node.public,
             "relay_connections": relay_node.connections,
             "relay_bandwidth": relay_node.bandwidth,
             "relay_data_each_month": relay_node.data_each_month,
             "relay_data_remain": relay_node.data_remain,
+            // 第 172 步：上次结算月份
+            "relay_data_month": relay_node.data_month,
             "relay_url": relay_node.url,
             "relay_logo": relay_node.logo,
             "reverse_web_port": cfg.reverse_web_port,
@@ -842,6 +845,13 @@ fn apply_config_patch(cfg: &mut SignalConfig, v: &serde_json::Value) {
     }
     if let Some(n) = v.get("relay_data_remain").and_then(|x| x.as_i64()) {
         cfg.relay_data_remain = n.max(0);
+    }
+    if let Some(b) = v.get("relay_public").and_then(|x| x.as_bool()) {
+        cfg.relay_public = b;
+    }
+    // 第 172 步：C# `RelayServerConfigInfo.DataMonth`（上次结算月份）
+    if let Some(n) = v.get("relay_data_month").and_then(|x| x.as_i64()) {
+        cfg.relay_data_month = n.clamp(0, 12) as i32;
     }
     if let Some(s) = v.get("relay_url").and_then(|x| x.as_str()) {
         cfg.relay_url = s.trim().to_string();

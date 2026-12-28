@@ -9,8 +9,18 @@
 //!
 //! 偏差（待下一步接主控）：C# 节点通过 messenger `2112 GetCache` 向主控要 `RelayCacheInfo`（含带宽/用户校验），
 //! 这里先由同进程的 `add_cache` 直接登记（`rlinker-signal` 主控 2103 Ask 时登记），带宽/白名单校验未做。
+//!
+//! 第 172 步：补齐节点侧 C# `RelayServerResolver` + `NodeTransfer` 的「许可校验 + 流量记账 + 限速」：
+//! - `Validate(TunnelProtocolType.Tcp)`：节点 `Protocol` 不含 Tcp → 直接关连接（连握手报文都不读）；
+//! - `Validate(relayCache)`（仅 Ask）：`Connections == 0 || Connections*2 > ConnectionNum` 且
+//!   `DataEachMonth == 0 || (DataEachMonth > 0 && DataRemain > 0)` → 不然回 `0x00` 并关；
+//! - 配对后：`AddTrafficCache`（单流限速 = `bandwidth >= 0 ? bandwidth : 节点 Bandwidth`）+ `IncrementConnectionNum`；
+//!   每块 `AddBytes`（节点总字节 + 单流 `Sendt`，`DataRemain <= 0` → 关源断开）+ 总限速/单流限速的 30ms 补扣循环；
+//!   结束时 `DecrementConnectionNum` + `RemoveTrafficCache`；
+//! - `reset_node_bytes()`：把各流 `Sendt` 取走清零（signal 每 3s 据此扣 `DataRemain`）。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,8 +31,47 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
+use crate::speed_limit::{limit_bytes_of_bandwidth_mb, SpeedLimit};
+
 /// 中继许可 TTL（C# `RelayServerMasterTransfer.AddRelay` → `relayCaching.TryAdd(key, cache, 15000)`）。
 pub const RELAY_CACHE_TTL_MS: u64 = 15_000;
+
+/// 第 172 步：C# `RelayServerConfigInfo`（`IRelayServerConfigStore.cs:37`）里节点限速/配额用的那几个字段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayNodeLimits {
+    /// C# `TunnelProtocolType Protocol`（位标志：1=Tcp、2=Udp；默认 1）
+    pub protocol: u8,
+    /// C# `Connections`（并发连接上限；0 = 不限）
+    pub connections: i32,
+    /// C# `Bandwidth`（节点总带宽 MB/s；0 = 不限）
+    pub bandwidth: i32,
+    /// C# `DataEachMonth`（每月流量 GB；0 = 不限）
+    pub data_each_month: i32,
+    /// C# `DataRemain`（本月剩余字节；小于 0 当 0）
+    pub data_remain: i64,
+}
+
+impl Default for RelayNodeLimits {
+    fn default() -> Self {
+        Self {
+            // C# `RelayServerNodeInfo.Protocol` 默认 `TunnelProtocolType.Tcp`
+            protocol: 1,
+            connections: 0,
+            bandwidth: 0,
+            data_each_month: 0,
+            data_remain: 0,
+        }
+    }
+}
+
+/// 一条中继流的流量上下文（C# `RelayTrafficCacheInfo` + `TrafficCacheInfo`）。
+#[derive(Debug, Clone)]
+pub struct RelayTraffic {
+    pub key: String,
+    pub bandwidth: f64,
+    pub limit: SpeedLimit,
+    pub sendt: i64,
+}
 
 /// 中继节点处理 `/api`（C# `RelayServerResolver`）：等待表 + 中继许可（键 → 过期时刻）。
 #[derive(Clone, Default)]
@@ -35,6 +84,18 @@ pub struct RelayNode {
     flow: Arc<Mutex<Option<Arc<rlinker_core::flow_stats::FlowStats>>>>,
     /// 中继许可 → `(from_name, to_name, group_id)`（C# `cache1.FromName/ToName/GroupId`）
     names: Arc<Mutex<HashMap<String, (String, String, String)>>>,
+    /// 第 172 步：节点限额快照（C# `NodeTransfer.Config`）
+    limits: Arc<Mutex<RelayNodeLimits>>,
+    /// 第 172 步：当前中继连接数（C# `nodeReportTransfer.ConnectionNum`）
+    conn_num: Arc<AtomicI32>,
+    /// 第 172 步：节点累计字节（C# `nodeReportTransfer` 的字节累加，上报 `BandwidthRatio` 用）
+    node_bytes: Arc<AtomicI64>,
+    /// C# `NodeReportTransfer.lastBytes`（`take_ratios` 的上次快照）
+    last_bytes: Arc<AtomicI64>,
+    /// 第 172 步：总限速（C# `NodeTransfer.limitTotal`；按 `Config.Bandwidth`）
+    total_limit: Arc<Mutex<SpeedLimit>>,
+    /// 第 172 步：在流量计费的流程（C# `NodeTransfer.trafficDict`，按 `FlowId`）
+    traffic: Arc<Mutex<HashMap<u64, Arc<Mutex<RelayTraffic>>>>>,
 }
 
 /// C# `RelayServerNodeTransfer.TryGetRelayCache` 的键：Ask 用 `{from}->{to}->{flow}`，Answer 反着写。
@@ -111,6 +172,142 @@ impl RelayNode {
         self.waiters.lock().unwrap().len()
     }
 
+    // ---- 第 172 步：节点限额（C# `NodeTransfer.Config`）与统计 ----
+
+    /// C# 构造时的 `limitTotal.SetLimit(ceil(Bandwidth*1024*1024/8))` + 写入 `Config` 快照。
+    pub fn set_limits(&self, l: RelayNodeLimits) {
+        *self.limits.lock().unwrap() = l;
+        self.total_limit
+            .lock()
+            .unwrap()
+            .set_limit(limit_bytes_of_bandwidth_mb(l.bandwidth));
+    }
+
+    pub fn limits(&self) -> RelayNodeLimits {
+        *self.limits.lock().unwrap()
+    }
+
+    /// C# `nodeReportTransfer.ConnectionNum`（当前中继连接数）。
+    pub fn connection_num(&self) -> i32 {
+        self.conn_num.load(Ordering::SeqCst)
+    }
+
+    /// C# `nodeReportTransfer` 的节点累计字节（上报 `BandwidthRatio` 用）。
+    pub fn node_bytes(&self) -> i64 {
+        self.node_bytes.load(Ordering::SeqCst)
+    }
+
+    /// 取走节点累计字节并清零（5s 上报算差值，C# `send_reports` 里的 `bytes - lastBytes`）。
+    ///
+    /// 第 172 步修正：C# 的 `bytes` 是**只增不减**的累计值，`take_ratios` 用 `bytes - lastBytes`
+    /// 自己存快照；原实现用 `swap(0)` 会与 3s 的流量结算互相吃掉字节 → 改为非破坏式差值。
+    pub fn take_bytes_diff(&self) -> i64 {
+        let now = self.node_bytes.load(Ordering::SeqCst);
+        let last = self.last_bytes.swap(now, Ordering::SeqCst);
+        (now - last).max(0)
+    }
+
+    /// 正在计费的中继流数（C# `trafficDict.Count`）。
+    pub fn traffic_len(&self) -> usize {
+        self.traffic.lock().unwrap().len()
+    }
+
+    /// C# `RelayServerNodeTransfer.Validate(TunnelProtocolType.Tcp)`：`(Protocol & Tcp) == Tcp`。
+    pub fn validate_protocol(&self, proto: u8) -> bool {
+        (self.limits.lock().unwrap().protocol & proto) == proto
+    }
+
+    /// C# `RelayServerNodeTransfer.Validate(RelayCacheInfo)`（仅 Ask 调）：
+    /// `Connections == 0 || Connections*2 > ConnectionNum` 且
+    /// `DataEachMonth == 0 || (DataEachMonth > 0 && DataRemain > 0)`。
+    pub fn validate_cache(&self) -> bool {
+        let l = *self.limits.lock().unwrap();
+        let conn_ok = l.connections == 0 || l.connections * 2 > self.connection_num();
+        let bytes_ok = l.data_each_month == 0 || (l.data_each_month > 0 && l.data_remain > 0);
+        if !conn_ok {
+            log::debug!(
+                "relay  validate connection false,{}/{}",
+                self.connection_num(),
+                l.connections * 2
+            );
+        }
+        if !bytes_ok {
+            log::debug!(
+                "relay  ValidateBytes false,{}bytes/{}gb",
+                l.data_remain,
+                l.data_each_month
+            );
+        }
+        conn_ok && bytes_ok
+    }
+
+    /// C# `NodeTransfer.AddTrafficCache` + `SetLimit`：
+    /// `bandwidth < 0` → 回退节点 `Config.Bandwidth`；否则 `ceil(bandwidth*1024*1024/8)`（`<= 0` → 不限速）。
+    pub fn add_traffic_cache(
+        &self,
+        flow_id: u64,
+        key: &str,
+        bandwidth: f64,
+    ) -> Arc<Mutex<RelayTraffic>> {
+        let bw = if bandwidth < 0.0 {
+            self.limits.lock().unwrap().bandwidth as f64
+        } else {
+            bandwidth
+        };
+        let mut limit = SpeedLimit::new();
+        limit.set_limit(if bw <= 0.0 {
+            0
+        } else {
+            ((bw * 1024.0 * 1024.0) / 8.0).ceil() as u64
+        });
+        let t = Arc::new(Mutex::new(RelayTraffic {
+            key: key.to_string(),
+            bandwidth: bw,
+            limit,
+            sendt: 0,
+        }));
+        self.traffic.lock().unwrap().insert(flow_id, t.clone());
+        t
+    }
+
+    /// C# `NodeTransfer.RemoveTrafficCache(cache)`。
+    pub fn remove_traffic_cache(&self, flow_id: u64) {
+        self.traffic.lock().unwrap().remove(&flow_id);
+    }
+
+    /// C# `NodeTransfer.AddBytes(cache, length)`：节点字节累加；`DataEachMonth == 0` → 直接 true；
+    /// 否则累到单流 `Sendt`，回 `DataRemain > 0`（false → 调用方关源断开）。
+    pub fn add_bytes(&self, cache: &Arc<Mutex<RelayTraffic>>, length: i64) -> bool {
+        self.node_bytes.fetch_add(length, Ordering::SeqCst);
+        let l = *self.limits.lock().unwrap();
+        if l.data_each_month == 0 {
+            return true;
+        }
+        cache.lock().unwrap().sendt += length;
+        l.data_remain > 0
+    }
+
+    /// C# `NodeTransfer.ResetNodeBytes()` 的字节部分：把各流 `Sendt` 取走清零，返回待扣总量。
+    pub fn reset_node_bytes(&self) -> i64 {
+        let mut total = 0i64;
+        for t in self.traffic.lock().unwrap().values() {
+            let mut tr = t.lock().unwrap();
+            total += tr.sendt;
+            tr.sendt = 0;
+        }
+        total
+    }
+
+    /// C# `NodeTransfer.TryLimit(ref length)`（总限速）。
+    pub fn try_total_limit(&self, length: &mut usize) {
+        self.total_limit.lock().unwrap().try_limit(length);
+    }
+
+    /// C# `NodeTransfer.NeedLimit(cache)`：`limitTotal.NeedLimit()`。
+    pub fn need_total_limit(&self) -> bool {
+        self.total_limit.lock().unwrap().need_limit()
+    }
+
     /// 查许可（C# `TryGetRelayCache`：过期即视为没有）。
     fn has_cache(&self, key: &str) -> bool {
         let now = std::time::Instant::now();
@@ -170,6 +367,15 @@ impl RelayNode {
     /// 处理一条中继连接，但**首字节已由上层读走**（C# `TcpServer` 行为：中继节点与 messenger
     /// 共用 `ServicePort`，靠首字节 `ResolverType.Relay = 2` 分流到 `RelayServerResolver`）。
     pub async fn handle_after_first_byte(self: Arc<Self>, sock: TcpStream) {
+        // 第 172 步：C# `RelayServerResolver.Resolve` 开头 `Validate(TunnelProtocolType.Tcp) == false` →
+        // 直接关连接（连握手报文都不读）
+        if !self.validate_protocol(1) {
+            log::debug!(
+                "中继节点 Protocol={} 不含 Tcp → 关连接",
+                self.limits().protocol
+            );
+            return;
+        }
         let mut sock = sock;
         // C# `GetMessage`：先读 4 字节长度，再读密文（5s 超时）
         let msg = match read_handshake_rest(&mut sock).await {
@@ -186,6 +392,15 @@ impl RelayNode {
                 "中继节点查不到中继许可：{key}（type={}, flow={}）→ 回 0x00 并关闭",
                 msg.mtype,
                 msg.flow_id
+            );
+            let _ = sock.write_all(&[0]).await;
+            return;
+        }
+        // 第 172 步：C# `RelayServerResolver`：`if (relayMessage.Type == Ask && Validate(relayCache) == false)`
+        // → 回 `0x00` 并关（连接数 / 月流量配额不够）
+        if msg.mtype == RELAY_TYPE_ASK && !self.validate_cache() {
+            log::warn!(
+                "中继节点许可校验不过（连接数/月流量）：{key} → 回 0x00 并关闭"
             );
             let _ = sock.write_all(&[0]).await;
             return;
@@ -228,11 +443,19 @@ impl RelayNode {
                 to_name,
                 group_id,
             });
+            // 第 172 步：C# `RelayServerNodeTransfer.AddTrafficCache(trafficCacheInfo)` +
+            // `IncrementConnectionNum()`（带宽取主控下发的 `relayCache.Bandwidth`；本项目同进程登记没有
+            // 带宽 → `-1.0`（C# `double.MinValue`）→ 回退节点 `Config.Bandwidth`）
+            let traffic = self.add_traffic_cache(msg.flow_id, &key, -1.0);
+            self.conn_num.fetch_add(1, Ordering::SeqCst);
             let (ar, aw) = sock.into_split();
             let (br, bw) = answer.into_split();
-            let c1 = tokio::spawn(relay_pipe(ar, bw, ctx.clone()));
-            let c2 = tokio::spawn(relay_pipe(br, aw, ctx));
+            let c1 = tokio::spawn(relay_pipe(ar, bw, ctx.clone(), self.clone(), traffic.clone()));
+            let c2 = tokio::spawn(relay_pipe(br, aw, ctx, self.clone(), traffic));
             let _ = tokio::join!(c1, c2);
+            // C#：`DecrementConnectionNum()` + `RemoveTrafficCache(trafficCacheInfo)`
+            self.conn_num.fetch_sub(1, Ordering::SeqCst);
+            self.remove_traffic_cache(msg.flow_id);
             log::info!("中继节点结束转发：{key}");
         } else {
             // Answer：交给等待中的 Ask 侧（拿不到就关）
@@ -263,6 +486,8 @@ async fn relay_pipe(
     mut r: tokio::net::tcp::OwnedReadHalf,
     mut w: tokio::net::tcp::OwnedWriteHalf,
     ctx: Arc<RelayFlowCtx>,
+    node: Arc<RelayNode>,
+    traffic: Arc<Mutex<RelayTraffic>>,
 ) {
     let mut buf = vec![0u8; 8192];
     loop {
@@ -270,6 +495,37 @@ async fn relay_pipe(
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
+        // 第 172 步：C# `CopyToAsync` —— `AddBytes(cache, bytesRead) == false`（月流量用完）→ 关源断开
+        if !node.add_bytes(&traffic, n as i64) {
+            log::warn!("中继节点月流量已用完（DataRemain<=0）→ 断开 {}", ctx.from_id);
+            break;
+        }
+        // 总速度（C# `NeedLimit` + `TryLimit` 每 30ms 补扣直到扣完）
+        if node.need_total_limit() {
+            let mut length = n;
+            node.try_total_limit(&mut length);
+            while length > 0 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                node.try_total_limit(&mut length);
+            }
+        }
+        // 单个速度（同上，用本流自己的 `Limit`）
+        {
+            let mut length = n;
+            {
+                let mut tr = traffic.lock().unwrap();
+                if tr.limit.need_limit() {
+                    tr.limit.try_limit(&mut length);
+                } else {
+                    length = 0;
+                }
+            }
+            while length > 0 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let mut tr = traffic.lock().unwrap();
+                tr.limit.try_limit(&mut length);
+            }
+        }
         if w.write_all(&buf[..n]).await.is_err() {
             break;
         }
@@ -435,5 +691,125 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(!node.has_cache("A->B->42"), "过期后应查不到许可");
         assert_eq!(node.cache_len(), 0);
+    }
+
+    /// 第 172 步：C# `RelayServerNodeTransfer.Validate(TunnelProtocolType.Tcp)` ——
+    /// `Protocol` 不含 Tcp → 连握手都不读、直接关连接。
+    #[tokio::test]
+    async fn relay_node_rejects_when_tcp_protocol_disabled() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let node = Arc::new(RelayNode::new());
+        // 只开 Udp(2) → 不含 Tcp(1)
+        node.set_limits(RelayNodeLimits {
+            protocol: 2,
+            ..Default::default()
+        });
+        node.add_cache("A", "B", 7);
+        tokio::spawn(node.clone().serve(listener));
+        let err = relay_handshake(addr, &msg(RELAY_TYPE_ASK, 7)).await.unwrap_err();
+        assert!(!err.is_empty(), "应直接断连（读回执失败）：{err}");
+        assert_eq!(node.waiter_len(), 0, "不应建等待项");
+    }
+
+    /// 第 172 步：C# `Validate(RelayCacheInfo)`（仅 Ask）——月流量用完 → 回 `0x00` 并关。
+    #[tokio::test]
+    async fn relay_node_rejects_ask_when_data_remain_zero() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let node = Arc::new(RelayNode::new());
+        node.set_limits(RelayNodeLimits {
+            data_each_month: 1,
+            data_remain: 0,
+            ..Default::default()
+        });
+        node.add_cache("A", "B", 7);
+        tokio::spawn(node.clone().serve(listener));
+        let err = relay_handshake(addr, &msg(RELAY_TYPE_ASK, 7)).await.unwrap_err();
+        assert!(err.contains("拒绝"), "月流量 0 → 回 0x00：{err}");
+        // `DataEachMonth == 0`（不限）时同条件通：
+        node.set_limits(RelayNodeLimits::default());
+        assert!(node.validate_cache());
+    }
+
+    /// 第 172 步：C# `ValidateConnection`：`Connections*2 > ConnectionNum` → 第 3 路被拒。
+    #[tokio::test]
+    async fn relay_node_enforces_connection_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let node = Arc::new(RelayNode::new());
+        // Connections = 1 → 容许 2*1 > conn_num，即最多同时 2 路
+        node.set_limits(RelayNodeLimits {
+            connections: 1,
+            ..Default::default()
+        });
+        tokio::spawn(node.clone().serve(listener));
+
+        // 开两路（各一 Ask + 一 Answer）并保持连接
+        let mut flows = Vec::new();
+        for flow in 1u64..=2 {
+            node.add_cache("A", "B", flow);
+            let ask = relay_handshake(addr, &msg(RELAY_TYPE_ASK, flow)).await.expect("Ask ok");
+            let ans = relay_handshake(addr, &msg_answer(flow)).await.expect("Answer ok");
+            flows.push((ask, ans));
+        }
+        // 等两路都记上连接数
+        let mut waited = 0;
+        while node.connection_num() < 2 && waited < 100 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            waited += 1;
+        }
+        assert_eq!(node.connection_num(), 2, "两路在计费");
+        assert_eq!(node.traffic_len(), 2);
+
+        // 第 3 路：2*1 > 2 不成立 → 回 0x00
+        node.add_cache("A", "B", 3);
+        let err = relay_handshake(addr, &msg(RELAY_TYPE_ASK, 3)).await.unwrap_err();
+        assert!(err.contains("拒绝"), "第 3 路应被拒：{err}");
+        drop(flows);
+    }
+
+    /// 第 172 步：`AddBytes` 记账 + `reset_node_bytes` 取走清零；限速值按 `ceil(BW*1024*1024/8)`。
+    #[tokio::test]
+    async fn relay_node_counts_bytes_and_limits() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let node = Arc::new(RelayNode::new());
+        node.set_limits(RelayNodeLimits {
+            data_each_month: 1,
+            data_remain: 1024 * 1024,
+            bandwidth: 0,
+            ..Default::default()
+        });
+        node.add_cache_named("A", "B", 7, "NODE-A", "NODE-B", "g");
+        tokio::spawn(node.clone().serve(listener));
+
+        let mut ask = relay_handshake(addr, &msg(RELAY_TYPE_ASK, 7)).await.unwrap();
+        let ans_task = tokio::spawn(async move { relay_handshake(addr, &msg_answer(7)).await });
+        let mut answer = ans_task.await.unwrap().unwrap();
+        // 发 100 字节 → 两个方向各记一次（Pipe 里每块都 `AddBytes`）
+        ask.write_all(&[0xABu8; 100]).await.unwrap();
+        let mut buf = [0u8; 100];
+        answer.read_exact(&mut buf).await.unwrap();
+        let mut waited = 0;
+        while node.node_bytes() < 100 && waited < 100 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            waited += 1;
+        }
+        assert!(node.node_bytes() >= 100, "节点字节应累加：{}", node.node_bytes());
+        let got = node.reset_node_bytes();
+        assert!(got >= 100, "reset 应取走 Sendt：{got}");
+        assert_eq!(node.reset_node_bytes(), 0, "取走后再取为 0");
+        // 节点带宽 1 MB/s → 单流限速 131072 字节/秒
+        let t = node.add_traffic_cache(9, "A->B->9", -1.0);
+        assert_eq!(t.lock().unwrap().limit.limit(), 0, "bandwidth=0 → 不限速");
+        node.set_limits(RelayNodeLimits {
+            bandwidth: 1,
+            ..Default::default()
+        });
+        let t2 = node.add_traffic_cache(10, "A->B->10", -1.0);
+        assert_eq!(t2.lock().unwrap().limit.limit(), 131072);
+        assert!(node.need_total_limit(), "总限速同样设上了");
+        drop(ask);
     }
 }

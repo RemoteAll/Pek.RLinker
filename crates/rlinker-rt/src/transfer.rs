@@ -1035,6 +1035,27 @@ impl Transfer {
             info.remote.machine_id = remote_machine_id.to_string();
             info.configure
                 .insert("relay".to_string(), ri.to_csharp_json());
+            // C# `TransportRelay.ConnectAsync` 的顺序：**先** `ConnectNodeServer`（Ask 握手，
+            // 节点在此把 Ask 侧登记进等待表）**再** `SendConnectBegin`（对端据此去做 Answer 握手）。
+            // 反过来的话应答方常比 Ask 早到几毫秒 → 节点按 C# 语义直接关连接 → 中继随机失败。
+            let sock = match crate::relay_transport::relay_ask_handshake(
+                addr,
+                flow_id as u64,
+                &self.machine_id(),
+                remote_machine_id,
+                &ask.master_id,
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    log::warn!(
+                        "中继 Ask 握手失败（连节点 {addr}）：对端={remote_machine_id} 通道={channel} flow={flow_id} 原因={e}"
+                    );
+                    self.signal.send_fail(&info).await;
+                    continue;
+                }
+            };
             // C#：`SendConnectBegin` 必须成功（对端据此去连同一个中继节点做 Answer 握手）
             if !self.signal.send_begin(&info).await {
                 log::warn!(
@@ -1044,15 +1065,7 @@ impl Transfer {
                 continue;
             }
             // 发起方：TLS 客户端，口令不参与（外层 TLS 已加密，C# `TunnelConnectionTcp` 不再叠包加密）
-            match relay_connect_initiator(
-                addr,
-                flow_id as u64,
-                &self.machine_id(),
-                remote_machine_id,
-                &ask.master_id,
-            )
-            .await
-            {
+            match crate::relay_transport::relay_tls_client(addr, sock).await {
                 Ok(tls) => {
                     let (mut conn, rx) = start_stream(
                         tls,

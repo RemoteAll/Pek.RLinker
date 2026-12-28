@@ -1,4 +1,4 @@
-# 与 C# 版（`E:\GitHub\linker`）一致性审计
+﻿# 与 C# 版（`E:\GitHub\linker`）一致性审计
 
 > **用户硬约束（2026-12-22）**：「一定要记住一点，**一定要和 C# 版本的功能实现一模一样**」。
 > 以后新增 / 修改任何功能，先在 `E:\GitHub\linker\src` 找到对应 C# 实现照着做（字段名、线格式、算法、参数、边界）；
@@ -226,10 +226,10 @@
 | `linker.messenger.listen` | 4/417 | 已对齐（有偏差） | 控制监听 `signal/src/control.rs`；第 147~148 步 `core::country` + `signal/src/country.rs` + 面板国家过滤 |
 | `linker.messenger.logger` | 3/216 | 已对齐 | 第 150 步 `core::logger_ring` + agent `logger::LoggerStore` + 4 端点；第 151/167 步补 `Access` 门控与强制降级；第 168 步 JSON 改 C# 形态（PascalCase + ISO `Time`）+ 默认级别按构建档 |
 | `linker.messenger.mesh` | 9/578 | 已对齐（`TransportMesh` 已接，`MESHRELAY165-OK`） | 第 77~80 步 3107/3108 `List<string>` + `AppState.mesh_history`；第 163 步 `MeshNodeInfo`/排序/`/api/mesh/{nodes,del,connect}`；第 164 步 `MeshInfo` + `rt::mesh_swap`；第 165 步 agent 接线（`connect_p2p_with_configure` / `mesh_swap.accept` / `mesh_waiting`） |
-| `linker.messenger.node` | 8/1069 | 已对齐 | 中继/穿透节点表 = 第 51~64 步 `signal/src/relay*.rs` / `reverse.rs`（`NodeReportTransfer`/`NodeTransfer` 语义） |
+| `linker.messenger.node` | 8/1069 | 已对齐（有偏差） | 中继/穿透节点表 = 第 51~64 步 `signal/src/relay*.rs` / `reverse.rs`（`NodeReportTransfer`/`NodeTransfer` 语义）；**第 172 步**：`NodeTransfer` 限速/配额/流量记账（`rt::speed_limit` + `rt::relay_node` 的 `RelayNodeLimits`/`add_bytes`/`reset_node_bytes`/`total_limit`） + `signal` 3s `spawn_relay_traffic_task`（扣 `DataRemain`/跨月重置/落盘）+ `send_reports` 的 `ConnectionsRatio`/`BandwidthRatio`（非破坏式 `take_bytes_diff`）；偏差：单流带宽（`AddTrafficCache(cache)` 重载）未接线 |
 | `linker.messenger.plan` | 6/628 | 已对齐 | 第 81 步 3201~3206 `PlanInfo` + `PlanMethod` |
 | `linker.messenger.rapp` | 2/44 | 已对齐（有偏差） | 第 150 步 `core::rapp` + agent `rapp::get()`（`advapi32` FFI）+ `GET /api/rapp`（C# 无调用方） |
-| `linker.messenger.relay` | 22/2094 | 已对齐（有偏差） | 第 19~33、100、105~106 步（`core::relay_signal` + `rt::relay_node` + agent `/api/relay/*`） |
+| `linker.messenger.relay` | 22/2094 | 已对齐（有偏差） | 第 19~33、100、105~106 步（`core::relay_signal` + `rt::relay_node` + agent `/api/relay/*`）；**第 172 步**：`RelayServerResolver` 的 `Validate(Tcp)`/`Validate(relayCache)`/`AddBytes` 断流/`AddTrafficCache+IncrementConnectionNum`/`DecrementConnectionNum+RemoveTrafficCache`全接上；顺带修 3 处缺陷（本机节点 `Public=true` + 入表 `last_ticks` + 5s 自报刷新本地节点表；发起顺序改为 Ask 握手 → Begin → TLS；`Connections==0` 按不限放行） |
 | `linker.messenger.reverse` | 24/3424 | 已对齐 | 第 51~59 步（`signal/src/reverse*.rs` + `rt::reverse_client` + agent `/api/reverse/*`） |
 | `linker.messenger.rpolicy` | 3/52 | 已对齐 | 第 87 步 `web::route_exclusion_ips`（5 条路由排除策略） |
 | `linker.messenger.serializer.memorypack` | 24/4677 | 已对齐 | `core::mp` + 各 `*_signal` DTO；10 项 `tools/align-cs-*.ps1` 逐行对拍 |

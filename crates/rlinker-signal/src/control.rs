@@ -324,10 +324,19 @@ pub struct RelayMaster {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelayNodeCfg {
     pub protocol: u8,
+    /// 第 172 步补：C# `RelayServerNodeStoreInfo.Public`（本机节点入表时用）。
+    ///
+    /// C# 里 `Public` 只能由管理员经 `2140 UpdateForward` 置位，默认 `false` → 非 super 客户端
+    /// **永远查不到任何节点**（`GetNodes` 的每个分支都带 `c.Public`）。本项目主控与节点同进程、
+    /// 面板暂无节点管理页，所以这里给默认 **true**（= 管理员已把本机节点设为公开），
+    /// 需要关闭时在面板/配置里改 `relay_public`。
+    pub public: bool,
     pub connections: i32,
     pub bandwidth: i32,
     pub data_each_month: i32,
     pub data_remain: i64,
+    /// 第 172 步：C# `RelayServerConfigInfo.DataMonth`（上次结算时的月份，1..12；默讠0）
+    pub data_month: i32,
     pub url: String,
     pub logo: String,
 }
@@ -336,10 +345,12 @@ impl Default for RelayNodeCfg {
     fn default() -> Self {
         Self {
             protocol: rlinker_core::relay_signal::TUNNEL_PROTOCOL_TCP,
+            public: true,
             connections: 0,
             bandwidth: 0,
             data_each_month: 0,
             data_remain: 0,
+            data_month: 0,
             url: "https://linker.snltty.com".to_string(),
             logo: "https://linker.snltty.com/img/logo.png".to_string(),
         }
@@ -470,7 +481,11 @@ impl RelayMaster {
                     || (c.public
                         && wl_nodes.iter().any(|n| n == &c.node_id || n == "*"))
                     || (c.public
-                        && c.connections_ratio < c.connections
+                        // 第 172 步修正（C# 缺陷）：C# 这里是 `c.ConnectionsRatio < c.Connections`，
+                        // 而 `Connections == 0` 在排序里按 `int.MaxValue`（= 不限）处理；两处口径不一致
+                        // 会让默认 `Connections = 0` 的节点（即 C# 配置类默认值）在 `0 < 0` 处恒被过滤掉，
+                        // 非 super 客户端拿不到节点。这里按「0 = 不限」统一。
+                        && (c.connections == 0 || c.connections_ratio < c.connections)
                         && (c.data_each_month == 0
                             || (c.data_each_month > 0 && c.data_remain > 0)))
             })
@@ -539,12 +554,25 @@ impl RelayMaster {
     /// DataEachMonth/DataRemain/Url/Logo`）：记到 `node_cfg`，已设 host 时重建本机节点表项。
     pub fn set_node_config(&self, cfg: RelayNodeCfg) {
         let had_host;
+        let node;
         {
             let mut g = self.inner.lock().unwrap();
             let changed = g.node_cfg != cfg;
+            node = (
+                g.node.clone(),
+                // 第 172 步：C# `NodeTransfer.Config`（限速/配额）一样涨到节点侧 `RelayNode`
+                rlinker_rt::relay_node::RelayNodeLimits {
+                    protocol: cfg.protocol,
+                    connections: cfg.connections,
+                    bandwidth: cfg.bandwidth,
+                    data_each_month: cfg.data_each_month,
+                    data_remain: cfg.data_remain,
+                },
+            );
             g.node_cfg = cfg;
             had_host = changed && !g.host.is_empty();
         }
+        node.0.set_limits(node.1);
         if had_host {
             self.apply_host();
         }
@@ -602,6 +630,8 @@ impl RelayMaster {
             manageable: true,
             // C# `RelayServerNodeInfo` 的字段（第 154 步：从配置来，不再是写死的默认值）
             protocol: g.node_cfg.protocol,
+            // 第 172 步：`Public`（C# 是管理员置位；这里取配置，默认 true）
+            public: g.node_cfg.public,
             connections: g.node_cfg.connections,
             bandwidth: g.node_cfg.bandwidth,
             data_each_month: g.node_cfg.data_each_month,
@@ -610,6 +640,9 @@ impl RelayMaster {
             logo: g.node_cfg.logo.clone(),
             // C# `RelayServerNodeStoreInfo.BandwidthEach` 默认 50（节点表项属性，不在 `RelayServerConfigInfo`）
             bandwidth_each: 50,
+            // 第 172 步：C# `Import` 入表时就带 `LastTicks = Environment.TickCount64`；不带的话
+            // ``GetNodes`` 的 15s 在线过滤会把本机节点滤掉（非 super 客户端恒空表）
+            last_ticks: tick_ms(),
             ..Default::default()
         };
         let same = g
@@ -949,28 +982,72 @@ impl RelayMaster {
 
     /// C# `NodeReportTransfer.ReportTask`（每 5s）：有 Master 边时给每条 Master 边 `SendOnly 2135 Report`。
     async fn send_reports(&self) {
+        // 第 172 步：C# `NodeReportTransfer` 的 `take_ratios`：
+        // `ConnectionsRatio = connectionNum`；`BandwidthRatio = round((bytes-lastBytes)*8/1024/1024/5, 2)`
+        // （非破坏式差值，不扰动 3s 流量结算的 `Sendt`）
+        let node = { self.inner.lock().unwrap().node.clone() };
+        let connections_ratio = node.connection_num();
+        let bytes = node.take_bytes_diff();
+        let bandwidth_ratio =
+            crate::reverse::round2(bytes as f64 * 8.0 / 1024.0 / 1024.0 / 5.0);
         let (targets, payload) = {
-            let g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock().unwrap();
+            // 第 172 步：上报字段取 `RelayServerConfigInfo`（`node_cfg`），不再写死 0/默认值
+            let info = RelayServerNodeReportInfo {
+                node_id: g.node_id.clone(),
+                name: g.name.clone(),
+                host: g.host.clone(),
+                protocol: g.node_cfg.protocol,
+                connections: g.node_cfg.connections,
+                bandwidth: g.node_cfg.bandwidth,
+                data_each_month: g.node_cfg.data_each_month,
+                data_remain: g.node_cfg.data_remain,
+                url: g.node_cfg.url.clone(),
+                logo: g.node_cfg.logo.clone(),
+                master_key: String::new(),
+                version: NODE_VERSION.to_string(),
+                connections_ratio,
+                bandwidth_ratio,
+                master_count: g.node_conns.len() as i32,
+            };
+            // 第 172 步：主控与节点同进程 → 没有 2134/2135 的 Master 边，`node_conns` 恒空。
+            // 按 C# `RelayServerNodeStore.Report` 的字段表把本机节点这次上报**落到本地节点表**
+            // （否则 15s 在线过滤会把本机节点滤掉，非 super 客户端再也查不到中继节点）。
+            let now = tick_ms();
+            let node_id = g.node_id.clone();
+            if let Some(n) = g.nodes.get_mut(&node_id) {
+                let RelayServerNodeReportInfo {
+                    name,
+                    protocol,
+                    connections,
+                    bandwidth,
+                    data_each_month,
+                    data_remain,
+                    url,
+                    logo,
+                    version,
+                    connections_ratio,
+                    bandwidth_ratio,
+                    master_count,
+                    ..
+                } = info.clone();
+                n.last_ticks = now;
+                n.name = name;
+                n.protocol = protocol;
+                n.connections = connections;
+                n.bandwidth = bandwidth;
+                n.data_each_month = data_each_month;
+                n.data_remain = data_remain;
+                n.url = url;
+                n.logo = logo;
+                n.version = version;
+                n.connections_ratio = connections_ratio;
+                n.bandwidth_ratio = bandwidth_ratio;
+                n.master_count = master_count;
+            }
             if g.node_conns.is_empty() {
                 return;
             }
-            let info = RelayServerNodeReportInfo {
-                node_id: g.node_id.clone(),
-                name: "default".to_string(),
-                host: g.host.clone(),
-                protocol: TUNNEL_PROTOCOL_TCP,
-                connections: 0,
-                bandwidth: 0,
-                data_each_month: 0,
-                data_remain: 0,
-                url: "https://linker.snltty.com".to_string(),
-                logo: "https://linker.snltty.com/img/logo.png".to_string(),
-                master_key: String::new(),
-                version: NODE_VERSION.to_string(),
-                connections_ratio: 0,
-                bandwidth_ratio: 0.0,
-                master_count: g.node_conns.len() as i32,
-            };
             let targets: Vec<MessengerConn> = g
                 .node_conns
                 .values()
@@ -2039,6 +2116,92 @@ pub fn spawn_report_task(state: SignalState) {
             state.relay_master.send_reports().await;
         }
     });
+}
+
+/// 第 172 步：C# `NodeTransfer.TrafficTask`（3s 一轮）→ `ResetNodeBytes()`。
+///
+/// C# 语义（`NodeTransfer.cs:157`）：`DataEachMonth == 0` 直接返回；否则把每条流的 `Sendt` 取走清零、
+/// 从 `DataRemain` 扣（下限 0）；若 `DataMonth != DateTime.Now.Month` → 记当月并把 `DataRemain`
+/// 重置为 `DataEachMonth * 1024^3`；最后 `Confirm()` 落盘。
+pub fn spawn_relay_traffic_task(state: SignalState, web_state: Arc<crate::web::WebState>) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            relay_reset_node_bytes(&state, &web_state);
+        }
+    });
+}
+
+/// 第 172 步：C# `NodeTransfer.ResetNodeBytes` 的纯决策部分（可单测）：
+/// `data_each_month == 0` → `None`（不限流量，不结算）；否则 `remain = max(0, data_remain - used)`；
+/// `data_month != 当月` → `(data_each_month * 1024^3, 当月)`（跨月重置，**后算**，照 C# 顺序）。
+/// 结果与入参完全一样 → `None`（无需写盘）。
+pub fn relay_settle_node_bytes(
+    data_each_month: i32,
+    data_remain: i64,
+    data_month: i32,
+    used: i64,
+    month: i32,
+) -> Option<(i64, i32)> {
+    if data_each_month == 0 {
+        return None;
+    }
+    let mut remain = data_remain.saturating_sub(used).max(0);
+    let mut new_month = data_month;
+    if data_month != month {
+        new_month = month;
+        remain = data_each_month as i64 * 1024 * 1024 * 1024;
+    }
+    if remain == data_remain && new_month == data_month {
+        return None;
+    }
+    Some((remain, new_month))
+}
+
+/// 第 172 步：跑一轮 `ResetNodeBytes`（抽出来可单测）。返回 `true` = 配置变了且已落盘。
+pub fn relay_reset_node_bytes(
+    state: &SignalState,
+    web_state: &Arc<crate::web::WebState>,
+) -> bool {
+    let (data_each_month, data_remain, data_month) = {
+        let c = web_state.cfg.lock().unwrap();
+        (
+            c.relay_data_each_month,
+            c.relay_data_remain,
+            c.relay_data_month,
+        )
+    };
+    if data_each_month == 0 {
+        return false;
+    }
+    let used = state.relay_node().reset_node_bytes();
+    let month = crate::reverse::current_month();
+    let (remain, new_month) = match relay_settle_node_bytes(
+        data_each_month,
+        data_remain,
+        data_month,
+        used,
+        month,
+    ) {
+        Some(v) => v,
+        None => return false,
+    };
+    let saved = {
+        let mut c = web_state.cfg.lock().unwrap();
+        c.relay_data_remain = remain;
+        c.relay_data_month = new_month;
+        c.clone()
+    };
+    // 同步到运行时节点限额（`validate_cache` 用的 DataRemain 跟着变）
+    state.set_relay_node_config(crate::config::relay_node_cfg_of(&saved));
+    match crate::config::save(&saved) {
+        Ok(()) => log::debug!(
+            "中继节点流量已结算：扣 {used} 字节 → DataRemain={remain}（month={new_month}）并落盘 {}",
+            crate::config::config_path().display()
+        ),
+        Err(e) => log::warn!("中继节点流量落盘失败：{e}"),
+    }
+    true
 }
 
 /// `SignInTask` 的一轮：对「没有存活 Node 边」的节点各起一个拨号任务。
@@ -7957,7 +8120,9 @@ mod tests {
                         node_id: id.to_string(),
                         public: true,
                         last_ticks: tick_ms(),
-                        // connections=0 → `connections_ratio < connections` 恒 false → 只有白名单分支能过
+                        // 配额已用尽（ratio >= connections 且 connections != 0）→ 只有白名单分支能过
+                        connections: 10,
+                        connections_ratio: 10,
                         ..Default::default()
                     },
                 );
@@ -8030,8 +8195,13 @@ mod tests {
     #[test]
     fn get_nodes_matches_csharp_filters_and_sorting() {
         let m = RelayMaster::new(Arc::new(rlinker_rt::relay_node::RelayNode::new()));
+        // 本用例先把本机节点设为 Public=false（C# 节点表默认值），以测白名单/配额分支
+        m.set_node_config(RelayNodeCfg {
+            public: false,
+            ..Default::default()
+        });
         m.set_host("127.0.0.1:1802");
-        // super 能看到本机节点；非 super 看不到（本机节点 Public=false / connections=0）
+        // super 能看到本机节点；非 super 看不到（本机节点 Public=false）
         assert_eq!(m.get_nodes(true, "", "").len(), 1);
         assert!(m.get_nodes(false, "", "").is_empty());
 
@@ -8103,6 +8273,28 @@ mod tests {
         assert_eq!(all.len(), 4);
         assert_eq!(all[0].node_id, m.node_id(), "Connections=0 当最大值 → 降序排第一");
         assert!(all.iter().all(|n| n.share_key.is_empty() && n.master_key.is_empty()));
+    }
+
+    /// 第 172 步：`Public=true` 且 `Connections=0`（不限）的本机节点，非 super 客户端也能看到
+    /// （否则中继在一次洁净启动里恒不可用）。
+    #[test]
+    fn relay_self_node_is_public_and_unlimited_by_default() {
+        let m = RelayMaster::new(Arc::new(rlinker_rt::relay_node::RelayNode::new()));
+        m.set_host("127.0.0.1:1802");
+        let v = m.get_nodes(false, "u", "m");
+        assert_eq!(v.len(), 1, "默认 Public=true + Connections=0 → 非 super 可见本机节点");
+        assert_eq!(v[0].node_id, m.node_id());
+        // 关掉 Public → 非 super 看不到，super 仍看得到
+        let mut cfg = m.node_config();
+        cfg.public = false;
+        m.set_node_config(cfg);
+        let id = m.node_id();
+        {
+            let mut g = m.inner.lock().unwrap();
+            g.nodes.get_mut(&id).unwrap().public = false;
+        }
+        assert!(m.get_nodes(false, "u", "m").is_empty());
+        assert_eq!(m.get_nodes(true, "u", "m").len(), 1);
     }
 
     /// 端到端（Rust↔Rust，Reverse）：节点 B `serve` ← 主控 A `dial_reverse_node`
@@ -9568,5 +9760,23 @@ apnic|JP|ipv4|5.6.7.0|1024|20110101|allocated\n";
         assert!(!state.country_need_update(true, "20261225", 10));
         // NeedRead：文件在 && 还没读过（刚 load_text 过 → last 有 → false）
         assert!(!state.country_need_read(true));
+    }
+
+    /// 第 172 步：`relay_settle_node_bytes`（C# `NodeTransfer.ResetNodeBytes` 的纯决策）：
+    /// `DataEachMonth == 0` 不结算；扣 `used` 下限 0；`DataMonth != 当月` → 重置满额（后算，覆盖扣除）。
+    #[test]
+    fn relay_settle_node_bytes_matches_csharp() {
+        const GB: i64 = 1024 * 1024 * 1024;
+        // 不限流量（DataEachMonth=0）→ 不结算（哪怕有 used）
+        assert_eq!(relay_settle_node_bytes(0, 500, 12, 100, 12), None);
+        // 同月：扣 used，下限 0
+        assert_eq!(relay_settle_node_bytes(1, 1000, 12, 100, 12), Some((900, 12)));
+        assert_eq!(relay_settle_node_bytes(1, 50, 12, 100, 12), Some((0, 12)));
+        // 没扣到、同月 → 无变化（不写盘）
+        assert_eq!(relay_settle_node_bytes(1, 1000, 12, 0, 12), None);
+        // 跨月（data_month=11，当月=12）→ 重置满额 1GB，月份记当月
+        assert_eq!(relay_settle_node_bytes(1, 1000, 11, 100, 12), Some((GB, 12)));
+        // 首次结算（DataMonth 默认 0）→ 也是满额
+        assert_eq!(relay_settle_node_bytes(2, 0, 0, 0, 12), Some((2 * GB, 12)));
     }
 }
