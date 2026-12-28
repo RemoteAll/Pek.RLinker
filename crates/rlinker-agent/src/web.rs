@@ -3569,6 +3569,172 @@ where
     if method == "GET" && path == "/assets/app.js" {
         return respond_asset(&mut stream, "application/javascript; charset=utf-8", APP_JS).await;
     }
+    // ---- /api/wlist/*（第 161 步；C# `WhiteListApiController` 6 个方法：Add/Del/Page/Status/AddOrder/List）----
+    if method == "POST" && path == "/api/wlist/add" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(&mut stream, 400, &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#)).await
+            }
+        };
+        let info = wl_info_from_json(&v);
+        let ok = match state.get_transfer() {
+            Some(t) => t.signal.whitelist_add(&info).await,
+            None => {
+                let resp = serde_json::json!({"ok": false, "error": "尚未登录信令（白名单由服务端维护）"});
+                return respond_json(&mut stream, 200, &resp.to_string()).await;
+            }
+        };
+        log::info!("WhiteList Add（3701）：id={} type={:?} machine={:?} ok={ok}", info.id, info.r#type, info.machine_id);
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/wlist/del" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        // C# `Del`：`int.Parse(param.Content)`（就是那串 id 文本）；这里也接受 `{"Id":N}`
+        let text = body.trim();
+        let id: i32 = if text.starts_with('{') {
+            serde_json::from_str::<serde_json::Value>(text)
+                .ok()
+                .and_then(|v| v.get("Id").or_else(|| v.get("id")).and_then(|x| x.as_i64()))
+                .unwrap_or(0) as i32
+        } else {
+            match text.parse::<i32>() {
+                Ok(v) => v,
+                Err(e) => {
+                    let resp = serde_json::json!({"ok": false, "error": format!("id 不是整数（{text:?}）：{e}")});
+                    return respond_json(&mut stream, 200, &resp.to_string()).await;
+                }
+            }
+        };
+        let ok = match state.get_transfer() {
+            Some(t) => t.signal.whitelist_del(id).await,
+            None => {
+                let resp = serde_json::json!({"ok": false, "error": "尚未登录信令（白名单由服务端维护）"});
+                return respond_json(&mut stream, 200, &resp.to_string()).await;
+            }
+        };
+        log::info!("WhiteList Del（3703）：id={id} ok={ok}");
+        let resp = serde_json::json!({"ok": ok});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/wlist/page" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value =
+            serde_json::from_str(body.as_str()).unwrap_or(serde_json::Value::Null);
+        let gs = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let req = rlinker_core::white_list::WhiteListPageRequestInfo {
+            page: v.get("Page").or_else(|| v.get("page")).and_then(|x| x.as_i64()).unwrap_or(1) as i32,
+            size: v.get("Size").or_else(|| v.get("size")).and_then(|x| x.as_i64()).unwrap_or(15) as i32,
+            r#type: gs("Type"),
+            machine_id: gs("MachineId"),
+            name: gs("Name"),
+            remark: gs("Remark"),
+        };
+        let result = match state.get_transfer() {
+            Some(t) => t.signal.whitelist_page(&req).await,
+            None => {
+                let resp = serde_json::json!({"ok": false, "error": "尚未登录信令（白名单由服务端维护）"});
+                return respond_json(&mut stream, 200, &resp.to_string()).await;
+            }
+        };
+        let resp = match result {
+            Some(r) => serde_json::json!({
+                "Page": r.page,
+                "Size": r.size,
+                "Count": r.count,
+                "List": r.list.iter().map(wl_info_json).collect::<Vec<_>>(),
+            }),
+            // C# `Page` 拿不到响应 → 回 `new WhiteListPageResultInfo()`（全 0/空）
+            None => serde_json::json!({"Page": 0, "Size": 0, "Count": 0, "List": []}),
+        };
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/wlist/status" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value =
+            serde_json::from_str(body.as_str()).unwrap_or(serde_json::Value::Null);
+        let key = v.get("Key").or_else(|| v.get("key")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let value = v.get("Value").or_else(|| v.get("value")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let st = match state.get_transfer() {
+            Some(t) => t.signal.whitelist_status(&key, &value).await,
+            None => {
+                let resp = serde_json::json!({"ok": false, "error": "尚未登录信令（白名单由服务端维护）"});
+                return respond_json(&mut stream, 200, &resp.to_string()).await;
+            }
+        };
+        // C# 拿不到（回 `[0]`）→ `new WhiteListOrderStatusInfo()`（Enabled=false, Type="", Info=null）
+        let resp = match st {
+            Some(s) => serde_json::json!({
+                "Enabled": s.enabled,
+                "Type": s.r#type,
+                "Info": s.info.as_ref().map(wl_info_json),
+            }),
+            None => serde_json::json!({"Enabled": false, "Type": "", "Info": serde_json::Value::Null}),
+        };
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/wlist/addorder" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value =
+            serde_json::from_str(body.as_str()).unwrap_or(serde_json::Value::Null);
+        let key = v.get("Key").or_else(|| v.get("key")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let value = v.get("Value").or_else(|| v.get("value")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let data = match state.get_transfer() {
+            Some(t) => t.signal.whitelist_add_order(&key, &value).await,
+            None => {
+                let resp = serde_json::json!({"ok": false, "error": "尚未登录信令（白名单由服务端维护）"});
+                return respond_json(&mut stream, 200, &resp.to_string()).await;
+            }
+        };
+        // C# 返回字符串：空 = 失败
+        log::info!("WhiteList AddOrder（3705）：type={key:?} trade={value:?} → {} 字节", data.len());
+        let resp = serde_json::json!({"ok": !data.is_empty(), "data": data});
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/wlist/list" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value =
+            serde_json::from_str(body.as_str()).unwrap_or(serde_json::Value::Null);
+        let key = v.get("Key").or_else(|| v.get("key")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let ids: Vec<String> = v
+            .get("Value")
+            .or_else(|| v.get("value"))
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect())
+            .unwrap_or_default();
+        let list = match state.get_transfer() {
+            Some(t) => t.signal.whitelist_list(&key, &ids).await,
+            None => {
+                let resp = serde_json::json!({"ok": false, "error": "尚未登录信令（白名单由服务端维护）"});
+                return respond_json(&mut stream, 200, &resp.to_string()).await;
+            }
+        };
+        // C# `Dictionary<string, Dictionary<int,double>>`
+        let mut map = serde_json::Map::new();
+        for (k, entries) in &list {
+            let mut inner = serde_json::Map::new();
+            for (node, bw) in entries {
+                inner.insert(node.to_string(), serde_json::json!(bw));
+            }
+            map.insert(k.clone(), serde_json::Value::Object(inner));
+        }
+        return respond_json(&mut stream, 200, &serde_json::Value::Object(map).to_string()).await;
+    }
+
     // ---- /api/config/{copy,sharegroup,joingroup}（第 157 步；C# `ConfigApiController` 的导出 / 组共享）----
     if method == "POST" && path == "/api/config/copy" {
         if !authorized(&headers, query, &state.token) {
@@ -9602,6 +9768,69 @@ fn plan_from_json(v: &serde_json::Value) -> rlinker_core::plan_signal::PlanInfo 
     }
 }
 
+/// 第 161 步：C# `WhiteListInfo` JSON → 结构（`System.Text.Json` PascalCase；`DateTime` 是 ISO-8601 字符串）。
+fn wl_info_from_json(v: &serde_json::Value) -> rlinker_core::white_list::WhiteListInfo {
+    use rlinker_core::white_list::{iso_to_ticks, DotNetDateTime, WhiteListInfo};
+    let gs = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let dt = |k: &str| -> DotNetDateTime {
+        match v.get(k) {
+            Some(serde_json::Value::String(s)) => match iso_to_ticks(s) {
+                Some(t) => DotNetDateTime::utc(t),
+                None => DotNetDateTime::default(),
+            },
+            Some(serde_json::Value::Number(n)) => DotNetDateTime::utc(n.as_i64().unwrap_or(0)),
+            _ => DotNetDateTime::default(),
+        }
+    };
+    WhiteListInfo {
+        id: v.get("Id").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+        r#type: gs("Type"),
+        user_id: gs("UserId"),
+        machine_id: gs("MachineId"),
+        name: gs("Name"),
+        remark: gs("Remark"),
+        add_time: dt("AddTime"),
+        use_time: dt("UseTime"),
+        end_time: dt("EndTime"),
+        trade_no: gs("TradeNo"),
+        nodes: v
+            .get("Nodes")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .map(|s| s.to_string())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        bandwidth: v.get("Bandwidth").and_then(|x| x.as_f64()).unwrap_or(0.0),
+    }
+}
+
+/// 第 161 步：C# `WhiteListInfo` → JSON（PascalCase；`DateTime` 用 ISO-8601）。
+fn wl_info_json(i: &rlinker_core::white_list::WhiteListInfo) -> serde_json::Value {
+    use rlinker_core::white_list::ticks_to_iso;
+    serde_json::json!({
+        "Id": i.id,
+        "Type": i.r#type,
+        "UserId": i.user_id,
+        "MachineId": i.machine_id,
+        "Name": i.name,
+        "Remark": i.remark,
+        "AddTime": ticks_to_iso(i.add_time.ticks),
+        "UseTime": ticks_to_iso(i.use_time.ticks),
+        "EndTime": ticks_to_iso(i.end_time.ticks),
+        "TradeNo": i.trade_no,
+        "Nodes": i.nodes,
+        "Bandwidth": i.bandwidth,
+    })
+}
+
 /// 端口映射状态快照（供 GET /api/portmap 与 /api/status 使用）。
 fn portmap_snapshot(state: &Arc<AppState>) -> serde_json::Value {
     let pm = state.portmap.lock().unwrap();
@@ -10760,6 +10989,36 @@ mod tests {
             vn.dst_map.get_real_dst(Ipv4Addr::new(192, 168, 1, 9)),
             Ipv4Addr::new(192, 168, 1, 9)
         );
+    }
+
+    /// 第 161 步：白名单 HTTP JSON（C# `WhiteListInfo`，PascalCase + `DateTime` 用 ISO-8601）→ 结构 → JSON 往返。
+    #[test]
+    fn wl_info_json_roundtrip_matches_csharp() {
+        let v = serde_json::json!({
+            "Id": 7, "Type": "all", "UserId": "u1", "MachineId": "M1", "Name": "n1", "Remark": "r",
+            "AddTime": "2026-12-27T10:20:30", "UseTime": "2026-12-26T00:00:00",
+            "EndTime": "2027-12-27T00:00:00.5", "TradeNo": "t1",
+            "Nodes": ["a", "b"], "Bandwidth": 12.5
+        });
+        let info = wl_info_from_json(&v);
+        assert_eq!(info.id, 7);
+        assert_eq!(info.r#type, "all");
+        assert_eq!(info.machine_id, "M1");
+        assert_eq!(info.nodes, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(info.bandwidth, 12.5);
+        let back = wl_info_json(&info);
+        assert_eq!(back["Id"], 7);
+        assert_eq!(back["Type"], "all");
+        assert_eq!(back["AddTime"], "2026-12-27T10:20:30");
+        assert_eq!(back["UseTime"], "2026-12-26T00:00:00");
+        assert_eq!(back["EndTime"], "2027-12-27T00:00:00.5", "小数秒保留（去尾随 0）");
+        assert_eq!(back["Nodes"], serde_json::json!(["a", "b"]));
+        assert_eq!(back["Bandwidth"], 12.5);
+        // 缺字段/坏时间 → 默认值（不 panic）
+        let empty = wl_info_from_json(&serde_json::json!({"AddTime": "bad", "UseTime": 5}));
+        assert_eq!(empty.id, 0);
+        assert_eq!(empty.add_time.ticks, 0, "坏 ISO → 默认");
+        assert_eq!(empty.use_time.ticks, 5, "数字按 ticks 收");
     }
 
     /// 第 160 步：C# `VersionManager`（`linker.libs\VersionManager.cs`）—— 配置/运行期各一个单调计数，

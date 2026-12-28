@@ -30,6 +30,8 @@ use rlinker_core::signin_signal::{
 use rlinker_core::reverse_signal::{
     reverse_infos_payload, reverse_messenger_ids as rev, ReverseProxyInfo,
 };
+// 白名单 3701~3706（第 161 步；C# `WhiteListApiController` → `WhiteListMessengerIds`）
+use rlinker_core::white_list as wl;
 use rlinker_core::relay_signal::{
     parse_nodes_payload, relay_ask_request, relay_get_cache_request, MasterDenyAddInfo,
     MasterDenyDelInfo, MasterDenyStoreRequestInfo, MasterDenyStoreResponseInfo,
@@ -2060,6 +2062,128 @@ impl SignalClient {
             string_payload(machine_id)
         };
         self.messenger.send_only(upd::CHECK_FORWARD, payload).await
+    }
+
+    // ---------------- 白名单（C# `WhiteListApiController` → `WhiteListMessengerIds` 3701~3706，第 161 步） ----------------
+
+    /// `3701 Add`（`SendReply`）：`WhiteListAddInfo{Data}` → 回 `[1]` 成功。
+    pub async fn whitelist_add(&self, info: &wl::WhiteListInfo) -> bool {
+        let req = wl::WhiteListAddInfo { data: info.clone() };
+        let resp = self
+            .messenger
+            .send_reply(wl::white_list_messenger_ids::ADD, req.serialize(), SIGNAL_TIMEOUT)
+            .await;
+        resp.code == RESPONSE_CODE_OK && resp.payload.as_slice() == HELPER_TRUE
+    }
+
+    /// `3703 Del`（`SendReply`）：`WhiteListDelInfo{Id}` → 回 `[1]` 成功。
+    pub async fn whitelist_del(&self, id: i32) -> bool {
+        let req = wl::WhiteListDelInfo { id };
+        let resp = self
+            .messenger
+            .send_reply(wl::white_list_messenger_ids::DEL, req.serialize(), SIGNAL_TIMEOUT)
+            .await;
+        resp.code == RESPONSE_CODE_OK && resp.payload.as_slice() == HELPER_TRUE
+    }
+
+    /// `3702 Page`（`SendReply`）：分页查询 → `WhiteListPageResultInfo`。
+    pub async fn whitelist_page(
+        &self,
+        req: &wl::WhiteListPageRequestInfo,
+    ) -> Option<wl::WhiteListPageResultInfo> {
+        let resp = self
+            .messenger
+            .send_reply(wl::white_list_messenger_ids::PAGE, req.serialize(), SIGNAL_TIMEOUT)
+            .await;
+        if resp.code != RESPONSE_CODE_OK {
+            log::debug!("WhiteList Page 失败：code={}", resp.code);
+            return None;
+        }
+        match wl::WhiteListPageResultInfo::deserialize(&resp.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("WhiteList Page 响应解析失败（{} 字节）: {e}", resp.payload.len());
+                None
+            }
+        }
+    }
+
+    /// `3704 Status`（`SendReply`）：`KeyValuePair<string,string>(type, machineId)` →
+    /// 回 `[0]`（`Helper.FalseArray`）时 = 没有，返回 `None`。
+    pub async fn whitelist_status(
+        &self,
+        r#type: &str,
+        machine_id: &str,
+    ) -> Option<wl::WhiteListOrderStatusInfo> {
+        let resp = self
+            .messenger
+            .send_reply(
+                wl::white_list_messenger_ids::STATUS,
+                wl::kv_string_string_payload(r#type, machine_id),
+                SIGNAL_TIMEOUT,
+            )
+            .await;
+        if resp.code != RESPONSE_CODE_OK || resp.payload.as_slice() == HELPER_FALSE {
+            return None;
+        }
+        match wl::WhiteListOrderStatusInfo::deserialize(&resp.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("WhiteList Status 响应解析失败（{} 字节）: {e}", resp.payload.len());
+                None
+            }
+        }
+    }
+
+    /// `3705 AddOrder`（`SendReply`）：`KeyValuePair<string,string>(type, tradeNo)` → 回字符串（C# `""` = 失败）。
+    pub async fn whitelist_add_order(&self, r#type: &str, trade_no: &str) -> String {
+        let resp = self
+            .messenger
+            .send_reply(
+                wl::white_list_messenger_ids::ADD_ORDER,
+                wl::kv_string_string_payload(r#type, trade_no),
+                SIGNAL_TIMEOUT,
+            )
+            .await;
+        if resp.code != RESPONSE_CODE_OK {
+            log::debug!("WhiteList AddOrder 失败：code={}", resp.code);
+            return String::new();
+        }
+        match rlinker_core::tuntap_signal::parse_string_payload(&resp.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("WhiteList AddOrder 响应解析失败（{} 字节）: {e}", resp.payload.len());
+                String::new()
+            }
+        }
+    }
+
+    /// `3706 List`（`SendReply`）：`KeyValuePair<string,List<string>>(type, ids)` →
+    /// `List<KeyValuePair<string, Dictionary<int,double>>>`（`(机 ID, [(节点号, 带宽)])`）。
+    pub async fn whitelist_list(
+        &self,
+        r#type: &str,
+        ids: &[String],
+    ) -> Vec<(String, Vec<(i32, f64)>)> {
+        let resp = self
+            .messenger
+            .send_reply(
+                wl::white_list_messenger_ids::LIST,
+                wl::kv_string_strings_payload(r#type, ids),
+                SIGNAL_TIMEOUT,
+            )
+            .await;
+        if resp.code != RESPONSE_CODE_OK {
+            log::debug!("WhiteList List 失败：code={}", resp.code);
+            return Vec::new();
+        }
+        match wl::parse_wl_list_payload(&resp.payload) {
+            Some(v) => v,
+            None => {
+                log::warn!("WhiteList List 响应解析失败（{} 字节）", resp.payload.len());
+                Vec::new()
+            }
+        }
     }
 }
 

@@ -63,7 +63,7 @@
 | relay（中继节点 + 主控） | 2103/2105/2112/2134/2135/2136~2153 | 全部 | `SignalClient::relay_*` + `/api/relay/*` | 第 19~33、40~47 步；`interop-multimaster` 双向 OK |
 | reverse（内网穿透） | 2305~2361 | 41 个 id | `ReverseClient` + `/api/reverse/*` | 第 51~59 步 |
 | updater | 2601~2620 | 服务端侧全量 | `UpdaterClient` + `/api/updater/*` 13 端点 | 第 50、60~63 步 |
-| 白名单 | 3701~3706 | Add/Page/Del/Status/AddOrder/List + ifdian 下单 | — | 第 64~66 步；SQLite 持久化 |
+| 白名单 | 3701~3706 | Add/Page/Del/Status/AddOrder/List + ifdian 下单 | `SignalClient::whitelist_*` + agent `/api/wlist/*`（第 161 步） | 第 64~66 步；第 161 步补 HTTP 与 rt 客户端；SQLite 持久化 |
 
 ### 3. agent / 配置面
 
@@ -238,7 +238,7 @@
 | `linker.messenger.tuntap` | 22/3627 | 已对齐（有偏差） | 第 14~18、136~139、149~151、155 步（虚拟网卡 + 租约/VLSM/发现中继/SetNat/SetMaps/发现中继 maps） |
 | `linker.messenger.updater` | 13/1381 | 已对齐 | 第 60~63 步（`rt::updater` + signal/agent 两侧 + `/api/updater/*`） |
 | `linker.messenger.wakeup` | 6/757 | 已对齐 | 第 81、85~86 步（3401~3412 + `agent::wakeup`：WOL/COM/HID，SetupAPI FFI） |
-| `linker.messenger.wlist` | 9/544 | 已对齐 | 第 64~66 步（`core::white_list` + `signal/src/white_list.rs` + SQLite 持久化） |
+| `linker.messenger.wlist` | 9/544 | 已对齐 | 第 64~66 步（`core::white_list` + `signal/src/white_list.rs` + SQLite 持久化）；第 161 步补 `WhiteListApiController` 6 个 HTTP 端点（`/api/wlist/{add,del,page,status,addorder,list}`）+ rt `whitelist_*`（3701~3706）+ ISO-8601 时间（`ticks_to_iso`/`iso_to_ticks`）；冒烟 `artifacts\s161-wlist.ps1` → `WLIST161-OK` |
 | `linker.nat` | 4/1954 | 已对齐（有偏差） | 第 141~149 步四件套（`LinkerDstMapping`/`Firewall`/`SrcProxy`/`DstProxy`，core+rt+agent）；第 151 步 `SetMaps` 数据源改为本机 `vnet_lans` |
 | `linker.route.win` | 1/38 | 已对齐 | `rt::tun` 的 `add_route`/`remove_route` + `sync_os_routes`（`routeItems` 差异同步） |
 | `linker.snltty.com` | 0/0 | 空目录 | — |

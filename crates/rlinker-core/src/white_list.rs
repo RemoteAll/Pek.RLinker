@@ -133,6 +133,75 @@ fn days_in_month(y: i32, m: i32) -> i32 {
     }
 }
 
+/// 第 161 步：`.NET DateTime` ticks → C# `System.Text.Json` 的 ISO-8601 字符串
+/// （`2026-12-27T10:00:00`；有小数秒才带 `.fffffff`，与 `System.Text.Json` 默认输出一致）。
+pub fn ticks_to_iso(ticks: i64) -> String {
+    let days = ticks.div_euclid(TICKS_PER_DAY);
+    let tod = ticks.rem_euclid(TICKS_PER_DAY);
+    let (y, m, d) = civil_from_days_0001(days);
+    let secs = tod / 10_000_000;
+    let frac = tod % 10_000_000;
+    let (hh, mm, ss) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    let base = format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}");
+    if frac == 0 {
+        base
+    } else {
+        // `System.Text.Json` 去掉尾随 0
+        let f = format!("{frac:07}");
+        let f = f.trim_end_matches('0');
+        format!("{base}.{f}")
+    }
+}
+
+/// 第 161 步：ISO-8601（`2026-12-27T10:00:00`、可带 `.fffffff` 与 `Z`/`±hh:mm`）→ `.NET ticks`。
+/// 带时区偏移的按偏移换算成 UTC ticks；不带时区的按「无时区」直接算（与 C# `DateTime` 的 `Unspecified` 一样）。
+pub fn iso_to_ticks(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // 分隔符：`T` 或空格
+    let (date, rest) = s.split_once('T').or_else(|| s.split_once(' '))?;
+    let mut dp = date.split('-');
+    let y: i32 = dp.next()?.parse().ok()?;
+    let m: i32 = dp.next()?.parse().ok()?;
+    let d: i32 = dp.next()?.parse().ok()?;
+    if dp.next().is_some() {
+        return None;
+    }
+    // 时区后缀
+    let (time, offset_minutes) = if let Some(t) = rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z')) {
+        (t, 0i64)
+    } else if let Some(pos) = rest.rfind(|c| c == '+' || c == '-') {
+        let (t, off) = rest.split_at(pos);
+        let sign = if off.starts_with('-') { -1i64 } else { 1 };
+        let mut op = off[1..].split(':');
+        let oh: i64 = op.next().unwrap_or("0").parse().ok()?;
+        let om: i64 = op.next().unwrap_or("0").parse().ok()?;
+        (t, sign * (oh * 60 + om))
+    } else {
+        (rest, 0i64)
+    };
+    let (hms, frac) = match time.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (time, ""),
+    };
+    let mut tp = hms.split(':');
+    let hh: i64 = tp.next()?.parse().ok()?;
+    let mm: i64 = tp.next()?.parse().ok()?;
+    let ss: i64 = tp.next().unwrap_or("0").parse().ok()?;
+    let frac_ticks: i64 = if frac.is_empty() {
+        0
+    } else {
+        let digits: String = frac.chars().take(7).collect();
+        let padded = format!("{digits:0<7}");
+        padded.parse().ok()?
+    };
+    let days = days_from_civil_0001(y, m, d);
+    let ticks = days * TICKS_PER_DAY + (hh * 3600 + mm * 60 + ss) * 10_000_000 + frac_ticks;
+    Some(ticks - offset_minutes * 60 * 10_000_000)
+}
+
 /// C# `DateTime.AddMonths(months)`：加月后日号超过目标月天数就截到该月最后一天，时间部分不变。
 pub fn add_months_ticks(ticks: i64, months: i32) -> i64 {
     let days = ticks.div_euclid(TICKS_PER_DAY);
@@ -701,5 +770,30 @@ mod tests {
         ];
         let bytes = wl_list_payload(&dict);
         assert_eq!(parse_wl_list_payload(&bytes).unwrap(), dict);
+    }
+
+    /// 第 161 步：`.NET DateTime` ↔ C# `System.Text.Json` 的 ISO-8601 字符串（白名单 HTTP JSON 用）。
+    #[test]
+    fn iso8601_roundtrip_matches_dotnet_datetime() {
+        // 2026-12-27 10:20:30（无小数秒）
+        let t = days_from_civil_0001(2026, 12, 27) * TICKS_PER_DAY
+            + (10 * 3600 + 20 * 60 + 30) * 10_000_000;
+        assert_eq!(ticks_to_iso(t), "2026-12-27T10:20:30");
+        assert_eq!(iso_to_ticks("2026-12-27T10:20:30"), Some(t));
+        // 小数秒（`System.Text.Json` 去尾随 0）
+        let t2 = t + 1_234_000;
+        assert_eq!(ticks_to_iso(t2), "2026-12-27T10:20:30.1234");
+        assert_eq!(iso_to_ticks("2026-12-27T10:20:30.1234"), Some(t2));
+        assert_eq!(iso_to_ticks("2026-12-27T10:20:30.1234000"), Some(t2));
+        // 带 Z（UTC，无偏移）与带偏移（东八区 → UTC 减 8 小时）
+        assert_eq!(iso_to_ticks("2026-12-27T10:20:30Z"), Some(t));
+        assert_eq!(iso_to_ticks("2026-12-27T18:20:30+08:00"), Some(t));
+        assert_eq!(iso_to_ticks("2026-12-27T05:20:30-05:00"), Some(t));
+        // 空格分隔也收
+        assert_eq!(iso_to_ticks("2026-12-27 10:20:30"), Some(t));
+        // 坏输入 → None
+        assert_eq!(iso_to_ticks(""), None);
+        assert_eq!(iso_to_ticks("2026-12-27"), None);
+        assert_eq!(iso_to_ticks("x"), None);
     }
 }
