@@ -46,13 +46,31 @@ fn json_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }
 
-/// C# `JsonArgInfo.ToJson()`（`ToJson()` 扩展 = `JsonSerializer` 默认选项：PascalCase、不忽略 null）。
-/// 本次只填 `Signin` 段：`Relay` / `RelayNode` / `Reverse` 写 `null`（C# 未赋值的可空属性就是 null）。
-/// 键序照类声明：`Signin`=`MachineId/MachineName/MachineKey/IPAddress/GroupId/UserId/Super`，
-/// `JsonArgInfo`=`Signin/Relay/RelayNode/Reverse`。
-pub fn json_arg_signin_json(i: &JsonArgSignInInfo) -> String {
+/// C# `JsonArgRelayInfo`（`SignInArgsAction.cs:65`）：`JsonArg.Relay` 段（中继验证时才有）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct JsonArgRelayInfo {
+    pub from_machine_id: String,
+    pub from_machine_name: String,
+    pub remote_machine_id: String,
+    pub remote_machine_name: String,
+    pub transaction_id: String,
+}
+
+/// C# `JsonArgReverseInfo`（`SignInArgsAction.cs:101`）：`JsonArg.Reverse` 段（穿透验证时才有）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct JsonArgReverseInfo {
+    pub domain: String,
+    /// C# `int RemotePort`
+    pub remote_port: i32,
+    pub node_id: String,
+    pub machine_id: String,
+    pub group_id: String,
+}
+
+/// `Signin` 段（键序：`MachineId/MachineName/MachineKey/IPAddress/GroupId/UserId/Super`）。
+fn json_arg_signin_seg(i: &JsonArgSignInInfo) -> String {
     format!(
-        "{{\"Signin\":{{\"MachineId\":{},\"MachineName\":{},\"MachineKey\":{},\"IPAddress\":{},\"GroupId\":{},\"UserId\":{},\"Super\":{}}},\"Relay\":null,\"RelayNode\":null,\"Reverse\":null}}",
+        "{{\"MachineId\":{},\"MachineName\":{},\"MachineKey\":{},\"IPAddress\":{},\"GroupId\":{},\"UserId\":{},\"Super\":{}}}",
         json_str(&i.machine_id),
         json_str(&i.machine_name),
         json_str(&i.machine_key),
@@ -61,6 +79,70 @@ pub fn json_arg_signin_json(i: &JsonArgSignInInfo) -> String {
         json_str(&i.user_id),
         i.super_
     )
+}
+
+/// `Relay` 段（键序：`FromMachineId/FromMachineName/RemoteMachineId/RemoteMachineName/TransactionId`）。
+fn json_arg_relay_seg(r: &JsonArgRelayInfo) -> String {
+    format!(
+        "{{\"FromMachineId\":{},\"FromMachineName\":{},\"RemoteMachineId\":{},\"RemoteMachineName\":{},\"TransactionId\":{}}}",
+        json_str(&r.from_machine_id),
+        json_str(&r.from_machine_name),
+        json_str(&r.remote_machine_id),
+        json_str(&r.remote_machine_name),
+        json_str(&r.transaction_id)
+    )
+}
+
+/// `Reverse` 段（键序：`Domain/RemotePort/NodeId/MachineId/GroupId`）。
+fn json_arg_reverse_seg(r: &JsonArgReverseInfo) -> String {
+    format!(
+        "{{\"Domain\":{},\"RemotePort\":{},\"NodeId\":{},\"MachineId\":{},\"GroupId\":{}}}",
+        json_str(&r.domain),
+        r.remote_port,
+        json_str(&r.node_id),
+        json_str(&r.machine_id),
+        json_str(&r.group_id)
+    )
+}
+
+/// C# `JsonArgInfo.ToJson()`（`ToJson()` 扩展 = `JsonSerializer` 默认选项：PascalCase、不忽略 null）。
+/// 4 段键序照类声明：`Signin` / `Relay` / `RelayNode` / `Reverse`；未赋值的段写 `null`。
+/// `RelayNode` 段恒 `null`（C# `RelayNodeUrl` 在 C# 仓内**无调用方**，见 `docs/决策记录` 第 171 步）。
+pub fn json_arg_info_json(
+    signin: Option<&JsonArgSignInInfo>,
+    relay: Option<&JsonArgRelayInfo>,
+    reverse: Option<&JsonArgReverseInfo>,
+) -> String {
+    let s = signin
+        .map(json_arg_signin_seg)
+        .unwrap_or_else(|| "null".to_string());
+    let r = relay
+        .map(json_arg_relay_seg)
+        .unwrap_or_else(|| "null".to_string());
+    let v = reverse
+        .map(json_arg_reverse_seg)
+        .unwrap_or_else(|| "null".to_string());
+    format!("{{\"Signin\":{s},\"Relay\":{r},\"RelayNode\":null,\"Reverse\":{v}}}")
+}
+
+/// C# `JsonArgInfo.ToJson()`：只填 `Signin` 段（第 170 步登录验证用；`Relay/RelayNode/Reverse` 写 `null`）。
+pub fn json_arg_signin_json(i: &JsonArgSignInInfo) -> String {
+    json_arg_info_json(Some(i), None, None)
+}
+
+/// C# `SignInArgsAction.Validate` 的缺失文案（`SignInArgsAction.cs:147`；注意 C# 原文拼写就是 `singin`）。
+pub fn signin_action_arg_missing(machine_name: &str) -> String {
+    format!("singin action URL exists, but [{machine_name}] action value is not configured")
+}
+
+/// C# `RelayValidatorAction.Validate` 的缺失文案（`SignInArgsAction.cs:189/193`）。
+pub fn relay_action_arg_missing(machine_name: &str) -> String {
+    format!("relay action URL exists, but [{machine_name}] action value is not configured")
+}
+
+/// C# `ReverseValidatorAction.Validate` 的缺失文案（`SignInArgsAction.cs:281`）。
+pub fn reverse_action_arg_missing(machine_name: &str) -> String {
+    format!("reverse action URL exists, but [{machine_name}] action value is not configured")
 }
 
 /// C# `JsonArgReplace.Replace(info, jsonstr)`：把 `JsonArg` 塞进 `jsonstr` 解析出的 JSON **对象**
@@ -150,6 +232,56 @@ mod tests {
             ..info
         };
         assert!(json_arg_signin_json(&esc).contains("\"MachineName\":\"a\\\"b\\\\c\""));
+    }
+
+    /// 第 171 步：`JsonArgInfo` 的 `Relay` / `Reverse` 段（键序 / null 段）对齐 C# `JsonArgRelayInfo` / `JsonArgReverseInfo`。
+    #[test]
+    fn json_arg_relay_and_reverse_match_csharp() {
+        let signin = JsonArgSignInInfo {
+            machine_id: "A".to_string(),
+            machine_name: "NODE-A".to_string(),
+            group_id: "default".to_string(),
+            ..Default::default()
+        };
+        let relay = JsonArgRelayInfo {
+            from_machine_id: "A".to_string(),
+            from_machine_name: "NODE-A".to_string(),
+            remote_machine_id: "B".to_string(),
+            remote_machine_name: "NODE-B".to_string(),
+            transaction_id: "t1".to_string(),
+        };
+        assert_eq!(
+            json_arg_info_json(Some(&signin), Some(&relay), None),
+            "{\"Signin\":{\"MachineId\":\"A\",\"MachineName\":\"NODE-A\",\"MachineKey\":\"\",\"IPAddress\":\"\",\"GroupId\":\"default\",\"UserId\":\"\",\"Super\":false},\"Relay\":{\"FromMachineId\":\"A\",\"FromMachineName\":\"NODE-A\",\"RemoteMachineId\":\"B\",\"RemoteMachineName\":\"NODE-B\",\"TransactionId\":\"t1\"},\"RelayNode\":null,\"Reverse\":null}"
+        );
+        let reverse = JsonArgReverseInfo {
+            domain: "".to_string(),
+            remote_port: 5001,
+            node_id: "node-1".to_string(),
+            machine_id: "".to_string(),
+            group_id: "".to_string(),
+        };
+        assert_eq!(
+            json_arg_info_json(Some(&signin), None, Some(&reverse)),
+            "{\"Signin\":{\"MachineId\":\"A\",\"MachineName\":\"NODE-A\",\"MachineKey\":\"\",\"IPAddress\":\"\",\"GroupId\":\"default\",\"UserId\":\"\",\"Super\":false},\"Relay\":null,\"RelayNode\":null,\"Reverse\":{\"Domain\":\"\",\"RemotePort\":5001,\"NodeId\":\"node-1\",\"MachineId\":\"\",\"GroupId\":\"\"}}"
+        );
+    }
+
+    /// 第 171 步：三段缺失文案逐字照 C#（含 `singin` 原文拼写）。
+    #[test]
+    fn action_arg_missing_messages_match_csharp() {
+        assert_eq!(
+            signin_action_arg_missing("NODE-A"),
+            "singin action URL exists, but [NODE-A] action value is not configured"
+        );
+        assert_eq!(
+            relay_action_arg_missing("NODE-B"),
+            "relay action URL exists, but [NODE-B] action value is not configured"
+        );
+        assert_eq!(
+            reverse_action_arg_missing("NODE-A"),
+            "reverse action URL exists, but [NODE-A] action value is not configured"
+        );
     }
 
     /// 第 170 步：`JsonArgReplace.Replace`（插入 / 覆盖 / 非对象与坏 JSON 报错）。

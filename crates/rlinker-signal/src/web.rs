@@ -357,6 +357,9 @@ where
             "sign_in_anonymous": cfg.sign_in_anonymous,
             // 第 170 步：登录动作验证地址（C# `ConfigActionInfo.SignInActionUrl`）
             "action_signin_url": cfg.action_signin_url,
+            // 第 171 步：中继 / 穿透动作验证地址
+            "action_relay_url": cfg.action_relay_url,
+            "action_reverse_url": cfg.action_reverse_url,
             "super_is_default": cfg.super_key == "snltty" && cfg.super_password == "snltty",
         });
         return respond_json(&mut stream, 200, &body.to_string()).await;
@@ -668,6 +671,9 @@ where
         web.state.set_geo_registry(saved_cfg.geo_registry.clone());
         // 第 170 步：登录动作验证地址（C# `ActionServerStore.SignInActionUrl` 热生效）
         web.state.set_action_signin_url(saved_cfg.action_signin_url.clone());
+        // 第 171 步：中继 / 穿透动作验证地址热生效
+        web.state.set_action_relay_url(saved_cfg.action_relay_url.clone());
+        web.state.set_action_reverse_url(saved_cfg.action_reverse_url.clone());
         if !saved_cfg.web_password.trim().is_empty() {
             let user = if saved_cfg.web_user.trim().is_empty() {
                 "admin".to_string()
@@ -929,6 +935,13 @@ fn apply_config_patch(cfg: &mut SignalConfig, v: &serde_json::Value) {
     // 第 170 步：C# `ActionServerStore.SetSignInActionUrl`（空串 = 不验证）
     if let Some(s) = v.get("action_signin_url").and_then(|x| x.as_str()) {
         cfg.action_signin_url = s.trim().to_string();
+    }
+    // 第 171 步：`SetRelayActionUrl` / `SetReverseActionUrl`（空串 = 不验证）
+    if let Some(s) = v.get("action_relay_url").and_then(|x| x.as_str()) {
+        cfg.action_relay_url = s.trim().to_string();
+    }
+    if let Some(s) = v.get("action_reverse_url").and_then(|x| x.as_str()) {
+        cfg.action_reverse_url = s.trim().to_string();
     }
     if let Some(b) = v.get("web_tls").and_then(|x| x.as_bool()) {
         cfg.web_tls = b;

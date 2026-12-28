@@ -81,6 +81,12 @@ pub struct SignalConfig {
     /// 登录动作验证地址。非空时：登录 args 的 `SNLTTY_ACTION_ARGS` 不能为空，且要把它当 JSON 把
     /// `JsonArg{Signin{…}}` 塞进去 POST 到该地址，回 `ok` 才放行。空 = 不验证（默认）。
     pub action_signin_url: String,
+    /// 第 171 步：C# `ConfigActionInfo.RelayActionUrl`（中继动作验证：`2103 Ask` 时 POST `JsonArg{Signin(from),Relay{…}}`）。
+    /// 空 = 不验证。
+    pub action_relay_url: String,
+    /// 第 171 步：C# `ConfigActionInfo.ReverseActionUrl`（穿透动作验证：`2349 StartForward` 时 POST `JsonArg{Signin(cache),Reverse{…}}`）。
+    /// 空 = 不验证。
+    pub action_reverse_url: String,
 }
 
 impl Default for SignalConfig {
@@ -129,6 +135,8 @@ impl Default for SignalConfig {
             web_password: String::new(),
             geo_registry: rlinker_core::country::GeoRegistryInfo::default(),
             action_signin_url: String::new(),
+            action_relay_url: String::new(),
+            action_reverse_url: String::new(),
         }
     }
 }

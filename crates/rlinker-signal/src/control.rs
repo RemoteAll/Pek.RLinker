@@ -232,6 +232,36 @@ fn super_from_args(args: &[(String, String)], super_key: &str, super_password: &
 
 type Clients = Arc<Mutex<HashMap<String, ClientEntry>>>;
 
+/// 第 171 步：把一台机器的登录态拼成 `JsonArg.Signin`（C# `SignCacheInfo` + `ActionServerStore.TryGetActionArg`）。
+/// 返回 `(signin 段, 该机器配置的动作 arg 原文)`；`None` = args 里没有非空白 `SNLTTY_ACTION_ARGS`
+/// （调用方按 C# 的 `*_action_arg_missing` 文案拒）。
+fn json_arg_signin_of(
+    machine_id: &str,
+    machine_name: &str,
+    group_id: &str,
+    super_: bool,
+    user_id: &str,
+    ip: &str,
+    args: &[(String, String)],
+) -> Option<(
+    rlinker_core::action_signal::JsonArgSignInInfo,
+    String,
+)> {
+    let (arg, machine_key) = rlinker_core::action_signal::try_get_action_arg(args)?;
+    Some((
+        rlinker_core::action_signal::JsonArgSignInInfo {
+            machine_id: machine_id.to_string(),
+            machine_name: machine_name.to_string(),
+            machine_key,
+            ip_address: ip.to_string(),
+            group_id: group_id.to_string(),
+            user_id: user_id.to_string(),
+            super_,
+        },
+        arg,
+    ))
+}
+
 /// decenter 缓存条目（对齐 C# `DecenterCacheInfo`，键改为机 ID）。
 #[derive(Default, Clone)]
 struct DecenterCache {
@@ -1269,6 +1299,10 @@ pub struct SignalState {
     /// 第 170 步：C# `ConfigActionInfo.SignInActionUrl`（`config.Data.Action.SignInActionUrl`，
     /// 空 = 不做登录动作验证）
     action_signin_url: Arc<Mutex<String>>,
+    /// 第 171 步：C# `ConfigActionInfo.RelayActionUrl`（`2103 Ask` 的中继动作验证，空 = 不验证）
+    action_relay_url: Arc<Mutex<String>>,
+    /// 第 171 步：C# `ConfigActionInfo.ReverseActionUrl`（`2349 StartForward` 的穿透动作验证，空 = 不验证）
+    action_reverse_url: Arc<Mutex<String>>,
 }
 
 impl Default for SignalState {
@@ -1342,7 +1376,46 @@ impl SignalState {
             country: Arc::new(Mutex::new(rlinker_core::country::CountryTransfer::new())),
             geo_registry: Arc::new(Mutex::new(rlinker_core::country::GeoRegistryInfo::default())),
             action_signin_url: Arc::new(Mutex::new(String::new())),
+            action_relay_url: Arc::new(Mutex::new(String::new())),
+            action_reverse_url: Arc::new(Mutex::new(String::new())),
         }
+    }
+
+    /// 第 171 步：C# `ActionServerStore.SetRelayActionUrl` / `SetReverseActionUrl`。
+    pub fn set_action_relay_url(&self, url: String) {
+        *self.action_relay_url.lock().unwrap() = url;
+    }
+
+    pub fn action_relay_url(&self) -> String {
+        self.action_relay_url.lock().unwrap().clone()
+    }
+
+    pub fn set_action_reverse_url(&self, url: String) {
+        *self.action_reverse_url.lock().unwrap() = url;
+    }
+
+    pub fn action_reverse_url(&self) -> String {
+        self.action_reverse_url.lock().unwrap().clone()
+    }
+
+    /// 第 171 步：某机**在线条目**的登录 args（C# `SignCacheInfo.Args`，`15 PushArg` 也会改它）。
+    pub fn args_of(&self, id: &str) -> Vec<(String, String)> {
+        self.clients
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|e| e.args.clone())
+            .unwrap_or_default()
+    }
+
+    /// 第 171 步：某机的连接地址 IP（C# `SignCacheInfo.Connection.Address.Address` → `IPAddress.ToString()`）。
+    /// 本项目从登录记录里存的内存态 `ip` 取；没有记录 / 没有 IP → 空串（C# 会是 `0.0.0.0`？不，Connection 非空时总是有地址）。
+    pub fn ip_of(&self, id: &str) -> String {
+        self.signs
+            .get(id)
+            .and_then(|r| r.ip)
+            .map(|e| e.addr.to_string())
+            .unwrap_or_default()
     }
 
     /// 第 170 步：C# `ActionServerStore.SetSignInActionUrl`（面板保存配置 / 启动加载时调）。
@@ -5331,15 +5404,90 @@ async fn handle_messenger(
                 // 同组在线才算数：建许可（`AddRelay`）+ 回 `RelayAskResultInfo{ MasterId, Nodes }`，否则回空对象
                 let payload = match machine_id.clone() {
                     Some(from) => match parse_relay_ask_request(&wrap.payload) {
-                        Ok((to, _transaction, flow)) => match state.lookup(&from, &to) {
+                        Ok((to, transaction, flow)) => match state.lookup(&from, &to) {
                             None => {
                                 log::warn!("Relay Ask 找不到目标：{from} → {to}（不在线或不同组），回空");
                                 RelayAskResultInfo::default().serialize()
                             }
                             Some((from_name, group_id, to_entry)) => {
-                                // C# `RelayServerMasterTransfer.AddRelay(from, to, flowId)`（TTL 15s，
-                                // `TryAdd` 失败 → RelayMessenger.Ask 回空对象）
-                                if state.relay_master.add_relay(
+                                // 第 171 步：C# `RelayMessenger.Ask` → `relayValidatorTransfer.Validate(from, to, transactionId)`
+                                // （`RelayValidatorAction`：`RelayActionUrl` 非空时，**from 与 to 都要**有动作 arg；
+                                //  用 from 的 arg JSON 塞入 `JsonArg{Signin(from), Relay{...}}` POST 过去，
+                                //  返回非空即拒 → 回空对象）
+                                let mut relay_reject: Option<String> = None;
+                                let url = state.action_relay_url();
+                                if !url.trim().is_empty() {
+                                    let from_args = state.args_of(&from);
+                                    let from_super = state.is_super(&from);
+                                    let from_uid = state.user_id_of(&from);
+                                    let from_ip = state.ip_of(&from);
+                                    match json_arg_signin_of(
+                                        &from,
+                                        &from_name,
+                                        &group_id,
+                                        from_super,
+                                        &from_uid,
+                                        &from_ip,
+                                        &from_args,
+                                    ) {
+                                        None => {
+                                            relay_reject = Some(
+                                                rlinker_core::action_signal::relay_action_arg_missing(
+                                                    &from_name,
+                                                ),
+                                            )
+                                        }
+                                        Some((from_info, from_arg)) => {
+                                            let to_args = state.args_of(&to);
+                                            if rlinker_core::action_signal::try_get_action_arg(&to_args)
+                                                .is_none()
+                                            {
+                                                relay_reject = Some(
+                                                    rlinker_core::action_signal::relay_action_arg_missing(
+                                                        &to_entry.machine_name,
+                                                    ),
+                                                );
+                                            } else {
+                                                let relay = rlinker_core::action_signal::JsonArgRelayInfo {
+                                                    from_machine_id: from.clone(),
+                                                    from_machine_name: from_name.clone(),
+                                                    remote_machine_id: to.clone(),
+                                                    remote_machine_name: to_entry.machine_name.clone(),
+                                                    transaction_id: transaction.clone(),
+                                                };
+                                                let payload_json =
+                                                    rlinker_core::action_signal::json_arg_info_json(
+                                                        Some(&from_info),
+                                                        Some(&relay),
+                                                        None,
+                                                    );
+                                                match rlinker_core::action_signal::json_arg_replace(
+                                                    &from_arg,
+                                                    &payload_json,
+                                                ) {
+                                                    Err(e) => {
+                                                        relay_reject =
+                                                            Some(format!("action arg 解析失败：{e}"))
+                                                    }
+                                                    Ok(body) => {
+                                                        let msg =
+                                                            crate::action::excute_actions(&body, &url)
+                                                                .await;
+                                                        if !msg.trim().is_empty() {
+                                                            relay_reject = Some(msg);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(msg) = relay_reject {
+                                    log::warn!(
+                                        "Relay Ask 被动作验证拒绝（{from} → {to}，flow={flow}）：{msg}"
+                                    );
+                                    RelayAskResultInfo::default().serialize()
+                                } else if state.relay_master.add_relay(
                                     &from,
                                     &from_name,
                                     &to,
@@ -6002,22 +6150,84 @@ async fn handle_messenger(
                         result.message = "need sign in".to_string();
                     }
                     Some(m) => {
-                        let err = state.reverse_master.validate_start(&info);
-                        if !err.trim().is_empty() {
+                        // 第 171 步：C# `ReverseMessenger.StartForward` → `validator.Validate(cache, ReverseAddInfo)`
+                        // （`ReverseValidatorAction`：`ReverseActionUrl` 非空时，cache 无动作 arg → 拒；
+                        //  否则塞 `JsonArg{Signin(cache), Reverse{info 的客户端原值}}` POST 过去，非空即拒）
+                        // —— C# 是校验先于端口校验/写 GroupId·MachineId，这里同顺序。
+                        let mut reverse_reject: Option<String> = None;
+                        let url = state.action_reverse_url();
+                        if !url.trim().is_empty() {
+                            let name = state
+                                .signs
+                                .get(m)
+                                .map(|r| r.machine_name)
+                                .unwrap_or_default();
+                            let args = state.args_of(m);
+                            let gid = state.group_of(m).unwrap_or_default();
+                            let sup = state.is_super(m);
+                            let uid = state.user_id_of(m);
+                            let ip = state.ip_of(m);
+                            match json_arg_signin_of(m, &name, &gid, sup, &uid, &ip, &args) {
+                                None => {
+                                    reverse_reject = Some(
+                                        rlinker_core::action_signal::reverse_action_arg_missing(&name),
+                                    )
+                                }
+                                Some((signin_info, action_arg)) => {
+                                    let reverse = rlinker_core::action_signal::JsonArgReverseInfo {
+                                        domain: info.domain.clone(),
+                                        remote_port: info.remote_port,
+                                        node_id: info.node_id.clone(),
+                                        machine_id: info.machine_id.clone(),
+                                        group_id: info.group_id.clone(),
+                                    };
+                                    let payload_json =
+                                        rlinker_core::action_signal::json_arg_info_json(
+                                            Some(&signin_info),
+                                            None,
+                                            Some(&reverse),
+                                        );
+                                    match rlinker_core::action_signal::json_arg_replace(
+                                        &action_arg,
+                                        &payload_json,
+                                    ) {
+                                        Err(e) => {
+                                            reverse_reject =
+                                                Some(format!("action arg 解析失败：{e}"))
+                                        }
+                                        Ok(body) => {
+                                            let msg =
+                                                crate::action::excute_actions(&body, &url).await;
+                                            if !msg.trim().is_empty() {
+                                                reverse_reject = Some(msg);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(msg) = reverse_reject {
+                            log::warn!("Reverse StartForward 被动作验证拒绝（{m}）：{msg}");
                             result.success = false;
-                            result.message = err;
+                            result.message = msg;
                         } else {
-                            info.group_id = state.group_of(m).unwrap_or_default();
-                            info.machine_id = m.clone();
-                            result = state
-                                .reverse_master
-                                .master_start(
-                                    info,
-                                    state.is_super(m),
-                                    &state.user_id_of(m),
-                                    m,
-                                )
-                                .await;
+                            let err = state.reverse_master.validate_start(&info);
+                            if !err.trim().is_empty() {
+                                result.success = false;
+                                result.message = err;
+                            } else {
+                                info.group_id = state.group_of(m).unwrap_or_default();
+                                info.machine_id = m.clone();
+                                result = state
+                                    .reverse_master
+                                    .master_start(
+                                        info,
+                                        state.is_super(m),
+                                        &state.user_id_of(m),
+                                        m,
+                                    )
+                                    .await;
+                            }
                         }
                     }
                 }

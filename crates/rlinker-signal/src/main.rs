@@ -314,6 +314,9 @@ async fn main() -> anyhow::Result<()> {
     state.set_geo_registry(cfg.geo_registry.clone());
     // 第 170 步：C# `ActionServerStore.SignInActionUrl`（登录动作验证地址；空 = 不验证）
     state.set_action_signin_url(cfg.action_signin_url.clone());
+    // 第 171 步：中继 / 穿透动作验证地址（`RelayActionUrl` / `ReverseActionUrl`；空 = 不验证）
+    state.set_action_relay_url(cfg.action_relay_url.clone());
+    state.set_action_reverse_url(cfg.action_reverse_url.clone());
     state.set_white_list_config(&cfg.wlist_type, &cfg.wlist_value);
     // SQLite 持久化（C# 用一个 LiteDB `configs/db.db`；这里一个 SQLite 文件，走 Pek.RCode）。
     // 空串 → 用默认路径 `signal.db`；**相对路径一律相对于部署根**（影子目录安全）。
