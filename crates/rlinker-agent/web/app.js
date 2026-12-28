@@ -1795,7 +1795,6 @@ function renderSys() {
     <div class="section-title">配置同步（/api/sync/*；C# SyncTreansfer · 9 个 ISync）</div>
     <div class="toolbar">
       <button class="btn btn-ghost btn-sm" onclick="loadSysSync()">刷新</button>
-      <button class="btn btn-primary btn-sm" onclick="sysSyncSend()">同步所选到同组（2510）</button>
     </div>
     <div id="ac-sync" class="muted">加载中…</div>
   </div>`;
@@ -1807,7 +1806,7 @@ async function loadSys() {
   await loadSysAction();
   await loadSysSync();
 }
-/* ---- 配置同步 ---- */
+/* ---- 配置同步（C# `sync/Index.vue`：每项一个「同步」→ 选目标机 → `setSync({names:[name], ids})`）---- */
 async function loadSysSync() {
   const box = $('ac-sync'); if (!box) return;
   const j = await api('/api/sync/names');
@@ -1816,18 +1815,51 @@ async function loadSysSync() {
     return;
   }
   const names = j.list || [];
-  box.innerHTML = '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:4px 12px">'
-    + names.map((n, i) => `<label style="display:flex;gap:6px;align-items:center;font-size:12px;cursor:pointer">`
-      + `<input type="checkbox" class="ac-syncname" value="${esc(n)}" ${i === names.length - 1 ? 'checked' : ''} style="width:auto">`
-      + `<span>${esc(n)}</span></label>`).join('')
-    + '</div><div class="muted" style="margin-top:6px">勾选的项会把「本机」的值发给同组其它在线端（对端收到后立即落地，见 C# ISync.SetData）</div>';
+  box.innerHTML = '<table class="svc-table"><tr><th>同步项（ISync.Name）</th><th>含义</th><th style="text-align:right">操作</th></tr>'
+    + names.map(n => `<tr><td class="mono">${esc(n)}</td><td class="csl-sub">${esc(syncNameText(n))}</td>`
+      + `<td style="text-align:right"><button class="btn btn-primary btn-sm" onclick="sysSyncAsk('${esc(n)}')">同步</button></td></tr>`).join('')
+    + '</table><div class="muted" style="margin-top:6px">点「同步」选目标机（不选 = 发给同组全部在线端；对端收到后立即落地，见 C# ISync.SetData）</div>';
 }
-async function sysSyncSend() {
-  const names = [...document.querySelectorAll('#ac-sync .ac-syncname')].filter(el => el.checked).map(el => el.value);
-  if (!names.length) { toast('请先勾选要同步的项', 'error'); return; }
-  const j = await api('/api/sync/sync', { method: 'POST', body: JSON.stringify({ Names: names, Ids: [] }) });
-  if (j && j.ok) toast('已发送：' + (j.sent || []).join(', '), 'success');
-  else toast('发送失败：' + ((j && j.error) || '尚未连接信令'), 'error');
+function syncNameText(n) {
+  const m = {
+    ActionStatic: '动作静态参数（action_arg）',
+    Firewall: '勾选了「共享」的防火墙规则（整表替换）',
+    RelayDefault: '默认中继节点 / 协议',
+    SignInServer: '信令服务器地址（Host / Host1，对端会热重连）',
+    SignInSuperKey: '超管 key / 口令',
+    SignInUserId: '用户 ID（userid）',
+    GroupSecretKey: '分组口令（group_password）',
+    UpdaterSecretKey: '自动升级「同步到服务器」开关',
+    TunnelTransports: '打洞传输项表',
+  };
+  return m[n] || '';
+}
+async function sysSyncAsk(name) {
+  const j = await api('/api/signin/names');
+  if (!j || j.ok === false) { toast('读取设备列表失败：' + ((j && j.error) || '尚未连接信令'), 'error'); return; }
+  const me = (statusData && statusData.machine_id) || '';
+  const list = (j.list || []).filter(x => x.machine_id !== me);
+  const rows = list.length
+    ? list.map(x => `<label style="display:flex;gap:6px;align-items:center;font-size:13px;cursor:pointer">`
+      + `<input type="checkbox" class="ac-synctarget" value="${esc(x.machine_id)}" style="width:auto">`
+      + `<span>${esc((x.machine_name || '').trim() || x.machine_id)} <span class="muted mono">${esc(x.machine_id)}</span>`
+      + `${x.online ? '' : ' <span class="muted">（离线）</span>'}</span></label>`).join('')
+    : '<div class="muted">同组没有其它设备</div>';
+  dialogOpen({
+    title: '同步【' + name + '】到…',
+    okLabel: '同步',
+    body: `<div class="muted">勾选要接收的目标机（<b>不勾选 = 发给同组全部在线端</b>）：</div>`
+      + `<div style="margin-top:8px;max-height:44vh;overflow:auto">${rows}</div>`,
+    onOk: async () => {
+      const ids = [...document.querySelectorAll('#dlg-body .ac-synctarget')].filter(el => el.checked).map(el => el.value);
+      const r = await api('/api/sync/sync', { method: 'POST', body: JSON.stringify({ Names: [name], Ids: ids }) });
+      if (r && r.ok) {
+        toast(ids.length ? ('已发给 ' + ids.join(', ')) : '已发给同组全部在线端', 'success');
+        return true;
+      }
+      throw new Error('发送失败：' + ((r && r.error) || '尚未连接信令'));
+    },
+  });
 }
 /* ---- 更新 ---- */
 async function loadSysUpdater() {

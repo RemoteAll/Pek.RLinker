@@ -92,6 +92,8 @@ fn parse_args() -> AgentConfig {
         // 第 156 步：子系统配置统一落盘（默认空表 / C# 默认值；落盘以配置文件为准）
         forward_items: Vec::new(),
         firewall_rules: Vec::new(),
+        // 第 178 步：C# `FirewallRuleInfo.Checked`（勾选态的规则 Id，本地持久）
+        firewall_checked: Vec::new(),
         // C# `LinkerFirewallState.Disabled` = 1（默认恒放行）
         firewall_state: 1,
         wakeups: Vec::new(),

@@ -152,6 +152,10 @@ pub struct AgentConfig {
     /// C# `FirewallClientStore`（LiteDB `firewall`）：防火墙规则。
     #[serde(default)]
     pub firewall_rules: Vec<rlinker_core::firewall_signal::FirewallRuleInfo>,
+    /// 第 178 步：C# `FirewallRuleInfo.Checked`（存在 LiteDB 里、重启仍在）——
+    /// 本项目线格式的 11 成员不含 `Checked`（= C# `FirewallRuleInfoFormatter`），所以单独存一份勾选的规则 Id。
+    #[serde(default)]
+    pub firewall_checked: Vec<String>,
     /// C# `RunningConfigInfo.Firewall.State`（`LinkerFirewallState`，默认 1 = Disabled 恒放行）。
     #[serde(default = "default_firewall_state")]
     pub firewall_state: i32,
@@ -8611,6 +8615,10 @@ where
             .and_then(|x| x.as_bool())
             .unwrap_or(false);
         let ok = firewall_check(&state, &ids, is_checked);
+        // 第 178 步：`Checked` 落盘（C# 在 LiteDB，重启仍在）
+        if ok {
+            flush_subsystems(&state);
+        }
         let resp = serde_json::json!({"ok": ok});
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
@@ -9418,6 +9426,8 @@ pub fn firewall_remove(state: &AppState, id: &str) -> bool {
         g.len() != before
     };
     if removed {
+        // 第 178 步：被删规则的 `Checked` 一并清掉（C# 删记录连带字段一起没了）
+        state.firewall_checked.lock().unwrap().remove(id);
         firewall_rebuild_rules(state);
     }
     removed
@@ -11302,6 +11312,8 @@ pub fn load_subsystems(state: &AppState) {
     let c = state.config.lock().unwrap().clone();
     *state.forward_items.lock().unwrap() = c.forward_items.clone();
     *state.firewall_rules.lock().unwrap() = c.firewall_rules.clone();
+    // 第 178 步：C# `FirewallRuleInfo.Checked`（本地持久态）
+    *state.firewall_checked.lock().unwrap() = c.firewall_checked.iter().cloned().collect();
     state.firewall_state.store(c.firewall_state, Ordering::Relaxed);
     *state.wakeups.lock().unwrap() = c.wakeups.clone();
     *state.plans.lock().unwrap() = c.plans.clone();
@@ -11337,6 +11349,12 @@ pub fn flush_subsystems(state: &AppState) -> bool {
     // 先把运行时的值取出来（各自短暂上锁，**不在持有它们时**去拿 `config` 锁）
     let forward_items = state.forward_items.lock().unwrap().clone();
     let firewall_rules = state.firewall_rules.lock().unwrap().clone();
+    // 第 178 步：勾选集合落盘（排序保证稳定，不会因为 HashSet 顺序每 5s 误判「有变化」）
+    let firewall_checked: Vec<String> = {
+        let mut v: Vec<String> = state.firewall_checked.lock().unwrap().iter().cloned().collect();
+        v.sort();
+        v
+    };
     let firewall_state = state.firewall_state.load(Ordering::Relaxed);
     let wakeups = state.wakeups.lock().unwrap().clone();
     let plans = state.plans.lock().unwrap().clone();
@@ -11358,6 +11376,7 @@ pub fn flush_subsystems(state: &AppState) -> bool {
         let mut c = state.config.lock().unwrap();
         if c.forward_items == forward_items
             && c.firewall_rules == firewall_rules
+            && { let mut x = c.firewall_checked.clone(); x.sort(); x == firewall_checked }
             && c.firewall_state == firewall_state
             && c.wakeups == wakeups
             && c.plans == plans
@@ -11373,6 +11392,7 @@ pub fn flush_subsystems(state: &AppState) -> bool {
         }
         c.forward_items = forward_items;
         c.firewall_rules = firewall_rules;
+        c.firewall_checked = firewall_checked;
         c.firewall_state = firewall_state;
         c.wakeups = wakeups;
         c.plans = plans;
@@ -12168,10 +12188,31 @@ mod tests {
         );
         // 面板：「配置同步」卡 + 防火墙「共享」勾选（= C# FirewallRuleInfo.Checked）
         assert!(js.contains("/api/sync/names") && js.contains("/api/sync/sync"));
-        assert!(js.contains("ac-syncname") && js.contains("function loadSysSync"));
+        assert!(js.contains("function loadSysSync") && js.contains("function sysSyncAsk"));
         assert!(js.contains("/api/firewall/check") && js.contains("function fwCheck"));
         assert!(src.contains("\"Checked\".to_string()"), "firewall/get 要回 Checked");
-        assert!(html.contains("/assets/app.js?v=15") && html.contains("/assets/app.css?v=15"));
+        assert!(html.contains("/assets/app.js?v=16") && html.contains("/assets/app.css?v=16"));
+    }
+
+    /// 第 178 步：`Firewall.Checked` 持久化（C# 存 LiteDB）+ 配置同步按目标机定向（C# `sync/Index.vue`：
+    /// 选目标机 → `setSync({names:[name], ids})`）。
+    #[test]
+    fn firewall_checked_persists_and_sync_targets_match_csharp() {
+        let src = include_str!("web.rs");
+        let js = include_str!("../web/app.js");
+        // 配置字段 + 载入/落盘
+        assert!(src.contains("pub firewall_checked: Vec<String>"));
+        assert!(
+            src.contains("*state.firewall_checked.lock().unwrap() = c.firewall_checked"),
+            "load_subsystems 要把它灌进运行时"
+        );
+        assert!(src.contains("c.firewall_checked = firewall_checked;"), "flush_subsystems 要写回配置");
+        assert!(src.contains("state.firewall_checked.lock().unwrap().remove(id)"), "删规则要清勾选");
+        // 面板：每项一个「同步」按钮 → 选目标机弹窗 → 发 Ids
+        assert!(js.contains("function sysSyncAsk") && js.contains("ac-synctarget"));
+        assert!(js.contains("Names: [name], Ids: ids"), "要按 C# 一次同步一个名字 + 目标机 Ids");
+        assert!(js.contains("/api/signin/names"), "目标机列表来自 14 Names");
+        assert!(js.contains("不勾选 = 发给同组全部在线端"));
     }
 
     /// 第 175 步：面板「系统」页（更新 / 权限 / 动作参数）接线 + `GET /api/access/values` 载荷。
