@@ -110,7 +110,8 @@
     C# 的 `UpdaterApiController` / `AccessApiController` / `WakeupApiController` 等仍有 HTTP 接口但面板未给入口（API 本身已有）。
     ✅ **第 174 步**：新增「管理」页（`panel-manage`）—— 白名单（`/api/wlist/{page,add,del}` 分页/新增/删除）、
     网络唤醒（`/api/wakeup/{list,add,remove,send}`）、防火墙（`/api/firewall/{get,add,remove,state}`）已给入口（浏览器实测全通）；
-    仍缺面板入口：`/api/updater/*`、`/api/access/*`、`/api/action/*`；白名单 `addorder/status/list` 三端点也还没入口。
+    ✅ **第 175 步**：新增「系统」页（`panel-sys`）—— 更新（`/api/updater/*` 13 端点）、权限（`/api/access/{getaccesss,setaccess,setapipassword,refresh}` + 自加的只读 `/api/access/values`）、动作参数（`/api/action/{setargs,getserverargs,setserverargs}`）已给入口（跨机改权限实测 403 生效）；白名单 `addorder/status/list` 三端点、防火墙 `check` 仍没入口。
+    ✅ **第 176 步**：设备列表「网络」列改成 C# `tunnel/Tunnel.vue` 的形态（NAT 成功率% / 网关层级 `RouteLevel+Plus` / ISP / 国家码），数据来自 `/api/status` 新增的 `tunnel_infos`（= C# decenter `"tunnel"` 的整份 `TunnelRouteLevelInfo`）；C# 该列里的国家旗/ISP 图标（unpkg + 本地 svg）与 UPnP 计数行未做（只显示文字与 NAT/层级）。
 11. **面板 HTTPS 是生态增强**：C# `libs\web\WebServer` 只起 `http://+:{port}/`（无 TLS，口令在 WS 首帧握手）；
     本实现复用 `dhrust::net::panel_cert` 自签证书，**同一端口**同时接受 `http://` 与 `https://`（peek 首字节 0x16 分流），
     不强制 301 到 HTTPS（第 109 步）。

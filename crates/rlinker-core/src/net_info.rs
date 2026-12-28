@@ -82,6 +82,41 @@ impl TunnelNetInfo {
     }
 }
 
+/// C# 面板 `tunnel.js:88-95` 的 NAT 字符串解析：`Nat` 形如
+/// `EndpointIndependent/AddressAndPortDependent/IPV4-96`，
+/// 成功率取 `split('-')[1]`（`parseInt(arr[1] || '0')`，解析不出 → 0）。
+pub fn nat_number(nat: &str) -> i32 {
+    nat.split('-')
+        .nth(1)
+        .map(|s| {
+            let t = s.trim();
+            let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<i32>().unwrap_or(0)
+        })
+        .unwrap_or(0)
+}
+
+/// C# 面板 `tunnel.js:94` 的 NAT 悬停文案（逐字照抄，含 `RFC 5780` 与中日韩空格）：
+/// `RFC 5780\n映射类型 : {a[0] || 'Unknown'}\n过滤类型 : {a[1] || 'Unknown'}\n地址类型 : {a[2]}\n成功几率 : {n}%`
+pub fn nat_text(nat: &str) -> String {
+    let arr: Vec<&str> = nat.split('-').collect();
+    let arr1: Vec<&str> = arr.first().copied().unwrap_or("").split('/').collect();
+    let pick = |i: usize| -> String {
+        arr1.get(i)
+            .copied()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Unknown")
+            .to_string()
+    };
+    format!(
+        "RFC 5780\n映射类型 : {}\n过滤类型 : {}\n地址类型 : {}\n成功几率 : {}%",
+        pick(0),
+        pick(1),
+        arr1.get(2).copied().unwrap_or(""),
+        nat_number(nat)
+    )
+}
+
 /// 对应 C# `SignInArgsNetInfo`（`SignInArgsNet.cs`：`Lat` / `Lon` / `City`）。
 /// 返回 System.Text.Json 默认形态：`{"Lat":31.2,"Lon":121.4,"City":"Shanghai"}`（PascalCase、无空格）。
 pub fn args_net_json(lat: f64, lon: f64, city: &str) -> String {
@@ -225,5 +260,26 @@ mod tests {
             net.args_net_json(),
             r#"{"Lat":22.55516,"Lon":114.053879,"City":"Shenzhen"}"#
         );
+    }
+
+    /// 第 176 步：C# 面板 `tunnel.js:88-95` 的 NAT 成功率/悬停文案解析。
+    #[test]
+    fn nat_number_and_text_match_csharp_panel() {
+        // 默认值（未探测过）= 0%，三种字段都是 Unknown
+        assert_eq!(nat_number(NAT_UNKNOWN), 0);
+        assert_eq!(
+            nat_text(NAT_UNKNOWN),
+            "RFC 5780\n映射类型 : Unknown\n过滤类型 : Unknown\n地址类型 : IPV4\n成功几率 : 0%"
+        );
+        let s = "EndpointIndependent/AddressAndPortDependent/IPV4-96";
+        assert_eq!(nat_number(s), 96);
+        assert_eq!(
+            nat_text(s),
+            "RFC 5780\n映射类型 : EndpointIndependent\n过滤类型 : AddressAndPortDependent\n地址类型 : IPV4\n成功几率 : 96%"
+        );
+        // `parseInt(arr[1] || '0')` 的非数字前缀只取前导数字；没有 '-' 时 0
+        assert_eq!(nat_number("A/B/IPV4-12abc"), 12);
+        assert_eq!(nat_number("A/B/IPV4"), 0);
+        assert_eq!(nat_number(""), 0);
     }
 }

@@ -231,7 +231,7 @@ function enterApp() {
 /* ── 导航 / 主题 ───────────────────────────────────────── */
 function panelFromHash() {
   const h = (location.hash || '').replace('#', '');
-  const ok = ['overview', 'config', 'logs', 'manage'];
+  const ok = ['overview', 'config', 'logs', 'manage', 'sys'];
   return ok.includes(h) ? h : 'overview';
 }
 function bindNav() {
@@ -240,7 +240,7 @@ function bindNav() {
   });
 }
 function switchPanel(name) {
-  if (name !== 'overview' && name !== 'config' && name !== 'logs' && name !== 'manage') name = 'overview';
+  if (name !== 'overview' && name !== 'config' && name !== 'logs' && name !== 'manage' && name !== 'sys') name = 'overview';
   curPanel = name;
   document.querySelectorAll('#nav-bar a').forEach(a => a.classList.toggle('active', a.dataset.panel === name));
   document.querySelectorAll('main .panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + name));
@@ -252,6 +252,7 @@ function refreshAll() {
   if (curPanel === 'overview') loadStatus();
   else if (curPanel === 'logs') { if (!statusData) loadStatus(true); loadLogs(); }
   else if (curPanel === 'manage') loadManage();
+  else if (curPanel === 'sys') loadSys();
   else if (curPanel === 'config') loadConfig();
 }
 
@@ -453,6 +454,17 @@ function renderHeader() {
     + (s.connected ? ('已连接 ' + (s.server || '')) : '未连接信令')
     + ' · 程序 v' + (s.app_version || '?') + ' · 协议 ' + (s.protocol_version || '?');
 }
+/* 第 176 步：C# 面板 `tunnel/tunnel.js:88-95` 的 NAT 字符串解析（`Nat` 形如 `映射/过滤/地址-成功率`） */
+function natParse(nat) {
+  const arr = String(nat || '').split('-');
+  const arr1 = String(arr[0] || '').split('/');
+  const n = parseInt(arr[1] || '0', 10) || 0;
+  const text = 'RFC 5780\n映射类型 : ' + (arr1[0] || 'Unknown')
+    + '\n过滤类型 : ' + (arr1[1] || 'Unknown')
+    + '\n地址类型 : ' + (arr1[2] || '')
+    + '\n成功几率 : ' + n + '%';
+  return { n: n, text: text };
+}
 function renderOverview() {
   // 对齐 C# 管理端「设备列表」：设备名 | 版本 | 网络 | 网卡IP | 代理转发 | 显示项 | 操作
   const s = statusData || {};
@@ -501,10 +513,23 @@ function renderOverview() {
         + `<div class="csl-sub mono" style="font-size:11px">${idq}</div></div>`;
       // 版本（旧于最高版本标红）
       const verCell = `<span class="csl-ver${(maxVer && n.version && n.version !== maxVer) ? ' bad' : ''}">${esc(n.version || '')}</span>`;
-      // 网络（点击 → 打洞/连接弹窗）
+      // 网络（照 C# `tunnel/Tunnel.vue`：ISP / NAT 成功率% / 网关层级 `RouteLevel+RouteLevelPlus`；点击 → 打洞/连接弹窗）
+      const ti = (s.tunnel_infos || {})[n.machine_id] || null;
+      const tiNet = (ti && ti.Net) ? ti.Net : null;
+      const nat = natParse(tiNet ? tiNet.Nat : '');
+      const natCls = nat.n >= 50 ? 'green' : (nat.n > 0 ? 'yellow' : 'red');
+      const rlTxt = ti ? String((ti.RouteLevel || 0) + '+' + (ti.RouteLevelPlus || 0)) : '';
+      const rlCls = (ti && ti.NeedReboot) ? ' yellow' : '';
+      const ispTxt = (tiNet && tiNet.Isp) ? tiNet.Isp : '';
       const netCell = `<div class="csl-cell" title="点击进入打洞/连接" onclick="openDevice('${idq}','connect')">`
-        + (n.connected ? '<span class="csl-dot"></span><span>在线</span>' : '<span class="csl-dot off"></span><span class="csl-sub">离线</span>')
-        + (conn ? `<div class="csl-sub">${esc(conn.transport || '已连接')}</div>` : (n.connected ? '<div class="csl-sub">未打洞</div>' : ''))
+        + (n.connected ? '<div class="csl-sub"><span class="csl-dot"></span>在线</div>' : '<div class="csl-sub"><span class="csl-dot off"></span>离线</div>')
+        + (ti ? ('<div class="csl-net">'
+            + `<span class="csl-nat ${natCls}" title="${esc(nat.text)}">${nat.n}%</span>`
+            + `<span class="csl-rl${rlCls}" title="${esc(((ti.Net && ti.Net.City) || '') + (ti.Mesh && ti.Mesh.Enabled ? ' · 节点中继已启用' : ''))}">${esc(rlTxt)}</span>`
+            + (ispTxt ? `<span class="csl-sub">${esc(ispTxt)}</span>` : '')
+            + (tiNet && tiNet.CountryCode ? `<span class="csl-tip">${esc(tiNet.CountryCode)}</span>` : '')
+            + '</div>')
+          : '<div class="csl-sub">—</div>')
         + '</div>';
       // 网卡IP（点击 → 「配置本组的网络」弹窗，照 C#）
       let ip = '';
@@ -1706,6 +1731,263 @@ async function fwSetState(checked) {
   const j = await api('/api/firewall/state', { method: 'POST', body: JSON.stringify({ State: checked ? 0 : 1 }) });
   if (j && j.ok) { toast(checked ? '防火墙已启用（默认拒绝）' : '防火墙已停用（全部放行）', 'success'); loadFirewall(); }
   else { toast('切换失败：' + ((j && j.error) || '被拒绝（缺 Access 权限？）'), 'error'); loadFirewall(); }
+}
+
+/* ── 系统：更新 / 权限 / 动作参数（第 175 步补面板入口；API 早在第 62/85/88/169 步就有）── */
+const sysCtx = { accessValues: null, accessList: {}, updateList: [] };
+const UP_STATUS = ['未检查', '检查中', '已检查', '下载中', '已下载', '解压中', '已解压'];
+function upStatusText(s) { return UP_STATUS[s] !== undefined ? UP_STATUS[s] : ('状态 ' + s); }
+function renderSys() {
+  if ($('panel-sys').innerHTML) return;
+  $('panel-sys').innerHTML = `
+  <div class="card mb-16">
+    <div class="section-title">更新（/api/updater/*；C# UpdaterApiController）</div>
+    <div class="toolbar">
+      <button class="btn btn-ghost btn-sm" onclick="loadSysUpdater()">刷新</button>
+      <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
+        <input id="up-sync" type="checkbox" style="width:auto" onchange="upToggleSync(this.checked)"> 同步到服务器（sync2_server）
+      </label>
+      <input id="up-interval" type="number" min="0" style="max-width:130px" placeholder="检查间隔（秒）">
+      <button class="btn btn-secondary btn-sm" onclick="upSaveInterval()">保存间隔</button>
+      <button class="btn btn-secondary btn-sm" onclick="upCheckSelf()">检查更新（本机）</button>
+      <button class="btn btn-ghost btn-sm" onclick="upSubscribe()">订阅更新</button>
+    </div>
+    <div id="up-self" class="muted" style="margin-bottom:8px">本机状态：—</div>
+    <div id="up-list"><div class="muted">加载中…</div></div>
+    <div class="toolbar" style="margin-top:10px">
+      <button class="btn btn-ghost btn-sm" onclick="upQueryServer()">查服务器版本</button>
+      <button class="btn btn-ghost btn-sm" onclick="upQueryMsg()">查服务器消息</button>
+      <button class="btn btn-secondary btn-sm" onclick="upConfirmServer()">确认服务器升级</button>
+      <button class="btn btn-danger btn-sm" onclick="upExitServer()">服务器退出升级</button>
+    </div>
+    <div id="up-server" class="muted" style="white-space:pre-wrap">—</div>
+  </div>
+  <div class="card mb-16">
+    <div class="section-title">权限（/api/access/*；位图 66 位 = C# AccessValue）</div>
+    <div class="toolbar">
+      <button class="btn btn-ghost btn-sm" onclick="loadSysAccess()">刷新</button>
+      <button class="btn btn-secondary btn-sm" onclick="acRefresh()">推送刷新（刷新版本）</button>
+    </div>
+    <div id="ac-list"><div class="muted">加载中…</div></div>
+  </div>
+  <div class="card">
+    <div class="section-title">动作参数（/api/action/*；SNLTTY_ACTION_ARGS · 登录动作验证用）</div>
+    <div class="row-2">
+      <div class="form-group"><label>动态参数（登录优先用；/api/action/setargs）</label>
+        <div class="inp-row"><input id="ac-dyn" type="text" placeholder="留空=不覆盖静态值"><button class="btn btn-primary btn-sm" onclick="acSaveDyn()">保存</button></div></div>
+      <div class="form-group"><label>服务器参数（静态 action arg；/api/action/get|setserverargs）</label>
+        <div class="inp-row"><input id="ac-stat" type="text" placeholder="留空=清空"><button class="btn btn-primary btn-sm" onclick="acSaveStat()">保存</button></div></div>
+    </div>
+    <div class="muted">读取服务器参数时可指定机器 ID（留空 = 本机）：</div>
+    <div class="toolbar">
+      <input id="ac-target" type="text" placeholder="机器 ID（留空=本机）" style="max-width:180px">
+      <button class="btn btn-ghost btn-sm" onclick="acLoadStat()">读取</button>
+    </div>
+  </div>`;
+}
+async function loadSys() {
+  renderSys();
+  await loadSysUpdater();
+  await loadSysAccess();
+  await loadSysAction();
+}
+/* ---- 更新 ---- */
+async function loadSysUpdater() {
+  const cfg = await api('/api/updater/secretkey');
+  if (cfg && cfg.ok) {
+    if ($('up-sync')) $('up-sync').checked = !!cfg.sync2_server;
+    if ($('up-interval') && !$('up-interval').value) $('up-interval').value = cfg.interval;
+  }
+  const cur = await api('/api/updater/current');
+  const selfBox = $('up-self');
+  if (selfBox && cur && cur.ok && cur.info) {
+    const i = cur.info;
+    selfBox.textContent = '本机 ' + (i.machine_id || '—') + ' · 版本 ' + (i.version || '—')
+      + ' · 状态 ' + upStatusText(i.status) + ' · 进度 ' + (i.current || 0) + '/' + (i.length || 0)
+      + ' · 服务器版本 ' + (i.server_version || '—') + ' · sync2_server=' + (i.sync2_server ? '开' : '关');
+  }
+  const j = await api('/api/updater/list');
+  const box = $('up-list'); if (!box) return;
+  if (!j || j.ok === false) {
+    box.innerHTML = '<div class="empty-state"><div class="empty-icon">🔄</div>' + esc((j && j.error) || '读取失败') + '</div>';
+    return;
+  }
+  const list = j.list || [];
+  sysCtx.updateList = list;
+  if (!list.length) { box.innerHTML = '<div class="muted">订阅表为空（点「订阅更新」或等对端上报）</div>'; return; }
+  box.innerHTML = '<table class="svc-table"><tr><th>机器</th><th>版本</th><th>状态</th><th>进度</th><th>服务器版本</th><th>同步</th><th style="text-align:right">操作</th></tr>'
+    + list.map(i => `<tr><td class="mono">${esc(i.machine_id || '')}</td><td class="mono">${esc(i.version || '—')}</td>`
+      + `<td>${esc(upStatusText(i.status))}</td><td class="mono">${esc(i.current || 0)}/${esc(i.length || 0)}</td>`
+      + `<td class="mono">${esc(i.server_version || '—')}</td><td>${i.sync2_server ? '开' : '关'}</td>`
+      + `<td style="text-align:right"><button class="btn btn-primary btn-sm" onclick="upConfirmOne('${esc(i.machine_id || '')}','${esc(i.version || '')}')">确认升级</button> `
+      + `<button class="btn btn-danger btn-sm" onclick="upExitOne('${esc(i.machine_id || '')}')">升级退出</button></td></tr>`).join('')
+    + '</table>';
+}
+async function upToggleSync(v) {
+  const j = await api('/api/updater/setsync2server', { method: 'POST', body: JSON.stringify({ sync2_server: v }) });
+  if (j && j.ok) toast('sync2_server = ' + (j.sync2_server ? '开' : '关'), 'success');
+  else { toast('保存失败：' + ((j && j.error) || '未知原因'), 'error'); loadSysUpdater(); }
+}
+async function upSaveInterval() {
+  const sec = Number(($('up-interval').value || '0'));
+  if (!(sec >= 0)) { toast('间隔要填非负整数（秒）', 'error'); return; }
+  const j = await api('/api/updater/setinterval', { method: 'POST', body: JSON.stringify({ interval: sec }) });
+  if (j && j.ok) toast('检查间隔已设为 ' + j.interval + ' 秒', 'success');
+  else { toast('保存失败：' + ((j && j.error) || '未知原因'), 'error'); }
+}
+async function upCheckSelf() {
+  const j = await api('/api/updater/check', { method: 'POST', body: JSON.stringify({ machine_id: '' }) });
+  if (j && j.ok) { toast('已触发检查（本机）', 'success'); loadSysUpdater(); }
+  else { toast('检查失败：' + ((j && j.error) || '未知原因'), 'error'); }
+}
+async function upSubscribe() {
+  const j = await api('/api/updater/subscribe', { method: 'POST', body: '{}' });
+  if (j && j.ok) { toast('已订阅（订阅表已刷新）', 'success'); loadSysUpdater(); }
+  else { toast('订阅失败：' + ((j && j.error) || '尚未连接信令'), 'error'); }
+}
+async function upConfirmOne(machineId, version) {
+  if (!machineId) { toast('该行没有 machine_id', 'error'); return; }
+  const j = await api('/api/updater/confirm', { method: 'POST', body: JSON.stringify({ machine_id: machineId, version: version }) });
+  if (j && j.ok) { toast('已确认 ' + machineId + ' 的升级（' + (version || '') + '）', 'success'); loadSysUpdater(); }
+  else { toast('确认失败：' + ((j && j.error) || '未知原因'), 'error'); }
+}
+async function upExitOne(machineId) {
+  if (!machineId) { toast('该行没有 machine_id', 'error'); return; }
+  const ok = await dlgConfirm('升级退出（远端）', '让 ' + machineId + ' 走 2605 升级退出（对端会 exit(1) 再靠守护重启）？', '退出', true);
+  if (!ok) return;
+  const j = await api('/api/updater/exit', { method: 'POST', body: JSON.stringify({ machine_id: machineId }) });
+  if (j && j.ok) toast('已发送退出指令给 ' + machineId, 'success');
+  else { toast('发送失败：' + ((j && j.error) || '未知原因'), 'error'); }
+}
+function upServerOut(title, obj) {
+  const el = $('up-server');
+  if (el) el.textContent = title + '：' + JSON.stringify(obj);
+}
+async function upQueryServer() {
+  const j = await api('/api/updater/server');
+  upServerOut('服务器版本', j);
+  toast(j && j.ok ? '已读取服务器版本' : '读取失败：' + ((j && j.error) || '未知原因'), j && j.ok ? 'success' : 'error');
+}
+async function upQueryMsg() {
+  const j = await api('/api/updater/msg');
+  upServerOut('服务器消息', j);
+  toast(j && j.ok ? '已读取服务器消息' : '读取失败：' + ((j && j.error) || '未知原因'), j && j.ok ? 'success' : 'error');
+}
+async function upConfirmServer() {
+  const v = await dlgPrompt('确认服务器升级', '输入服务器版本号（= C# ConfirmServer 的 Version）：', { placeholder: '如 v2.0.22' });
+  if (v === null) return;
+  const j = await api('/api/updater/confirmserver', { method: 'POST', body: JSON.stringify({ version: (v || '').trim() }) });
+  if (j && j.ok) toast('已确认服务器版本 ' + (v || ''), 'success');
+  else { toast('发送失败：' + ((j && j.error) || '未知原因'), 'error'); }
+}
+async function upExitServer() {
+  const ok = await dlgConfirm('服务器退出升级', '让服务器走 2609 退出升级（服务器会自行重启）？', '退出', true);
+  if (!ok) return;
+  const j = await api('/api/updater/exitserver', { method: 'POST', body: '{}' });
+  if (j && j.ok) toast('已发送服务器退出指令', 'success');
+  else { toast('发送失败：' + ((j && j.error) || '未知原因'), 'error'); }
+}
+/* ---- 权限 ---- */
+async function loadSysAccess() {
+  const box = $('ac-list'); if (!box) return;
+  if (!sysCtx.accessValues) {
+    const v = await api('/api/access/values');
+    if (v && v.ok) sysCtx.accessValues = v.list || [];
+  }
+  const j = await api('/api/access/getaccesss');
+  if (!j || j.ok === false) {
+    box.innerHTML = '<div class="empty-state"><div class="empty-icon">🔑</div>' + esc((j && j.error) || '读取失败') + '</div>';
+    return;
+  }
+  const list = j.List || {};
+  sysCtx.accessList = list;
+  const myId = (statusData && statusData.machine_id) || '';
+  const keys = Object.keys(list).sort();
+  if (!keys.length) {
+    box.innerHTML = '<div class="empty-state"><div class="empty-icon">🔑</div>暂无对端权限位图（同组对端上线后 decenter 同步）</div>';
+    return;
+  }
+  const total = (sysCtx.accessValues || []).length || 66;
+  box.innerHTML = '<table class="svc-table"><tr><th>机器</th><th>已授权限</th><th style="text-align:right">操作</th></tr>'
+    + keys.map(m => {
+      const bits = list[m] || [];
+      const n = bits.filter(Boolean).length;
+      const isMe = (m === myId);
+      return `<tr><td class="mono">${esc(m)}${isMe ? ' <span class="badge badge-gray">本机</span>' : ''}</td>`
+        + `<td>${esc(n)} / ${esc(total)}</td>`
+        + `<td style="text-align:right">${isMe ? '<span class="muted">不能改自己</span>' : (
+          `<button class="btn btn-primary btn-sm" onclick="acEditAsk('${esc(m)}')">编辑</button> `
+          + `<button class="btn btn-secondary btn-sm" onclick="acSetAll('${esc(m)}',true)">全权</button> `
+          + `<button class="btn btn-secondary btn-sm" onclick="acSetAll('${esc(m)}',false)">清空</button> `
+          + `<button class="btn btn-danger btn-sm" onclick="acSetApiPassword('${esc(m)}')">改 API 口令</button>`)}</td></tr>`;
+    }).join('') + '</table>';
+}
+async function acRefresh() {
+  const j = await api('/api/access/refresh', { method: 'POST', body: '{}' });
+  if (j && j.ok) { toast('已推送刷新（版本 ' + j.hash_code + '）', 'success'); loadSysAccess(); }
+  else { toast('刷新失败：' + ((j && j.error) || '未知原因'), 'error'); }
+}
+function acEditAsk(mid) {
+  const vals = sysCtx.accessValues || [];
+  const bits = sysCtx.accessList[mid] || [];
+  const rows = vals.map(x => `<label style="display:flex;gap:6px;align-items:center;font-size:12px;cursor:pointer">`
+    + `<input type="checkbox" class="ac-bit" data-v="${x.Value}" ${bits[x.Value] ? 'checked' : ''} style="width:auto">`
+    + `<span>${esc(x.Value)}· ${esc(x.Text)} <span class="muted">${esc(x.Name)}</span></span></label>`).join('');
+  dialogOpen({
+    title: '编辑权限：' + mid,
+    okLabel: '保存',
+    body: `<div class="muted">勾选 ${esc(mid)} 的权限位（共 ${vals.length || 66} 项，= C# AccessValue）：</div>`
+      + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 12px;max-height:50vh;overflow:auto;margin-top:8px">' + rows + '</div>',
+    onOk: async () => {
+      const arr = new Array(vals.length || 66).fill(false);
+      document.querySelectorAll('#dlg-body .ac-bit').forEach(el => { arr[Number(el.dataset.v)] = el.checked; });
+      const j = await api('/api/access/setaccess', { method: 'POST', body: JSON.stringify({ ToMachineId: mid, Access: arr }) });
+      if (j && j.ok) { toast('权限已下发', 'success'); loadSysAccess(); return true; }
+      throw new Error('保存失败：' + ((j && j.error) || '被拒绝（需 Access 权限位 27，且不能改自己）'));
+    },
+  });
+}
+async function acSetAll(mid, full) {
+  const ok = await dlgConfirm(full ? '授予全部权限' : '清空权限', full ? ('把 ' + mid + ' 的权限设为全权（FullAccess）？') : ('把 ' + mid + ' 的所有权限位清空？'), full ? '授予' : '清空', !full);
+  if (!ok) return;
+  const body = full
+    ? { ToMachineId: mid, FullAccess: true }
+    : { ToMachineId: mid, Access: new Array((sysCtx.accessValues || []).length || 66).fill(false) };
+  const j = await api('/api/access/setaccess', { method: 'POST', body: JSON.stringify(body) });
+  if (j && j.ok) { toast(full ? '已授予全权' : '已清空权限', 'success'); loadSysAccess(); }
+  else { toast('下发失败：' + ((j && j.error) || '被拒绝（需 Access 权限位 27）'), 'error'); }
+}
+async function acSetApiPassword(mid) {
+  const v = await dlgPrompt('修改 API 口令：' + mid, '输入新的 API 口令（留空 = 清空）：', { placeholder: '新口令' });
+  if (v === null) return;
+  const j = await api('/api/access/setapipassword', { method: 'POST', body: JSON.stringify({ MachineId: mid, Password: v }) });
+  if (j && j.ok) toast('已下发 API 口令修改', 'success');
+  else { toast('失败：' + ((j && j.error) || '被拒绝（需 SetApiPassword 权限位 42，或未登录信令）'), 'error'); }
+}
+/* ---- 动作参数 ---- */
+async function loadSysAction() {
+  const cfg = await api('/api/config');
+  if (cfg && $('ac-dyn')) $('ac-dyn').value = cfg.action_dyn_arg || '';
+  await acLoadStat();
+}
+async function acLoadStat() {
+  const mid = ($('ac-target') ? $('ac-target').value : '').trim();
+  const j = await api('/api/action/getserverargs' + (mid ? ('?machine_id=' + encodeURIComponent(mid)) : ''));
+  if (j && j.ok && $('ac-stat')) $('ac-stat').value = j.arg || '';
+  else if (j && j.ok === false) toast('读取失败：' + ((j && j.error) || '未知原因'), 'error');
+}
+async function acSaveDyn() {
+  const v = ($('ac-dyn').value || '').trim();
+  const j = await api('/api/action/setargs', { method: 'POST', body: v });
+  if (j && j.ok) toast('动态动作参数已保存', 'success');
+  else { toast('保存失败：' + ((j && j.error) || '被拒绝（需 Action 权限位 29）'), 'error'); }
+}
+async function acSaveStat() {
+  const v = ($('ac-stat').value || '').trim();
+  const mid = ($('ac-target') ? $('ac-target').value : '').trim();
+  const j = await api('/api/action/setserverargs', { method: 'POST', body: JSON.stringify({ Key: mid, Value: v }) });
+  if (j && j.ok) toast(mid ? ('已下发给 ' + mid) : '服务器动作参数已保存', 'success');
+  else { toast('保存失败：' + ((j && j.error) || '被拒绝（需 Action 权限位 29，或对端不在线）'), 'error'); }
 }
 
 /* ── 启动 ─────────────────────────────────────────────── */

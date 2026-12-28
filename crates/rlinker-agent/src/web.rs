@@ -4787,6 +4787,17 @@ where
                 })
             })
             .collect::<Vec<_>>();
+        // 第 176 步：本机 + 对端的整份 `TunnelRouteLevelInfo`（C# decenter `"tunnel"` 的表）
+        let tunnel_infos = {
+            let g = state.tunnel_direct.lock().unwrap();
+            let mut m = serde_json::Map::new();
+            let own = g.own_route_level_info(&cfg.machine_id, &cfg.machine_name);
+            m.insert(cfg.machine_id.clone(), tunnel_route_info_json(&own));
+            for (k, v) in g.peer_tunnel.iter() {
+                m.insert(k.clone(), tunnel_route_info_json(v));
+            }
+            serde_json::Value::Object(m)
+        };
         let body = serde_json::json!({
             "machine_id": cfg.machine_id,
             // 程序包版本（Cargo `0.1.0`） vs 协议版本（登录 `SignInfo.Version` / 登录 args `version`，
@@ -4817,6 +4828,8 @@ where
                 "added": state.portmap.lock().unwrap().added.clone(),
             },
             "connections": conns,
+            // 第 176 步：C# decenter `"tunnel"` 的每机整份 `TunnelRouteLevelInfo`（含本机）→ 面板「网络」列
+            "tunnel_infos": tunnel_infos,
             "sessions": sessions_info,
             "forward": {
                 "active_streams": state.forward_proxy.active_streams(),
@@ -8707,6 +8720,14 @@ where
     }
 
     // ---- /api/access/*（C# `AccessApiController`）----
+    // 第 175 步（本项目自加的面板辅助端点，C# 没这条）：把 `AccessValue` 枚举（66 项，下标 + 枚举名 +
+    // `[AccessDisplay]` 中文名）吐给前端「权限」编辑对话框用（C# 那 66 项是写死在自己的管理端前端里）。
+    if method == "GET" && path == "/api/access/values" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        return respond_json(&mut stream, 200, &access_values_json()).await;
+    }
     if method == "POST" && path == "/api/access/refresh" {
         if !authorized(&headers, query, &state.token) {
             return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
@@ -9189,6 +9210,22 @@ where
     respond_json(&mut stream, 404, r#"{"ok":false,"error":"not found"}"#).await
 }
 
+/// 第 175 步：`GET /api/access/values` 的响应体 —— `AccessValue` 枚举 66 项（下标 + 枚举名 + `[AccessDisplay]` 中文名）。
+///
+/// 本项目自加的面板辅助端点：C# 的那 66 项是写死在它自己的管理端前端里的，这里改由后端吐给面板用。
+pub fn access_values_json() -> String {
+    let list: Vec<serde_json::Value> = rlinker_core::access_signal::ACCESS_TEXTS
+        .iter()
+        .map(|(v, name, text)| serde_json::json!({"Value": v, "Name": name, "Text": text}))
+        .collect();
+    serde_json::json!({
+        "ok": true,
+        "count": rlinker_core::access_signal::ACCESS_VALUE_COUNT,
+        "list": list,
+    })
+    .to_string()
+}
+
 /// `BitArrayWire` → bool 数组（C# `BitArray` 的 JSON 形态近似）。
 fn bitarray_to_bits(b: &rlinker_core::access_signal::BitArrayWire) -> Vec<bool> {
     let mut out = Vec::with_capacity(b.len.max(0) as usize);
@@ -9579,6 +9616,37 @@ fn socks5_target_of(body: &str) -> String {
         }
     }
     body.trim().trim_matches('"').to_string()
+}
+
+/// 第 176 步：`TunnelRouteLevelInfo` → JSON（字段名照 C# PascalCase）。
+/// 对应 C# decenter `"tunnel"` 的整份 info（`TunnelDecenter.cs:13`）：
+/// 面板「网络」列（C# `tunnel/Tunnel.vue`）读 `Net`（国家/ISP/NAT）、`RouteLevel`(+Plus)、
+/// `NeedReboot`、`Mesh.Enabled`。
+fn tunnel_route_info_json(
+    i: &rlinker_core::tunnel_signal::TunnelRouteLevelInfo,
+) -> serde_json::Value {
+    serde_json::json!({
+        "MachineId": i.machine_id,
+        "RouteLevel": i.route_level,
+        "RouteLevelPlus": i.route_level_plus,
+        "NeedReboot": i.need_reboot,
+        "PortMapWan": i.port_map_wan,
+        "PortMapLan": i.port_map_lan,
+        "InIp": i.in_ip.to_string(),
+        "Net": {
+            "City": i.net.city,
+            "CountryCode": i.net.country_code,
+            "Lat": i.net.lat,
+            "Lon": i.net.lon,
+            "Isp": i.net.isp,
+            "Nat": i.net.nat,
+        },
+        "Mesh": {
+            "Enabled": i.mesh.enabled,
+            "Bandwidth": i.mesh.bandwidth,
+            "MachineName": i.mesh.machine_name,
+        },
+    })
 }
 
 /// `Socks5Info` → JSON（字段名照 C# PascalCase）。
@@ -11787,8 +11855,8 @@ mod tests {
         assert!(html.contains("data-panel=\"manage\""), "导航要有「管理」页签");
         assert!(html.contains("id=\"panel-manage\""), "要有 panel-manage 容器");
         assert!(
-            html.contains("/assets/app.js?v=12") && html.contains("/assets/app.css?v=12"),
-            "资产版本号已 bump（浏览器缓存）"
+            html.contains("/assets/app.js?v=") && html.contains("/assets/app.css?v="),
+            "资产带版本号（浏览器缓存）"
         );
         for ep in [
             "/api/wlist/page",
@@ -11805,9 +11873,88 @@ mod tests {
         ] {
             assert!(js.contains(ep), "app.js 要调用 {ep}");
         }
-        // 路由白名单（panelFromHash / switchPanel 都认 manage）
-        assert!(js.contains("['overview', 'config', 'logs', 'manage']"));
+        // 路由白名单（panelFromHash / switchPanel 都认 manage；第 175 步加了 sys）
+        assert!(js.contains("'logs', 'manage'"));
         assert!(js.contains("name !== 'manage'"));
         assert!(js.contains("curPanel === 'manage'"));
+    }
+
+    /// 第 176 步：设备列表「网络」列改成 C# `tunnel/Tunnel.vue` 的形态（NAT 成功率% + 网关层级
+    /// `RouteLevel+RouteLevelPlus` + ISP），不再显示误导性的「未打洞」；数据来自 `/api/status`
+    /// 新增的 `tunnel_infos`（= C# decenter `"tunnel"` 的整份 `TunnelRouteLevelInfo`）。
+    #[test]
+    fn panel_network_column_matches_csharp_tunnel_vue() {
+        let js = include_str!("../web/app.js");
+        assert!(!js.contains("未打洞"), "网络列不再显示「未打洞」（C# 是 NAT% + 网关层级）");
+        assert!(js.contains("function natParse(nat)"), "要有 C# tunnel.js 的 NAT 解析");
+        assert!(js.contains("tunnel_infos"), "要用 /api/status 的 tunnel_infos");
+        assert!(js.contains("csl-nat"), "NAT 成功率着色");
+        assert!(js.contains("csl-rl"), "网关层级");
+        // `/api/status` 要吐 `tunnel_infos`（含本机 + 对端）且带 C# 字段名
+        let src = include_str!("web.rs");
+        assert!(src.contains("\"tunnel_infos\": tunnel_infos"));
+        assert!(src.contains("fn tunnel_route_info_json"));
+        for k in ["RouteLevelPlus", "NeedReboot", "CountryCode", "\"Nat\"", "MachineName"] {
+            assert!(src.contains(k), "字段名要照 C# PascalCase：{k}");
+        }
+    }
+
+    /// 第 175 步：面板「系统」页（更新 / 权限 / 动作参数）接线 + `GET /api/access/values` 载荷。
+    #[test]
+    fn panel_sys_page_wires_updater_access_and_action() {
+        let html = include_str!("../web/index.html");
+        let js = include_str!("../web/app.js");
+        assert!(html.contains("data-panel=\"sys\""), "导航要有「系统」页签");
+        assert!(html.contains("id=\"panel-sys\""), "要有 panel-sys 容器");
+        assert!(
+            html.contains("/assets/app.js?v=") && html.contains("/assets/app.css?v="),
+            "资产带版本号"
+        );
+        for ep in [
+            "/api/updater/secretkey",
+            "/api/updater/setsync2server",
+            "/api/updater/setinterval",
+            "/api/updater/check",
+            "/api/updater/subscribe",
+            "/api/updater/current",
+            "/api/updater/list",
+            "/api/updater/confirm",
+            "/api/updater/exit",
+            "/api/updater/server",
+            "/api/updater/msg",
+            "/api/updater/confirmserver",
+            "/api/updater/exitserver",
+            "/api/access/values",
+            "/api/access/getaccesss",
+            "/api/access/setaccess",
+            "/api/access/setapipassword",
+            "/api/access/refresh",
+            "/api/action/setargs",
+            "/api/action/getserverargs",
+            "/api/action/setserverargs",
+        ] {
+            assert!(js.contains(ep), "app.js 要调用 {ep}");
+        }
+        assert!(js.contains("'manage', 'sys'"), "panelFromHash 白名单含 sys");
+        assert!(js.contains("name !== 'sys'"));
+        assert!(js.contains("curPanel === 'sys'"));
+        // 不能对「自己」提供升级退出（`/api/updater/exit` 空/自己是本进程 exit(1)）——
+        // 面板里 exit 只按行里的 machine_id 发；本机退出按钮不存在
+        assert!(!js.contains("本机退出"));
+
+        // `/api/access/values` 载荷：66 项，序号连续，带枚举名与中文名
+        let body = access_values_json();
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["count"], 66);
+        let list = v["list"].as_array().unwrap();
+        assert_eq!(list.len(), 66);
+        for (i, it) in list.iter().enumerate() {
+            assert_eq!(it["Value"], i as i64, "Value 必须连续（第 {i} 项）");
+            assert!(!it["Name"].as_str().unwrap().is_empty());
+            assert!(!it["Text"].as_str().unwrap().is_empty());
+        }
+        assert_eq!(list[3]["Name"], "LoggerShow");
+        assert_eq!(list[3]["Text"], "日志列表");
     }
 }

@@ -48,6 +48,11 @@ pub struct TunnelDirectState {
     /// 第 163 步：C# `TunnelDecenter.Config[机器ID].Mesh`（decenter `"tunnel"` 同步来的对端 mesh 配置）。
     /// `MeshNodeTransfer.GetNodes` 用它填 `NodeName` / `Enabled` / `Bandwidth`。
     pub peer_mesh: HashMap<String, TunnelMeshInfo>,
+    /// 第 176 步：C# `TunnelDecenter.Config[机器ID]` **整份** `TunnelRouteLevelInfo`
+    /// （`TunnelDecenter.cs:13` 的 `Config.AddOrUpdate(MachineId, info)`）。
+    /// 面板「网络」列（C# `tunnel/Tunnel.vue`）要读其中的 `Net`（国家/ISP/NAT%）、`RouteLevel`(+Plus)、
+    /// `NeedReboot`、`Mesh.Enabled`，所以不能只留 `Mesh` 那半。
+    pub peer_tunnel: HashMap<String, rlinker_core::tunnel_signal::TunnelRouteLevelInfo>,
 }
 
 impl Default for TunnelDirectState {
@@ -63,6 +68,7 @@ impl Default for TunnelDirectState {
             transports: default_transports_table(),
             local_mappings: HashMap::new(),
             peer_mesh: HashMap::new(),
+            peer_tunnel: HashMap::new(),
         }
     }
 }
@@ -148,6 +154,8 @@ impl TunnelDirectState {
         }
         self.peer_mesh
             .insert(info.machine_id.clone(), info.mesh.clone());
+        // 第 176 步：整份留下（C# `Config.AddOrUpdate(MachineId, info)`），面板「网络」列用
+        self.peer_tunnel.insert(info.machine_id.clone(), info.clone());
     }
 
     /// 通知类消息（2011 / 2023 / 2025）：应用后返回一句中文说明供日志。
