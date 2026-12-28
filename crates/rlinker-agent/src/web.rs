@@ -11777,4 +11777,37 @@ mod tests {
         assert!(action_arg_for_login_parts("", "").is_none());
         assert!(action_arg_for_login_parts("  ", "  ").is_none());
     }
+
+    /// 第 174 步：面板「管理」页（白名单 / 唤醒 / 防火墙）接线自检 ——
+    /// 导航项、面板容器、以及 12 个已有 API 端点都要在资产里被引用（防止改面板时把入口丢了）。
+    #[test]
+    fn panel_manage_page_wires_wlist_wakeup_and_firewall() {
+        let html = include_str!("../web/index.html");
+        let js = include_str!("../web/app.js");
+        assert!(html.contains("data-panel=\"manage\""), "导航要有「管理」页签");
+        assert!(html.contains("id=\"panel-manage\""), "要有 panel-manage 容器");
+        assert!(
+            html.contains("/assets/app.js?v=12") && html.contains("/assets/app.css?v=12"),
+            "资产版本号已 bump（浏览器缓存）"
+        );
+        for ep in [
+            "/api/wlist/page",
+            "/api/wlist/add",
+            "/api/wlist/del",
+            "/api/wakeup/list",
+            "/api/wakeup/add",
+            "/api/wakeup/remove",
+            "/api/wakeup/send",
+            "/api/firewall/get",
+            "/api/firewall/add",
+            "/api/firewall/remove",
+            "/api/firewall/state",
+        ] {
+            assert!(js.contains(ep), "app.js 要调用 {ep}");
+        }
+        // 路由白名单（panelFromHash / switchPanel 都认 manage）
+        assert!(js.contains("['overview', 'config', 'logs', 'manage']"));
+        assert!(js.contains("name !== 'manage'"));
+        assert!(js.contains("curPanel === 'manage'"));
+    }
 }

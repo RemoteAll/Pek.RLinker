@@ -108,6 +108,9 @@
    ifdian 下单的网络路径未实测；Linux `/dev/net/tun` 只做交叉编译检查（未实机）。
 10. **Web 面板覆盖范围**：第 108 步只做 9 个主要页签（概览/打洞/转发/SOCKS5/虚拟网卡/端口映射/中继/流量/配置），
     C# 的 `UpdaterApiController` / `AccessApiController` / `WakeupApiController` 等仍有 HTTP 接口但面板未给入口（API 本身已有）。
+    ✅ **第 174 步**：新增「管理」页（`panel-manage`）—— 白名单（`/api/wlist/{page,add,del}` 分页/新增/删除）、
+    网络唤醒（`/api/wakeup/{list,add,remove,send}`）、防火墙（`/api/firewall/{get,add,remove,state}`）已给入口（浏览器实测全通）；
+    仍缺面板入口：`/api/updater/*`、`/api/access/*`、`/api/action/*`；白名单 `addorder/status/list` 三端点也还没入口。
 11. **面板 HTTPS 是生态增强**：C# `libs\web\WebServer` 只起 `http://+:{port}/`（无 TLS，口令在 WS 首帧握手）；
     本实现复用 `dhrust::net::panel_cert` 自签证书，**同一端口**同时接受 `http://` 与 `https://`（peek 首字节 0x16 分流），
     不强制 301 到 HTTPS（第 109 步）。

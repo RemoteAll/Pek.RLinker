@@ -231,7 +231,7 @@ function enterApp() {
 /* ── 导航 / 主题 ───────────────────────────────────────── */
 function panelFromHash() {
   const h = (location.hash || '').replace('#', '');
-  const ok = ['overview', 'config', 'logs'];
+  const ok = ['overview', 'config', 'logs', 'manage'];
   return ok.includes(h) ? h : 'overview';
 }
 function bindNav() {
@@ -240,7 +240,7 @@ function bindNav() {
   });
 }
 function switchPanel(name) {
-  if (name !== 'overview' && name !== 'config' && name !== 'logs') name = 'overview';
+  if (name !== 'overview' && name !== 'config' && name !== 'logs' && name !== 'manage') name = 'overview';
   curPanel = name;
   document.querySelectorAll('#nav-bar a').forEach(a => a.classList.toggle('active', a.dataset.panel === name));
   document.querySelectorAll('main .panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + name));
@@ -251,6 +251,7 @@ function refreshAll() {
   if (devCtx.open) { refreshDevTab(); return; }
   if (curPanel === 'overview') loadStatus();
   else if (curPanel === 'logs') { if (!statusData) loadStatus(true); loadLogs(); }
+  else if (curPanel === 'manage') loadManage();
   else if (curPanel === 'config') loadConfig();
 }
 
@@ -1419,6 +1420,292 @@ async function renewTls() {
   const j = await api('/api/tls/renew', { method: 'POST' });
   if (j && j.ok) { toast(j.note || '证书已重签', 'success'); loadTls(); }
   else { toast('重签失败：' + ((j && j.error) || '未知原因'), 'error'); }
+}
+
+/* ── 管理：白名单 / 网络唤醒 / 防火墙（第 174 步补面板入口；API 早在第 82/85/88/161 步就有）── */
+const manageCtx = { wlPage: 1, wlSize: 15, wakeups: [] };
+const WAKE_TYPES = [[1, '网络唤醒 Wol'], [2, '串口继电器 Com'], [4, 'USB 继电器 Hid']];
+const FW_PROTOS = [[1, 'TCP'], [2, 'UDP'], [3, 'TCP+UDP']];
+function wakeTypeText(t) {
+  const hit = WAKE_TYPES.find(x => x[0] === t);
+  return hit ? hit[1] : ('类型 ' + t);
+}
+function fwProtoText(p) {
+  if (p === 1) return 'TCP';
+  if (p === 2) return 'UDP';
+  if (p === 3) return 'TCP+UDP';
+  return String(p);
+}
+/* 24 位十六进制 ID（C# ObjectId 同形；唤醒条目新增时由前端生成） */
+function newObjectIdHex() {
+  const t = Math.floor(Date.now() / 1000).toString(16).padStart(8, '0');
+  let r = '';
+  for (let i = 0; i < 16; i++) r += Math.floor(Math.random() * 16).toString(16);
+  return t + r;
+}
+function renderManage() {
+  if ($('panel-manage').innerHTML) return;
+  $('panel-manage').innerHTML = `
+  <div class="card mb-16">
+    <div class="section-title">白名单（/api/wlist/page，数据在服务端；Type 留空会返回空页）</div>
+    <div class="toolbar">
+      <input id="wl-type" type="text" list="wl-types" placeholder="类型" value="Relay" style="max-width:140px">
+      <datalist id="wl-types"><option value="Relay"></option><option value="Reverse"></option><option value="all"></option></datalist>
+      <input id="wl-machine" type="text" placeholder="机器 ID（留空=全部）" style="max-width:170px">
+      <input id="wl-name" type="text" placeholder="名称包含" style="max-width:140px">
+      <button class="btn btn-primary btn-sm" onclick="wlSearch(1)">查询</button>
+      <button class="btn btn-secondary btn-sm" onclick="wlAdd()">新增条目</button>
+    </div>
+    <div id="wl-list"><div class="muted">加载中…</div></div>
+    <div class="toolbar" id="wl-pager"></div>
+  </div>
+  <div class="card mb-16">
+    <div class="section-title">网络唤醒（/api/wakeup/*：Wol=1 网络唤醒 · Com=2 串口继电器 · Hid=4 USB 继电器）</div>
+    <div class="toolbar">
+      <button class="btn btn-ghost btn-sm" onclick="loadWakeups()">刷新</button>
+      <button class="btn btn-secondary btn-sm" onclick="wakeupAdd()">新增设备</button>
+    </div>
+    <div id="wk-list"><div class="muted">加载中…</div></div>
+  </div>
+  <div class="card">
+    <div class="section-title">防火墙（/api/firewall/*；启用后默认拒绝，按 OrderBy 顺序匹配规则）</div>
+    <div class="toolbar">
+      <button class="btn btn-ghost btn-sm" onclick="loadFirewall()">刷新</button>
+      <button class="btn btn-secondary btn-sm" onclick="fwAdd()">新增规则</button>
+      <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
+        <input id="fw-enabled" type="checkbox" style="width:auto" onchange="fwSetState(this.checked)"> 启用防火墙（默认拒绝）
+      </label>
+    </div>
+    <div id="fw-list"><div class="muted">加载中…</div></div>
+  </div>`;
+}
+async function loadManage() {
+  renderManage();
+  await wlSearch(manageCtx.wlPage);
+  await loadWakeups();
+  await loadFirewall();
+}
+/* ---- 白名单 ---- */
+async function wlSearch(page) {
+  manageCtx.wlPage = Math.max(1, page || 1);
+  const body = {
+    Page: manageCtx.wlPage, Size: manageCtx.wlSize,
+    Type: ($('wl-type') ? $('wl-type').value : '').trim(),
+    MachineId: ($('wl-machine') ? $('wl-machine').value : '').trim(),
+    Name: ($('wl-name') ? $('wl-name').value : '').trim(),
+    Remark: '',
+  };
+  const j = await api('/api/wlist/page', { method: 'POST', body: JSON.stringify(body) });
+  const box = $('wl-list'); if (!box) return;
+  if (!j || j.error) {
+    box.innerHTML = '<div class="empty-state"><div class="empty-icon">🔐</div>' + esc((j && j.error) || '读取失败（未登录信令时白名单不可用）') + '</div>';
+    return;
+  }
+  const list = j.List || [];
+  const count = j.Count || 0;
+  if (!list.length) {
+    box.innerHTML = '<div class="empty-state"><div class="empty-icon">🔐</div>暂无白名单条目</div>';
+  } else {
+    box.innerHTML = '<table class="svc-table"><tr><th>ID</th><th>类型</th><th>用户</th><th>机器</th><th>名称</th><th>节点</th><th>带宽 MB/s</th><th>到期</th><th style="text-align:right">操作</th></tr>'
+      + list.map(r => `<tr><td class="mono">${esc(r.Id)}</td><td>${esc(r.Type)}</td><td class="mono">${esc(r.UserId || '')}</td>`
+        + `<td class="mono">${esc(r.MachineId || '')}</td><td>${esc(r.Name || '')}</td>`
+        + `<td class="mono">${esc((r.Nodes || []).join(', '))}</td><td>${esc(r.Bandwidth)}</td>`
+        + `<td class="mono">${esc(String(r.EndTime || '').replace('T', ' ').slice(0, 19))}</td>`
+        + `<td style="text-align:right"><button class="btn btn-danger btn-sm" onclick="wlDel(${esc(r.Id)})">删除</button></td></tr>`).join('')
+      + '</table>';
+  }
+  const pg = $('wl-pager');
+  if (pg) {
+    const total = Math.max(1, Math.ceil(count / manageCtx.wlSize));
+    pg.innerHTML = `<span class="muted">共 ${esc(count)} 条 · 第 ${manageCtx.wlPage}/${total} 页</span>`
+      + (manageCtx.wlPage > 1 ? ` <button class="btn btn-ghost btn-sm" onclick="wlSearch(${manageCtx.wlPage - 1})">上一页</button>` : '')
+      + (manageCtx.wlPage < total ? ` <button class="btn btn-ghost btn-sm" onclick="wlSearch(${manageCtx.wlPage + 1})">下一页</button>` : '');
+  }
+}
+function wlAdd() {
+  dialogOpen({
+    title: '新增白名单条目',
+    okLabel: '添加',
+    body: `
+      <div class="form-group"><label>类型（Type）</label><input id="wl-a-type" type="text" value="Relay" placeholder="Relay / Reverse / all"></div>
+      <div class="row-2">
+        <div class="form-group"><label>机器 ID（MachineId）</label><input id="wl-a-machine" type="text" placeholder="留空则按用户匹配"></div>
+        <div class="form-group"><label>用户 ID（UserId）</label><input id="wl-a-user" type="text" placeholder="留空"></div>
+      </div>
+      <div class="row-2">
+        <div class="form-group"><label>节点（Nodes，逗号分隔；* = 全部）</label><input id="wl-a-nodes" type="text" value="*"></div>
+        <div class="form-group"><label>带宽 MB/s（0=不限，小于 0=禁止）</label><input id="wl-a-bw" type="number" value="0"></div>
+      </div>
+      <div class="row-2">
+        <div class="form-group"><label>名称</label><input id="wl-a-name" type="text" placeholder="备注名"></div>
+        <div class="form-group"><label>有效天数（从现在起）</label><input id="wl-a-days" type="number" value="30"></div>
+      </div>`,
+    onOk: async () => {
+      const type = ($('wl-a-type').value || '').trim();
+      if (!type) throw new Error('类型不能为空');
+      const nodes = ($('wl-a-nodes').value || '').split(',').map(s => s.trim()).filter(s => s);
+      const days = Number($('wl-a-days').value || '0');
+      const now = new Date();
+      const end = new Date(now.getTime() + Math.max(0, days) * 86400000);
+      const iso = d => d.toISOString().replace(/\.\d+Z$/, 'Z');
+      const body = {
+        Type: type,
+        UserId: ($('wl-a-user').value || '').trim(),
+        MachineId: ($('wl-a-machine').value || '').trim(),
+        Name: ($('wl-a-name').value || '').trim(),
+        Remark: '',
+        Nodes: nodes,
+        Bandwidth: Number($('wl-a-bw').value || '0'),
+        UseTime: iso(now),
+        EndTime: iso(end),
+      };
+      const j = await api('/api/wlist/add', { method: 'POST', body: JSON.stringify(body) });
+      if (j && j.ok) { toast('白名单已添加', 'success'); wlSearch(1); return true; }
+      throw new Error('添加失败：' + ((j && j.error) || '被服务端拒绝（需要超管且已登录信令）'));
+    },
+  });
+}
+async function wlDel(id) {
+  const ok = await dlgConfirm('删除白名单', '确定删除白名单条目 #' + id + ' 吗？', '删除', true);
+  if (!ok) return;
+  const j = await api('/api/wlist/del', { method: 'POST', body: JSON.stringify({ Id: id }) });
+  if (j && j.ok) { toast('已删除', 'success'); wlSearch(manageCtx.wlPage); }
+  else { toast('删除失败：' + ((j && j.error) || '未知原因'), 'error'); }
+}
+/* ---- 网络唤醒 ---- */
+async function loadWakeups() {
+  const box = $('wk-list'); if (!box) return;
+  const j = await api('/api/wakeup/list');
+  if (!j || j.ok === false) {
+    box.innerHTML = '<div class="empty-state"><div class="empty-icon">⏰</div>' + esc((j && j.error) || '读取失败') + '</div>';
+    return;
+  }
+  const list = j.list || [];
+  manageCtx.wakeups = list;
+  if (!list.length) { box.innerHTML = '<div class="empty-state"><div class="empty-icon">⏰</div>暂无唤醒设备</div>'; return; }
+  box.innerHTML = '<table class="svc-table"><tr><th>名称</th><th>类型</th><th>设备/MAC（Value）</th><th>参数（Content）</th><th>备注</th><th style="text-align:right">操作</th></tr>'
+    + list.map(w => `<tr><td>${esc(w.Name || '')}</td><td>${esc(wakeTypeText(w.Type))}</td><td class="mono">${esc(w.Value || '')}</td>`
+      + `<td class="mono">${esc(w.Content || '')}</td><td>${esc(w.Remark || '')}</td>`
+      + `<td style="text-align:right"><button class="btn btn-primary btn-sm" onclick="wakeupSend('${esc(w.Id)}')">唤醒</button> `
+      + `<button class="btn btn-danger btn-sm" onclick="wakeupDel('${esc(w.Id)}')">删除</button></td></tr>`).join('')
+    + '</table>';
+}
+function wakeupAdd() {
+  dialogOpen({
+    title: '新增唤醒设备',
+    okLabel: '添加',
+    body: `
+      <div class="form-group"><label>类型</label>
+        <select id="wk-a-type">
+          <option value="1">1 · 网络唤醒 Wol（Value=MAC，Content=广播地址 默认 255.255.255.255）</option>
+          <option value="2">2 · 串口继电器 Com（Value=串口如 COM3，Content=继电器路号，Ms=保持毫秒）</option>
+          <option value="4">4 · USB 继电器 Hid（Value=设备路径，Content=继电器路号，Ms=保持毫秒）</option>
+        </select></div>
+      <div class="row-2">
+        <div class="form-group"><label>名称</label><input id="wk-a-name" type="text" placeholder="如 办公室主机"></div>
+        <div class="form-group"><label>备注</label><input id="wk-a-remark" type="text" placeholder="可选"></div>
+      </div>
+      <div class="form-group"><label>Value（MAC / 串口 / 设备路径）</label><input id="wk-a-value" type="text" placeholder="如 00:11:22:33:44:55"></div>
+      <div class="form-group"><label>Content（Wol 广播地址，留空=255.255.255.255；Com/Hid 为继电器路号）</label><input id="wk-a-content" type="text" placeholder="255.255.255.255"></div>`,
+    onOk: async () => {
+      const value = ($('wk-a-value').value || '').trim();
+      if (!value) throw new Error('Value 不能为空');
+      const body = {
+        Id: newObjectIdHex(),
+        Type: Number($('wk-a-type').value || '1'),
+        Name: ($('wk-a-name').value || '').trim(),
+        Value: value,
+        Content: ($('wk-a-content').value || '').trim(),
+        Remark: ($('wk-a-remark').value || '').trim(),
+      };
+      const j = await api('/api/wakeup/add', { method: 'POST', body: JSON.stringify(body) });
+      if (j && j.ok) { toast('唤醒设备已添加', 'success'); loadWakeups(); return true; }
+      throw new Error('添加失败：' + ((j && j.error) || '被拒绝（未登录信令？）'));
+    },
+  });
+}
+async function wakeupSend(id) {
+  const w = (manageCtx.wakeups || []).find(x => x.Id === id);
+  if (!w) { toast('找不到该设备（请刷新）', 'error'); return; }
+  // 继电器保持时长（C# 面板默认 500ms；Com/Hid 写继电器后等 Ms 再复位）
+  const body = { Id: w.Id, Type: w.Type, Value: w.Value, Content: w.Content, Ms: 500 };
+  const j = await api('/api/wakeup/send', { method: 'POST', body: JSON.stringify(body) });
+  if (j && j.ok) { toast('唤醒指令已执行', 'success'); loadWakeups(); }
+  else { toast('唤醒失败：' + ((j && j.error) || '设备未就绪或正忙（见服务端日志）'), 'error'); }
+}
+async function wakeupDel(id) {
+  const ok = await dlgConfirm('删除唤醒设备', '确定删除该唤醒设备吗？', '删除', true);
+  if (!ok) return;
+  const j = await api('/api/wakeup/remove', { method: 'POST', body: JSON.stringify({ id: id }) });
+  if (j && j.ok) { toast('已删除', 'success'); loadWakeups(); }
+  else { toast('删除失败：' + ((j && j.error) || '未知原因'), 'error'); }
+}
+/* ---- 防火墙 ---- */
+async function loadFirewall() {
+  const box = $('fw-list'); if (!box) return;
+  const j = await api('/api/firewall/get', { method: 'POST', body: '{}' });
+  if (!j) { box.innerHTML = '<div class="muted">读取失败</div>'; return; }
+  const cb = $('fw-enabled');
+  if (cb) cb.checked = (j.State === 0);
+  const list = j.List || [];
+  if (!list.length) { box.innerHTML = '<div class="empty-state"><div class="empty-icon">🧱</div>暂无规则（启用后默认拒绝全部）</div>'; return; }
+  box.innerHTML = '<table class="svc-table"><tr><th>来源（SrcId）</th><th>目标网段</th><th>目标端口</th><th>协议</th><th>动作</th><th>状态</th><th>备注</th><th style="text-align:right">操作</th></tr>'
+    + list.map(r => `<tr><td class="mono">${esc(r.SrcId || '*')}</td><td class="mono">${esc(r.DstCIDR || '')}</td>`
+      + `<td class="mono">${esc(r.DstPort || '')}</td><td>${esc(fwProtoText(r.Protocol))}</td>`
+      + `<td>${r.Action === 1 ? '<span class="badge badge-green">放行</span>' : '<span class="badge badge-gray">拒绝</span>'}</td>`
+      + `<td>${r.Disabled ? '停用' : '生效'}</td><td>${esc(r.Remark || '')}</td>`
+      + `<td style="text-align:right"><button class="btn btn-danger btn-sm" onclick="fwRemove('${esc(r.Id)}')">删除</button></td></tr>`).join('')
+    + '</table>';
+}
+function fwAdd() {
+  dialogOpen({
+    title: '新增防火墙规则',
+    okLabel: '添加',
+    body: `
+      <div class="row-2">
+        <div class="form-group"><label>来源机器 ID（SrcId，* = 任意）</label><input id="fw-a-src" type="text" value="*"></div>
+        <div class="form-group"><label>目标网段（DstCIDR）</label><input id="fw-a-cidr" type="text" value="0.0.0.0/0" placeholder="0.0.0.0/0"></div>
+      </div>
+      <div class="row-2">
+        <div class="form-group"><label>目标端口（DstPort，如 80 / 1-1024 / 80,443）</label><input id="fw-a-port" type="text" value="0"></div>
+        <div class="form-group"><label>协议（Protocol）</label>
+          <select id="fw-a-proto"><option value="3">TCP+UDP</option><option value="1">TCP</option><option value="2">UDP</option></select></div>
+      </div>
+      <div class="row-2">
+        <div class="form-group"><label>动作（Action）</label>
+          <select id="fw-a-action"><option value="1">放行</option><option value="2">拒绝</option></select></div>
+        <div class="form-group"><label>顺序（OrderBy，小的先匹配）</label><input id="fw-a-order" type="number" value="0"></div>
+      </div>
+      <div class="form-group"><label>备注</label><input id="fw-a-remark" type="text" placeholder="可选"></div>`,
+    onOk: async () => {
+      const body = {
+        Id: '',
+        SrcId: ($('fw-a-src').value || '*').trim(),
+        DstCIDR: ($('fw-a-cidr').value || '0.0.0.0/0').trim(),
+        DstPort: ($('fw-a-port').value || '0').trim(),
+        Protocol: Number($('fw-a-proto').value || '3'),
+        Action: Number($('fw-a-action').value || '1'),
+        Disabled: false,
+        OrderBy: Number($('fw-a-order').value || '0'),
+        Remark: ($('fw-a-remark').value || '').trim(),
+      };
+      const j = await api('/api/firewall/add', { method: 'POST', body: JSON.stringify(body) });
+      if (j && j.ok) { toast('规则已添加', 'success'); loadFirewall(); return true; }
+      throw new Error('添加失败：' + ((j && j.error) || '被拒绝（缺 Access 权限？）'));
+    },
+  });
+}
+async function fwRemove(id) {
+  const ok = await dlgConfirm('删除防火墙规则', '确定删除该规则吗？', '删除', true);
+  if (!ok) return;
+  const j = await api('/api/firewall/remove', { method: 'POST', body: JSON.stringify({ Id: id }) });
+  if (j && j.ok) { toast('已删除', 'success'); loadFirewall(); }
+  else { toast('删除失败：' + ((j && j.error) || '未知原因'), 'error'); }
+}
+async function fwSetState(checked) {
+  const j = await api('/api/firewall/state', { method: 'POST', body: JSON.stringify({ State: checked ? 0 : 1 }) });
+  if (j && j.ok) { toast(checked ? '防火墙已启用（默认拒绝）' : '防火墙已停用（全部放行）', 'success'); loadFirewall(); }
+  else { toast('切换失败：' + ((j && j.error) || '被拒绝（缺 Access 权限？）'), 'error'); loadFirewall(); }
 }
 
 /* ── 启动 ─────────────────────────────────────────────── */
