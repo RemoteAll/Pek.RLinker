@@ -370,7 +370,7 @@ impl Transfer {
     ///   本项目没有那个后台循环（`/api/portmap` 是手动触发），这里当场 `discover_all()` 后对每台设备下发，
     ///   失败只 warn；
     /// - C# 末尾还有 `transportTcpPortMap.Listen(privatePort)` / `transportUdpPortMap.Listen(privatePort)`
-    ///   —— `TcpPortMap` / `UdpPortMap` 两种传输未移植，这里不做。
+    ///   —— 两种传输已在第 101/102 步移植并在 `SetMap` 末尾 `Listen`（`port_map.rs`）。
     /// C# `RefreshNetwork` 的默认端口分支要用的「挑一个能独占绑上的端口」（UDP + TCP 都要空）。
     ///
     /// 偏差：C# 直接把 `18180 + ip[3]` 用来 `SetMap`，两个 agent 在同一台机器上会算出同一个端口，

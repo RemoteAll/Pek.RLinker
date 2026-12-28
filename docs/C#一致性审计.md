@@ -135,8 +135,9 @@
     - ~~客户端 `ConfigClientInfo.OnlyNode`、`Relay{DefaultNodeId,DefaultProtocol}` 未落配置文件（`relay_default` 仅内存）~~
       ✅ 第 128 步：`only_node` / `relay_default_node_id` / `relay_default_protocol` 写入 `rlinker-agent.config.json`，
       `/api/relay/syncdefault` 与 `ConfigSync "RelayDefault"` 均持久化（C# `RelayClientStore.SetDefault* + Confirm()`）；
-      ★ 但 C# `OnlyNode` 唯一用途在 `ConfigApiController.GetConfig`（配置导出时决定 `Id` 是否新生成 / 是否带 `ApiPassword`），
-      本项目**没有移植 C# 的配置导出接口**，所以这里只做了字段与持久化，行为层未接；
+      ★ C# `OnlyNode` 唯一用途在 `ConfigApiController.GetConfig`（配置导出时决定 `Id` 是否新生成 / 是否带 `ApiPassword`）；
+      ✅ 第 157 步已移植配置导出（`core::config_export::export_json` 的 `Single`/`OnlyNode`/`Server`/`Super`/`Group`/`Updater` 分支 +
+      agent `/api/config/{copy,export,save,installsave,install,installcopy,get,sharegroup,joingroup}`，第 157~160 步）；
     - ~~C# 把 socks5 / forward / tunnel / tuntap / updater / wlist 各段配置都放在 `client.json` / `server.json`，
       本项目这些配置项多数只在内存或各自 `/api/*` 端点，未统一进 `rlinker-*.config.json`~~ ✅ **第 156 步**（agent 侧）：
       `AgentConfig` 增 `forward_items` / `firewall_rules` / `firewall_state` / `wakeups` / `plans` / `action_arg` / `socks5_port` /
@@ -214,7 +215,7 @@
 | `linker.libs` | 57/9383 | 形态不同（等价） | MemoryPack/定时/加密等基础件 → `dhrust` + `core::mp` |
 | `linker.messenger` | 10/1280 | 已对齐 | `rt::messenger_conn`（裸帧心跳）+ `rlinker-signal/src/control.rs`（`ResolverType` 分流） |
 | `linker.messenger.access` | 5/348 | 已对齐 | 第 88 步 `core::access_signal`（3003~3010）+ signal + agent `/api/access/*`；第 151 步补 `AccessValue` 66 项 + `has_access` |
-| `linker.messenger.action` | 9/726 | 已对齐 | 第 88 步 3601~3604 + agent `/api/action/*` |
+| `linker.messenger.action` | 9/726 | 已对齐（第 169 步补登录参数） | 第 88 步 3601~3604 + agent `/api/action/*`；第 169 步 `SignInArgsAction` 客户端侧：登录 args 带 `SNLTTY_ACTION_ARGS`（动态 > 静态）+ `action_dyn_arg` 落盘；未移植：服务端 `Action.Validate`（`JsonArgReplace` 规则）与 `ExcuteActions` |
 | `linker.messenger.api` | 5/402 | 形态不同（等价 + 第 151 步补权限位） | 自研 HTTP 面板（`x-token` + `PanelSession`）；第 151 步 `has_access`（`AccessValue` 位）接到 logger 端点 |
 | `linker.messenger.channel` | 3/272 | 形态不同（等价） | 通道连接表 = agent `AppState.connections`（`/api/status`）；`/api/channel/remove` = `POST /api/tunnel/remove` |
 | `linker.messenger.decenter` | 7/643 | 已对齐 | 第 12~13 步 `core::decenter_signal` + agent `TuntapDecenter`（`tools/align-cs-decenter.ps1`）；第 162 步 `CounterDecenter` + `/api/decenter/{refresh,getcounter}` |

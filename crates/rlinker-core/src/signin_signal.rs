@@ -785,6 +785,23 @@ pub const SIGNIN_ARG_MACHINE_KEY_FAIL: &str = "get machine key fail";
 /// 5. Default `SignInArgsUserIdClient` → `userid` + `avatar`。
 /// 第 96 步补上 `SignInArgsNet`（`tunnelNet`，见 `crate::net_info::args_net_json`）；
 /// 未移植：`SignInArgsAction`（Bottom，JSON 规则）。
+/// 第 169 步：C# `ActionClientStore.ACTION_ARG_KEY`（`linker.messenger.store.file\action\ActionClientStore.cs:7`）= `"SNLTTY_ACTION_ARGS"`
+/// —— `SignInArgsAction.Invoke` 往登录 args 里塞的键。
+pub const ACTION_ARG_KEY: &str = "SNLTTY_ACTION_ARGS";
+
+/// 第 169 步：C# `ActionClientStore.TryAddActionArg` 的 `args.TryAdd(ACTION_ARG_KEY, value)`：
+/// 值非空白且该键还没在 args 里时才 push（C# `TryAdd` 语义）；返回是否写入。
+pub fn push_action_arg(args: &mut Vec<(String, String)>, value: &str) -> bool {
+    if value.trim().is_empty() {
+        return false;
+    }
+    if args.iter().any(|(k, _)| k == ACTION_ARG_KEY) {
+        return false;
+    }
+    args.push((ACTION_ARG_KEY.to_string(), value.to_string()));
+    true
+}
+
 pub fn signin_client_args(
     group_password: &str,
     super_key: &str,
@@ -1043,5 +1060,29 @@ mod tests {
         assert_eq!(SignInPushArgInfo::deserialize(&b).unwrap().unwrap(), info);
         // null 对象头 0xFF → None
         assert!(SignInPushArgInfo::deserialize(&[0xFF]).unwrap().is_none());
+    }
+
+    #[test]
+    fn push_action_arg_matches_csharp_try_add_action_arg() {
+        // 空值不写（C# `ActionClientStore.TryAddActionArg` 三段都没命中就不 TryAdd）
+        let mut a: Vec<(String, String)> = vec![];
+        assert!(!push_action_arg(&mut a, ""));
+        assert!(!push_action_arg(&mut a, "   "));
+        assert!(a.is_empty());
+        // 非空写一次
+        assert!(push_action_arg(&mut a, "dyn-arg"));
+        assert_eq!(
+            a,
+            vec![("SNLTTY_ACTION_ARGS".to_string(), "dyn-arg".to_string())]
+        );
+        // 键已存在 → `TryAdd` 不改写
+        assert!(!push_action_arg(&mut a, "other"));
+        assert_eq!(a[0].1, "dyn-arg");
+        // 与 `signin_client_args` 拼出的 args 一起用
+        let mut args = signin_client_args("", "", "", "mk", "ws-1", "", "", "").unwrap();
+        let n = args.len();
+        assert!(push_action_arg(&mut args, "static-arg"));
+        assert_eq!(args.len(), n + 1);
+        assert_eq!(args.last().unwrap().0, ACTION_ARG_KEY);
     }
 }

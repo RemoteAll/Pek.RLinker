@@ -2,11 +2,9 @@
 //! WOL 魔术包（UDP 广播 → 端口 9）、COM/HID 继电器写设备、设备枚举、按 `Id` 互斥。
 //!
 //! ★ 与 C# 的偏差（记录在 `docs/决策记录.md`）：
-//! - 设备枚举不依赖 HidSharp：Windows 串口用 `COM1..COM256` 试探打开，Linux/macOS 扫 `/dev`；
-//!   **返回的设备名与 C# HidSharp 的 `DevicePath` 字符串不同**（C# 是 `\\?\usb#...` 这类），
-//!   互相操作时 `Value` 要按本机返回的路径填。
-//! - Windows HID 枚举需要 SetupAPI（未移植）→ 返回空列表；Linux/macOS 扫 `/dev/hidraw*`。
-//! - 串口未设波特率/termios（Windows 用系统默认 DCB，Linux 用设备默认设置）。
+//! - 设备枚举不依赖 HidSharp：Windows 串口读注册表 `SERIALCOMM`、HID 用 SetupAPI（`GUID_DEVINTERFACE_HID`），
+//!   Linux/macOS 扫 `/dev`；**返回的设备名与 C# HidSharp 的 `DevicePath` 同形**（`\\.\COM3` / `\\?\hid#...`）。
+//! - 串口用 DCB（Win）/ termios（Unix）设 9600 8N1 + 原始模式（HidSharp 默认值，实测见第 87 步）。
 
 use rlinker_core::wakeup_signal::{
     WakeupSendInfo, WAKEUP_TYPE_COM, WAKEUP_TYPE_HID, WAKEUP_TYPE_WOL,
@@ -252,7 +250,7 @@ pub fn com_names() -> Vec<String> {
     out
 }
 
-/// C# `HidIds`：HID 设备路径列表（Linux/macOS 扫 `/dev/hidraw*`；Windows 未移植 SetupAPI → 空）。
+/// C# `HidIds`：HID 设备路径列表（Windows 用 SetupAPI `GUID_DEVINTERFACE_HID`；Linux/macOS 扫 `/dev/hidraw*`）。
 pub fn hid_ids() -> Vec<String> {
     let mut out = Vec::new();
     if cfg!(windows) {

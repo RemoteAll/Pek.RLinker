@@ -97,6 +97,8 @@ fn parse_args() -> AgentConfig {
         wakeups: Vec::new(),
         plans: Vec::new(),
         action_arg: String::new(),
+        // 第 169 步：C# `Action.Arg`（动态参数，落盘）
+        action_dyn_arg: String::new(),
         // C# `Socks5ConfigInfo.Port` 默认 1805
         socks5_port: 1805,
         access_full: true,
@@ -836,7 +838,7 @@ async fn main() -> anyhow::Result<()> {
             };
             // 每次尝试都重新取一次 `tunnelNet` 快照（C# 每次登录都跑 `SignInArgsTransfer.Invoke`）
             let net_json = net_state.lock().unwrap().args_net_json();
-            let args = match rlinker_core::signin_signal::signin_client_args(
+            let mut args = match rlinker_core::signin_signal::signin_client_args(
                 &cur.group_password,
                 &cur.super_key,
                 &cur.super_password,
@@ -856,6 +858,9 @@ async fn main() -> anyhow::Result<()> {
                     continue;
                 }
             };
+            // 第 169 步：C# `SignInArgsAction`（Bottom）→ `ActionClientStore.TryAddActionArg`：
+            // 动态参数 > 静态参数，非空就往登录 args 里塞 `SNLTTY_ACTION_ARGS`
+            web::append_action_arg(&state, &mut args);
             let sign_info = SignInfo {
                 machine_id: cur.machine_id.clone(),
                 machine_name: cur_name.clone(),

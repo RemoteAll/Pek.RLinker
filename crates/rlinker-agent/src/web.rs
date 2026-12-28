@@ -161,9 +161,13 @@ pub struct AgentConfig {
     /// C# `PlanStore`（LiteDB `plan`）：计划任务。
     #[serde(default)]
     pub plans: Vec<rlinker_core::plan_signal::PlanInfo>,
-    /// C# `client.Action.Arg`（`ActionClientStore.SetActionDynamicArg`）：动作动态参数。
+    /// C# `Action.Args[host]`（`ActionClientStore.SetActionStaticArg`）：动作**静态**参数（按主机）。
     #[serde(default)]
     pub action_arg: String,
+    /// 第 169 步：C# `Action.Arg`（`ActionClientStore.SetActionDynamicArg` → `Confirm()` 落盘）：
+    /// 动作**动态**参数（登录 args 里 `SNLTTY_ACTION_ARGS` 优先用它）。
+    #[serde(default)]
+    pub action_dyn_arg: String,
     /// C# `Socks5ConfigInfo.Port`（`socks5/Config.cs:11`，默认 **1805**）。
     #[serde(default = "default_socks5_port")]
     pub socks5_port: i32,
@@ -2579,7 +2583,7 @@ impl AppState {
             cfg.machine_name.clone()
         };
         let net_json = ctx.net_state.lock().unwrap().args_net_json();
-        let args = rlinker_core::signin_signal::signin_client_args(
+        let mut args = rlinker_core::signin_signal::signin_client_args(
             &cfg.group_password,
             &cfg.super_key,
             &cfg.super_password,
@@ -2589,6 +2593,8 @@ impl AppState {
             &cfg.avatar,
             &net_json,
         )?;
+        // 第 169 步：C# `ReSignIn` 同样是 `SignIn` → 带 `SNLTTY_ACTION_ARGS`
+        append_action_arg(self, &mut args);
         let sign = rlinker_core::signin_signal::SignInfo {
             machine_id: cfg.machine_id.clone(),
             machine_name: name.clone(),
@@ -8210,6 +8216,8 @@ where
         }
         let content = body.trim().trim_matches('"').to_string();
         *state.action_dyn_arg.lock().unwrap() = content;
+        // 第 169 步：C# `ActionTransfer.SetActionDynamicArg` → `actionClientStore.SetActionDynamicArg(value)` + `Confirm()`（落盘）
+        flush_subsystems(&state);
         return respond_json(&mut stream, 200, r#"{"ok":true}"#).await;
     }
     if method == "GET" && path == "/api/action/getserverargs" {
@@ -9228,9 +9236,12 @@ pub fn route_exclusion_ips(state: &AppState, my_id: &str) -> Vec<u32> {
             out.push(ipv4_to_value(v4));
         }
     }
-    // 3) `TunnelRouteExclusionPolicy`：本机网卡 IPv4 + `Network.RouteIPs`（后者本项目未配置）
+    // 3) `TunnelRouteExclusionPolicy`：本机网卡 IPv4 + `Network.RouteIPs`（第 169 步补：取 `TunnelShare.route_ips`）
     for v4 in rlinker_rt::net::local_ipv4s() {
         out.push(ipv4_to_value(v4));
+    }
+    for b in state.tunnel_direct.lock().unwrap().share.lock().unwrap().route_ips.clone() {
+        out.push(rlinker_core::forward::ipv4_to_value(Ipv4Addr::new(b[0], b[1], b[2], b[3])));
     }
     // 4) `TuntapRouteExclusionPolicy`：`[Info.IP]` + `Info.Lans.Where(!Disabled)`
     let ti = own_tuntap_info(state, my_id);
@@ -10040,7 +10051,8 @@ pub fn counter_sync_ambient(state: &AppState) {
 
 /// C# `Socks5CidrDecenterManager.ParseIPs` + `AddRoute`：按同组对端上报的 `Socks5Info` 重建 CIDR→机 ID 表。
 ///
-/// `excludeIps`：本机 `socks5Store.Lans` + `routeExclusionPolicyTransfer`（后者未移植 → 只用前者）。
+/// `excludeIps`：本机 `socks5Store.Lans` + `routeExclusionPolicyTransfer`（第 85 步已落 `route_exclusion_ips`，
+/// 四类策略全接：SignIn / Socks5 / Tunnel（含 `RouteIPs`，第 169 步补）/ Tuntap）。
 /// `wan`：本机 `SignInClientState.WanAddress`（登录响应 `IP` 的 IP），未登录时按 `0.0.0.0`（C# 同）。
 pub fn socks5_cidr_rebuild(state: &AppState) {
     use rlinker_core::forward::ipv4_to_value;
@@ -10928,6 +10940,42 @@ pub async fn new_machine_id(state: &Arc<AppState>) -> String {
     )
 }
 
+/// 第 169 步：C# `ActionClientStore.TryAddActionArg`（`ActionClientStore.cs:39`）的取值选择：
+/// ① 动态参数 `Action.Arg` 非空白 → 用它；② 否则静态参数 `Action.Args[host]`（本项目单 host → `action_arg`）；
+/// ③ 都没有 → `None`（登录 args 里不加 `SNLTTY_ACTION_ARGS`）。
+pub fn action_arg_for_login_parts(dynamic: &str, static_arg: &str) -> Option<String> {
+    if !dynamic.trim().is_empty() {
+        return Some(dynamic.to_string());
+    }
+    if !static_arg.trim().is_empty() {
+        return Some(static_arg.to_string());
+    }
+    None
+}
+
+/// 从 `AppState` 取两个动作参数并套 `action_arg_for_login_parts`（拼登录 args 时用）。
+pub fn action_arg_for_login(state: &AppState) -> Option<String> {
+    let d = state.action_dyn_arg.lock().unwrap().clone();
+    let s = state.action_arg.lock().unwrap().clone();
+    action_arg_for_login_parts(&d, &s)
+}
+
+/// 第 169 步：往登录 args 追加 `SNLTTY_ACTION_ARGS`（C# `SignInArgsAction.Invoke` → `TryAddActionArg`）。
+/// 登录重试循环与 `ReSignIn` 两条路径都调它（C# 每次 `SignIn` 都跑 `SignInArgsTransfer.Invoke`）。
+pub fn append_action_arg(state: &AppState, args: &mut Vec<(String, String)>) -> Option<String> {
+    let a = action_arg_for_login(state)?;
+    if rlinker_core::signin_signal::push_action_arg(args, &a) {
+        log::info!(
+            "登录参数已带 {}={}",
+            rlinker_core::signin_signal::ACTION_ARG_KEY,
+            a
+        );
+        Some(a)
+    } else {
+        None
+    }
+}
+
 /// C# 各 `*ClientStore` 里「运行时状态 = 落盘数据」的子系统（第 156 步）：
 /// 启动时从 `AgentConfig` 灌进运行时（C# 构造时 `liteCollection.FindAll()` / `config.Data.Client.X`），
 /// 变更后写回配置并落盘（C# 每次 `Insert/Update/UpdateMany` + `runningConfig.Data.Update()`）。
@@ -10945,6 +10993,7 @@ pub fn load_subsystems(state: &AppState) {
     *state.wakeups.lock().unwrap() = c.wakeups.clone();
     *state.plans.lock().unwrap() = c.plans.clone();
     *state.action_arg.lock().unwrap() = c.action_arg.clone();
+    *state.action_dyn_arg.lock().unwrap() = c.action_dyn_arg.clone();
     *state.socks5_port.lock().unwrap() = c.socks5_port;
     state.access_full.store(c.access_full, Ordering::Relaxed);
     *state.access_bits.lock().unwrap() = c.access_bits.clone();
@@ -10979,6 +11028,7 @@ pub fn flush_subsystems(state: &AppState) -> bool {
     let wakeups = state.wakeups.lock().unwrap().clone();
     let plans = state.plans.lock().unwrap().clone();
     let action_arg = state.action_arg.lock().unwrap().clone();
+    let action_dyn_arg = state.action_dyn_arg.lock().unwrap().clone();
     let socks5_port = *state.socks5_port.lock().unwrap();
     let access_full = state.access_full.load(Ordering::Relaxed);
     let access_bits = state.access_bits.lock().unwrap().clone();
@@ -10999,6 +11049,7 @@ pub fn flush_subsystems(state: &AppState) -> bool {
             && c.wakeups == wakeups
             && c.plans == plans
             && c.action_arg == action_arg
+            && c.action_dyn_arg == action_dyn_arg
             && c.socks5_port == socks5_port
             && c.access_full == access_full
             && c.access_bits == access_bits
@@ -11013,6 +11064,7 @@ pub fn flush_subsystems(state: &AppState) -> bool {
         c.wakeups = wakeups;
         c.plans = plans;
         c.action_arg = action_arg;
+        c.action_dyn_arg = action_dyn_arg;
         c.socks5_port = socks5_port;
         c.access_full = access_full;
         c.access_bits = access_bits;
@@ -11702,5 +11754,27 @@ mod tests {
         // 坏 JSON → None
         info.configure.insert("mesh".to_string(), "oops".to_string());
         assert!(mesh_key_of(&info).is_none());
+    }
+
+    /// 第 169 步：C# `ActionClientStore.TryAddActionArg`（`ActionClientStore.cs:39`）的取值选择。
+    #[test]
+    fn action_arg_for_login_matches_csharp_try_add_action_arg() {
+        // ① 动态参数非空 → 优先用动态
+        assert_eq!(
+            action_arg_for_login_parts("dyn", "stat"),
+            Some("dyn".to_string())
+        );
+        // ② 动态为空 → 回退静态
+        assert_eq!(
+            action_arg_for_login_parts("", "stat"),
+            Some("stat".to_string())
+        );
+        assert_eq!(
+            action_arg_for_login_parts("   ", "stat"),
+            Some("stat".to_string())
+        );
+        // ③ 都空/空白 → None（登录 args 里不加键）
+        assert!(action_arg_for_login_parts("", "").is_none());
+        assert!(action_arg_for_login_parts("  ", "  ").is_none());
     }
 }
