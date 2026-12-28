@@ -312,7 +312,8 @@ function renderLogs(j) {
 const RING_TYPES = [[-1, '全部级别'], [0, 'DEBUG'], [1, 'INFO'], [2, 'WARNING'], [3, 'ERROR'], [4, 'FATAL']];
 const ringState = { page: 1, size: 20, type: -1, level: 1, cfgSize: 100, buffered: 0, data: null };
 function ringTime(t) {
-  // time 已是本地墙钟（UTC 毫秒 + 本机时区偏移），取 UTC 呈现即为墙钟
+  // 第 168 步：`Time` 是 C# `DateTime.Now` 的 ISO-8601（`2026-12-28T11:22:33.123+08:00`）——直接取前 19 位
+  if (typeof t === 'string') return t.slice(0, 19).replace('T', ' ');
   try { return new Date(t).toISOString().slice(0, 19).replace('T', ' '); } catch (e) { return String(t); }
 }
 async function loadRingLogs(quiet) {
@@ -323,23 +324,23 @@ async function loadRingLogs(quiet) {
     return;
   }
   const c = await api('/api/logger/config');
-  if (c && c.ok !== false) { ringState.level = c.logger_type; ringState.cfgSize = c.size; ringState.buffered = c.buffered || 0; }
+  if (c && c.ok !== false) { ringState.level = c.LoggerType !== undefined ? c.LoggerType : c.logger_type; ringState.cfgSize = c.Size !== undefined ? c.Size : c.size; ringState.buffered = c.Buffered !== undefined ? c.Buffered : (c.buffered || 0); }
   ringState.data = j;
   renderRingLogs();
 }
 function renderRingLogs() {
   const box = $('ring-box');
   if (!box) return;
-  const j = ringState.data || { count: 0, list: [], page: 1, size: 20 };
+  const j = ringState.data || { Count: 0, List: [], Page: 1, Size: 20 };
   const tOpts = RING_TYPES.map(([v, n]) => '<option value="' + v + '"' + (v === ringState.type ? ' selected' : '') + '>' + n + '</option>').join('');
   const sOpts = [10, 20, 50, 100, 200].map(v => '<option value="' + v + '"' + (v === ringState.size ? ' selected' : '') + '>' + v + ' 条/页</option>').join('');
   const lOpts = RING_TYPES.slice(1).map(([v, n]) => '<option value="' + v + '"' + (v === ringState.level ? ' selected' : '') + '>' + n + '</option>').join('');
-  const rows = (j.list || []).map(e => '<tr>'
-    + '<td class="ring-lv ring-lv-' + e.type + '">' + (RING_TYPES[e.type + 1] ? RING_TYPES[e.type + 1][1] : e.type) + '</td>'
-    + '<td class="ring-tm">' + esc(ringTime(e.time)) + '</td>'
-    + '<td class="ring-ct">' + esc(e.content) + '</td>'
+  const rows = (j.List || []).map(e => '<tr>'
+    + '<td class="ring-lv ring-lv-' + e.Type + '">' + (RING_TYPES[e.Type + 1] ? RING_TYPES[e.Type + 1][1] : e.Type) + '</td>'
+    + '<td class="ring-tm">' + esc(ringTime(e.Time)) + '</td>'
+    + '<td class="ring-ct">' + esc(e.Content) + '</td>'
     + '</tr>').join('');
-  const pages = Math.max(1, Math.ceil((j.count || 0) / ringState.size));
+  const pages = Math.max(1, Math.ceil((j.Count || 0) / ringState.size));
   box.innerHTML = '<div class="card">'
     + '<h2>🧠 内存日志（环形 · C# LoggerApiController）</h2>'
     + '<div class="log-toolbar">'
@@ -347,7 +348,7 @@ function renderRingLogs() {
     + '<select id="ring-size" class="log-sel">' + sOpts + '</select>'
     + '<button class="btn btn-secondary btn-sm" id="ring-refresh">刷新</button>'
     + '<button class="btn btn-secondary btn-sm" id="ring-clear">清空</button>'
-    + '<span class="log-meta">第 ' + (j.page || 1) + '/' + pages + ' 页 · 命中 ' + (j.count || 0) + ' 条 · 缓冲 ' + ringState.buffered + ' 条</span>'
+    + '<span class="log-meta">第 ' + (j.Page || 1) + '/' + pages + ' 页 · 命中 ' + (j.Count || 0) + ' 条 · 缓冲 ' + ringState.buffered + ' 条</span>'
     + '</div>'
     + '<div class="log-toolbar">'
     + '<span class="log-meta">日志级别</span><select id="ring-lv" class="log-sel">' + lOpts + '</select>'
@@ -378,9 +379,9 @@ function renderRingLogs() {
   const sv = $('ring-save');
   if (sv) sv.onclick = async () => {
     const size = Number(($('ring-cfgsize') || {}).value) || 0;
-    const r = await api('/api/logger/config', { method: 'POST', body: JSON.stringify({ logger_type: ringState.level, size: size }) });
+    const r = await api('/api/logger/config', { method: 'POST', body: JSON.stringify({ LoggerType: ringState.level, Size: size }) });
     if (!r || r.ok === false) { toast('保存失败：' + ((r && r.error) || '未知原因'), 'error'); return; }
-    toast('日志设置已保存（级别 ' + (RING_TYPES[ringState.level + 1] || ['', '?'])[1] + '，缓冲 ' + r.size + ' 条）');
+    toast('日志设置已保存（级别 ' + (RING_TYPES[ringState.level + 1] || ['', '?'])[1] + '，缓冲 ' + (r.Size !== undefined ? r.Size : r.size) + ' 条）');
     loadRingLogs();
   };
   const pv = $('ring-prev');

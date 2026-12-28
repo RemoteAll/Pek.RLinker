@@ -366,8 +366,18 @@ async fn main() -> anyhow::Result<()> {
     // 第 150 步：在既有两路输出之外再挂一路**内存环形**（C# `linker.messenger.logger`：
     // `LoggerApiController` 的 `loggers` 列表 + `ILoggerStore{LoggerType,LoggerSize}`），给 `/api/logger/*` 用。
     let log_base = web::agent_base_dir();
+    // 第 168 步：C# `ConfigCommonInfo.LoggerType` 的默认值 = **Debug 档 `DEBUG` / Release 档 `WARNING`**
+    // （`linker.messenger.store.file\logger\Config.cs:11-15`：`#if DEBUG loggerType = DEBUG; #else = WARNING; #endif`）；
+    // 本项目保留 `RUST_LOG` 的显式覆盖（冒烟/排错用），只把「没设 RUST_LOG」时的默认对齐成构建档。
+    let default_logger_type = if std::env::var_os("RUST_LOG").is_some() {
+        logger::logger_type_of(dhrust::logs::level_from_env())
+    } else if cfg!(debug_assertions) {
+        rlinker_core::logger_ring::LOGGER_DEBUG
+    } else {
+        rlinker_core::logger_ring::LOGGER_WARNING
+    };
     let logger_store = logger::LoggerStore::new(
-        logger::logger_type_of(dhrust::logs::level_from_env()),
+        default_logger_type,
         rlinker_core::logger_ring::DEFAULT_LOGGER_SIZE,
     );
     logger::init(log_base.join("Log"), logger_store.clone());

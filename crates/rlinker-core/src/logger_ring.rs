@@ -132,6 +132,52 @@ impl Default for LoggerRing {
     }
 }
 
+/// 第 168 步：C# `System.Text.Json` 下的 `LoggerInfo.Time`（`DateTime.Now`，`Kind=Local`）：
+/// `2026-12-28T11:22:33.123+08:00`（小数位按 STJ 去尾随 0；无小数则不带点）。
+///
+/// `local_ms` 是**本地墙钟**毫秒（= UTC ms + 偏移，同 `agent::logger::now_local_ms`），
+/// `offset_seconds` = 本机时区偏移（东八区 = 28800）。
+/// 日期部分复用 `white_list::ticks_to_iso`（.NET ticks → `yyyy-MM-ddTHH:mm:ss[.fffffff]`）。
+pub fn logger_time_iso(local_ms: i64, offset_seconds: i64) -> String {
+    // .NET ticks（0001-01-01 起）：unix epoch = 621355968000000000 ticks
+    let ticks = local_ms
+        .saturating_mul(10_000)
+        .saturating_add(621_355_968_000_000_000);
+    let base = crate::white_list::ticks_to_iso(ticks);
+    let sign = if offset_seconds < 0 { '-' } else { '+' };
+    let off = offset_seconds.abs();
+    format!(
+        "{base}{sign}{:02}:{:02}",
+        off / 3600,
+        (off % 3600) / 60
+    )
+}
+
+/// 第 168 步：`LoggerInfo` → C# `System.Text.Json` 形态 `{"Type","Time","Content"}`。
+pub fn logger_entry_json(e: &LoggerEntry, offset_seconds: i64) -> serde_json::Value {
+    serde_json::json!({
+        "Type": e.level,
+        "Time": logger_time_iso(e.time, offset_seconds),
+        "Content": e.content,
+    })
+}
+
+/// 第 168 步：C# `LoggerPageInfo{ Page, Size, Type, Count, List }`（`LoggerApiController.Get` 的返回值）。
+pub fn logger_page_json(p: &LoggerPage, offset_seconds: i64) -> serde_json::Value {
+    let list: Vec<serde_json::Value> = p
+        .list
+        .iter()
+        .map(|e| logger_entry_json(e, offset_seconds))
+        .collect();
+    serde_json::json!({
+        "Page": p.page,
+        "Size": p.size,
+        "Type": p.type_,
+        "Count": p.count,
+        "List": list,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,5 +269,39 @@ mod tests {
             (LOGGER_DEBUG, LOGGER_INFO, LOGGER_WARNING, LOGGER_ERROR, LOGGER_FATAL),
             (0, 1, 2, 3, 4)
         );
+    }
+
+    /// 第 168 步：`LoggerInfo.Time` 的 C# `System.Text.Json`（`DateTime.Now`，Kind=Local）形态 +
+    /// `LoggerPageInfo` 的 PascalCase JSON。
+    #[test]
+    fn logger_page_json_matches_csharp_shape() {
+        // 2026-12-28T11:22:33.123+08:00 的**本地墙钟**毫秒 = UTC(03:22:33.123) ms
+        // 用 `white_list::iso_to_ticks` 反推本地墙钟毫秒，不手算：先定 ISO 再取 ticks
+        let t = crate::white_list::iso_to_ticks("2026-12-28T11:22:33.123").unwrap();
+        let local_ms = (t - 621_355_968_000_000_000) / 10_000;
+        assert_eq!(
+            logger_time_iso(local_ms, 28800),
+            "2026-12-28T11:22:33.123+08:00"
+        );
+        // 无小数位时 STJ 不写点；负偏移用 `-`
+        let t0 = crate::white_list::iso_to_ticks("2026-12-28T00:00:00").unwrap();
+        let ms0 = (t0 - 621_355_968_000_000_000) / 10_000;
+        assert_eq!(logger_time_iso(ms0, -18000), "2026-12-28T00:00:00-05:00");
+
+        let page = LoggerPage {
+            page: 1,
+            size: 20,
+            type_: -1,
+            count: 1,
+            list: vec![e(LOGGER_WARNING, local_ms, "hello")],
+        };
+        let v = logger_page_json(&page, 28800);
+        assert_eq!(v["Page"], 1);
+        assert_eq!(v["Size"], 20);
+        assert_eq!(v["Type"], -1);
+        assert_eq!(v["Count"], 1);
+        assert_eq!(v["List"][0]["Type"], 2);
+        assert_eq!(v["List"][0]["Time"], "2026-12-28T11:22:33.123+08:00");
+        assert_eq!(v["List"][0]["Content"], "hello");
     }
 }

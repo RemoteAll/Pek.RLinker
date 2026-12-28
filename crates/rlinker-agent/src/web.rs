@@ -4921,25 +4921,13 @@ where
             .and_then(|s| s.parse::<i32>().ok())
             .unwrap_or(-1);
         let p = state.logger.page(page, size, type_filter);
-        let list: Vec<serde_json::Value> = p
-            .list
-            .iter()
-            .map(|e| {
-                serde_json::json!({
-                    "type": e.level,
-                    "time": e.time,
-                    "content": e.content,
-                })
-            })
-            .collect();
-        let body = serde_json::json!({
-            "ok": true,
-            "page": p.page,
-            "size": p.size,
-            "type": p.type_,
-            "count": p.count,
-            "list": list,
-        });
+        // 第 168 步：C# `LoggerPageInfo{ Page, Size, Type, Count, List:[{Type,Time,Content}] }`
+        // （`Time` = `DateTime.Now` 的 ISO-8601，带本机时区偏移；这里额外保留 `ok:true`）
+        let mut body =
+            rlinker_core::logger_ring::logger_page_json(&p, rlinker_rt::tz::local_tz_offset_seconds());
+        if let Some(o) = body.as_object_mut() {
+            o.insert("ok".to_string(), serde_json::json!(true));
+        }
         return respond_json(&mut stream, 200, &body.to_string()).await;
     }
     // `Clear`：清空内存缓冲
@@ -4957,9 +4945,10 @@ where
         }
         let body = serde_json::json!({
             "ok": true,
-            "logger_type": state.logger.logger_type(),
-            "size": state.logger.size(),
-            "buffered": state.logger.len(),
+            // C# `LoggerSetParamInfo{ LoggerType, Size }`（第 168 步改 PascalCase）+ 本项目自加的 `Buffered`
+            "LoggerType": state.logger.logger_type(),
+            "Size": state.logger.size(),
+            "Buffered": state.logger.len(),
         });
         return respond_json(&mut stream, 200, &body.to_string()).await;
     }
@@ -4981,11 +4970,16 @@ where
                 .await;
             }
         };
+        // C# `LoggerSetParamInfo{ LoggerType, Size }`（第 168 步起主用 PascalCase，旧小写名仍兼容）
         let new_type = v
-            .get("logger_type")
+            .get("LoggerType")
+            .or_else(|| v.get("logger_type"))
             .or_else(|| v.get("loggerType"))
             .and_then(|x| x.as_i64());
-        let new_size = v.get("size").and_then(|x| x.as_i64());
+        let new_size = v
+            .get("Size")
+            .or_else(|| v.get("size"))
+            .and_then(|x| x.as_i64());
         if new_type.is_none() && new_size.is_none() {
             return respond_json(
                 &mut stream,
@@ -5011,8 +5005,9 @@ where
         };
         let body = serde_json::json!({
             "ok": true,
-            "logger_type": state.logger.logger_type(),
-            "size": state.logger.size(),
+            // 第 168 步：C# 字段名 `LoggerType` / `Size`（`saved` 是本项目自加的）
+            "LoggerType": state.logger.logger_type(),
+            "Size": state.logger.size(),
             "saved": saved,
         });
         return respond_json(&mut stream, 200, &body.to_string()).await;
