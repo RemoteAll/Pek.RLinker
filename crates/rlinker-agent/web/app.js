@@ -1483,6 +1483,13 @@ function renderManage() {
     </div>
     <div id="wl-list"><div class="muted">加载中…</div></div>
     <div class="toolbar" id="wl-pager"></div>
+    <div class="toolbar" style="margin-top:8px">
+      <select id="wl-stype" style="max-width:150px"><option value="Relay">Relay</option><option value="Reverse">Reverse</option></select>
+      <button class="btn btn-secondary btn-sm" onclick="wlStatusCheck()">我的订单状态（3704）</button>
+      <button class="btn btn-ghost btn-sm" onclick="wlListQuery()">按机器查带宽（3706）</button>
+    </div>
+    <div id="wl-status-out" class="muted">—</div>
+    <div id="wl-list-out"></div>
   </div>
   <div class="card mb-16">
     <div class="section-title">网络唤醒（/api/wakeup/*：Wol=1 网络唤醒 · Com=2 串口继电器 · Hid=4 USB 继电器）</div>
@@ -1596,6 +1603,53 @@ async function wlDel(id) {
   const j = await api('/api/wlist/del', { method: 'POST', body: JSON.stringify({ Id: id }) });
   if (j && j.ok) { toast('已删除', 'success'); wlSearch(manageCtx.wlPage); }
   else { toast('删除失败：' + ((j && j.error) || '未知原因'), 'error'); }
+}
+/* 第 179 步：C# `WhiteListApiController.Status`（3704）—— `(type, 本机机器 ID)` → `{Enabled, Type, Info}` */
+async function wlStatusCheck() {
+  const type = ($('wl-stype') ? $('wl-stype').value : 'Relay').trim() || 'Relay';
+  const me = (statusData && statusData.machine_id) || '';
+  const box = $('wl-status-out');
+  const j = await api('/api/wlist/status', { method: 'POST', body: JSON.stringify({ Key: type, Value: me }) });
+  if (!j) { if (box) box.textContent = '查询失败（未登录信令时不可用）'; return; }
+  const info = j.Info || null;
+  const enabled = !!j.Enabled;
+  const bw = info ? (info.Bandwidth < 0 ? '禁止' : (info.Bandwidth === 0 ? '不限' : (info.Bandwidth + 'Mbps'))) : '无权益';
+  const span = info ? (String(info.UseTime || '').replace('T', ' ').slice(0, 19) + ' ~ ' + String(info.EndTime || '').replace('T', ' ').slice(0, 19)) : '';
+  if (box) {
+    box.innerHTML = '订单状态：' + (enabled ? ('<b>可下单</b>（' + esc(j.Type || type) + '）') : '未开放下单')
+      + ' · 当前权益：<b>' + esc(bw) + '</b>' + (info && info.Name ? ('「' + esc(info.Name) + '」') : '')
+      + (span ? (' <span class="muted mono">' + esc(span) + '</span>') : '')
+      + (enabled ? ' <button class="btn btn-primary btn-sm" onclick="wlOrderBuy()">使用订单（下单）</button>' : '')
+      + (info && info.Id ? ' <button class="btn btn-danger btn-sm" onclick="wlDel(' + esc(info.Id) + ')">删除权益</button>' : '');
+  }
+}
+/* C# `WhiteListApiController.AddOrder`（3705）：`(type, 订单号)` → 服务端回字符串（`success` 或其他文案） */
+async function wlOrderBuy() {
+  const type = ($('wl-stype') ? $('wl-stype').value : 'Relay').trim() || 'Relay';
+  const v = await dlgPrompt('使用订单（' + type + '）', '输入订单号（= C# 面板 `wlist/order` 的输入）：', { placeholder: '订单号' });
+  if (v === null) return;
+  const trade = (v || '').trim();
+  if (!trade) { toast('订单号不能为空', 'error'); return; }
+  const r = await api('/api/wlist/addorder', { method: 'POST', body: JSON.stringify({ Key: type, Value: trade }) });
+  if (r && r.ok) { toast('下单结果：' + (r.data || 'success'), 'success'); wlStatusCheck(); wlSearch(manageCtx.wlPage); }
+  else { toast('下单失败：' + ((r && (r.data || r.error)) || '未知原因'), 'error'); }
+}
+/* C# `WhiteListApiController.List`（3706）：`(type, 机器 ID 列表)` → `{m_<id>: {节点: 带宽}}` / `{u_<userid>: …}` */
+async function wlListQuery() {
+  const type = ($('wl-stype') ? $('wl-stype').value : 'Relay').trim() || 'Relay';
+  const v = await dlgPrompt('按机器查白名单带宽（' + type + '）', '输入机器 ID（逗号分隔；留空 = 查本机）：', { placeholder: 'A,B' });
+  if (v === null) return;
+  let ids = (v || '').split(',').map(s => s.trim()).filter(s => s);
+  if (!ids.length) ids = [(statusData && statusData.machine_id) || ''];
+  const box = $('wl-list-out'); if (!box) return;
+  const r = await api('/api/wlist/list', { method: 'POST', body: JSON.stringify({ Key: type, Value: ids }) });
+  if (!r || r.ok === false) { box.innerHTML = '<div class="muted">查询失败：' + esc((r && r.error) || '未登录信令时不可用') + '</div>'; return; }
+  const keys = Object.keys(r).filter(k => k !== 'ok');
+  if (!keys.length) { box.innerHTML = '<div class="muted">没有白名单命中（' + esc(type) + '）</div>'; return; }
+  box.innerHTML = '<table class="svc-table"><tr><th>键</th><th>节点 → 带宽（MB/s；0=不限，&lt;0=禁止）</th></tr>'
+    + keys.map(k => `<tr><td class="mono">${esc(k)}</td><td class="mono">`
+      + Object.keys(r[k] || {}).map(n => esc(n) + '=' + esc(r[k][n])).join(', ') + '</td></tr>').join('')
+    + '</table>';
 }
 /* ---- 网络唤醒 ---- */
 async function loadWakeups() {

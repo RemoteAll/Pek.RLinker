@@ -4617,6 +4617,7 @@ where
                                     *state.signal_ip.lock().unwrap() = Some(sa.ip());
                                     if let Some(t) = state.transfer.lock().unwrap().as_ref() {
                                         t.set_server(sa.ip(), cur.beacon_port);
+                                        t.set_control_port(cur.control_port);
                                     }
                                     if addr_changed {
                                         log::info!(
@@ -9788,6 +9789,7 @@ pub async fn apply_sync_set_data(
                         *state.signal_ip.lock().unwrap() = Some(sa.ip());
                         if let Some(t) = state.transfer.lock().unwrap().as_ref() {
                             t.set_server(sa.ip(), bport);
+                            t.set_control_port(cport);
                         }
                         let st = state.clone();
                         tokio::spawn(async move {
@@ -12191,7 +12193,29 @@ mod tests {
         assert!(js.contains("function loadSysSync") && js.contains("function sysSyncAsk"));
         assert!(js.contains("/api/firewall/check") && js.contains("function fwCheck"));
         assert!(src.contains("\"Checked\".to_string()"), "firewall/get 要回 Checked");
-        assert!(html.contains("/assets/app.js?v=16") && html.contains("/assets/app.css?v=16"));
+        assert!(html.contains("/assets/app.js?v=") && html.contains("/assets/app.css?v="));
+    }
+
+    /// 第 179 步：白名单面板补齐 C# `WhiteListApiController` 的剩余 3 个入口
+    /// （`Status` 3704 / `AddOrder` 3705 / `List` 3706）—— 6/6 端点都在 `app.js` 被引用。
+    #[test]
+    fn panel_wlist_entries_cover_all_six_endpoints() {
+        let js = include_str!("../web/app.js");
+        let html = include_str!("../web/index.html");
+        for ep in [
+            "/api/wlist/page",
+            "/api/wlist/add",
+            "/api/wlist/del",
+            "/api/wlist/status",
+            "/api/wlist/addorder",
+            "/api/wlist/list",
+        ] {
+            assert!(js.contains(ep), "app.js 要调用白名单端点 {ep}");
+        }
+        assert!(js.contains("function wlStatusCheck") && js.contains("function wlOrderBuy"));
+        assert!(js.contains("function wlListQuery") && js.contains("wl-status-out"));
+        assert!(js.contains("使用订单（下单）"), "C# 面板的「使用订单」文案");
+        assert!(html.contains("/assets/app.js?v=17") && html.contains("/assets/app.css?v=17"));
     }
 
     /// 第 178 步：`Firewall.Checked` 持久化（C# 存 LiteDB）+ 配置同步按目标机定向（C# `sync/Index.vue`：

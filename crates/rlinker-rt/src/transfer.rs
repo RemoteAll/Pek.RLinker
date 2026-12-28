@@ -51,14 +51,16 @@ fn parse_relay_host(host: &str) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip, RELAY_NODE_DEFAULT_PORT))
 }
 
-/// C# `TransportRelay.GetEndpoint(relay)`：`Host` 优先（覆盖 `Node`）→ 否则用 `Node` → 都没有用 `fallback`
-/// （C# 的 `signInClientState.Connection.Address`）。
+/// C# `TransportRelay.GetEndpoint(relay)`：`Host` 优先（覆盖 `Node`）→ 否则用 `Node`；
+/// **解析失败 / Any / Loopback → 回落 `fallback`**（C#：`relay.Node = signInClientState.Connection.Address`，
+/// 即信令服务器 IP + 控制端口；中继节点就监听在这个端口，节点表里自注册的 host 是 `127.0.0.1`）。
 fn relay_node_addr(ri: &RelayInfo, fallback: Option<SocketAddr>) -> Option<SocketAddr> {
-    if let Some(a) = parse_relay_host(&ri.host) {
-        return Some(a);
-    }
-    if let Some(a) = ri.node.as_deref().and_then(parse_relay_host) {
-        return Some(a);
+    let picked = parse_relay_host(&ri.host)
+        .or_else(|| ri.node.as_deref().and_then(parse_relay_host));
+    if let Some(a) = picked {
+        if !a.ip().is_unspecified() && !a.ip().is_loopback() {
+            return Some(a);
+        }
     }
     fallback
 }
@@ -104,6 +106,10 @@ pub struct TunnelShare {
     pub beacon_port: Option<u16>,
     /// STUN 服务器（随 `server_ip`/`beacon_port` 一起热更新）
     pub stun_fallback: Option<StunServer>,
+    /// 信令控制端口（中继节点地址的回落值用：C# `TransportRelay.GetEndpoint` 的
+    /// `signInClientState.Connection.Address` = 信令服务器 IP + **控制端口**；节点自注册的 host 是 `127.0.0.1`，
+    /// 远端客户端必须回落到这里才能连上中继节点）
+    pub control_port: Option<u16>,
 }
 
 /// C# `TunnelTransfer.RefreshNetwork` 里的局部函数 `GetLocalIP(server)`：
@@ -240,6 +246,19 @@ impl Transfer {
         s.server_ip = Some(ip);
         s.beacon_port = Some(beacon_port);
         s.stun_fallback = Some(StunServer::new(ip.to_string(), beacon_port));
+    }
+
+    /// 中继节点地址回落用的信令控制端口（= C# `signInClientState.Connection.Address` 的端口）。
+    pub fn set_control_port(&self, port: u16) {
+        self.share.lock().unwrap().control_port = Some(port);
+    }
+
+    /// 中继节点地址的回落值：**信令服务器 IP + 控制端口**（中继节点监听在控制端口）；
+    /// 端口未知时回落 `RELAY_NODE_DEFAULT_PORT`（C# `GetEndPoint(host, 1802)`）。
+    fn relay_fallback(&self) -> Option<SocketAddr> {
+        let s = self.share.lock().unwrap();
+        s.server_ip
+            .map(|ip| SocketAddr::new(ip, s.control_port.unwrap_or(RELAY_NODE_DEFAULT_PORT)))
     }
 
     /// 当前 STUN 服务器（共享；随 `set_server` 热更新）。
@@ -1000,7 +1019,7 @@ impl Transfer {
             return None;
         }
         // C#：`Info.NodeId` 匹配的节点优先，其次其它节点；这里没有预置 NodeId，按返回顺序逐个尝试
-        let fallback = Some(SocketAddr::new(self.server().0, RELAY_NODE_DEFAULT_PORT));
+        let fallback = self.relay_fallback();
         for node in &ask.nodes {
             let ri = RelayInfo {
                 node_id: node.node_id.clone(),
@@ -1158,7 +1177,7 @@ impl Transfer {
             self.signal.send_fail(&info).await;
             return None;
         };
-        let fallback = Some(SocketAddr::new(self.server().0, RELAY_NODE_DEFAULT_PORT));
+        let fallback = self.relay_fallback();
         let Some(addr) = relay_node_addr(&ri, fallback) else {
             log::warn!(
                 "中继应答：节点地址无法解析（host={:?} node={:?} 对端={remote_id} 通道={}）",
@@ -1208,6 +1227,45 @@ impl Transfer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 第 179 步：C# `TransportRelay.GetEndpoint` —— 节点 `Host` 为空 / Any / Loopback 时
+    /// 回落成**信令连接地址**（服务器 IP + 控制端口）；中继节点自注册的 host 是 `127.0.0.1`，
+    /// 不回落的话远端客户端会去连自己的回环。
+    #[test]
+    fn relay_node_addr_falls_back_on_loopback_like_csharp() {
+        let fallback: SocketAddr = "203.0.113.7:61802".parse().unwrap();
+        // 显式可达地址 → 用它
+        let ri = RelayInfo {
+            host: "198.51.100.9:1802".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            relay_node_addr(&ri, Some(fallback)),
+            Some("198.51.100.9:1802".parse().unwrap())
+        );
+        // 主控把本机节点登记成 127.0.0.1:<control-port> → 回落信令地址
+        let ri = RelayInfo {
+            host: "127.0.0.1:61802".into(),
+            ..Default::default()
+        };
+        assert_eq!(relay_node_addr(&ri, Some(fallback)), Some(fallback));
+        // 0.0.0.0 同理
+        let ri = RelayInfo {
+            host: "0.0.0.0:61802".into(),
+            ..Default::default()
+        };
+        assert_eq!(relay_node_addr(&ri, Some(fallback)), Some(fallback));
+        // host 空、node 有效 → 用 node（应答方读发起方给的 configure["relay"]）
+        let ri = RelayInfo {
+            host: String::new(),
+            node: Some("203.0.113.7:61802".into()),
+            ..Default::default()
+        };
+        assert_eq!(relay_node_addr(&ri, Some(fallback)), Some(fallback));
+        // 都没有且没有 fallback → None（调用方跳过该节点）
+        let ri = RelayInfo::default();
+        assert_eq!(relay_node_addr(&ri, None), None);
+    }
 
     /// 第 97 步：`TunnelShare` → `TunnelTransportWanPortInfo` 的 4 个字段（C# `GetWanPortAsync`）。
     #[test]

@@ -49,7 +49,7 @@ fn parse_args() -> AgentConfig {
         web_password: String::new(),
         kcp: false,
         fec: false,
-        relay: false,
+        relay: true,
         relay_only: false,
         // C# DEBUG：`SignInClientServerInfo.SuperKey/SuperPassword = Helper.GlobalString`（"snltty"）
         super_key: "snltty".to_string(),
@@ -518,6 +518,7 @@ async fn main() -> anyhow::Result<()> {
     // C# `TunnelClientStore` + `networkInfo` + `TunnelUpnpTransfer` 的共享单元（`Transfer` 是 `Clone` 的，
     // 跨 clone 共享靠这个 `Arc`；agent 的 `TunnelDirectState.share` 也是它）
     let tunnel_share = transfer.share.clone();
+    transfer.set_control_port(config.control_port);
     transfer.local_ip = net::egress_local_ip(control_addr).await;
     if let Some(ip) = transfer.local_ip {
         log::info!("egress local ip: {ip}");
