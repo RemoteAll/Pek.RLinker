@@ -1296,6 +1296,32 @@ impl RelayMaster {
         };
         Some(cache)
     }
+
+    /// 第 173 步：把刚登记的许可写到**节点侧**许可表（含 `Bandwidth`）。
+    ///
+    /// C# 里节点经 `2112 GetCache` 从主控取 `RelayCacheInfo`（`Bandwidth` = 白名单 `Min` /
+    /// `super ? 0 : -1`），再拿它做单流限速（`AddTrafficCache(cache)` → `SetLimit(cache)`）；
+    /// 本项目主控与节点同进程，这里就地算一次塞进去。返回写进去的带宽（`f64::MIN` = 许可没取到）。
+    pub fn add_relay_to_node(
+        &self,
+        from_id: &str,
+        from_name: &str,
+        to_id: &str,
+        to_name: &str,
+        group_id: &str,
+        flow: u32,
+    ) -> f64 {
+        let node_id = self.node_id();
+        let key = format!("{from_id}->{to_id}->{flow}");
+        let bw = self
+            .try_get_relay_cache(&key, &node_id)
+            .map(|c| c.bandwidth)
+            .unwrap_or(f64::MIN);
+        self.node().add_cache_named(
+            from_id, to_id, flow as u64, from_name, to_name, group_id, bw,
+        );
+        bw
+    }
 }
 
 /// C# `RelayServerNodeStore.Report`：按 NodeId 更新 13 个字段 + `LastTicks`（节点表里没有 → false）。
@@ -5661,16 +5687,18 @@ async fn handle_messenger(
                                     &state.user_id_of(&from),
                                 ) {
                                     // 同进程：主控缓存 + 节点许可表一起写（C# 节点是经 2112 GetCache 拉）
-                                    state.relay_master.node().add_cache_named(
+                                    // 第 173 步：一并把 `TryGetRelayCache` 算出的 `Bandwidth`
+                                    // （白名单 Min / super 0 / -1）塞进节点许可条目 → 节点按它做单流限速
+                                    let ask_bw = state.relay_master.add_relay_to_node(
                                         &from,
-                                        &to,
-                                        flow as u64,
                                         &from_name,
+                                        &to,
                                         &to_entry.machine_name,
                                         &group_id,
+                                        flow,
                                     );
                                     log::info!(
-                                        "Relay Ask：{from} → {to}（flow={flow}）已登记中继许可（TTL 15s）"
+                                        "Relay Ask：{from} → {to}（flow={flow}）已登记中继许可（TTL 15s，单流带宽={ask_bw} MB/s）"
                                     );
                                     RelayAskResultInfo {
                                         master_id: state.relay_master.node_id(),
@@ -8188,6 +8216,21 @@ mod tests {
         assert!(m2.add_relay("E", "e", "F", "f", "g", 6, false, "u1"));
         let c = m2.try_get_relay_cache("E->F->6", &node_id2).unwrap();
         assert_eq!(c.bandwidth, 3.0, "userid 命中 → 白名单带宽 3.0");
+
+        // ---- 第 173 步：`add_relay_to_node` 把算好的带宽写进节点侧许可（C# 节点经 2112 GetCache 取）----
+        assert!(m2.add_relay("E", "e", "F", "f", "g", 11, false, "u1"));
+        let bw = m2.add_relay_to_node("E", "e", "F", "f", "g", 11);
+        assert_eq!(bw, 3.0, "白名单命中 → 写进节点的带宽 3.0");
+        assert_eq!(
+            m2.node().cache_bandwidth("E->F->11"),
+            Some(3.0),
+            "节点许可条目带上 Bandwidth（节点据此做单流限速）"
+        );
+        // 非 super 且无白名单 → -1 也照样写进去（节点侧 `< 0` 回退 `Config.Bandwidth`）
+        assert!(m2.add_relay("C", "c", "D", "d", "g", 12, false, "u2"));
+        let bw = m2.add_relay_to_node("C", "c", "D", "d", "g", 12);
+        assert_eq!(bw, -1.0, "非 super 无白名单 → -1");
+        assert_eq!(m2.node().cache_bandwidth("C->D->12"), Some(-1.0));
     }
 
     /// GetNodes（C# `RelayServerNodeReportTransfer.GetNodes`）：super → 全量；非 super → 只认

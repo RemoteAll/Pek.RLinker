@@ -17,7 +17,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::connection::{start_stream, TunnelConn};
 use crate::port_map::{TcpPortMap, UdpPortMap, TCP_PORTMAP_NAME, UDP_PORTMAP_NAME};
-use crate::relay_transport::{relay_connect_answerer, relay_connect_initiator};
+use crate::relay_transport::relay_connect_answerer;
 use crate::signaling::SignalClient;
 use crate::stun_client::{query_binding, StunServer};
 use crate::transport::{tcp_p2p_nat, udp_p2p_nat};

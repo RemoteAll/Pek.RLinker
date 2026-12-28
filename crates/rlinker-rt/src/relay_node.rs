@@ -68,9 +68,21 @@ impl Default for RelayNodeLimits {
 #[derive(Debug, Clone)]
 pub struct RelayTraffic {
     pub key: String,
+    /// 生效带宽 MB/s（`0` = 不限；已按 C# `AddTrafficCache(cache)` 将 `< 0` 回退成节点 `Config.Bandwidth`）
     pub bandwidth: f64,
     pub limit: SpeedLimit,
     pub sendt: i64,
+}
+
+/// 中继许可条目（第 173 步：C# 节点侧的 `RelayCacheInfo` 副本）。
+///
+/// C# `RelayCacheInfo : CacheInfo`，`CacheInfo.Bandwidth` 默认 `double.MinValue`（`< 0` → 用节点
+/// `Config.Bandwidth`）；主控 `RelayServerMasterTransfer.TryGetRelayCache` 会把它算成
+/// 白名单 `Min` / `super ? 0 : -1` 再发给节点。
+#[derive(Debug, Clone, Copy)]
+struct CacheEntry {
+    expire_at: std::time::Instant,
+    bandwidth: f64,
 }
 
 /// 中继节点处理 `/api`（C# `RelayServerResolver`）：等待表 + 中继许可（键 → 过期时刻）。
@@ -79,7 +91,7 @@ pub struct RelayNode {
     /// 流程键 → 等待中的 Ask 侧 socket
     waiters: Arc<Mutex<HashMap<String, oneshot::Sender<TcpStream>>>>,
     /// 中继许可（键同上）；C# 里是 `RelayServerMasterTransfer.AddRelay` 下发、节点 `2112 GetCache` 取
-    caches: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    caches: Arc<Mutex<HashMap<String, CacheEntry>>>,
     /// flow 统计（C# `FlowRelay.Add(key, fromName, toName, groupId, bytesRead, bytesRead)`）
     flow: Arc<Mutex<Option<Arc<rlinker_core::flow_stats::FlowStats>>>>,
     /// 中继许可 → `(from_name, to_name, group_id)`（C# `cache1.FromName/ToName/GroupId`）
@@ -118,18 +130,34 @@ impl RelayNode {
         self.add_cache_ttl(from_id, to_id, flow_id, Duration::from_millis(RELAY_CACHE_TTL_MS));
     }
 
-    /// 带 TTL 登记中继许可（测试用）。
+    /// 带 TTL 登记中继许可（测试用；带宽取 C# 默认 `double.MinValue` → 用节点带宽）。
     pub fn add_cache_ttl(&self, from_id: &str, to_id: &str, flow_id: u64, ttl: Duration) {
+        self.add_cache_ttl_bandwidth(from_id, to_id, flow_id, ttl, f64::MIN);
+    }
+
+    /// 带 TTL + 许可带宽登记中继许可（第 173 步：C# `RelayCacheInfo.Bandwidth`）。
+    pub fn add_cache_ttl_bandwidth(
+        &self,
+        from_id: &str,
+        to_id: &str,
+        flow_id: u64,
+        ttl: Duration,
+        bandwidth: f64,
+    ) {
         let now = std::time::Instant::now();
         let mut map = self.caches.lock().unwrap();
-        map.retain(|_, exp| *exp > now);
+        map.retain(|_, e| e.expire_at > now);
         map.insert(
             relay_cache_key(RELAY_TYPE_ASK, from_id, to_id, flow_id),
-            now + ttl,
+            CacheEntry {
+                expire_at: now + ttl,
+                bandwidth,
+            },
         );
     }
 
-    /// 带名字登记中继许可（C# `AddRelay` 的 `FromName/ToName/GroupId`，供 `FlowRelay` 记账）。
+    /// 带名字 + 许可带宽登记中继许可（C# `AddRelay` 的 `FromName/ToName/GroupId`，供 `FlowRelay` 记账；
+    /// `bandwidth` = 主控 `TryGetRelayCache` 算好的 `RelayCacheInfo.Bandwidth`，节点据此做单流限速）。
     pub fn add_cache_named(
         &self,
         from_id: &str,
@@ -138,12 +166,14 @@ impl RelayNode {
         from_name: &str,
         to_name: &str,
         group_id: &str,
+        bandwidth: f64,
     ) {
-        self.add_cache_ttl(
+        self.add_cache_ttl_bandwidth(
             from_id,
             to_id,
             flow_id,
             Duration::from_millis(RELAY_CACHE_TTL_MS),
+            bandwidth,
         );
         self.names.lock().unwrap().insert(
             relay_cache_key(RELAY_TYPE_ASK, from_id, to_id, flow_id),
@@ -310,16 +340,27 @@ impl RelayNode {
 
     /// 查许可（C# `TryGetRelayCache`：过期即视为没有）。
     fn has_cache(&self, key: &str) -> bool {
+        self.cache_bandwidth(key).is_some()
+    }
+
+    /// 第 173 步：取许可里的带宽（C# `RelayCacheInfo.Bandwidth`；过期的顺手摘掉）。
+    pub fn cache_bandwidth(&self, key: &str) -> Option<f64> {
         let now = std::time::Instant::now();
         let mut map = self.caches.lock().unwrap();
         match map.get(key) {
-            Some(exp) if *exp > now => true,
+            Some(e) if e.expire_at > now => Some(e.bandwidth),
             Some(_) => {
                 map.remove(key);
-                false
+                None
             }
-            None => false,
+            None => None,
         }
+    }
+
+    /// 第 173 步：正在计费的某条流的生效带宽（诊断/测试用；`None` = 该 flow 不在表里）。
+    pub fn traffic_bandwidth(&self, flow_id: u64) -> Option<f64> {
+        let map = self.traffic.lock().unwrap();
+        map.get(&flow_id).map(|t| t.lock().unwrap().bandwidth)
     }
 
     /// 起监听（C# `TcpServer` + `RelayServerResolver.Resolve`）：每个连接一个任务。
@@ -421,7 +462,6 @@ impl RelayNode {
                     return;
                 }
             };
-            log::info!("中继节点开始转发：{key}");
             let mut answer = answer;
             if answer.write_all(&[1]).await.is_err() {
                 return;
@@ -444,9 +484,13 @@ impl RelayNode {
                 group_id,
             });
             // 第 172 步：C# `RelayServerNodeTransfer.AddTrafficCache(trafficCacheInfo)` +
-            // `IncrementConnectionNum()`（带宽取主控下发的 `relayCache.Bandwidth`；本项目同进程登记没有
-            // 带宽 → `-1.0`（C# `double.MinValue`）→ 回退节点 `Config.Bandwidth`）
-            let traffic = self.add_traffic_cache(msg.flow_id, &key, -1.0);
+            // `IncrementConnectionNum()`；第 173 步：带宽取**许可里**的 `RelayCacheInfo.Bandwidth`
+            // （主控 `TryGetRelayCache` 算好：白名单 `Min` / `super ? 0 : -1`；`< 0` → 回退节点
+            // `Config.Bandwidth`，= C# `NodeTransfer.SetLimit(cache)`）。
+            let cache_bw = self.cache_bandwidth(&key).unwrap_or(f64::MIN);
+            let traffic = self.add_traffic_cache(msg.flow_id, &key, cache_bw);
+            let eff_bw = traffic.lock().unwrap().bandwidth;
+            log::info!("中继节点开始转发：{key}（单流带宽={eff_bw} MB/s，0=不限）");
             self.conn_num.fetch_add(1, Ordering::SeqCst);
             let (ar, aw) = sock.into_split();
             let (br, bw) = answer.into_split();
@@ -781,7 +825,7 @@ mod tests {
             bandwidth: 0,
             ..Default::default()
         });
-        node.add_cache_named("A", "B", 7, "NODE-A", "NODE-B", "g");
+        node.add_cache_named("A", "B", 7, "NODE-A", "NODE-B", "g", f64::MIN);
         tokio::spawn(node.clone().serve(listener));
 
         let mut ask = relay_handshake(addr, &msg(RELAY_TYPE_ASK, 7)).await.unwrap();
@@ -811,5 +855,47 @@ mod tests {
         assert_eq!(t2.lock().unwrap().limit.limit(), 131072);
         assert!(node.need_total_limit(), "总限速同样设上了");
         drop(ask);
+    }
+
+    /// 第 173 步：单流限速取**许可里**的 `Bandwidth`（C# `RelayCacheInfo.Bandwidth` → `SetLimit(cache)`）——
+    /// 白名单给的 3 MB/s → 限速 `ceil(3*1024*1024/8)`；许可里是 `< 0`（C# `double.MinValue`）→ 回退节点 `Bandwidth`。
+    #[tokio::test]
+    async fn relay_node_uses_cache_bandwidth_for_flow_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let node = Arc::new(RelayNode::new());
+        // 节点带宽 1 MB/s（用作「许可带宽 < 0」的回退）
+        node.set_limits(RelayNodeLimits {
+            bandwidth: 1,
+            ..Default::default()
+        });
+        // 许可带宽 = 3（白名单命中）
+        node.add_cache_named("A", "B", 7, "NODE-A", "NODE-B", "g", 3.0);
+        assert_eq!(node.cache_bandwidth("A->B->7"), Some(3.0));
+        tokio::spawn(node.clone().serve(listener));
+
+        let _ask = relay_handshake(addr, &msg(RELAY_TYPE_ASK, 7)).await.unwrap();
+        let ans_task = tokio::spawn(async move { relay_handshake(addr, &msg_answer(7)).await });
+        let answer = ans_task.await.unwrap().unwrap();
+        // 配对后节点已建流量条目
+        let mut waited = 0;
+        while node.traffic_bandwidth(7).is_none() && waited < 100 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            waited += 1;
+        }
+        assert_eq!(
+            node.traffic_bandwidth(7),
+            Some(3.0),
+            "单流带宽应取许可里的 3.0（而不是节点带宽 1）"
+        );
+        // 许可带宽 `< 0`：回退节点 `Bandwidth`（= 1 MB/s）
+        let t = node.add_traffic_cache(8, "A->B->8", f64::MIN);
+        assert_eq!(t.lock().unwrap().bandwidth, 1.0, "< 0 → 回退节点配置带宽");
+        assert_eq!(
+            t.lock().unwrap().limit.limit(),
+            crate::speed_limit::limit_bytes_of_bandwidth_mb(1)
+        );
+        drop(_ask);
+        drop(answer);
     }
 }
