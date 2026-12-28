@@ -26,6 +26,11 @@ pub struct AgentConfig {
     #[serde(default)]
     pub group_id: String,
     pub server_host: String,
+    /// 第 183 步：C# `client.json` 的 `Servers[]`（`SignInClientServerInfo` 数组形态）。
+    /// 本项目以扁平字段（`server_host`/`server_host1`/`server_hosts`/`userid`/`super_key`/`super_password`）为主，
+    /// 这里多存一份 C# 形态：载入时 `Servers[0]` 有值就补扁平字段（`servers_apply_first`），落盘时由扁平字段回写（`servers_sync_first`）。
+    #[serde(default, rename = "Servers")]
+    pub servers: Vec<AgentServerCfg>,
     pub control_port: u16,
     /// C# `SignInClientServerInfo.Host1`（第二信令地址；登录失败时依次尝试）
     #[serde(default)]
@@ -10977,10 +10982,68 @@ pub(crate) fn signin_endpoints(cfg: &AgentConfig) -> Vec<(String, u16)> {
     out
 }
 
+/// 第 183 步：C# `SignInClientServerInfo`（`linker.messenger.signin\Config.cs:39`，7 个成员）——
+/// `rlinker-agent.config.json` 的 `Servers[]` 数组元素（字段名照 C# PascalCase）。
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AgentServerCfg {
+    #[serde(default, rename = "Name")]
+    pub name: String,
+    #[serde(default, rename = "Host")]
+    pub host: String,
+    #[serde(default, rename = "Host1")]
+    pub host1: String,
+    #[serde(default, rename = "Hosts")]
+    pub hosts: Vec<String>,
+    #[serde(default, rename = "UserId")]
+    pub user_id: String,
+    #[serde(default, rename = "SuperKey")]
+    pub super_key: String,
+    #[serde(default, rename = "SuperPassword")]
+    pub super_password: String,
+}
+
+/// 第 183 步：`Servers[0]` → 扁平字段（载入配置后调；`Servers[0]` 有值才覆盖）。
+pub fn servers_apply_first(cfg: &mut AgentConfig) {
+    let Some(s) = cfg.servers.first() else { return };
+    if !s.host.trim().is_empty() {
+        cfg.server_host = s.host.clone();
+    }
+    if !s.host1.trim().is_empty() {
+        cfg.server_host1 = s.host1.clone();
+    }
+    if !s.hosts.is_empty() {
+        cfg.server_hosts = s.hosts.clone();
+    }
+    if !s.user_id.trim().is_empty() {
+        cfg.userid = s.user_id.clone();
+    }
+    if !s.super_key.is_empty() {
+        cfg.super_key = s.super_key.clone();
+        cfg.super_password = s.super_password.clone();
+    }
+}
+
+/// 第 183 步：扁平字段 → `Servers[0]`（落盘前调；数组为空则新建一项）。
+pub fn servers_sync_first(cfg: &mut AgentConfig) {
+    if cfg.servers.is_empty() {
+        cfg.servers.push(AgentServerCfg::default());
+    }
+    let s = &mut cfg.servers[0];
+    s.host = cfg.server_host.clone();
+    s.host1 = cfg.server_host1.clone();
+    s.hosts = cfg.server_hosts.clone();
+    s.user_id = cfg.userid.clone();
+    s.super_key = cfg.super_key.clone();
+    s.super_password = cfg.super_password.clone();
+}
+
 /// 写运行期配置（pretty JSON，无 BOM）：面板「保存配置」与「登录后回写服务端分配的机 ID」共用。
 pub(crate) fn save_agent_config(cfg: &AgentConfig) -> Result<std::path::PathBuf, String> {
     let path = agent_config_path();
-    let text = serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败：{e}"))?;
+    // 第 183 步：落盘前先把扁平字段回写进 C# 形态的 `Servers[0]`
+    let mut out = cfg.clone();
+    servers_sync_first(&mut out);
+    let text = serde_json::to_string_pretty(&out).map_err(|e| format!("序列化配置失败：{e}"))?;
     std::fs::write(&path, text).map_err(|e| format!("写 {} 失败：{e}", path.display()))?;
     // 第 160 步：C# `config.Data.Update()` —— 配置每写一次 `DataVersion`（`VersionManager`）+1
     bump_config_data_version();
@@ -12247,6 +12310,47 @@ mod tests {
         assert!(js.contains("一个也不选 = 发给同组全部在线端"));
         // 第 182 步：ISP 徽标（离线替 C# 的 isp svg）
         assert!(js.contains("function ispLabel") && js.contains("csl-isp"));
+    }
+
+    /// 第 183 步：C# `SignInClientServerInfo` 数组形态（`Servers[]`）与扁平字段互同步。
+    #[test]
+    fn servers_array_matches_csharp_signin_client_server_info() {
+        let mut cfg: AgentConfig = serde_json::from_value(serde_json::json!({
+            "machine_id": "A", "server_host": "", "control_port": 61802,
+            "beacon_port": 61803, "web_port": 61804
+        }))
+        .expect("最小 AgentConfig 应可反序列化（其余字段都有 serde default）");
+        cfg.server_host = "1.2.3.4".to_string();
+        cfg.server_host1 = "5.6.7.8:61802".to_string();
+        cfg.server_hosts = vec!["a.example.com".to_string(), "b.example.com:6001".to_string()];
+        cfg.userid = "uid-1".to_string();
+        cfg.super_key = "sk".to_string();
+        cfg.super_password = "sp".to_string();
+        servers_sync_first(&mut cfg);
+        let v = serde_json::to_value(&cfg).unwrap();
+        let arr = v.get("Servers").and_then(|x| x.as_array()).expect("要有 Servers 数组");
+        let s0 = &arr[0];
+        assert_eq!(s0.get("Host").unwrap(), "1.2.3.4");
+        assert_eq!(s0.get("Host1").unwrap(), "5.6.7.8:61802");
+        assert_eq!(s0.get("UserID").or(s0.get("UserId")).unwrap(), "uid-1");
+        assert_eq!(s0.get("SuperKey").unwrap(), "sk");
+        assert_eq!(s0.get("SuperPassword").unwrap(), "sp");
+        assert_eq!(s0.get("Hosts").unwrap().as_array().unwrap().len(), 2);
+        // 清空扁平字段后再 apply → 由 Servers[0] 补回
+        let mut c2 = cfg.clone();
+        c2.server_host = String::new();
+        c2.server_host1 = String::new();
+        c2.server_hosts = Vec::new();
+        c2.userid = String::new();
+        c2.super_key = String::new();
+        c2.super_password = String::new();
+        servers_apply_first(&mut c2);
+        assert_eq!(c2.server_host, "1.2.3.4");
+        assert_eq!(c2.server_host1, "5.6.7.8:61802");
+        assert_eq!(c2.server_hosts.len(), 2);
+        assert_eq!(c2.userid, "uid-1");
+        assert_eq!(c2.super_key, "sk");
+        assert_eq!(c2.super_password, "sp");
     }
 
     /// 第 175 步：面板「系统」页（更新 / 权限 / 动作参数）接线 + `GET /api/access/values` 载荷。

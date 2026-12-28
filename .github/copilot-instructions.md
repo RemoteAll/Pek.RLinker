@@ -154,6 +154,8 @@
 
 | ISP 徽标 + 同步穿梭框（第 182 步） | `ispLabel(isp)`（映射表照 C# `Tunnel.vue` 的 `imgMap`）→ 网络列 ISP 前加 `.csl-isp` 短字徽标（电信/联通/移动/华为/AWS/阿里/京东/CF；离线无 svg）；`sysSyncAsk(name)` 弹窗改 C# `sync/Index.vue` 的**穿梭框**（`#tr-left` 未选 / `#tr-right` 已选 + `syncTrAdd`/`syncTrDel`/`syncTrMove`，双击移栏；确定取 `#tr-right .tr-item` 的 `data-id` 作 `Ids`；文案「一个也不选 = 发给同组全部在线端」）；`.tr-*` 样式；资产 v20；`firewall_checked_persists_and_sync_targets_match_csharp` 断言更新 → agent **36**（不变）；★ 仅剩 `Servers[]` 多服务器数组形态 |
 
+| `Servers[]` 数组形态（第 183 步） | C# `SignInClientServerInfo`（7 成员 `Name/Host/Host1/Hosts[]/UserId/SuperKey/SuperPassword`）→ `AgentConfig.servers`（serde 名 `Servers`），`servers_sync_first` 落盘前由扁平字段回写 / `servers_apply_first` 载入后补平（`main.rs` 读配置后调）；新单测 `servers_array_matches_csharp_signin_client_server_info` → agent **37**（`$minAgent=37`）；★ 文件结构仍扁平（vs C# 嵌套 `Client`/`Common`），`Servers[]` 只回写 `[0]`（多地址轮询走 `server_hosts` = C# `Hosts[]`） |
+
 ## 常用命令
 
 ```powershell

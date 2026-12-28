@@ -111,6 +111,8 @@ fn parse_args() -> AgentConfig {
         // 第 159 步：C# `ConfigCommonInfo.Install` / `Modes`
         install: false,
         modes: Vec::new(),
+        // 第 183 步：C# `Servers[]` 数组形态（空 = 由扁平字段在落盘时回写）
+        servers: Vec::new(),
     };
     // 运行期配置（面板「保存配置」写的 `rlinker-agent.config.json`，exe 同目录）：
     // 先读文件作默认，下面的命令行参数再覆盖（对齐 C# 启动时读配置 + 命令行优先）。
@@ -121,6 +123,8 @@ fn parse_args() -> AgentConfig {
             Ok(text) => match serde_json::from_str::<AgentConfig>(&text) {
                 Ok(saved) => {
                     cfg = saved;
+                    // 第 183 步：C# `Servers[]` 数组有值时补扁平字段
+                    web::servers_apply_first(&mut cfg);
                     log::info!("已加载配置：{}", cfg_path.display());
                 }
                 Err(e) => log::warn!(
