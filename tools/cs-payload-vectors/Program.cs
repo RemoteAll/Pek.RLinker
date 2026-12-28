@@ -321,6 +321,20 @@ internal static class Program
         Emit("payload.tunnel.mesh_info", MemoryPackSerializer.Serialize(mesh));
         var setRoute = new linker.messenger.tunnel.TunnelSetRouteLevelInfo { MachineId = "A", RouteLevelPlus = 2, PortMapWan = 1, PortMapLan = 3, InIp = IPAddress.Parse("192.168.1.10"), Mesh = mesh };
         Emit("payload.tunnel.set_route_level", MemoryPackSerializer.Serialize(setRoute));
+        // 第 163 步：decenter "tunnel" 的载荷（`TunnelDecenter.GetData` = `TunnelRouteLevelInfo`，9 成员）
+        var routeLevelInfo = new linker.messenger.tunnel.TunnelRouteLevelInfo
+        {
+            MachineId = "A",
+            RouteLevel = 2,
+            RouteLevelPlus = 1,
+            NeedReboot = false,
+            PortMapWan = 3,
+            PortMapLan = 1,
+            Net = new linker.messenger.tunnel.TunnelNetInfo { CountryCode = "CN", City = "SH", Lat = 31.2, Lon = 121.4, Isp = "CT", Nat = "Cone/PP/IPV4-1" },
+            InIp = IPAddress.Parse("192.168.1.10"),
+            Mesh = mesh
+        };
+        Emit("payload.tunnel.route_level_info", MemoryPackSerializer.Serialize(routeLevelInfo));
         var iface = new linker.messenger.tunnel.TunnelInterfaceInfo { Name = "eth0", Desc = "Intel", Mac = "AA-BB-CC-DD-EE-FF", Ips = new[] { IPAddress.Parse("192.168.1.10"), IPAddress.Parse("fe80::1") } };
         Emit("payload.tunnel.interface_info", MemoryPackSerializer.Serialize(iface));
         var net = new linker.messenger.tunnel.TunnelLocalNetworkInfo { MachineId = "A", HostName = "A-pc", Lans = new[] { iface }, Routes = new[] { IPAddress.Parse("10.0.0.1") } };

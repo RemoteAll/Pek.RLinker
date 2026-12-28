@@ -30,6 +30,9 @@ pub const DECENTER_NAME_SOCKS5: &str = "socks5";
 pub const DECENTER_NAME_ACCESS: &str = "access";
 /// 第 162 步：C# `CounterDecenter.Name`（`linker.messenger.decenter\CounterDecenter.cs:12`）
 pub const DECENTER_NAME_COUNTER: &str = "counter";
+/// 第 163 步：C# `TunnelDecenter.Name`（`linker.messenger.tunnel\client\TunnelDecenter.cs:10`）——
+/// 载荷 = `TunnelRouteLevelInfo`（`core::tunnel_signal::TunnelRouteLevelInfo`），`MeshNodeTransfer.GetNodes` 读其中的 `Mesh`。
+pub const DECENTER_NAME_TUNNEL: &str = "tunnel";
 
 /// 第 162 步：C# `CounterDecenter.GetData()` 的数据体 = `List<ValueTuple<string,string,int>>`
 /// （`(key, machineId, value)`）。MemoryPack 线格式（实测 C# 向量 `decenter.counter.hex`）：

@@ -45,6 +45,9 @@ pub struct TunnelDirectState {
     pub transports: HashMap<String, Vec<TunnelTransportItemInfo>>,
     /// C# `PortMappingUtility.localMappings`：`(PublicPort, ProtocolType)` → (info, deleted)
     pub local_mappings: HashMap<(i32, i32), (PortMappingInfo, bool)>,
+    /// 第 163 步：C# `TunnelDecenter.Config[机器ID].Mesh`（decenter `"tunnel"` 同步来的对端 mesh 配置）。
+    /// `MeshNodeTransfer.GetNodes` 用它填 `NodeName` / `Enabled` / `Bandwidth`。
+    pub peer_mesh: HashMap<String, TunnelMeshInfo>,
 }
 
 impl Default for TunnelDirectState {
@@ -59,6 +62,7 @@ impl Default for TunnelDirectState {
             )),
             transports: default_transports_table(),
             local_mappings: HashMap::new(),
+            peer_mesh: HashMap::new(),
         }
     }
 }
@@ -98,6 +102,54 @@ impl TunnelDirectState {
         Self::default()
     }
 
+    /// 第 163 步：C# `TunnelDecenter.GetLocalRouteLevel()`（`TunnelDecenter.cs:73`）——
+    /// decenter `"tunnel"` 的推送体（`MachineId` / `RouteLevel` / `RouteLevelPlus` / `NeedReboot` /
+    /// `PortMapLan` / `PortMapWan` / `Net` / `InIp` / `Mesh`）。
+    pub fn own_route_level_info(
+        &self,
+        machine_id: &str,
+        machine_name: &str,
+    ) -> rlinker_core::tunnel_signal::TunnelRouteLevelInfo {
+        let (route_level, route_level_plus, port_map_wan, port_map_lan, in_ip) = {
+            let sh = self.share.lock().unwrap();
+            (
+                sh.route_level as i32,
+                sh.route_level_plus,
+                sh.port_map_wan,
+                sh.port_map_lan,
+                sh.in_ip,
+            )
+        };
+        let net = self.net.lock().unwrap().clone();
+        rlinker_core::tunnel_signal::TunnelRouteLevelInfo {
+            machine_id: machine_id.to_string(),
+            route_level,
+            route_level_plus,
+            need_reboot: false,
+            port_map_wan,
+            port_map_lan,
+            net,
+            in_ip: in_ip.unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+            // C#：`Enabled = tunnelClientStore.Relay.Enabled`、`Bandwidth = ...Relay.Bandwidth`、
+            // `MachineName = signInClientStore.Name`
+            mesh: TunnelMeshInfo {
+                enabled: self.mesh.enabled,
+                bandwidth: self.mesh.bandwidth,
+                machine_name: machine_name.to_string(),
+            },
+        }
+    }
+
+    /// 第 163 步：C# `TunnelDecenter.AddData` → `Config.AddOrUpdate(MachineId, info)`；
+    /// `GetNodes` 只读其中的 `Mesh` 那半，所以这里只存 `peer_mesh`。
+    pub fn apply_route_level_info(&mut self, info: &rlinker_core::tunnel_signal::TunnelRouteLevelInfo) {
+        if info.machine_id.is_empty() {
+            return;
+        }
+        self.peer_mesh
+            .insert(info.machine_id.clone(), info.mesh.clone());
+    }
+
     /// 通知类消息（2011 / 2023 / 2025）：应用后返回一句中文说明供日志。
     pub fn notify(&mut self, id: u16, payload: &[u8]) -> String {
         match id {
@@ -116,6 +168,8 @@ impl TunnelDirectState {
                             Some(info.in_ip)
                         };
                     }
+                    // 注：2011 的 `Mesh` 是**本机**的 mesh 配置（C# `TunnelMessenger.RouteLevel` →
+                    // `tunnelClientStore.SetMesh`）；对端 mesh 表由 decenter `"tunnel"` 同步（见 `apply_route_level_info`）
                     if let Some(m) = info.mesh {
                         self.mesh = *m;
                     }
@@ -686,6 +740,57 @@ mod tests {
         assert!(st.notify(tm::ROUTE_LEVEL, &[0x06]).starts_with("RouteLevel 载荷解析失败"));
         // 未知 id
         assert!(st.notify(9999, &[]).contains("未知的 Tunnel 直连通知"));
+    }
+
+    /// 第 163 步：`own_route_level_info`（C# `TunnelDecenter.GetLocalRouteLevel`）+ `apply_route_level_info`
+    /// （C# `TunnelDecenter.AddData` → `Config[MachineId]`）与 9 成员线格式往返。
+    #[test]
+    fn route_level_info_roundtrip_matches_csharp_decenter() {
+        let mut st = TunnelDirectState::new();
+        st.mesh = TunnelMeshInfo {
+            enabled: true,
+            bandwidth: 20,
+            machine_name: String::new(),
+        };
+        {
+            let mut sh = st.share.lock().unwrap();
+            sh.route_level = 3;
+            sh.route_level_plus = 1;
+            sh.port_map_wan = 2;
+            sh.port_map_lan = 4;
+            sh.in_ip = Some("192.168.1.10".parse().unwrap());
+        }
+        {
+            let mut net = st.net.lock().unwrap();
+            net.city = "SH".to_string();
+            net.country_code = "CN".to_string();
+            net.nat = "Cone/PP/IPV4-1".to_string();
+        }
+        let info = st.own_route_level_info("me", "NODE-A");
+        assert_eq!(info.machine_id, "me");
+        assert_eq!(info.route_level, 3);
+        assert_eq!(info.route_level_plus, 1);
+        assert!(!info.need_reboot);
+        assert_eq!(info.port_map_wan, 2);
+        assert_eq!(info.port_map_lan, 4);
+        assert_eq!(info.net.city, "SH");
+        assert_eq!(info.in_ip.to_string(), "192.168.1.10");
+        // C#：`MachineName = signInClientStore.Name`、`Enabled/Bandwidth` 取本机 mesh 配置
+        assert_eq!(info.mesh.machine_name, "NODE-A");
+        assert!(info.mesh.enabled);
+        assert_eq!(info.mesh.bandwidth, 20);
+        // 线格式往返（`TunnelRouteLevelInfoFormatter` 9 成员）
+        let back = rlinker_core::tunnel_signal::TunnelRouteLevelInfo::deserialize(&info.serialize())
+            .unwrap()
+            .unwrap();
+        assert_eq!(back, info);
+        // 对端入表 + 空 MachineId 不入表
+        let mut peer = info.clone();
+        peer.machine_id = "peer".to_string();
+        st.apply_route_level_info(&peer);
+        assert_eq!(st.peer_mesh.get("peer").unwrap().machine_name, "NODE-A");
+        st.apply_route_level_info(&rlinker_core::tunnel_signal::TunnelRouteLevelInfo::default());
+        assert_eq!(st.peer_mesh.len(), 1);
     }
 
     #[test]

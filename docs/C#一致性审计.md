@@ -9,7 +9,7 @@
 - 重写时间：**2026-12-24（第 91 步后）**；上一版（2026-12-22）只覆盖到第 28 步，已过期（备份在 `artifacts/audit_old_20261222.md`）。
 - 依据：`docs/决策记录.md` 的「第 1 步 ~ 第 91 步」逐节；每条都有 `文件:行号` / 向量行数 / 单测 / 冒烟脚本作证据。
 - 当前门槛：core 153 单测 / rt 37 / signal 43 / agent 11；`tools\regression.ps1` 16 步；
-  对齐向量：zig 27 行、relay 65 行、payload 57 行、FEC 64 行、forward 111 行、socks5 32 行、tuntap 97 行、tuntapcidr 17 行、tuntapmsg 29 行、decenter 21 行（`tools\align-cs-*.ps1` 全套 `CS-*-ALIGN-OK`）。
+  对齐向量：zig 27 行、relay 69 行、payload 58 行、FEC 64 行、forward 111 行、socks5 32 行、tuntap 97 行、tuntapcidr 17 行、tuntapmsg 29 行、decenter 21 行（`tools\align-cs-*.ps1` 全套 `CS-*-ALIGN-OK`）。
 - 冒烟 16 个（smoke / vnet / vnet-auto / vnet-route / vnet-lan / vnet-device / decenter / tuntapmsg / lease / vlsm /
   forwardtest / ping / forward / socks5 / relay）+ 互通脚本 5 个（interop-cs-login / interop-relay-cs / interop-relay-data /
   interop-multimaster / interop-agent-cs-master）全部 OK。
@@ -38,7 +38,7 @@
 | decenter 同步 | `linker.messenger.decenter\*` | `core/decenter_signal.rs` | `align-cs-decenter` **21 行**（第 162 步加 counter 向量） |
 | 中继（relay） | `linker.messenger.relay\*`（22 文件 2094 行） | `core/relay_signal.rs` + `rt/relay_node.rs` + `rt/relay_transport.rs` | `align-cs-relay` **65 行** + rt 单测 + `smoke-relay*` + `interop-*` |
 | 内网穿透（reverse） | `linker.messenger.reverse\*`（41 个 id） | `core/reverse_signal.rs` + `signal/reverse.rs` + `reverse_proxy.rs` + `rt/reverse_client.rs` | signal 单测（含 TCP/UDP/HTTP 端到端）+ `artifacts\s70*` 等实测 |
-| 登录 / 打洞消息 payload | `SignInSerializer.cs` / `TunnelSerializer.cs` / `FlowSerializer.cs` 等 | `core/signin_signal.rs` / `core/tunnel_signal.rs` / `core/forward_signal.rs` / … | `align-cs-payload` **57 行** + `align-cs-signal` 18 行 |
+| 登录 / 打洞消息 payload | `SignInSerializer.cs` / `TunnelSerializer.cs` / `FlowSerializer.cs` 等 | `core/signin_signal.rs` / `core/tunnel_signal.rs` / `core/forward_signal.rs` / … | `align-cs-payload` **58 行** + `align-cs-signal` 18 行 |
 | 登录信令 | `SignInMessengerIds` 0/1/2/3/4/7/8/9/10/11/12/14/15/16/17/19/20 | `core/signin_signal.rs` + `signal/control.rs` + `rt/signaling.rs` + agent `/api/signin/*` | signal 单测 + `interop-agent-cs-master` `SIGNIN-API-OK` |
 | 登录参数校验链 | `SignInArgsTransfer` + 各 `SignInArgs*.cs` | `core::signin_signal::signin_client_args` + `signal/control.rs` 校验链 | `signin_args_validation_matches_csharp`（含 gpwd / version / machineKey / super 开关） |
 | 系统标识 | `SystemIdHelper` | `rt/sys_id.rs` | rt 单测 |
@@ -55,7 +55,7 @@
 | SOCKS5 配置 | 2900~2905 | 转发 + `Socks5Run/Stop/Update` | `/api/socks5/*`（5 端点）+ decenter 接入 | 第 86~87 步 |
 | 访问控制 | 3003~3010 | 4 个分支 + `AccessBitsUpdate` | `/api/access/*` + decenter | `BitArray` 线格式实测为 `object_header(2)+Length+字数`（读侧只认有效 word） |
 | 配置同步 | 2507~2510 | 4 个分支 | 事件 | 批 A |
-| mesh | 3107/3108 | 2 个分支 | `/api/mesh/nodes` | 批 A |
+| mesh | 3107/3108 | 2 个分支 | `/api/mesh/{nodes,del,connect}`（第 163 步）+ decenter `"tunnel"` | 批 A + 第 163 步；`TransportMesh` 未移植 |
 | firewall | 3301~3308 | 4 个 Forward（3302 找不到目标回 `FirewallListInfo::default()`） | `/api/firewall/{get,add,remove,state,check}` | 枚举线宽实测：Protocol 1B / Action·State 4B LE |
 | action | 3601~3604 | 2 个 Forward（3603 不回包照 C#） | `/api/action/*` 3 端点 | 第 88 步 |
 | flow | 2701~2719 | 6 个服务端 + 7 个转发 | 7 入站 + 16 方法 + `/api/flow/*` 9 端点 | 第 88~90 步；`2716/2717` C# 无 handler |
@@ -224,7 +224,7 @@
 | `linker.messenger.forward` | 8/831 | 已对齐 | 第 81~85 步 2403~2412 + agent `/api/forward/*`（含 `SubscribeTest`/真起监听） |
 | `linker.messenger.listen` | 4/417 | 已对齐（有偏差） | 控制监听 `signal/src/control.rs`；第 147~148 步 `core::country` + `signal/src/country.rs` + 面板国家过滤 |
 | `linker.messenger.logger` | 3/216 | 已对齐（有偏差） | 第 150 步 `core::logger_ring` + agent `logger::LoggerStore` + 4 端点；第 151 步补 `Access` 门控与强制降级 |
-| `linker.messenger.mesh` | 9/578 | 已对齐 | 第 77~80 步 3107/3108 `List<string>` + `AppState.mesh_history` |
+| `linker.messenger.mesh` | 9/578 | 已对齐（`TransportMesh` 未移植） | 第 77~80 步 3107/3108 `List<string>` + `AppState.mesh_history`；第 163 步 `MeshNodeInfo`/排序/`/api/mesh/{nodes,del,connect}` |
 | `linker.messenger.node` | 8/1069 | 已对齐 | 中继/穿透节点表 = 第 51~64 步 `signal/src/relay*.rs` / `reverse.rs`（`NodeReportTransfer`/`NodeTransfer` 语义） |
 | `linker.messenger.plan` | 6/628 | 已对齐 | 第 81 步 3201~3206 `PlanInfo` + `PlanMethod` |
 | `linker.messenger.rapp` | 2/44 | 已对齐（有偏差） | 第 150 步 `core::rapp` + agent `rapp::get()`（`advapi32` FFI）+ `GET /api/rapp`（C# 无调用方） |
@@ -288,6 +288,10 @@ C# 全仓实测：**53 处 `HasAccess(AccessValue.X)` + 22 处 `[Access(AccessVa
    ✅ **第 162 步**：`CounterDecenter`（`core::decenter_signal::counter_payload/parse_counter_payload`，decenter 向量 18→21 行）+
    agent `CounterState` + 同步循环 + `/api/decenter/{refresh,getcounter}`；冒烟 `artifacts\s162-decenter.ps1` → `DECENTER162-OK`；
    ★ 偏差：`reverse`/`transport`/`upnp-*` 五个 key 未挂钩（无整数数据源）、`getcounter` 额外兼容 `{"HashCode":N}`。
+   ✅ **第 163 步**：`MeshApiController` 三方法（`/api/mesh/{nodes,del,connect}`）+ `TunnelDecenter`（decenter `"tunnel"`，
+   `TunnelRouteLevelInfo` 9 成员，payload 向量 57→58 行）+ `mesh_history` 持久化 + `AddHistory` 的 P2P/`"mesh"` 过滤；
+   冒烟 `artifacts\s163-mesh.ps1` → `MESH163-OK`；★ 偏差：**`TransportMesh`（`TunnelType.Mesh` 节点中继）未移植**
+   → `connect` 只解析+报错（不做假连接）。
 ⑥ ~~发现中继地址映射 `maps` 实际为空~~ ✅ 第 155 步已完成
    （`discovery_maps_from_lans` = C# `BuildMaps` + `prepare_address_maps` = C# `PrepareAddressMaps`，已传进 `DiscoveryRelay::start`）。
 （`linker.discovery` 协议层与 socket 层 + `maps` / `linker.nat` 四件套 / `CountryTransfer` / `rapp` / `logger` / `SetMaps` / `Access` 权限位 / 服务端节点属性均已对齐，见上表。）

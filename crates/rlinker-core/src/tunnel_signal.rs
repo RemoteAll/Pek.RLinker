@@ -383,6 +383,97 @@ impl TunnelMeshInfo {
     }
 }
 
+/// 对应 C# `linker.messenger.tunnel.TunnelRouteLevelInfo`（`TunnelRouteLevelInfoFormatter`，9 成员）——
+/// decenter `"tunnel"`（`TunnelDecenter.GetData/AddData`）的载荷；`MeshNodeTransfer.GetNodes` 读其中的 `Mesh`。
+#[derive(Clone, Debug, PartialEq)]
+pub struct TunnelRouteLevelInfo {
+    pub machine_id: String,
+    pub route_level: i32,
+    pub route_level_plus: i32,
+    pub need_reboot: bool,
+    pub port_map_wan: i32,
+    pub port_map_lan: i32,
+    pub net: crate::net_info::TunnelNetInfo,
+    pub in_ip: IpAddr,
+    pub mesh: TunnelMeshInfo,
+}
+
+impl Default for TunnelRouteLevelInfo {
+    fn default() -> Self {
+        Self {
+            machine_id: String::new(),
+            route_level: 0,
+            route_level_plus: 0,
+            need_reboot: false,
+            port_map_wan: 0,
+            port_map_lan: 0,
+            net: crate::net_info::TunnelNetInfo::default(),
+            in_ip: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            mesh: TunnelMeshInfo::default(),
+        }
+    }
+}
+
+impl TunnelRouteLevelInfo {
+    /// 对应 `TunnelRouteLevelInfoFormatter.Serialize`（成员数 9，`TunnelSerializer.cs:193`）。
+    pub fn serialize_into(&self, w: &mut MpWriter) {
+        w.object_header(Some(9));
+        w.string(Some(&self.machine_id));
+        w.i32(self.route_level);
+        w.i32(self.route_level_plus);
+        w.boolean(self.need_reboot);
+        w.i32(self.port_map_wan);
+        w.i32(self.port_map_lan);
+        self.net.serialize_into(w);
+        write_ip_address(w, &self.in_ip);
+        self.mesh.serialize_into(w);
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = MpWriter::new();
+        self.serialize_into(&mut w);
+        w.into_vec()
+    }
+
+    /// 对应 `TunnelRouteLevelInfoFormatter.Deserialize`（`count > 7` 才读 `InIp`、`count > 8` 才读 `Mesh`）。
+    pub fn deserialize_from(r: &mut MpReader) -> Result<Option<Self>, String> {
+        let Some(count) = r.object_header()? else {
+            return Ok(None);
+        };
+        let machine_id = r.string()?.unwrap_or_default();
+        let route_level = r.i32()?;
+        let route_level_plus = r.i32()?;
+        let need_reboot = r.boolean()?;
+        let port_map_wan = r.i32()?;
+        let port_map_lan = r.i32()?;
+        let net = crate::net_info::TunnelNetInfo::deserialize_from(r)?.unwrap_or_default();
+        let mut in_ip = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+        if count > 7 {
+            in_ip = read_ip_address(r)?.unwrap_or(in_ip);
+        }
+        let mut mesh = TunnelMeshInfo::default();
+        if count > 8 {
+            mesh = TunnelMeshInfo::deserialize_from(r)?.unwrap_or_default();
+        }
+        Ok(Some(Self {
+            machine_id,
+            route_level,
+            route_level_plus,
+            need_reboot,
+            port_map_wan,
+            port_map_lan,
+            net,
+            in_ip,
+            mesh,
+        }))
+    }
+
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = MpReader::new(data);
+        Self::deserialize_from(&mut r)
+    }
+}
+
 /// 对应 C# `linker.messenger.tunnel.TunnelSetRouteLevelInfo`（`2011 RouteLevel` 的载荷，6 成员）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TunnelSetRouteLevelInfo {

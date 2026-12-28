@@ -41,6 +41,45 @@ impl TunnelNetInfo {
     pub fn args_net_json(&self) -> String {
         args_net_json(self.lat, self.lon, &self.city)
     }
+
+    /// C# `TunnelNetInfoFormatter`（`TunnelSerializer.cs:345`，object header 6）：
+    /// `CountryCode` / `City` / `Lat` / `Lon` / `Isp` / `Nat`。
+    pub fn serialize_into(&self, w: &mut crate::memorypack::MpWriter) {
+        w.object_header(Some(6));
+        w.string(Some(&self.country_code));
+        w.string(Some(&self.city));
+        w.f64(self.lat);
+        w.f64(self.lon);
+        w.string(Some(&self.isp));
+        w.string(Some(&self.nat));
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut w = crate::memorypack::MpWriter::new();
+        self.serialize_into(&mut w);
+        w.into_vec()
+    }
+
+    pub fn deserialize_from(
+        r: &mut crate::memorypack::MpReader,
+    ) -> Result<Option<Self>, String> {
+        let Some(_count) = r.object_header()? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            country_code: r.string()?.unwrap_or_default(),
+            city: r.string()?.unwrap_or_default(),
+            lat: r.f64()?,
+            lon: r.f64()?,
+            isp: r.string()?.unwrap_or_default(),
+            nat: r.string()?.unwrap_or_default(),
+        }))
+    }
+
+    pub fn deserialize(data: &[u8]) -> Result<Option<Self>, String> {
+        let mut r = crate::memorypack::MpReader::new(data);
+        Self::deserialize_from(&mut r)
+    }
 }
 
 /// 对应 C# `SignInArgsNetInfo`（`SignInArgsNet.cs`：`Lat` / `Lon` / `City`）。
@@ -63,7 +102,8 @@ fn num_text(v: f64) -> String {
 }
 
 /// STJ 的字符串转义（只做必须的几位：`\` `"` 与三个控制字符；城市名里不会有别的）。
-fn escape_json(s: &str) -> String {
+/// JSON 字符串转义（`net_info` / `mesh_signal` 共用）。
+pub fn escape_json(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {

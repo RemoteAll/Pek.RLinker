@@ -19,7 +19,7 @@ use rlinker_core::tunnel_signal::{
     info_forward_request, info_request, ip_strings_payload, kvp_port_del_payload,
     kvp_port_mapping_payload, response_frame, success_forward_request, success_request, IpEndPoint,
     PortMappingInfo, TunnelInterfaceInfo, TunnelLocalNetworkInfo, TunnelMeshInfo,
-    TunnelSetRouteLevelInfo, TunnelTransportInfo, TunnelTransportItemInfo,
+    TunnelRouteLevelInfo, TunnelSetRouteLevelInfo, TunnelTransportInfo, TunnelTransportItemInfo,
     TunnelTransportItemSetInfo, TunnelTransportWanPortInfo, TunnelWanPortProtocolInfo,
     ADDRS_DEFAULT, ADDRS_IPV4, DEVICE_TYPE_UPNP, HELPER_TRUE, PROTOCOL_TYPE_TCP,
     PROTOCOL_TYPE_UDP, TUNNEL_TYPE_P2P, TUNNEL_TYPE_RELAY,
@@ -396,9 +396,32 @@ fn main() {
             port_map_wan: 1,
             port_map_lan: 3,
             in_ip: ip("192.168.1.10"),
-            mesh: Some(Box::new(mesh)),
+            mesh: Some(Box::new(mesh.clone())),
         };
         emit("payload.tunnel.set_route_level", &set_route.serialize());
+        // 第 163 步：decenter "tunnel" 的载荷（`TunnelRouteLevelInfo`，9 成员；C# `TunnelDecenter.GetData`）
+        let route_level_info = TunnelRouteLevelInfo {
+            machine_id: "A".to_string(),
+            route_level: 2,
+            route_level_plus: 1,
+            need_reboot: false,
+            port_map_wan: 3,
+            port_map_lan: 1,
+            net: rlinker_core::net_info::TunnelNetInfo {
+                country_code: "CN".to_string(),
+                city: "SH".to_string(),
+                lat: 31.2,
+                lon: 121.4,
+                isp: "CT".to_string(),
+                nat: "Cone/PP/IPV4-1".to_string(),
+            },
+            in_ip: ip("192.168.1.10"),
+            mesh: mesh.clone(),
+        };
+        emit(
+            "payload.tunnel.route_level_info",
+            &route_level_info.serialize(),
+        );
         let iface = TunnelInterfaceInfo {
             name: "eth0".to_string(),
             desc: "Intel".to_string(),

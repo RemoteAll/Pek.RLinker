@@ -176,6 +176,9 @@ pub struct AgentConfig {
     /// C# `ApiClientInfo.ApiPassword`（`ApiStore.SetApiPassword`；空 = 未设置）。
     #[serde(default)]
     pub api_password: String,
+    /// 第 163 步：C# `RunningConfig.Data.MeshHistory.History`（`MeshStore.AddHistory/RemoveHistorys` 的持久化面）。
+    #[serde(default)]
+    pub mesh_history: Vec<String>,
     /// 第 159 步：C# `ConfigCommonInfo.Install`（`ConfigApiController.Install` 跑过一次就置 `true`，
     /// 之后再来 `Install` 直接返回 true、不覆盖已装好的配置）。
     #[serde(default)]
@@ -2904,8 +2907,9 @@ impl AppState {
             rx_bytes: rx_bytes.clone(),
         };
         self.connections.lock().unwrap().push(info.clone());
-        // C# `MeshNodeTransfer.OnConnected`：把连上的对端机 ID 记进 mesh 历史
-        {
+        // C# `MeshNodeTransfer.OnConnected` → `MeshStore.AddHistory(connection)`：
+        // `connection == null || connection.Type != TunnelType.P2P || connection.TransactionId == "mesh"` → 不记
+        if conn.type_ == 0 && conn.transaction_id != "mesh" {
             let mut h = self.mesh_history.lock().unwrap();
             if !h.iter().any(|x| x == &peer) {
                 h.push(peer.clone());
@@ -7806,26 +7810,167 @@ where
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
 
-    // ---- /api/mesh/*（C# `MeshMessengerIds` 3107/3108 的发起侧）----
-    if method == "GET" && path == "/api/mesh/nodes" {
+    // ---- /api/mesh/*（第 163 步：C# `MeshApiController` 的 GetNodes / DelNodes / Connect）----
+    if (method == "GET" || method == "POST") && path == "/api/mesh/nodes" {
         if !authorized(&headers, query, &state.token) {
             return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
         }
-        let target = query_param(query, "machine_id").unwrap_or_default();
+        // C# `GetNodes(param.Content)`：`param.Content` = 目标机 ID（问谁要节点历史）
+        // （GET 用 `?machine_id=&node_id=`，POST 收 `{"MachineId":..,"NodeId":..}` 或裸机 ID 文本）
+        let (target, node_id) = if method == "GET" {
+            (
+                query_param(query, "machine_id").unwrap_or_default(),
+                query_param(query, "node_id").unwrap_or_default(),
+            )
+        } else {
+            let raw = body.trim();
+            if raw.starts_with('{') {
+                let v: serde_json::Value =
+                    serde_json::from_str(raw).unwrap_or(serde_json::Value::Null);
+                (
+                    v.get("MachineId")
+                        .or_else(|| v.get("machine_id"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    v.get("NodeId")
+                        .or_else(|| v.get("node_id"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            } else {
+                (raw.trim_matches('"').to_string(), String::new())
+            }
+        };
         let my_id = state.config.lock().unwrap().machine_id.clone();
-        let list: Vec<String> = if target.is_empty() || target == my_id {
-            state.mesh_history.lock().unwrap().clone()
+        // C# `meshStore.MeshHistory.History`
+        let history = state.mesh_history.lock().unwrap().clone();
+        // C# `GetRemoteNodes(machineId)`：`3108 NodesForward` → 对端回它的 `MeshHistory.History`
+        let remote: Vec<String> = if target.is_empty() || target == my_id {
+            history.clone()
         } else {
             match state.get_transfer() {
                 Some(t) => t.signal.mesh_nodes_forward(&target).await,
-                None => {
-                    return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#)
-                        .await
-                }
+                // 未登录信令：拿不到远端历史 → 交集为空（C# 传输出错也是回 `[]`）
+                None => Vec::new(),
             }
         };
-        let resp = serde_json::json!({"ok": true, "list": list});
-        return respond_json(&mut stream, 200, &resp.to_string()).await;
+        // C# `signInClientTransfer.GetOfflines(History)`
+        let offlines: Vec<String> = match state.get_transfer() {
+            Some(t) => t.signal.signin_offlines(&history).await,
+            None => Vec::new(),
+        };
+        // C#：`History.Intersect(remoteNodes).Except(offlines)`（Intersect 保留第一序列顺序并去重）
+        let mut nodes: Vec<String> = Vec::new();
+        for h in &history {
+            if remote.iter().any(|r| r == h)
+                && !offlines.iter().any(|o| o == h)
+                && !nodes.iter().any(|n| n == h)
+            {
+                nodes.push(h.clone());
+            }
+        }
+        // C# `Join(tunnelDecenter.Config, n => n, tc => tc.MachineId, ...)`（内连接，未同步到的会丢）
+        let list: Vec<rlinker_core::mesh_signal::MeshNodeInfo> = {
+            let g = state.tunnel_direct.lock().unwrap();
+            nodes
+                .iter()
+                .filter_map(|n| {
+                    g.peer_mesh.get(n).map(|m| rlinker_core::mesh_signal::MeshNodeInfo {
+                        node_id: n.clone(),
+                        node_name: m.machine_name.clone(),
+                        enabled: m.enabled,
+                        bandwidth: m.bandwidth,
+                    })
+                })
+                .collect()
+        };
+        let ordered = rlinker_core::mesh_signal::mesh_nodes_order(list, &node_id);
+        let json: Vec<serde_json::Value> = ordered
+            .iter()
+            .map(rlinker_core::mesh_signal::mesh_node_info_json)
+            .collect();
+        return respond_json(&mut stream, 200, &serde_json::Value::Array(json).to_string()).await;
+    }
+    if method == "POST" && path == "/api/mesh/del" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        // C# `DelNodes(param)`：`meshHistoryTransfer.RemoveNodes(param.Content.DeJson<List<string>>())`
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let ids: Vec<String> = v
+            .as_array()
+            .or_else(|| {
+                v.get("list")
+                    .or_else(|| v.get("List"))
+                    .and_then(|x| x.as_array())
+            })
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .map(|s| s.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let removed = {
+            let mut h = state.mesh_history.lock().unwrap();
+            let before = h.len();
+            h.retain(|x| !ids.iter().any(|i| i == x));
+            before - h.len()
+        };
+        if removed > 0 {
+            flush_subsystems(&state);
+        }
+        log::info!("mesh DelNodes：删除 {removed} 条历史（请求 {} 个）", ids.len());
+        // C# 恒 `return true`
+        return respond_json(&mut stream, 200, "true").await;
+    }
+    if method == "POST" && path == "/api/mesh/connect" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let info = rlinker_core::mesh_signal::MeshConnectInfo::from_json(&v);
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        // C# `MeshApiController.Connect`：
+        //   `info.Configures["flag"]="mesh"; info.Configures["mesh"]=new MeshInfo{NodeId}.ToJson();`
+        //   `_ = tunnelTransfer.ConnectAsync(ToMachineId, TransactionId, Configures, tunnelTypes:[TunnelType.Mesh]);`
+        // 本实现缺 `TransportMesh`（`TransportMesh.cs` + `MeshSwapTransfer` 节点中继）→ 不做假连接，直接报错
+        log::warn!(
+            "mesh Connect 未执行：TransportMesh（节点中继，TunnelType.Mesh）未移植（to={} txn={} node={} key={} configure={:?}）",
+            info.to_machine_id,
+            info.transaction_id,
+            info.node_id,
+            info.mesh_key(&my_id),
+            info.configures()
+        );
+        return respond_json(
+            &mut stream,
+            200,
+            r#"{"ok":false,"error":"TransportMesh (TunnelType.Mesh) not implemented"}"#,
+        )
+        .await;
     }
 
     // ---- /api/plan/*（C# `PlanMessengerIds` 3201~3206 的发起侧 + 本机计划任务表）----
@@ -10610,6 +10755,8 @@ pub fn load_subsystems(state: &AppState) {
     } else {
         Some(c.api_password.clone())
     };
+    // 第 163 步：C# `meshStore.MeshHistory.History`（`RunningConfig.Data.MeshHistory`）
+    *state.mesh_history.lock().unwrap() = c.mesh_history.clone();
     // C# `FirewallTransfer` 起手就把规则灌进引擎（`linkerFirewall.BuildRules` + `SetState`）
     firewall_rebuild_rules(state);
     log::info!(
@@ -10643,6 +10790,8 @@ pub fn flush_subsystems(state: &AppState) -> bool {
         .unwrap()
         .clone()
         .unwrap_or_default();
+    // 第 163 步：mesh 历史（`MeshStore.RemoveHistorys` 后靠它落盘）
+    let mesh_history = state.mesh_history.lock().unwrap().clone();
 
     let snapshot = {
         let mut c = state.config.lock().unwrap();
@@ -10656,6 +10805,7 @@ pub fn flush_subsystems(state: &AppState) -> bool {
             && c.access_full == access_full
             && c.access_bits == access_bits
             && c.api_password == api_password
+            && c.mesh_history == mesh_history
         {
             return false;
         }
@@ -10669,6 +10819,7 @@ pub fn flush_subsystems(state: &AppState) -> bool {
         c.access_full = access_full;
         c.access_bits = access_bits;
         c.api_password = api_password;
+        c.mesh_history = mesh_history;
         c.clone()
     };
     match save_agent_config(&snapshot) {
