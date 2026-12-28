@@ -685,11 +685,13 @@ async fn main() -> anyhow::Result<()> {
     });
     // 虚拟网卡收包任务（TuntapProxy 的 ip_sink → 写设备 / 网对网转发）
     state.spawn_vnet_rx();
-    // 第 151 步：C# `logger\Entry.cs` 的 `UseLoggerClient` —— 没有 `AccessValue.LoggerLevel` 权限 → 级别强制 WARNING + 落盘
-    web::apply_logger_access_guard(&state);
     // 第 156 步：子系统配置统一落盘 —— 启动时从 `rlinker-agent.config.json` 灌回运行时
     // （C# 各 `*ClientStore` 构造时 `FindAll()` / `config.Data.Client.X`），之后 5s 变化即写盘
     web::load_subsystems(&state);
+    // 第 167 步：C# `logger\Entry.cs` 的 `UseLoggerClient` —— 没有 `AccessValue.LoggerLevel` 权限 → 级别强制 WARNING + 落盘
+    // ★ 必须在 `load_subsystems` **之后**：权限位（`access_full`/`access_bits`）是那里才灌进运行时的，
+    //   放前面会让启动时看到的还是默认 `access_full=true`，永远不降级（第 167 步实测发现）。
+    web::apply_logger_access_guard(&state);
     web::spawn_subsystem_persist(state.clone());
     // 客户端自动升级定时任务（登录成功后才会真正去查：任务内部看 `connected`）
     state.auto_upgrade.spawn(state.clone());
@@ -903,7 +905,11 @@ async fn main() -> anyhow::Result<()> {
         let id = config.machine_id.clone();
         if !id.is_empty() {
             transfer.set_machine_id(&id);
-            *state.config.lock().unwrap() = config.clone();
+            // ★ 第 167 步修：**只写 machine_id**，不能拿 `parse_args` 那份快照整份覆盖 `state.config`
+            //   （C# 也只是 `signInClientStore.SetId(...)`）——整份覆盖会把启动后写进 `state.config` 的东西
+            //   （`apply_logger_access_guard` 的无权限降级 `log_level`、`load_subsystems` 灌回的段落…）冲回旧值；
+            //   实测：无 `LoggerLevel` 权限时守卫已把 `log_level` 置 2 并落盘，登录成功后这里又被写回 -1。
+            state.config.lock().unwrap().machine_id = id.clone();
             state.updater.set_machine_id(&id);
             // 首次（或清空后）由服务端分配的 ID → 落盘，重启后保持不变（C# 写 client.json）
             if let Err(e) = web::save_agent_config(&state.config.lock().unwrap().clone()) {
