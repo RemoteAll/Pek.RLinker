@@ -12161,6 +12161,9 @@ mod tests {
         assert!(js.contains("fromCodePoint(0x1F1E6"), "国家旗用 emoji 国旗");
         assert!(js.contains("csl-upnp") && js.contains("upnp-w") && js.contains("upnp-d"));
         assert!(js.contains("/api/decenter/getcounter"), "UPnP 计数来自 decenter getcounter");
+        // 第 181 步：设备列表行白名单徽标（= C# `wlist/Device.vue` 的 `hook_wlist`：不限 / 禁止 / 限速 N Mbps）
+        assert!(js.contains("_wlist") && js.contains("csl-wl"));
+        assert!(js.contains("中继不限") && js.contains("中继禁止") && js.contains("中继限速"));
         // `/api/status` 要吐 `tunnel_infos`（含本机 + 对端）且带 C# 字段名
         let src = include_str!("web.rs");
         assert!(src.contains("\"tunnel_infos\": tunnel_infos"));

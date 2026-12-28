@@ -150,6 +150,8 @@
 
 | 面板「网络」列补国旗 + UPnP 计数（第 180 步） | `app.js` `loadStatus` 多取 `POST /api/decenter/getcounter {0}` → `statusData._counter[mid][key]`；网络列：国家旗用 **emoji 国旗**（`CountryCode` → `String.fromCodePoint(0x1F1E6+…)`，离线替 C# unpkg flag-icons）、网关层级后加 UPnP 计数 `l-r`（`upnp-w/d/l/r`，`w>0&&d>0` 绿 / 任一 >0 黄 / 否则灰，悬停 4 行 ✅/❌ = C# `Tunnel.vue` 的 `hook_counter`）；`.csl-upnp` 样式；资产 v18；`panel_network_column_matches_csharp_tunnel_vue` 补断言 → agent **36**（不变）；★ 仍缺：ISP 图标、设备列表白名单徽标（C# `hook_wlist`）、同步目标机穿梭框、`Servers[]` 数组形态 |
 
+| 设备列表白名单徽标（第 181 步） | 对齐 C# `wlist/wlist.js` + `Device.vue` 的 `hook_wlist`：`loadStatus` 调 `POST /api/wlist/list {Key:'Relay', Value:[同组机器ID]}` → `statusData._wlist`；「显示项」列加一行徽标 `中继禁止`（<0，红）/ `中继不限`（==0，绿）/ `中继限速 N Mbps`（>0，绿），无条目不显示；`.csl-wl` 样式；资产 v19；`panel_network_column_matches_csharp_tunnel_vue` 补断言 → agent **36**（不变）；★ 仍缺：ISP 图标、同步目标机穿梭框、`Servers[]` 数组形态 |
+
 ## 常用命令
 
 ```powershell

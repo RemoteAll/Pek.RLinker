@@ -452,6 +452,15 @@ async function loadStatus(silent) {
     statusData._vnet = vn || {};
     statusData._socks5 = (sk && sk.List) ? sk.List : {};
     statusData._fwd = (fw && fw.list) ? fw.list : [];
+    // 第 181 步：C# `wlist.js` 的 `wlistList({Key:'Relay', Value: 同组机器ID[]})` → `hook_wlist`（中继白名单）
+    let wl = null;
+    if (_listCache.length) {
+      wl = await api('/api/wlist/list', {
+        method: 'POST',
+        body: JSON.stringify({ Key: 'Relay', Value: _listCache.map(x => x.machine_id) }),
+      }).catch(() => null);
+    }
+    statusData._wlist = (wl && !wl.ok) ? wl : {};
     renderHeader();
     if (curPanel === 'overview') renderOverview();
     if (curPanel === 'connect') renderConnect();
@@ -585,8 +594,20 @@ function renderOverview() {
       const skCell = `<div class="csl-cell" title="点击配置 SOCKS5 代理转发" onclick="openDevice('${idq}','socks5')">${skInner}</div>`;
       // 显示项（点击 → 端口转发弹窗）
       const fcount = me ? myFwd : (pi ? (pi.forwards || 0) : 0);
+      // 第 181 步：C# `wlist/Device.vue` 的 `hook_wlist`（`list['m_'+MachineId]` → 第一个值：<0 禁止 / ==0 不限 / >0 限速）
+      const wlGroup = (s._wlist || {})['m_' + n.machine_id] || null;
+      let wlTxt = '', wlCls = '';
+      if (wlGroup) {
+        const vals = Object.keys(wlGroup).map(k => wlGroup[k]);
+        const v = vals.length ? Number(vals[0]) : 0;
+        if (v < 0) { wlTxt = '中继禁止'; wlCls = ' bad'; }
+        else if (v === 0) { wlTxt = '中继不限'; wlCls = ' ok'; }
+        else { wlTxt = '中继限速 ' + v + 'Mbps'; wlCls = ' ok'; }
+      }
       const fwdCell = `<div class="csl-cell" title="点击进入端口转发" onclick="openDevice('${idq}','forward')">`
-        + `<div class="csl-sub">端口转发(${fcount})</div><div class="csl-sub">内网穿透(—)</div></div>`;
+        + `<div class="csl-sub">端口转发(${fcount})</div><div class="csl-sub">内网穿透(—)</div>`
+        + (wlTxt ? `<div class="csl-wl${wlCls}" title="中继白名单（C# hook_wlist）：${esc(wlTxt)}">${esc(wlTxt)}</div>` : '')
+        + '</div>';
       const ops = `<button class="csl-op" onclick="toggleOpMenu(event,'${idq}')">操作 ▾</button>`;
       html += `<tr><td>${devCell}</td><td>${verCell}</td><td>${netCell}</td><td>${ipCell}</td><td>${skCell}</td><td>${fwdCell}</td><td style="text-align:right">${ops}</td></tr>`;
     }
