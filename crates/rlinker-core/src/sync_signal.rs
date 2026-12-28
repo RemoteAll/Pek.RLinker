@@ -59,12 +59,142 @@ impl SyncInfo {
     }
 }
 
+/// C# 已注册的 `ISync` 名字（`SyncTreansfer.GetNames()` 会把它们全部列出来）：
+/// `ActionStatic`（`ActionSync`）/`Firewall`（`FirewallSync`）/`RelayDefault`（`RelaySyncDefault`）/
+/// `SignInServer`/`SignInSuperKey`/`SignInUserId`/`GroupSecretKey`（`SignInSync*.cs`）/
+/// `UpdaterSecretKey`（`UpdaterConfigSyncSecretKey`）/`TunnelTransports`（`TunnelSyncTransports`）。
+pub const SYNC_NAMES: [&str; 9] = [
+    "ActionStatic",
+    "Firewall",
+    "RelayDefault",
+    "SignInServer",
+    "SignInSuperKey",
+    "SignInUserId",
+    "GroupSecretKey",
+    "UpdaterSecretKey",
+    "TunnelTransports",
+];
+
+/// MemoryPack `string`（`ActionStatic` / `SignInUserId` / `GroupSecretKey` 的载荷）。
+pub fn string_payload(s: &str) -> Vec<u8> {
+    let mut w = MpWriter::new();
+    w.string(Some(s));
+    w.into_vec()
+}
+
+pub fn parse_string_payload(data: &[u8]) -> Result<String, String> {
+    let mut r = MpReader::new(data);
+    Ok(r.string()?.unwrap_or_default())
+}
+
+/// MemoryPack `ValueTuple<string, string>`（`SignInServer` 的载荷：`Host` / `Host1`）。
+/// MemoryPack 的 ValueTuple 没有对象头，直接写两个成员。
+pub fn pair_string_payload(a: &str, b: &str) -> Vec<u8> {
+    let mut w = MpWriter::new();
+    w.string(Some(a));
+    w.string(Some(b));
+    w.into_vec()
+}
+
+pub fn parse_pair_string_payload(data: &[u8]) -> Result<(String, String), String> {
+    let mut r = MpReader::new(data);
+    Ok((
+        r.string()?.unwrap_or_default(),
+        r.string()?.unwrap_or_default(),
+    ))
+}
+
+/// C# `UpdaterSyncInfo`（1 成员：`Sync2Server`）——`UpdaterSecretKey` 的载荷。
+pub fn updater_sync_info_payload(sync2_server: bool) -> Vec<u8> {
+    let mut w = MpWriter::new();
+    w.object_header(Some(1));
+    w.boolean(sync2_server);
+    w.into_vec()
+}
+
+pub fn parse_updater_sync_info_payload(data: &[u8]) -> Result<bool, String> {
+    let mut r = MpReader::new(data);
+    if r.object_header()?.is_none() {
+        return Ok(false);
+    }
+    r.boolean()
+}
+
+/// C# `List<FirewallRuleInfo>`（`FirewallSync` 的载荷：只含 `Checked == true` 的规则）。
+pub fn firewall_rules_payload(
+    rules: &[crate::firewall_signal::FirewallRuleInfo],
+) -> Vec<u8> {
+    let mut w = MpWriter::new();
+    w.collection_header(Some(rules.len()));
+    for r in rules {
+        r.serialize_into(&mut w);
+    }
+    w.into_vec()
+}
+
+pub fn parse_firewall_rules_payload(
+    data: &[u8],
+) -> Result<Vec<crate::firewall_signal::FirewallRuleInfo>, String> {
+    let mut r = MpReader::new(data);
+    let mut out = Vec::new();
+    if let Some(n) = r.collection_header()? {
+        out.reserve(n);
+        for _ in 0..n {
+            match crate::firewall_signal::FirewallRuleInfo::deserialize_from(&mut r)? {
+                Some(v) => out.push(v),
+                None => return Err("防火墙规则元素为 null".to_string()),
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn hex(b: &[u8]) -> String {
         b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// 第 177 步：新增的 `ISync` 载荷（string / ValueTuple / UpdaterSyncInfo / List<FirewallRuleInfo>）。
+    #[test]
+    fn sync_payloads_roundtrip() {
+        // string：空串是 i32(0)
+        assert_eq!(hex(&string_payload("")), "00000000");
+        let s = "snltty-action";
+        assert_eq!(parse_string_payload(&string_payload(s)).unwrap(), s);
+        // ValueTuple<string,string>
+        let p = pair_string_payload("h1", "h2");
+        assert_eq!(
+            parse_pair_string_payload(&p).unwrap(),
+            ("h1".to_string(), "h2".to_string())
+        );
+        assert_eq!(parse_pair_string_payload(&pair_string_payload("", "")).unwrap(), (String::new(), String::new()));
+        // UpdaterSyncInfo{Sync2Server}
+        let b = updater_sync_info_payload(true);
+        assert_eq!(hex(&b), "0101");
+        assert!(parse_updater_sync_info_payload(&b).unwrap());
+        assert!(!parse_updater_sync_info_payload(&updater_sync_info_payload(false)).unwrap());
+        // List<FirewallRuleInfo>
+        let rule = crate::firewall_signal::FirewallRuleInfo {
+            id: "id1".to_string(),
+            src_id: "*".to_string(),
+            dst_cidr: "10.0.0.0/24".to_string(),
+            dst_port: "80".to_string(),
+            protocol: 1,
+            action: 2,
+            order_by: 3,
+            remark: "r".to_string(),
+            ..Default::default()
+        };
+        let lp = firewall_rules_payload(&[rule.clone()]);
+        let back = parse_firewall_rules_payload(&lp).unwrap();
+        assert_eq!(back, vec![rule]);
+        assert!(parse_firewall_rules_payload(&firewall_rules_payload(&[])).unwrap().is_empty());
+        // 名字表：C# 共 9 个 ISync
+        assert_eq!(SYNC_NAMES.len(), 9);
+        assert!(SYNC_NAMES.contains(&"TunnelTransports") && SYNC_NAMES.contains(&"GroupSecretKey"));
     }
 
     #[test]

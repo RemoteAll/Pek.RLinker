@@ -1674,13 +1674,20 @@ async function loadFirewall() {
   if (cb) cb.checked = (j.State === 0);
   const list = j.List || [];
   if (!list.length) { box.innerHTML = '<div class="empty-state"><div class="empty-icon">🧱</div>暂无规则（启用后默认拒绝全部）</div>'; return; }
-  box.innerHTML = '<table class="svc-table"><tr><th>来源（SrcId）</th><th>目标网段</th><th>目标端口</th><th>协议</th><th>动作</th><th>状态</th><th>备注</th><th style="text-align:right">操作</th></tr>'
-    + list.map(r => `<tr><td class="mono">${esc(r.SrcId || '*')}</td><td class="mono">${esc(r.DstCIDR || '')}</td>`
+  box.innerHTML = '<table class="svc-table"><tr><th>共享</th><th>来源（SrcId）</th><th>目标网段</th><th>目标端口</th><th>协议</th><th>动作</th><th>状态</th><th>备注</th><th style="text-align:right">操作</th></tr>'
+    + list.map(r => `<tr><td><input type="checkbox" ${r.Checked ? 'checked' : ''} style="width:auto" title="勾选 = 随 Firewall 配置同步共享给同组" onchange="fwCheck('${esc(r.Id)}', this.checked)"></td>`
+      + `<td class="mono">${esc(r.SrcId || '*')}</td><td class="mono">${esc(r.DstCIDR || '')}</td>`
       + `<td class="mono">${esc(r.DstPort || '')}</td><td>${esc(fwProtoText(r.Protocol))}</td>`
       + `<td>${r.Action === 1 ? '<span class="badge badge-green">放行</span>' : '<span class="badge badge-gray">拒绝</span>'}</td>`
       + `<td>${r.Disabled ? '停用' : '生效'}</td><td>${esc(r.Remark || '')}</td>`
       + `<td style="text-align:right"><button class="btn btn-danger btn-sm" onclick="fwRemove('${esc(r.Id)}')">删除</button></td></tr>`).join('')
     + '</table>';
+}
+async function fwCheck(id, checked) {
+  // C# `FirewallApiController.Check`（`FirewallCheckInfo{Ids,IsChecked}`）
+  const j = await api('/api/firewall/check', { method: 'POST', body: JSON.stringify({ Ids: [id], IsChecked: !!checked }) });
+  if (j && j.ok) toast(checked ? '已勾选（随 Firewall 同步共享）' : '已取消勾选', 'success');
+  else { toast('勾选失败：' + ((j && j.error) || '未知原因'), 'error'); loadFirewall(); }
 }
 function fwAdd() {
   dialogOpen({
@@ -1783,6 +1790,14 @@ function renderSys() {
       <input id="ac-target" type="text" placeholder="机器 ID（留空=本机）" style="max-width:180px">
       <button class="btn btn-ghost btn-sm" onclick="acLoadStat()">读取</button>
     </div>
+  </div>
+  <div class="card" style="margin-top:16px">
+    <div class="section-title">配置同步（/api/sync/*；C# SyncTreansfer · 9 个 ISync）</div>
+    <div class="toolbar">
+      <button class="btn btn-ghost btn-sm" onclick="loadSysSync()">刷新</button>
+      <button class="btn btn-primary btn-sm" onclick="sysSyncSend()">同步所选到同组（2510）</button>
+    </div>
+    <div id="ac-sync" class="muted">加载中…</div>
   </div>`;
 }
 async function loadSys() {
@@ -1790,6 +1805,29 @@ async function loadSys() {
   await loadSysUpdater();
   await loadSysAccess();
   await loadSysAction();
+  await loadSysSync();
+}
+/* ---- 配置同步 ---- */
+async function loadSysSync() {
+  const box = $('ac-sync'); if (!box) return;
+  const j = await api('/api/sync/names');
+  if (!j || j.ok === false) {
+    box.innerHTML = '<div class="muted">读取失败：' + esc((j && j.error) || '未知原因') + '</div>';
+    return;
+  }
+  const names = j.list || [];
+  box.innerHTML = '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:4px 12px">'
+    + names.map((n, i) => `<label style="display:flex;gap:6px;align-items:center;font-size:12px;cursor:pointer">`
+      + `<input type="checkbox" class="ac-syncname" value="${esc(n)}" ${i === names.length - 1 ? 'checked' : ''} style="width:auto">`
+      + `<span>${esc(n)}</span></label>`).join('')
+    + '</div><div class="muted" style="margin-top:6px">勾选的项会把「本机」的值发给同组其它在线端（对端收到后立即落地，见 C# ISync.SetData）</div>';
+}
+async function sysSyncSend() {
+  const names = [...document.querySelectorAll('#ac-sync .ac-syncname')].filter(el => el.checked).map(el => el.value);
+  if (!names.length) { toast('请先勾选要同步的项', 'error'); return; }
+  const j = await api('/api/sync/sync', { method: 'POST', body: JSON.stringify({ Names: names, Ids: [] }) });
+  if (j && j.ok) toast('已发送：' + (j.sent || []).join(', '), 'success');
+  else toast('发送失败：' + ((j && j.error) || '尚未连接信令'), 'error');
 }
 /* ---- 更新 ---- */
 async function loadSysUpdater() {

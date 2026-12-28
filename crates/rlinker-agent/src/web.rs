@@ -7762,8 +7762,11 @@ where
         if !authorized(&headers, query, &state.token) {
             return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
         }
-        // 已注册的 `ISync`（目前只有 `TunnelTransports`，对齐 C# `TunnelSyncTransports`）
-        let resp = serde_json::json!({"ok": true, "list": ["TunnelTransports"]});
+        // 已注册的 `ISync`（第 177 步：C# `SyncTreansfer.GetNames()` 列出的 9 个，见 `core::sync_signal::SYNC_NAMES`）
+        let resp = serde_json::json!({
+            "ok": true,
+            "list": rlinker_core::sync_signal::SYNC_NAMES,
+        });
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
     if method == "POST" && path == "/api/sync/sync" {
@@ -7808,11 +7811,10 @@ where
         };
         let mut sent = Vec::new();
         for name in &names {
-            if name != "TunnelTransports" {
+            let Some(data) = sync_data_of(&state, name) else {
                 log::warn!("配置同步 Sync：忽略未注册的同步项 {name}");
                 continue;
-            }
-            let data = crate::tunnel_direct::sync_transports_data(&state.tunnel_direct.lock().unwrap());
+            };
             let info = rlinker_core::sync_signal::SyncInfo {
                 name: name.clone(),
                 data,
@@ -8468,7 +8470,23 @@ where
                 None => rlinker_core::firewall_signal::FirewallListInfo::default(),
             }
         };
-        let resp = firewall_list_json(&list);
+        let mut resp = firewall_list_json(&list);
+        // 第 177 步：C# `FirewallRuleInfo.Checked`（只在本地存储，不上线）→ 面板勾选框 + `FirewallSync` 只发勾选的
+        {
+            let checked = state.firewall_checked.lock().unwrap();
+            if let Some(arr) = resp.get_mut("List").and_then(|x| x.as_array_mut()) {
+                for it in arr.iter_mut() {
+                    let id = it
+                        .get("Id")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if let Some(o) = it.as_object_mut() {
+                        o.insert("Checked".to_string(), serde_json::json!(checked.contains(&id)));
+                    }
+                }
+            }
+        }
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
     if method == "POST" && path == "/api/firewall/add" {
@@ -9647,6 +9665,233 @@ fn tunnel_route_info_json(
             "MachineName": i.mesh.machine_name,
         },
     })
+}
+
+/// 第 177 步：C# 各 `ISync.SetData()`（收到同组配置同步后在本地落地）——
+/// 成功返回一句中文说明（供日志），解析失败返回错误。未注册的同步项不算错误。
+///
+/// C# 依据（逐个 1:1）：
+/// - `ActionSync.SetData` → `SetActionStaticArg(string)`；
+/// - `FirewallSync.SetData` → 传来规则 `Id = ""` 后 `Add(list)`，再 `Remove(本地原有全部 Id)`；
+/// - `RelaySyncDefault.SetData` → `SetDefaultNodeId/SetDefaultProtocol`；
+/// - `SignInSyncServer.SetData` → `SetHost(host, host1)`；
+/// - `SignInSyncSecretKey.SetData` → `SetSuper(key, password)`；
+/// - `SignInSyncUserId.SetData` → `SetUserId(string)`；
+/// - `SignInSyncGroupSecretKey.SetData` → `SetGroupPassword(string)`；
+/// - `UpdaterConfigSyncSecretKey.SetData` → `SetSync2Server(bool)`；
+/// - `TunnelSyncTransports.SetData` → 传输项表（第 78 步已接）。
+pub async fn apply_sync_set_data(
+    state: &Arc<AppState>,
+    name: &str,
+    data: &[u8],
+) -> Result<String, String> {
+    use rlinker_core::sync_signal as ss;
+    let save = |state: &Arc<AppState>, f: &dyn Fn(&mut AgentConfig)| -> Result<(), String> {
+        let snap = {
+            let mut c = state.config.lock().unwrap();
+            f(&mut c);
+            c.clone()
+        };
+        save_agent_config(&snap)
+            .map(|_| ())
+            .map_err(|e| format!("写配置失败：{e}"))
+    };
+    match name {
+        "TunnelTransports" => {
+            let items = crate::tunnel_direct::parse_transport_items_payload(data);
+            let n = items.len();
+            crate::tunnel_direct::sync_set_transports_data(
+                &mut state.tunnel_direct.lock().unwrap(),
+                data,
+            );
+            Ok(format!("TunnelTransports 已更新 {n} 项"))
+        }
+        "ActionStatic" => {
+            let s = ss::parse_string_payload(data)?;
+            *state.action_arg.lock().unwrap() = s.clone();
+            save(state, &|c| c.action_arg = s.clone())?;
+            Ok(format!("ActionStatic 已更新（{} 字符）", s.chars().count()))
+        }
+        "Firewall" => {
+            let incoming = ss::parse_firewall_rules_payload(data)?;
+            let old_ids: Vec<String> = state
+                .firewall_rules
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| r.id.clone())
+                .collect();
+            let n = incoming.len();
+            for mut rule in incoming {
+                rule.id.clear(); // C#：`rule.Id = string.Empty;` → `Add` 时生成新 Id
+                firewall_add(state, rule);
+            }
+            for id in &old_ids {
+                firewall_remove(state, id);
+            }
+            {
+                let mut c = state.firewall_checked.lock().unwrap();
+                for id in &old_ids {
+                    c.remove(id);
+                }
+            }
+            crate::web::flush_subsystems(state);
+            Ok(format!(
+                "Firewall 已按同组内容替换：新 {n} 条、删旧 {} 条",
+                old_ids.len()
+            ))
+        }
+        "RelayDefault" => {
+            let (key, protocol) = rlinker_core::relay_signal::parse_kv_protocol_payload(data)?;
+            *state.relay_default.lock().unwrap() = (key.clone(), protocol);
+            save(state, &|c| {
+                c.relay_default_node_id = key.clone();
+                c.relay_default_protocol = protocol;
+            })?;
+            Ok(format!(
+                "RelayDefault → node_id={key} protocol={protocol}"
+            ))
+        }
+        "SignInServer" => {
+            let (host, host1) = ss::parse_pair_string_payload(data)?;
+            save(state, &|c| {
+                c.server_host = host.clone();
+                c.server_host1 = host1.clone();
+            })?;
+            // 热应用（与 `/api/config` 的信令地址变更同一条路径）：解析 → 改 signin_ctx / Transfer → resign_in
+            let (cport, bport) = {
+                let c = state.config.lock().unwrap();
+                (c.control_port, c.beacon_port)
+            };
+            let resolved: Result<Vec<std::net::SocketAddr>, String> =
+                match tokio::net::lookup_host((host.as_str(), cport)).await {
+                    Ok(it) => Ok(it.collect()),
+                    Err(e) => Err(e.to_string()),
+                };
+            match resolved {
+                Ok(addrs) => match addrs.first() {
+                    Some(sa) => {
+                        let sa = *sa;
+                        if let Some(ctx) = state.signin_ctx.lock().unwrap().as_mut() {
+                            ctx.control_addr = std::net::SocketAddr::new(sa.ip(), cport);
+                        }
+                        *state.signal_ip.lock().unwrap() = Some(sa.ip());
+                        if let Some(t) = state.transfer.lock().unwrap().as_ref() {
+                            t.set_server(sa.ip(), bport);
+                        }
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            if st.ever_signed_in.load(Ordering::SeqCst) {
+                                match st.resign_in().await {
+                                    Ok(id) => log::info!("配置同步 SignInServer：已热重连（machine_id={id}）"),
+                                    Err(e) => log::warn!(
+                                        "配置同步 SignInServer：重连失败（后台每 10s 自动重试）：{e}"
+                                    ),
+                                }
+                            }
+                        });
+                        Ok(format!("SignInServer → host={host} host1={host1}，已热重连"))
+                    }
+                    None => Ok(format!(
+                        "SignInServer → host={host} host1={host1}（地址解析为空，重登后生效）"
+                    )),
+                },
+                Err(e) => Ok(format!(
+                    "SignInServer → host={host} host1={host1}（地址解析失败 {e}，重登后生效）"
+                )),
+            }
+        }
+        "SignInSuperKey" => {
+            let (k, p) = rlinker_core::white_list::parse_kv_string_string(data)
+                .ok_or_else(|| "SignInSuperKey 载荷解析失败".to_string())?;
+            save(state, &|c| {
+                c.super_key = k.clone();
+                c.super_password = p.clone();
+            })?;
+            Ok(format!(
+                "SignInSuperKey 已更新（super_key {} 字符）",
+                k.chars().count()
+            ))
+        }
+        "SignInUserId" => {
+            let uid = ss::parse_string_payload(data)?;
+            save(state, &|c| c.userid = uid.clone())?;
+            Ok(format!("SignInUserId → {uid}"))
+        }
+        "GroupSecretKey" => {
+            let pwd = ss::parse_string_payload(data)?;
+            save(state, &|c| c.group_password = pwd.clone())?;
+            Ok(format!(
+                "GroupSecretKey 已更新（{} 字符）",
+                pwd.chars().count()
+            ))
+        }
+        "UpdaterSecretKey" => {
+            let b = ss::parse_updater_sync_info_payload(data)?;
+            state.updater.set_sync2_server(b);
+            Ok(format!("UpdaterSecretKey → sync2_server={b}"))
+        }
+        other => Ok(format!(
+            "忽略未注册的同步项 {other}（{} 字节）",
+            data.len()
+        )),
+    }
+}
+
+/// 第 177 步：C# 各 `ISync.GetData()`（`Name` → 载荷），名字见 `core::sync_signal::SYNC_NAMES`。
+/// 未注册的名字返回 `None`。
+pub fn sync_data_of(state: &AppState, name: &str) -> Option<Vec<u8>> {
+    use rlinker_core::sync_signal as ss;
+    match name {
+        // `TunnelSyncTransports`
+        "TunnelTransports" => Some(crate::tunnel_direct::sync_transports_data(
+            &state.tunnel_direct.lock().unwrap(),
+        )),
+        // `ActionSync`：`GetActionStaticArg()`
+        "ActionStatic" => Some(ss::string_payload(&state.action_arg.lock().unwrap())),
+        // `FirewallSync`：`Get().Where(c => c.Checked)`
+        "Firewall" => {
+            let checked = state.firewall_checked.lock().unwrap();
+            let rules = state.firewall_rules.lock().unwrap();
+            let picked: Vec<_> = rules
+                .iter()
+                .filter(|r| checked.contains(&r.id))
+                .cloned()
+                .collect();
+            Some(ss::firewall_rules_payload(&picked))
+        }
+        // `RelaySyncDefault`：`KeyValuePair<string, TunnelProtocolType>(DefaultNodeId, DefaultProtocol)`
+        "RelayDefault" => {
+            let (id, p) = state.relay_default.lock().unwrap().clone();
+            Some(rlinker_core::relay_signal::kv_protocol_payload(&id, p))
+        }
+        // `SignInSyncServer`：`(Server.Host, Server.Host1)`
+        "SignInServer" => {
+            let c = state.config.lock().unwrap();
+            Some(ss::pair_string_payload(&c.server_host, &c.server_host1))
+        }
+        // `SignInSyncSecretKey`：`KeyValuePair<string, string>(SuperKey, SuperPassword)`
+        "SignInSuperKey" => {
+            let c = state.config.lock().unwrap();
+            Some(rlinker_core::white_list::kv_string_string_payload(
+                &c.super_key,
+                &c.super_password,
+            ))
+        }
+        // `SignInSyncUserId`：`Server.UserId`
+        "SignInUserId" => {
+            let c = state.config.lock().unwrap();
+            Some(ss::string_payload(&c.userid))
+        }
+        // `SignInSyncGroupSecretKey`：`Group.Password`
+        "GroupSecretKey" => {
+            let c = state.config.lock().unwrap();
+            Some(ss::string_payload(&c.group_password))
+        }
+        // `UpdaterConfigSyncSecretKey`：`UpdaterSyncInfo{Sync2Server}`
+        "UpdaterSecretKey" => Some(ss::updater_sync_info_payload(state.updater.sync2_server())),
+        _ => None,
+    }
 }
 
 /// `Socks5Info` → JSON（字段名照 C# PascalCase）。
@@ -11897,6 +12142,36 @@ mod tests {
         for k in ["RouteLevelPlus", "NeedReboot", "CountryCode", "\"Nat\"", "MachineName"] {
             assert!(src.contains(k), "字段名要照 C# PascalCase：{k}");
         }
+    }
+
+    /// 第 177 步：配置同步 `ISync` 提供者补齐（9/9）—— 发送侧 `sync_data_of` / 接收侧
+    /// `apply_sync_set_data` 都要覆盖 C# 的 9 个名字；面板有「配置同步」卡与防火墙「共享」勾选。
+    #[test]
+    fn config_sync_providers_cover_all_csharp_isync() {
+        let src = include_str!("web.rs");
+        let main_src = include_str!("main.rs");
+        let js = include_str!("../web/app.js");
+        let html = include_str!("../web/index.html");
+        for name in rlinker_core::sync_signal::SYNC_NAMES {
+            assert!(
+                src.contains(&format!("\"{name}\"")),
+                "web.rs 要处理同步项 {name}（发送/接收两侧）"
+            );
+        }
+        assert_eq!(rlinker_core::sync_signal::SYNC_NAMES.len(), 9);
+        assert!(src.contains("pub async fn apply_sync_set_data"));
+        assert!(src.contains("pub fn sync_data_of"));
+        assert!(src.contains("\"list\": rlinker_core::sync_signal::SYNC_NAMES"));
+        assert!(
+            main_src.contains("web::apply_sync_set_data(&state, &info.name, &info.data)"),
+            "main.rs 的 ConfigSync 要统一走 apply_sync_set_data"
+        );
+        // 面板：「配置同步」卡 + 防火墙「共享」勾选（= C# FirewallRuleInfo.Checked）
+        assert!(js.contains("/api/sync/names") && js.contains("/api/sync/sync"));
+        assert!(js.contains("ac-syncname") && js.contains("function loadSysSync"));
+        assert!(js.contains("/api/firewall/check") && js.contains("function fwCheck"));
+        assert!(src.contains("\"Checked\".to_string()"), "firewall/get 要回 Checked");
+        assert!(html.contains("/assets/app.js?v=15") && html.contains("/assets/app.css?v=15"));
     }
 
     /// 第 175 步：面板「系统」页（更新 / 权限 / 动作参数）接线 + `GET /api/access/values` 载荷。

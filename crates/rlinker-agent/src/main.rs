@@ -2479,46 +2479,10 @@ async fn main() -> anyhow::Result<()> {
             }
             SignalEvent::ConfigSync { info } => {
                 // C# `SyncClientMessenger.Sync/Sync184` → `SyncTreansfer.Sync(info)` → `ISync.SetData`
-                // （本项目已接的 `ISync`：`TunnelTransports`，对齐 C# `TunnelSyncTransports`）
-                match info.name.as_str() {
-                    "TunnelTransports" => {
-                        let items = tunnel_direct::parse_transport_items_payload(&info.data);
-                        let n = items.len();
-                        tunnel_direct::sync_set_transports_data(
-                            &mut state.tunnel_direct.lock().unwrap(),
-                            &info.data,
-                        );
-                        log::info!("配置同步 ConfigSync：TunnelTransports 已更新 {n} 项");
-                    }
-                    // C# `RelaySyncDefault`（`ISync` 名 = "RelayDefault"）：`SetData` = 改默认中继节点/协议
-                    "RelayDefault" => {
-                        match rlinker_core::relay_signal::parse_kv_protocol_payload(&info.data) {
-                            Ok((key, protocol)) => {
-                                *state.relay_default.lock().unwrap() = (key.clone(), protocol);
-                                // 写回 `rlinker-agent.config.json`（C# `RelayClientStore.DefaultNodeId/DefaultProtocol` 在 client.json）
-                                let snap = {
-                                    let mut c = state.config.lock().unwrap();
-                                    c.relay_default_node_id = key.clone();
-                                    c.relay_default_protocol = protocol;
-                                    c.clone()
-                                };
-                                if let Err(e) = web::save_agent_config(&snap) {
-                                    log::warn!("ConfigSync RelayDefault 写配置失败：{e}");
-                                }
-                                log::info!(
-                                    "配置同步 ConfigSync：RelayDefault → node_id={key} protocol={protocol}"
-                                );
-                            }
-                            Err(e) => log::warn!(
-                                "配置同步 ConfigSync：RelayDefault 载荷解析失败（{} 字节）: {e}",
-                                info.data.len()
-                            ),
-                        }
-                    }
-                    other => log::info!(
-                        "配置同步 ConfigSync：忽略未注册的同步项 {other}（{} 字节）",
-                        info.data.len()
-                    ),
+                // （第 177 步：9 个 `ISync` 全部接上，见 `web::apply_sync_set_data`）
+                match web::apply_sync_set_data(&state, &info.name, &info.data).await {
+                    Ok(msg) => log::info!("配置同步 ConfigSync：{msg}"),
+                    Err(e) => log::warn!("配置同步 ConfigSync（{}）：{e}", info.name),
                 }
             }
             SignalEvent::TunnelDirectNotify { id, payload } => {
