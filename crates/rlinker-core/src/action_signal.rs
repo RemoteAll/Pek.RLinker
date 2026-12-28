@@ -10,3 +10,177 @@ pub const ACTION_GET_FORWARD: u16 = 3602;
 pub const ACTION_SET: u16 = 3603;
 pub const ACTION_SET_FORWARD: u16 = 3604;
 pub const ACTION_NONE: u16 = 3699;
+
+// ---------------------------------------------------------------------------
+// 第 170 步：C# `SignInArgsAction` 服务端校验（`linker.messenger.action\SignInArgsAction.cs`）
+// 只做纯逻辑：取参数 / 拼 `JsonArgInfo` / `JsonArgReplace.Replace`；HTTP POST 在 signal。
+// ---------------------------------------------------------------------------
+
+/// C# `ActionServerStore.TryGetActionArg`（`ActionServerStore.cs:45`）：
+/// 登录 args 里取 `SNLTTY_ACTION_ARGS` 的**非空白**值（同时取出 `machineKey`，缺省空串）。
+/// `None` = 没配置动作参数（C# 同样回 false）。
+pub fn try_get_action_arg(args: &[(String, String)]) -> Option<(String, String)> {
+    let get = |k: &str| args.iter().find(|(k2, _)| k2 == k).map(|(_, v)| v.clone());
+    let machine_key = get("machineKey").unwrap_or_default();
+    match get(crate::signin_signal::ACTION_ARG_KEY) {
+        Some(v) if !v.trim().is_empty() => Some((v, machine_key)),
+        _ => None,
+    }
+}
+
+/// C# `JsonArgSignInInfo`（`SignInArgsAction.cs:35`）：`JsonArg.Signin` 段（每次动作验证都带）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct JsonArgSignInInfo {
+    pub machine_id: String,
+    pub machine_name: String,
+    pub machine_key: String,
+    /// C# `IPAddress`：`IPAddressJsonConverter` 写成字符串（`"127.0.0.1"` / `"::1"`）
+    pub ip_address: String,
+    pub group_id: String,
+    pub user_id: String,
+    /// C# `Super`（`SignInArgsSuperServer.Validate` 回填）
+    pub super_: bool,
+}
+
+fn json_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+/// C# `JsonArgInfo.ToJson()`（`ToJson()` 扩展 = `JsonSerializer` 默认选项：PascalCase、不忽略 null）。
+/// 本次只填 `Signin` 段：`Relay` / `RelayNode` / `Reverse` 写 `null`（C# 未赋值的可空属性就是 null）。
+/// 键序照类声明：`Signin`=`MachineId/MachineName/MachineKey/IPAddress/GroupId/UserId/Super`，
+/// `JsonArgInfo`=`Signin/Relay/RelayNode/Reverse`。
+pub fn json_arg_signin_json(i: &JsonArgSignInInfo) -> String {
+    format!(
+        "{{\"Signin\":{{\"MachineId\":{},\"MachineName\":{},\"MachineKey\":{},\"IPAddress\":{},\"GroupId\":{},\"UserId\":{},\"Super\":{}}},\"Relay\":null,\"RelayNode\":null,\"Reverse\":null}}",
+        json_str(&i.machine_id),
+        json_str(&i.machine_name),
+        json_str(&i.machine_key),
+        json_str(&i.ip_address),
+        json_str(&i.group_id),
+        json_str(&i.user_id),
+        i.super_
+    )
+}
+
+/// C# `JsonArgReplace.Replace(info, jsonstr)`：把 `JsonArg` 塞进 `jsonstr` 解析出的 JSON **对象**
+/// （已有同名键则覆盖）。
+///
+/// 键序照 C#（`JsonObject` 插入序）：新键追加在末尾，原键序不变 —— 不用 `serde_json::Value`
+/// 重建（那个的 `Map` 后端受 feature 影响，可能变字母序），而是**在原文上拼接**。
+///
+/// ★ 偏差（已记录）：① 已有 `JsonArg` 键时走重建分支（键序不保证，值照换）；
+/// ② 除了新插入那一段，原文其余空白不动（C# 会整体紧凑重排）。
+pub fn json_arg_replace(arg_json: &str, json_arg: &str) -> Result<String, String> {
+    let v: serde_json::Value = serde_json::from_str(arg_json)
+        .map_err(|e| format!("action arg 不是合法 JSON：{e}"))?;
+    let obj = v
+        .as_object()
+        .ok_or_else(|| "action arg 不是 JSON 对象".to_string())?;
+    let jv: serde_json::Value = serde_json::from_str(json_arg)
+        .map_err(|e| format!("JsonArg 组装失败：{e}"))?;
+    if !obj.contains_key("JsonArg") {
+        // 原文必然以 `}` 结尾（已通过 JSON 解析校验）→ 把它挤掉，追加 `,"JsonArg":<info>}`
+        let t = arg_json.trim();
+        let inner = t[..t.len() - 1].trim_end();
+        let sep = if obj.is_empty() { "" } else { "," };
+        return Ok(format!("{inner}{sep}\"JsonArg\":{json_arg}}}"));
+    }
+    // 已有同名键 → 覆盖（重建）
+    let mut v = v;
+    if let Some(o) = v.as_object_mut() {
+        o.insert("JsonArg".to_string(), jv);
+    }
+    serde_json::to_string(&v).map_err(|e| format!("JsonArg 序列化失败：{e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// 第 170 步：`ActionServerStore.TryGetActionArg`（非空白才算有；`machineKey` 缺省空串）。
+    #[test]
+    fn try_get_action_arg_matches_csharp() {
+        // 没有键 / 空白值 → None
+        assert!(try_get_action_arg(&args(&[("machineKey", "mk")])).is_none());
+        assert!(try_get_action_arg(&args(&[("SNLTTY_ACTION_ARGS", "  ")])).is_none());
+        // 有值 → 同时带回 machineKey
+        assert_eq!(
+            try_get_action_arg(&args(&[("SNLTTY_ACTION_ARGS", "{}"), ("machineKey", "mk")])),
+            Some(("{}".to_string(), "mk".to_string()))
+        );
+        // 没有 machineKey → 空串
+        assert_eq!(
+            try_get_action_arg(&args(&[("SNLTTY_ACTION_ARGS", "{}")])),
+            Some(("{}".to_string(), String::new()))
+        );
+    }
+
+    /// 第 170 步：`JsonArgInfo.ToJson()` 的键序 / null 段对齐 C# `JsonSerializer` 默认选项。
+    #[test]
+    fn json_arg_signin_json_matches_csharp() {
+        let info = JsonArgSignInInfo {
+            machine_id: "MID".to_string(),
+            machine_name: "NODE-A".to_string(),
+            machine_key: "mk".to_string(),
+            ip_address: "127.0.0.1".to_string(),
+            group_id: "default".to_string(),
+            user_id: "u1".to_string(),
+            super_: false,
+        };
+        assert_eq!(
+            json_arg_signin_json(&info),
+            "{\"Signin\":{\"MachineId\":\"MID\",\"MachineName\":\"NODE-A\",\"MachineKey\":\"mk\",\"IPAddress\":\"127.0.0.1\",\"GroupId\":\"default\",\"UserId\":\"u1\",\"Super\":false},\"Relay\":null,\"RelayNode\":null,\"Reverse\":null}"
+        );
+        let sup = JsonArgSignInInfo {
+            super_: true,
+            ..info.clone()
+        };
+        assert!(json_arg_signin_json(&sup).contains("\"Super\":true},\"Relay\":null"));
+        // 字符串里的引号/反斜线要转义（C# 同样）
+        let esc = JsonArgSignInInfo {
+            machine_name: "a\"b\\c".to_string(),
+            ..info
+        };
+        assert!(json_arg_signin_json(&esc).contains("\"MachineName\":\"a\\\"b\\\\c\""));
+    }
+
+    /// 第 170 步：`JsonArgReplace.Replace`（插入 / 覆盖 / 非对象与坏 JSON 报错）。
+    #[test]
+    fn json_arg_replace_matches_csharp() {
+        let info = JsonArgSignInInfo {
+            machine_id: "MID".to_string(),
+            ..Default::default()
+        };
+        let jarg = json_arg_signin_json(&info);
+        // 插入：原字段保留，多出 `JsonArg`（**追加在末尾，原键序不变** = C# `json["JsonArg"] = …`）
+        let out = json_arg_replace("{\"Url\":\"http://x\",\"Token\":\"t\"}", &jarg).unwrap();
+        assert!(
+            out.starts_with("{\"Url\":\"http://x\",\"Token\":\"t\",\"JsonArg\":"),
+            "out={out}"
+        );
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["Url"], "http://x");
+        assert_eq!(v["Token"], "t");
+        assert_eq!(v["JsonArg"]["Signin"]["MachineId"], "MID");
+        assert!(v["JsonArg"]["Relay"].is_null());
+        // 空对象也能插
+        let out0 = json_arg_replace("{}", &jarg).unwrap();
+        assert!(out0.starts_with("{\"JsonArg\":"), "out0={out0}");
+        // 覆盖：已有 `JsonArg` 键 → 新值替掉（走重建分支，键序变字母序，已记录偏差）
+        let out2 = json_arg_replace(&out, &jarg).unwrap();
+        let v2: serde_json::Value = serde_json::from_str(&out2).unwrap();
+        assert_eq!(v2, v, "覆盖后 JSON 值一致");
+        // 非对象 / 坏 JSON → Err
+        assert!(json_arg_replace("[1,2]", &jarg).is_err());
+        assert!(json_arg_replace("123", &jarg).is_err());
+        assert!(json_arg_replace("not json", &jarg).is_err());
+    }
+}

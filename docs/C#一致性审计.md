@@ -215,7 +215,7 @@
 | `linker.libs` | 57/9383 | 形态不同（等价） | MemoryPack/定时/加密等基础件 → `dhrust` + `core::mp` |
 | `linker.messenger` | 10/1280 | 已对齐 | `rt::messenger_conn`（裸帧心跳）+ `rlinker-signal/src/control.rs`（`ResolverType` 分流） |
 | `linker.messenger.access` | 5/348 | 已对齐 | 第 88 步 `core::access_signal`（3003~3010）+ signal + agent `/api/access/*`；第 151 步补 `AccessValue` 66 项 + `has_access` |
-| `linker.messenger.action` | 9/726 | 已对齐（第 169 步补登录参数） | 第 88 步 3601~3604 + agent `/api/action/*`；第 169 步 `SignInArgsAction` 客户端侧：登录 args 带 `SNLTTY_ACTION_ARGS`（动态 > 静态）+ `action_dyn_arg` 落盘；未移植：服务端 `Action.Validate`（`JsonArgReplace` 规则）与 `ExcuteActions` |
+| `linker.messenger.action` | 9/726 | 已对齐（第 169 步客户端 + 第 170 步服务端） | 第 88 步 3601~3604 + agent `/api/action/*`；第 169 步 `SignInArgsAction` 客户端侧：登录 args 带 `SNLTTY_ACTION_ARGS`（动态 > 静态）+ `action_dyn_arg` 落盘；第 170 步服务端 `SignInArgsAction.Validate`（Bottom，`core::action_signal::{try_get_action_arg,json_arg_signin_json,json_arg_replace}` + signal `action::excute_actions`，配置 `action_signin_url` 热生效，冒烟 ACTIONVALIDATE170-OK）；**未移植**：`RelayValidatorAction`（`RelayActionUrl`/`RelayNodeUrl`）与 `ReverseValidatorAction`（`ReverseActionUrl`） |
 | `linker.messenger.api` | 5/402 | 形态不同（等价 + 第 151 步补权限位） | 自研 HTTP 面板（`x-token` + `PanelSession`）；第 151 步 `has_access`（`AccessValue` 位）接到 logger 端点 |
 | `linker.messenger.channel` | 3/272 | 形态不同（等价） | 通道连接表 = agent `AppState.connections`（`/api/status`）；`/api/channel/remove` = `POST /api/tunnel/remove` |
 | `linker.messenger.decenter` | 7/643 | 已对齐 | 第 12~13 步 `core::decenter_signal` + agent `TuntapDecenter`（`tools/align-cs-decenter.ps1`）；第 162 步 `CounterDecenter` + `/api/decenter/{refresh,getcounter}` |

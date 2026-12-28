@@ -600,6 +600,7 @@ async function loadConfig() {
     $('cfg-geo-black').value = (g.black_country || []).join(',');
     $('cfg-geo-msg').value = (g.black_messengers || []).join(',');
   }
+  $('cfg-actionurl').value = j.action_signin_url || '';
   loadTls();
 }
 function renderConfig() {
@@ -639,6 +640,7 @@ function renderConfig() {
     </div>
     <div class="form-group"><label><input id="cfg-signin-enabled" type="checkbox"> 允许登录（sign_in_enabled；关闭后拒所有登录 "sign in disabled"）</label></div>
     <div class="form-group"><label><input id="cfg-signin-anon" type="checkbox"> 允许匿名登录（sign_in_anonymous；关闭后非 super 需 key+password）</label></div>
+    <div class="form-group"><label>登录动作验证地址（action_signin_url；空=不验证。非空时登录 args 必须带 SNLTTY_ACTION_ARGS，把它当 JSON 塞入 JsonArg 后 POST 到该地址，回 ok 才放行）</label><input id="cfg-actionurl" type="text" placeholder="如 http://127.0.0.1:8080/action"></div>
     <div class="toolbar">
       <button class="btn btn-secondary btn-sm" type="button" onclick="genSuperPair()">🔐 随机生成 key + password 填入</button>
       <button class="btn btn-ghost btn-sm" type="button" onclick="copySuperPair()">复制 key/password</button>
@@ -739,6 +741,7 @@ async function saveConfig() {
     web_tls_sans: ($('cfg-tlssans').value || '').split(',').map(s => s.trim()).filter(s => s),
     web_user: ($('cfg-webuser').value || '').trim(),
     web_password: ($('cfg-webpwd').value || '').trim(),
+    action_signin_url: ($('cfg-actionurl').value || '').trim(),
     geo_registry: {
       url: ($('cfg-geo-url').value || '').trim(),
       white_country: ($('cfg-geo-white').value || '').split(',').map(s => s.trim()).filter(s => s),

@@ -1266,6 +1266,9 @@ pub struct SignalState {
     country: Arc<Mutex<rlinker_core::country::CountryTransfer>>,
     /// C# `IListenStore.GeoRegistry`（面板/配置可改，热生效）
     geo_registry: Arc<Mutex<rlinker_core::country::GeoRegistryInfo>>,
+    /// 第 170 步：C# `ConfigActionInfo.SignInActionUrl`（`config.Data.Action.SignInActionUrl`，
+    /// 空 = 不做登录动作验证）
+    action_signin_url: Arc<Mutex<String>>,
 }
 
 impl Default for SignalState {
@@ -1338,7 +1341,17 @@ impl SignalState {
             hosts: Arc::new(Mutex::new(Vec::new())),
             country: Arc::new(Mutex::new(rlinker_core::country::CountryTransfer::new())),
             geo_registry: Arc::new(Mutex::new(rlinker_core::country::GeoRegistryInfo::default())),
+            action_signin_url: Arc::new(Mutex::new(String::new())),
         }
+    }
+
+    /// 第 170 步：C# `ActionServerStore.SetSignInActionUrl`（面板保存配置 / 启动加载时调）。
+    pub fn set_action_signin_url(&self, url: String) {
+        *self.action_signin_url.lock().unwrap() = url;
+    }
+
+    pub fn action_signin_url(&self) -> String {
+        self.action_signin_url.lock().unwrap().clone()
     }
 
     /// C# `IListenStore.GeoRegistry` 热更新（面板保存配置时调）。
@@ -2409,6 +2422,11 @@ async fn handle_messenger(
                 // Default：`SignInArgsSuperServer`（C# 默认 `Enabled=true`/`Anonymous=true`，本实现不设开关）；
                 // Default：`SignInArgsUserIdServer` → `userid` 写 `UserId`（下面 `user_id` 取的就是它）；
                 // Low：`SignInArgsLimitServer` → 空实现。
+                // 一次算出 super（`SignInArgsSuperServer` 与第 170 步 `JsonArg.Signin.Super` 共用）
+                let is_super = {
+                    let (sk, sp) = state.super_cred.lock().unwrap().clone();
+                    super_from_args(&info.args, &sk, &sp)
+                };
                 let reject: Option<String> = {
                     // Default：`SignInArgsSuperServer.Validate`（C# 注册顺序在 `MachineKey` / `Version` 之前）：
                     // ① `Enabled == false` → `"sign in disabled"`；② 有 `signin-key`+`signin-password`（或
@@ -2416,16 +2434,10 @@ async fn handle_messenger(
                     // `"need sign key and password"`
                     let pre: Option<String> = if !state.sign_in_enabled() {
                         Some("sign in disabled".to_string())
+                    } else if !is_super && !state.sign_in_anonymous() {
+                        Some("need sign key and password".to_string())
                     } else {
-                        let super_ok = {
-                            let (sk, sp) = state.super_cred.lock().unwrap().clone();
-                            super_from_args(&info.args, &sk, &sp)
-                        };
-                        if !super_ok && !state.sign_in_anonymous() {
-                            Some("need sign key and password".to_string())
-                        } else {
-                            None
-                        }
+                        None
                     };
                     if pre.is_some() {
                         pre
@@ -2455,6 +2467,59 @@ async fn handle_messenger(
                         }
                     }
                 };
+                // ---- Bottom：C# `SignInArgsAction.Validate`（`SignInArgsLevel.Bottom = -999`，校验链最后一步）----
+                // `actionServerStore.SignInActionUrl` 非空时：
+                //   ① args 里没有非空白 `SNLTTY_ACTION_ARGS` → `"singin action URL exists, but [{MachineName}] action value is not configured"`；
+                //   ② 否则把 `JsonArgInfo{Signin{…}}` 塞进该 JSON 的 `JsonArg` 字段 → POST 到 URL，
+                //      回 `ok` 才放行，否则把 `post {url} fail->…` 当拒绝原因（`ActionTransfer.ExcuteActions`）。
+                let reject: Option<String> = match reject {
+                    Some(m) => Some(m),
+                    None => {
+                        let url = state.action_signin_url();
+                        if url.trim().is_empty() {
+                            None
+                        } else {
+                            match rlinker_core::action_signal::try_get_action_arg(&info.args) {
+                                None => Some(format!(
+                                    "singin action URL exists, but [{}] action value is not configured",
+                                    info.machine_name
+                                )),
+                                Some((arg_json, machine_key)) => {
+                                    let user_id_now = info
+                                        .args
+                                        .iter()
+                                        .find(|(k, _)| k == "userid")
+                                        .map(|(_, v)| v.trim().to_string())
+                                        .unwrap_or_default();
+                                    let arg_info = rlinker_core::action_signal::JsonArgSignInInfo {
+                                        machine_id: machine_id_new.clone(),
+                                        machine_name: info.machine_name.clone(),
+                                        machine_key,
+                                        ip_address: peer.ip().to_string(),
+                                        group_id: group_id.clone(),
+                                        user_id: user_id_now,
+                                        super_: is_super,
+                                    };
+                                    let payload =
+                                        rlinker_core::action_signal::json_arg_signin_json(&arg_info);
+                                    match rlinker_core::action_signal::json_arg_replace(&arg_json, &payload) {
+                                        // ★ 偏差（已记录）：C# 在此抛异常（连接层兜），这里改成拒绝登录并回原因
+                                        Err(e) => Some(format!("action arg 解析失败：{e}")),
+                                        Ok(body) => {
+                                            let msg =
+                                                crate::action::excute_actions(&body, &url).await;
+                                            if msg.trim().is_empty() {
+                                                None
+                                            } else {
+                                                Some(msg)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
                 if let Some(msg) = reject {
                     log::warn!("登录被拒（{machine_id_new}，来自 {peer}）：{msg}");
                     let resp = SignInResponseInfo {
@@ -2469,11 +2534,6 @@ async fn handle_messenger(
                     send_resp(reply, request_id, RESPONSE_CODE_OK, resp.serialize_payload());
                     continue;
                 }
-                // C# `SignInArgsSuperServer.Validate` + `SignInServerCaching.Sign`：`cache.Super = signInfo.Super`
-                let is_super = {
-                    let (sk, sp) = state.super_cred.lock().unwrap().clone();
-                    super_from_args(&info.args, &sk, &sp)
-                };
                 // C# `SignInServerCaching.Sign`：无记录 → `Insert`，有 → `Update`（`signs` 表）
                 let user_id = info
                     .args

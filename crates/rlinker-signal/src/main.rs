@@ -4,6 +4,7 @@
 //!   `1` = messenger（TLS + C# 对齐的登录/打洞信令转发），`2` = 旧中继（自创，待重做）；
 //! - UDP/TCP 信标端口：回传客户端的公网 IP:端口（信标协议）；UDP 同端口兼作 STUN Binding 服务端
 
+mod action;
 mod config;
 mod control;
 // 国家过滤的 APNIC 下载/读文件任务（C# `CountryTransfer.Worker`，第 148 步）
@@ -311,6 +312,8 @@ async fn main() -> anyhow::Result<()> {
     state.set_hosts(cfg.hosts.clone());
     // 国家过滤（第 148 步；C# `IListenStore.GeoRegistry`）
     state.set_geo_registry(cfg.geo_registry.clone());
+    // 第 170 步：C# `ActionServerStore.SignInActionUrl`（登录动作验证地址；空 = 不验证）
+    state.set_action_signin_url(cfg.action_signin_url.clone());
     state.set_white_list_config(&cfg.wlist_type, &cfg.wlist_value);
     // SQLite 持久化（C# 用一个 LiteDB `configs/db.db`；这里一个 SQLite 文件，走 Pek.RCode）。
     // 空串 → 用默认路径 `signal.db`；**相对路径一律相对于部署根**（影子目录安全）。
