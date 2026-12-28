@@ -28,6 +28,39 @@ pub const DECENTER_NAME_TUNTAP: &str = "tuntap";
 pub const DECENTER_NAME_SOCKS5: &str = "socks5";
 /// C# `AccessDecenter.Name`
 pub const DECENTER_NAME_ACCESS: &str = "access";
+/// 第 162 步：C# `CounterDecenter.Name`（`linker.messenger.decenter\CounterDecenter.cs:12`）
+pub const DECENTER_NAME_COUNTER: &str = "counter";
+
+/// 第 162 步：C# `CounterDecenter.GetData()` 的数据体 = `List<ValueTuple<string,string,int>>`
+/// （`(key, machineId, value)`）。MemoryPack 线格式（实测 C# 向量 `decenter.counter.hex`）：
+/// `[i32 count]` + 每项 `string + string + i32`（ValueTuple 是值类型，**没有** per-item 头）。
+pub fn counter_payload(items: &[(String, String, i32)]) -> Vec<u8> {
+    let mut w = MpWriter::new();
+    w.collection_header(Some(items.len()));
+    for (key, machine_id, value) in items {
+        w.string(Some(key));
+        w.string(Some(machine_id));
+        w.i32(*value);
+    }
+    w.into_vec()
+}
+
+/// 第 162 步：解析 `CounterDecenter` 的数据体（`AddData`）。
+pub fn parse_counter_payload(data: &[u8]) -> Result<Vec<(String, String, i32)>, String> {
+    let mut r = MpReader::new(data);
+    let mut out = Vec::new();
+    let n = match r.collection_header()? {
+        Some(n) => n,
+        None => return Ok(out),
+    };
+    for _ in 0..n {
+        let key = r.string()?.unwrap_or_default();
+        let machine_id = r.string()?.unwrap_or_default();
+        let value = r.i32()?;
+        out.push((key, machine_id, value));
+    }
+    Ok(out)
+}
 
 /// C# `DecenterSyncInfo`（Push / Notify 的 payload）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

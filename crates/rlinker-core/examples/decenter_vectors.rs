@@ -89,4 +89,29 @@ fn main() {
     // ---- Helper.TrueArray / FalseArray ----
     emit("decenter.helper.true_hex", &hex(&HELPER_TRUE));
     emit("decenter.helper.false_hex", &hex(&HELPER_FALSE));
+
+    // ---- 第 162 步：CounterDecenter.GetData() = List<ValueTuple<string,string,int>> ----
+    {
+        let items = vec![
+            ("firewall".to_string(), "NODE-A".to_string(), 3),
+            ("forward".to_string(), "NODE-B".to_string(), 2),
+        ];
+        let bytes = counter_payload(&items);
+        emit("decenter.counter.hex", &hex(&bytes));
+        let back = parse_counter_payload(&bytes).unwrap();
+        emit(
+            "decenter.counter.roundtrip",
+            &format!(
+                "{}/{}/{}/{}/{}/{}/{}",
+                back.len(),
+                back[0].0,
+                back[0].1,
+                back[0].2,
+                back[1].0,
+                back[1].1,
+                back[1].2
+            ),
+        );
+    }
+    emit("decenter.counter.empty_hex", &hex(&counter_payload(&[])));
 }

@@ -76,3 +76,14 @@ Emit("decenter.list_empty_hex", Hex(MemoryPackSerializer.Serialize(new List<Memo
 // ---- Helper.TrueArray / FalseArray（Check 响应、Pull 无数据响应） ----
 Emit("decenter.helper.true_hex", Hex(linker.libs.Helper.TrueArray));
 Emit("decenter.helper.false_hex", Hex(linker.libs.Helper.FalseArray));
+
+// ---- 第 162 步：CounterDecenter.GetData() = List<ValueTuple<string,string,int>>（key, machineId, value） ----
+{
+    var list = new List<(string, string, int)> { ("firewall", "NODE-A", 3), ("forward", "NODE-B", 2) };
+    var bytes = MemoryPackSerializer.Serialize(list);
+    Emit("decenter.counter.hex", Hex(bytes));
+    var back = MemoryPackSerializer.Deserialize<List<(string, string, int)>>(bytes);
+    Emit("decenter.counter.roundtrip",
+        $"{back.Count}/{back[0].Item1}/{back[0].Item2}/{back[0].Item3}/{back[1].Item1}/{back[1].Item2}/{back[1].Item3}");
+}
+Emit("decenter.counter.empty_hex", Hex(MemoryPackSerializer.Serialize(new List<(string, string, int)>())));

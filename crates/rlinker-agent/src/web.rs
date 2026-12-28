@@ -2500,6 +2500,8 @@ pub struct AppState {
     pub firewall_state: std::sync::atomic::AtomicI32,
     /// C# `FirewallRuleInfo.Checked`（`FirewallCheckInfo` 批量选中）
     pub firewall_checked: Mutex<std::collections::HashSet<String>>,
+    /// 第 162 步：C# `CounterDecenter`（`linker.messenger.decenter\CounterDecenter.cs`，name = `"counter"`）
+    pub counter: Mutex<CounterState>,
     /// `ReSignIn`（C# `SignInClientTransfer.ReSignIn`）用的登录上下文（第 104 步）
     pub signin_ctx: Mutex<Option<SignInCtx>>,
     /// C# `IRelayClientStore`（`DefaultNodeId` / `DefaultProtocol`；`RelaySyncDefault` 同步的就是它）
@@ -3733,6 +3735,63 @@ where
             map.insert(k.clone(), serde_json::Value::Object(inner));
         }
         return respond_json(&mut stream, 200, &serde_json::Value::Object(map).to_string()).await;
+    }
+
+    // ---- /api/decenter/*（第 162 步；C# `DecenterApiController`：Refresh / GetCounter）----
+    if method == "POST" && path == "/api/decenter/refresh" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        // C# `DecenterApiController.Refresh()` → `counterDecenter.Refresh()`
+        counter_refresh(&state);
+        let v = state.counter.lock().unwrap().data_version;
+        log::info!("decenter Refresh：已请求重推本机计数（data_version={v}）");
+        return respond_json(&mut stream, 200, "true").await;
+    }
+    if method == "POST" && path == "/api/decenter/getcounter" {
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        // C# `DecenterApiController.GetCounter(param)`：`hash = ulong.Parse(param.Content)`
+        // 这里同样接受裸数字文本，另兼 `{"HashCode":N}`（便于 curl / 面板）
+        let raw = body.trim().trim_matches('"');
+        let hash: u64 = match raw.parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => {
+                let v: serde_json::Value =
+                    serde_json::from_str(body.as_str()).unwrap_or(serde_json::Value::Null);
+                match v
+                    .get("HashCode")
+                    .or_else(|| v.get("hash_code"))
+                    .and_then(|x| x.as_u64())
+                {
+                    Some(n) => n,
+                    None => {
+                        log::warn!(
+                            "decenter GetCounter：hash 解析失败（body={:?}）",
+                            body.chars().take(64).collect::<String>()
+                        );
+                        return respond_json(
+                            &mut stream,
+                            400,
+                            r#"{"error":"hash parse fail"}"#,
+                        )
+                        .await;
+                    }
+                }
+            }
+        };
+        // C# `if (DataVersion.Eq(hash) == false) return CounterInfo{List=CountDic, HashCode=version}`
+        let text = {
+            let g = state.counter.lock().unwrap();
+            let json = if g.data_version == hash {
+                serde_json::json!({ "HashCode": g.data_version })
+            } else {
+                serde_json::json!({ "HashCode": g.data_version, "List": g.count_dic })
+            };
+            json.to_string()
+        };
+        return respond_json(&mut stream, 200, &text).await;
     }
 
     // ---- /api/config/{copy,sharegroup,joingroup}（第 157 步；C# `ConfigApiController` 的导出 / 组共享）----
@@ -8571,6 +8630,9 @@ where
         let my_id = state.config.lock().unwrap().machine_id.clone();
         let ok = if target.is_empty() || target == my_id {
             state.forward_items.lock().unwrap().push(info.clone());
+            // 第 162 步：C# `ForwardTransfer` 的 `counterDecenter.SetValue("forward", 条数)`
+            let n = state.forward_items.lock().unwrap().len();
+            counter_set_value(&state, "forward", n as i32);
             true
         } else {
             match state.get_transfer() {
@@ -8608,6 +8670,8 @@ where
             };
             if changed {
                 flush_subsystems(&state);
+                let n = state.forward_items.lock().unwrap().len();
+                counter_set_value(&state, "forward", n as i32);
             }
             changed
         } else {
@@ -8769,6 +8833,9 @@ where
         let ok = if target.is_empty() || target == my_id {
             state.wakeups.lock().unwrap().push(info.clone());
             flush_subsystems(&state);
+            // 第 162 步：C# `WakeupTransfer` 的 `counterDecenter.SetValue("wakeup", 条数)`
+            let n = state.wakeups.lock().unwrap().len();
+            counter_set_value(&state, "wakeup", n as i32);
             true
         } else {
             match state.get_transfer() {
@@ -8806,6 +8873,8 @@ where
             };
             if changed {
                 flush_subsystems(&state);
+                let n = state.wakeups.lock().unwrap().len();
+                counter_set_value(&state, "wakeup", n as i32);
             }
             changed
         } else {
@@ -9010,6 +9079,8 @@ pub fn firewall_rebuild_rules(state: &AppState) {
     drop(fw);
     // 第 156 步：规则/状态一变就落盘（`Add`/`Remove`/`State` 三个入口的公共后续）
     flush_subsystems(state);
+    // 第 162 步：C# `FirewallTransfer` 的 `counterDecenter.SetValue("firewall", 规则条数)`
+    counter_set_value(state, "firewall", rules.len() as i32);
     log::info!(
         "防火墙规则引擎重建：{} 条规则，state={st}（0=Enabled / 1=Disabled）",
         rules.len()
@@ -9549,6 +9620,79 @@ pub fn socks5_own_info(state: &AppState, my_id: &str) -> rlinker_core::socks5_si
             .unwrap()
             .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
     }
+}
+
+// ---------------------------------------------------------------------------
+// 第 162 步：`CounterDecenter`（C# `linker.messenger.decenter\CounterDecenter.cs`）
+// ---------------------------------------------------------------------------
+
+/// C# `CounterDecenter`（name = `"counter"`）本机状态。
+///
+/// - `values`（C# `values: ConcurrentDictionary<string,int>`）：本机各「计数」项（`SetValue` 写入）
+/// - `count_dic`（C# `CountDic: ConcurrentDictionary<string, ConcurrentDictionary<string,int>>`）：
+///   汇总，第一层 = key，第二层 = 机 ID
+/// - `data_version`（C# `DataVersion`）：`count_dic` 每变化一次 +1（`GetCounter` 增量判别）
+/// - `push_seq`（C# `PushVersion`）：`Refresh()` / `SetValue()` 各 +1 → 同步循环据此再推一轮
+#[derive(Default, Debug, Clone)]
+pub struct CounterState {
+    pub values: std::collections::BTreeMap<String, i32>,
+    pub count_dic: std::collections::BTreeMap<String, std::collections::BTreeMap<String, i32>>,
+    pub data_version: u64,
+    pub push_seq: u64,
+}
+
+/// C# `CounterDecenter.SetValue(key, value)`：写本机值 + `PushVersion.Increment()`。
+pub fn counter_set_value(state: &AppState, key: &str, value: i32) {
+    let mut g = state.counter.lock().unwrap();
+    g.values.insert(key.to_string(), value);
+    g.push_seq = g.push_seq.wrapping_add(1);
+}
+
+/// C# `CounterDecenter.Refresh()` → `PushVersion.Increment()`（下一轮同步强制重推）。
+pub fn counter_refresh(state: &AppState) {
+    let mut g = state.counter.lock().unwrap();
+    g.push_seq = g.push_seq.wrapping_add(1);
+}
+
+/// C# `CounterDecenter.GetData()`：`serialize(List<(string key, string ownId, int value)>)`
+/// → 线格式 `[i32 count][string key][string machine_id][i32 value]…`（见 core `decenter_signal::counter_payload`）。
+pub fn counter_own_payload(state: &AppState, my_id: &str) -> Vec<u8> {
+    let items: Vec<(String, String, i32)> = {
+        let g = state.counter.lock().unwrap();
+        g.values
+            .iter()
+            .map(|(k, v)| (k.clone(), my_id.to_string(), *v))
+            .collect()
+    };
+    rlinker_core::decenter_signal::counter_payload(&items)
+}
+
+/// C# `CounterDecenter.AddData`（→ `Addata`）：把对端上报的计数并入 `count_dic`。
+/// 返回实际写入/改动的条数（0 = 无变化，`data_version` 不变）。
+pub fn counter_apply_peer(state: &AppState, data: &[u8]) -> usize {
+    let items = match rlinker_core::decenter_signal::parse_counter_payload(data) {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("decenter counter 解析失败（{} 字节）: {e}", data.len());
+            return 0;
+        }
+    };
+    let mut g = state.counter.lock().unwrap();
+    let mut changed = 0usize;
+    for (key, machine_id, value) in items {
+        // C# `Where(c => string.IsNullOrWhiteSpace(c.Item1) == false)`
+        if key.trim().is_empty() {
+            continue;
+        }
+        let e = g.count_dic.entry(key).or_default();
+        if e.insert(machine_id, value) != Some(value) {
+            changed += 1;
+        }
+    }
+    if changed > 0 {
+        g.data_version = g.data_version.wrapping_add(1);
+    }
+    changed
 }
 
 /// C# `Socks5CidrDecenterManager.ParseIPs` + `AddRoute`：按同组对端上报的 `Socks5Info` 重建 CIDR→机 ID 表。
@@ -11126,5 +11270,30 @@ mod tests {
         assert!(!back.access_full);
         assert_eq!(back.access_bits, c.access_bits);
         assert_eq!(back.api_password, "pw");
+    }
+
+    /// 第 162 步：C# `CounterDecenter.GetData()` / `AddData` 线格式与并入语义（向量来实测 `artifacts\s162-counter.txt`）。
+    #[test]
+    fn counter_payload_and_apply_matches_csharp() {
+        use rlinker_core::decenter_signal::{counter_payload, parse_counter_payload};
+        let data = counter_payload(&[
+            ("firewall".to_string(), "NODE-A".to_string(), 3),
+            ("forward".to_string(), "NODE-B".to_string(), 2),
+        ]);
+        assert_eq!(
+            data.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "02000000f7ffffff080000006669726577616c6cf9ffffff060000004e4f44452d4103000000\
+             f8ffffff07000000666f7277617264f9ffffff060000004e4f44452d4202000000"
+        );
+        assert_eq!(counter_payload(&[]), vec![0, 0, 0, 0]);
+        let back = parse_counter_payload(&data).expect("应能解析");
+        assert_eq!(
+            back,
+            vec![
+                ("firewall".to_string(), "NODE-A".to_string(), 3),
+                ("forward".to_string(), "NODE-B".to_string(), 2),
+            ]
+        );
+        assert!(parse_counter_payload(&[1, 0, 0]).is_err());
     }
 }

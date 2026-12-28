@@ -673,6 +673,8 @@ async fn main() -> anyhow::Result<()> {
         firewall: Mutex::new(rlinker_core::firewall::Firewall::new()),
         firewall_state: std::sync::atomic::AtomicI32::new(1),
         firewall_checked: Mutex::new(std::collections::HashSet::new()),
+        // 第 162 步：C# `CounterDecenter`
+        counter: Mutex::new(web::CounterState::default()),
         auto_upgrade: auto_upgrade.clone(),
         token,
     });
@@ -1402,6 +1404,59 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    // counter decenter 同步循环（C# `CounterDecenter`，name = "counter"，第 162 步）
+    {
+        let st = state.clone();
+        let t = transfer.clone();
+        let my_id = config.machine_id.clone();
+        tokio::spawn(async move {
+            use rlinker_core::decenter_signal::DECENTER_NAME_COUNTER;
+            let mut last_own: Option<Vec<u8>> = None;
+            let mut last_seq: u64 = 0;
+            let mut need_push = true;
+            let mut tick: u32 = 0;
+            loop {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if !st.connected.load(std::sync::atomic::Ordering::Relaxed) {
+                    continue;
+                }
+                let bytes = web::counter_own_payload(&st, &my_id);
+                let seq = st.counter.lock().unwrap().push_seq;
+                if last_own.as_deref() != Some(bytes.as_slice()) || seq != last_seq {
+                    last_own = Some(bytes.clone());
+                    last_seq = seq;
+                    need_push = true;
+                }
+                tick = tick.wrapping_add(1);
+                if tick % 100 == 0
+                    && t.signal.decenter_check(DECENTER_NAME_COUNTER).await != Some(true)
+                {
+                    need_push = true;
+                }
+                if !need_push {
+                    continue;
+                }
+                need_push = false;
+                if !t.signal.decenter_push(DECENTER_NAME_COUNTER, bytes).await {
+                    need_push = true;
+                    continue;
+                }
+                match t.signal.decenter_pull(DECENTER_NAME_COUNTER, false).await {
+                    Some(list) => {
+                        let mut changed = 0usize;
+                        for d in &list {
+                            changed += web::counter_apply_peer(&st, d);
+                        }
+                        if changed > 0 {
+                            log::info!("decenter Pull(counter)：更新 {changed} 条对端计数");
+                        }
+                    }
+                    None => log::debug!("decenter Pull(counter)：服务端暂无对端数据"),
+                }
+            }
+        });
+    }
+
     // 中继节点订阅（C# `RelayClientTestTransfer.TestTask`：`SetIntervalLong(..., 3000)`）——
     // 只在「最近 3s 有人看（`/api/relay/subscribe` 刷新过时间戳）」或「表为空」时才 `2105 Nodes` 拉表，
     // 再逐节点 ping 1000ms 填 `Delay`（`c.Delay = rtt / -1`）。
@@ -1661,6 +1716,12 @@ async fn main() -> anyhow::Result<()> {
                             data.len()
                         ),
                     }
+                    continue;
+                }
+                if name == rlinker_core::decenter_signal::DECENTER_NAME_COUNTER {
+                    // C# `CounterDecenter.AddData`
+                    let n = web::counter_apply_peer(&state, &data);
+                    log::info!("decenter Notify(counter)：更新 {n} 条对端计数");
                     continue;
                 }
                 if name != rlinker_core::decenter_signal::DECENTER_NAME_TUNTAP {

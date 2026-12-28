@@ -9,7 +9,7 @@
 - 重写时间：**2026-12-24（第 91 步后）**；上一版（2026-12-22）只覆盖到第 28 步，已过期（备份在 `artifacts/audit_old_20261222.md`）。
 - 依据：`docs/决策记录.md` 的「第 1 步 ~ 第 91 步」逐节；每条都有 `文件:行号` / 向量行数 / 单测 / 冒烟脚本作证据。
 - 当前门槛：core 153 单测 / rt 37 / signal 43 / agent 11；`tools\regression.ps1` 16 步；
-  对齐向量：zig 27 行、relay 65 行、payload 57 行、FEC 64 行、forward 111 行、socks5 32 行、tuntap 97 行、tuntapcidr 17 行、tuntapmsg 29 行、decenter 18 行（`tools\align-cs-*.ps1` 全套 `CS-*-ALIGN-OK`）。
+  对齐向量：zig 27 行、relay 65 行、payload 57 行、FEC 64 行、forward 111 行、socks5 32 行、tuntap 97 行、tuntapcidr 17 行、tuntapmsg 29 行、decenter 21 行（`tools\align-cs-*.ps1` 全套 `CS-*-ALIGN-OK`）。
 - 冒烟 16 个（smoke / vnet / vnet-auto / vnet-route / vnet-lan / vnet-device / decenter / tuntapmsg / lease / vlsm /
   forwardtest / ping / forward / socks5 / relay）+ 互通脚本 5 个（interop-cs-login / interop-relay-cs / interop-relay-data /
   interop-multimaster / interop-agent-cs-master）全部 OK。
@@ -35,7 +35,7 @@
 | tuntap 消息体 | `linker.messenger.serializer.memorypack\TuntapSerializer.cs` | `core/tuntap_signal.rs` | `align-cs-tuntapmsg` **29 行** |
 | IP 租约 | `LeaseServerTreansfer` | `core/tuntap_lease.rs` | core 单测 + `smoke-lease` |
 | VLSM 包钩子 | `LinkerTunPacketHookVlsm` | `core/tuntap_vlsm.rs` | core 单测 + `smoke-vlsm` |
-| decenter 同步 | `linker.messenger.decenter\*` | `core/decenter_signal.rs` | `align-cs-decenter` **18 行** |
+| decenter 同步 | `linker.messenger.decenter\*` | `core/decenter_signal.rs` | `align-cs-decenter` **21 行**（第 162 步加 counter 向量） |
 | 中继（relay） | `linker.messenger.relay\*`（22 文件 2094 行） | `core/relay_signal.rs` + `rt/relay_node.rs` + `rt/relay_transport.rs` | `align-cs-relay` **65 行** + rt 单测 + `smoke-relay*` + `interop-*` |
 | 内网穿透（reverse） | `linker.messenger.reverse\*`（41 个 id） | `core/reverse_signal.rs` + `signal/reverse.rs` + `reverse_proxy.rs` + `rt/reverse_client.rs` | signal 单测（含 TCP/UDP/HTTP 端到端）+ `artifacts\s70*` 等实测 |
 | 登录 / 打洞消息 payload | `SignInSerializer.cs` / `TunnelSerializer.cs` / `FlowSerializer.cs` 等 | `core/signin_signal.rs` / `core/tunnel_signal.rs` / `core/forward_signal.rs` / … | `align-cs-payload` **57 行** + `align-cs-signal` 18 行 |
@@ -117,6 +117,8 @@
 13. **服务端管理面板**（第 117 步）：C# 服务端有 `ApiPort` 1803 的 HTTP API（`SignInApiController` 等）；
     本实现补上 **61805 服务端面板**（概览/登录节点/配置/TLS 证书卡 + `/api/status`、`/api/config` GET/POST、`/api/tls*`），
     但 C# 服务端其余 HTTP 控制器（relay/白名单/access 等）的 HTTP 入口**未做**（对应信令消息接口已有）。
+    ★ **第 162 步核实更正**：C# 全部 21 个 `*ApiController` 类都是**客户端侧**（写给本机 agent 的路由），
+    并不存在独立的「服务端 HTTP 控制器」——「服务端其余 HTTP 控制器」这条待办本身不成立，已从清单去掉。
 14. **默认外连（故意偏差，第 123 步）**：C# 默认 `UpdateUrl=static.snltty.com`、flow 上报 `linker.snltty.com:1802`
     （原作者服务器）；本项目默认**全部关闭**（`update_url=""`、`update_check=false`、`flow_report="off"`），由部署方填自己的地址。
 15. ~~**客户端唯一 ID / 服务端中继密钥 / 改信令免重启**~~ ✅ 第 127 步已按 C# 补齐：
@@ -215,7 +217,7 @@
 | `linker.messenger.action` | 9/726 | 已对齐 | 第 88 步 3601~3604 + agent `/api/action/*` |
 | `linker.messenger.api` | 5/402 | 形态不同（等价 + 第 151 步补权限位） | 自研 HTTP 面板（`x-token` + `PanelSession`）；第 151 步 `has_access`（`AccessValue` 位）接到 logger 端点 |
 | `linker.messenger.channel` | 3/272 | 形态不同（等价） | 通道连接表 = agent `AppState.connections`（`/api/status`）；`/api/channel/remove` = `POST /api/tunnel/remove` |
-| `linker.messenger.decenter` | 7/643 | 已对齐 | 第 12~13 步 `core::decenter_signal` + agent `TuntapDecenter`（`tools/align-cs-decenter.ps1`） |
+| `linker.messenger.decenter` | 7/643 | 已对齐 | 第 12~13 步 `core::decenter_signal` + agent `TuntapDecenter`（`tools/align-cs-decenter.ps1`）；第 162 步 `CounterDecenter` + `/api/decenter/{refresh,getcounter}` |
 | `linker.messenger.entry` | 1/259 | 形态不同（等价） | 组装顺序 = agent `main.rs`（面板先起 → 再登录，见第 121 步） |
 | `linker.messenger.firewall` | 10/625 | 已对齐 | 第 88 步 `core::firewall` + signal 3301~3308 + agent `/api/firewall/*` |
 | `linker.messenger.flow` | 20/2180 | 已对齐（有偏差） | 第 88~90、93 步 `core::flow_signal`/`flow_stats` + signal 13 arm + agent 9 端点 |
@@ -282,7 +284,10 @@ C# 全仓实测：**53 处 `HasAccess(AccessValue.X)` + 22 处 `[Access(AccessVa
    ✅ **第 160 步**：`Get`（`DataVersion` 增量同步）—— agent `CONFIG_DATA_VERSION`/`RUNNING_DATA_VERSION`（= `VersionManager`）+
    `POST /api/config/get`（`{HashCode,HashCode1}` → 对得上的段回 `null`）；冒烟 `artifacts\s160-configget.ps1` → `CONFIGGET160-OK`；
    **`ConfigApiController` 9/9 方法齐**；★ 偏差：`Client` 是扁平 `AgentConfig`（C# 是 `ConfigClientInfo` 子段）、`Server` 恒 null、`Running` 只 3 段。
-   **剩余（待下一步）**：服务端其余 HTTP 控制器（relay/白名单/access…）、真机联调；
+   **剩余（待下一步）**：真机联调（wintun / SrcProxy / DstProxy 真流量 / 真实升级包）；
+   ✅ **第 162 步**：`CounterDecenter`（`core::decenter_signal::counter_payload/parse_counter_payload`，decenter 向量 18→21 行）+
+   agent `CounterState` + 同步循环 + `/api/decenter/{refresh,getcounter}`；冒烟 `artifacts\s162-decenter.ps1` → `DECENTER162-OK`；
+   ★ 偏差：`reverse`/`transport`/`upnp-*` 五个 key 未挂钩（无整数数据源）、`getcounter` 额外兼容 `{"HashCode":N}`。
 ⑥ ~~发现中继地址映射 `maps` 实际为空~~ ✅ 第 155 步已完成
    （`discovery_maps_from_lans` = C# `BuildMaps` + `prepare_address_maps` = C# `PrepareAddressMaps`，已传进 `DiscoveryRelay::start`）。
 （`linker.discovery` 协议层与 socket 层 + `maps` / `linker.nat` 四件套 / `CountryTransfer` / `rapp` / `logger` / `SetMaps` / `Access` 权限位 / 服务端节点属性均已对齐，见上表。）
