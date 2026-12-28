@@ -9967,6 +9967,82 @@ pub fn counter_apply_peer(state: &AppState, data: &[u8]) -> usize {
     changed
 }
 
+/// 第 166 步：值**变了才** bump（C# 的 `transport` / `upnp-d|r|l|w` / `reverse` 由变更事件驱动；
+/// 我们是每轮重算 → 用「无变化不写不推」等价，避免 300ms 空转推送）。
+pub fn counter_set_if_changed(state: &AppState, key: &str, value: i32) -> bool {
+    let mut g = state.counter.lock().unwrap();
+    if g.values.get(key) == Some(&value) {
+        return false;
+    }
+    g.values.insert(key.to_string(), value);
+    g.push_seq = g.push_seq.wrapping_add(1);
+    true
+}
+
+/// C# `PortMappingUtility.WanCount` = `devices.Values.Count(c => IsPrivateIP(c.WanIp) == false)`。
+/// `WanIp` 未知（`None`）时 C# 是 `IPAddress.Any`（`0.0.0.0`）→ 不算私有 → **计入**（照抄）。
+pub fn counter_wan_count(
+    upnp: &[rlinker_rt::portmap::UpnpDevice],
+    pmp: &[rlinker_rt::portmap::PmpDevice],
+) -> i32 {
+    upnp.iter()
+        .map(|d| d.wan_ip)
+        .chain(pmp.iter().map(|d| d.wan_ip))
+        .filter(|ip| match ip {
+            Some(ip) => !rlinker_core::country::is_private_ip(*ip),
+            None => true,
+        })
+        .count() as i32
+}
+
+/// 第 166 步：把 C# 由事件驱动的 5 类环境计数按当前状态重算写入（第 162 步只挂了
+/// `firewall`/`forward`/`wakeup` 三个「带状态变更点」的）：
+/// - `transport`：C# `TunnelClientMessengerAdapter.SetCounter` = `tunnelClientStore.TransportMachineIdCount`
+///   = `Transports.Count(c => c.Value != null && c.Value.Count > 0)`（非空传输表的机数）；
+/// - `upnp-d` / `upnp-r` / `upnp-w`：C# `PortMappingUtility.{DeviceCount, MappingCount, WanCount}`
+///   （`upnp-d` = 发现的设备数、`upnp-r` = 枚举到的映射数）；
+/// - `upnp-l`：C# `LocalMappingCount` = `localMappings.Where(c => c.Value.Deleted == false).Count()`；
+/// - `reverse`：C# `ReverseClientTransfer.Count` = `ReverseClientStore.Count()`。
+pub fn counter_sync_ambient(state: &AppState) {
+    // `transport`（C# `runningConfig.Data.Tunnel.Transports`）
+    let transport = {
+        let g = state.tunnel_direct.lock().unwrap();
+        g.transports.values().filter(|v| !v.is_empty()).count() as i32
+    };
+    // `upnp-l`（`TunnelDirectState.local_mappings`，先单独上锁 → 不与 portmap 嵌套，避免锁序反转）
+    let local = {
+        let d = state.tunnel_direct.lock().unwrap();
+        d.local_mappings
+            .values()
+            .filter(|(_, deleted)| !*deleted)
+            .count() as i32
+    };
+    // `upnp-d` / `upnp-r` / `upnp-w`
+    let (devices, mappings, wan) = {
+        let g = state.portmap.lock().unwrap();
+        (
+            (g.upnp.len() + g.pmp.len()) as i32,
+            g.mappings.len() as i32,
+            counter_wan_count(&g.upnp, &g.pmp),
+        )
+    };
+    // `reverse`（`ReverseClientStore.Count()`，存在 `Transfer.signal.reverse()` 里）
+    let reverse = state
+        .get_transfer()
+        .map(|t| t.signal.reverse().get_all().len() as i32)
+        .unwrap_or(0);
+    for (k, v) in [
+        ("transport", transport),
+        ("upnp-d", devices),
+        ("upnp-r", mappings),
+        ("upnp-l", local),
+        ("upnp-w", wan),
+        ("reverse", reverse),
+    ] {
+        counter_set_if_changed(state, k, v);
+    }
+}
+
 /// C# `Socks5CidrDecenterManager.ParseIPs` + `AddRoute`：按同组对端上报的 `Socks5Info` 重建 CIDR→机 ID 表。
 ///
 /// `excludeIps`：本机 `socks5Store.Lans` + `routeExclusionPolicyTransfer`（后者未移植 → 只用前者）。
@@ -11573,6 +11649,38 @@ mod tests {
             ]
         );
         assert!(parse_counter_payload(&[1, 0, 0]).is_err());
+    }
+
+    /// 第 166 步：`counter_wan_count` = C# `PortMappingUtility.WanCount`
+    /// （`devices.Values.Count(c => IsPrivateIP(c.WanIp) == false)`，`WanIp` 未知按 `Any` → 计入）。
+    #[test]
+    fn counter_wan_count_matches_csharp_isprivateip() {
+        let upnp = |wan: Option<Ipv4Addr>| rlinker_rt::portmap::UpnpDevice {
+            location: String::new(),
+            service_type: String::new(),
+            control_url: String::new(),
+            gateway: Ipv4Addr::new(192, 168, 1, 1),
+            local_ip: Ipv4Addr::new(192, 168, 1, 10),
+            wan_ip: wan,
+        };
+        let pmp = |wan: Option<Ipv4Addr>| rlinker_rt::portmap::PmpDevice {
+            gateway: "192.168.1.1:5351".parse().unwrap(),
+            wan_ip: wan,
+        };
+        // 公网 IP → 计；私网 / CGNAT / 回环 / 未知 → 私网计 0、未知计 1
+        let u = vec![
+            upnp(Some(Ipv4Addr::new(1, 2, 3, 4))),      // 公网 → 计
+            upnp(Some(Ipv4Addr::new(192, 168, 1, 1))),  // 私网
+            upnp(Some(Ipv4Addr::new(100, 64, 1, 1))),   // CGNAT
+            upnp(None),                                 // 未知 → C# `Any` → 计
+        ];
+        let p = vec![
+            pmp(Some(Ipv4Addr::new(8, 8, 8, 8))),       // 公网 → 计
+            pmp(Some(Ipv4Addr::new(10, 0, 0, 1))),      // 私网
+            pmp(Some(Ipv4Addr::new(127, 0, 0, 1))),     // 回环
+        ];
+        assert_eq!(counter_wan_count(&u, &p), 3, "1.2.3.4 + None + 8.8.8.8");
+        assert_eq!(counter_wan_count(&[], &[]), 0);
     }
 
     /// 第 165 步：`mesh_key_of`（= C# `Configure["mesh"].DeJson<MeshInfo>().Key`，唤醒 `watingDic` 用）。

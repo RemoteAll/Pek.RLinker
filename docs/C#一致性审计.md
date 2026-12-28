@@ -287,7 +287,9 @@ C# 全仓实测：**53 处 `HasAccess(AccessValue.X)` + 22 处 `[Access(AccessVa
    **剩余（待下一步）**：真机联调（wintun / SrcProxy / DstProxy 真流量 / 真实升级包）；
    ✅ **第 162 步**：`CounterDecenter`（`core::decenter_signal::counter_payload/parse_counter_payload`，decenter 向量 18→21 行）+
    agent `CounterState` + 同步循环 + `/api/decenter/{refresh,getcounter}`；冒烟 `artifacts\s162-decenter.ps1` → `DECENTER162-OK`；
-   ★ 偏差：`reverse`/`transport`/`upnp-*` 五个 key 未挂钩（无整数数据源）、`getcounter` 额外兼容 `{"HashCode":N}`。
+   ★ 偏差：`reverse`/`transport`/`upnp-*` 五个 key 未挂钩（无整数数据源）→ **✅ 第 166 步已清零**
+   （`counter_sync_ambient` 每轮重算 6 个 key + `counter_set_if_changed` 值变才推；agent 28→29；
+   `artifacts\s166-counters.ps1` → `COUNTER166-OK`）；`getcounter` 额外兼容 `{"HashCode":N}`。
    ✅ **第 163 步**：`MeshApiController` 三方法（`/api/mesh/{nodes,del,connect}`）+ `TunnelDecenter`（decenter `"tunnel"`，
    `TunnelRouteLevelInfo` 9 成员，payload 向量 57→58 行）+ `mesh_history` 持久化 + `AddHistory` 的 P2P/`"mesh"` 过滤；
    冒烟 `artifacts\s163-mesh.ps1` → `MESH163-OK`；★ 偏差：**`TransportMesh`（`TunnelType.Mesh` 节点中继）未移植**

@@ -1425,6 +1425,9 @@ async fn main() -> anyhow::Result<()> {
                 if !st.connected.load(std::sync::atomic::Ordering::Relaxed) {
                     continue;
                 }
+                // 第 166 步：C# 由变更事件驱动的 5 类环境计数（transport / upnp-d|r|l|w / reverse）
+                // 按当前状态重算（值没变就不写不推，见 `counter_set_if_changed`）
+                web::counter_sync_ambient(&st);
                 let bytes = web::counter_own_payload(&st, &my_id);
                 let seq = st.counter.lock().unwrap().push_seq;
                 if last_own.as_deref() != Some(bytes.as_slice()) || seq != last_seq {
