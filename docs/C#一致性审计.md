@@ -55,7 +55,7 @@
 | SOCKS5 配置 | 2900~2905 | 转发 + `Socks5Run/Stop/Update` | `/api/socks5/*`（5 端点）+ decenter 接入 | 第 86~87 步 |
 | 访问控制 | 3003~3010 | 4 个分支 + `AccessBitsUpdate` | `/api/access/*` + decenter | `BitArray` 线格式实测为 `object_header(2)+Length+字数`（读侧只认有效 word） |
 | 配置同步 | 2507~2510 | 4 个分支 | 事件 | 批 A |
-| mesh | 3107/3108 | 2 个分支 | `/api/mesh/{nodes,del,connect}`（第 163 步）+ decenter `"tunnel"` + `rt::mesh_swap`（第 164 步） | 批 A + 第 163~164 步；`TransportMesh` agent 接线待第 165 步 |
+| mesh | 3107/3108 | 2 个分支 | `/api/mesh/{nodes,del,connect}`（第 163 步）+ decenter `"tunnel"` + `rt::mesh_swap`（第 164 步） | 批 A + 第 163~165 步；`TransportMesh` 节点中继已打通（`MESHRELAY165-OK`） |
 | firewall | 3301~3308 | 4 个 Forward（3302 找不到目标回 `FirewallListInfo::default()`） | `/api/firewall/{get,add,remove,state,check}` | 枚举线宽实测：Protocol 1B / Action·State 4B LE |
 | action | 3601~3604 | 2 个 Forward（3603 不回包照 C#） | `/api/action/*` 3 端点 | 第 88 步 |
 | flow | 2701~2719 | 6 个服务端 + 7 个转发 | 7 入站 + 16 方法 + `/api/flow/*` 9 端点 | 第 88~90 步；`2716/2717` C# 无 handler |
@@ -224,7 +224,7 @@
 | `linker.messenger.forward` | 8/831 | 已对齐 | 第 81~85 步 2403~2412 + agent `/api/forward/*`（含 `SubscribeTest`/真起监听） |
 | `linker.messenger.listen` | 4/417 | 已对齐（有偏差） | 控制监听 `signal/src/control.rs`；第 147~148 步 `core::country` + `signal/src/country.rs` + 面板国家过滤 |
 | `linker.messenger.logger` | 3/216 | 已对齐（有偏差） | 第 150 步 `core::logger_ring` + agent `logger::LoggerStore` + 4 端点；第 151 步补 `Access` 门控与强制降级 |
-| `linker.messenger.mesh` | 9/578 | 已对齐（`TransportMesh` 接线待第 165 步） | 第 77~80 步 3107/3108 `List<string>` + `AppState.mesh_history`；第 163 步 `MeshNodeInfo`/排序/`/api/mesh/{nodes,del,connect}`；第 164 步 `MeshInfo` + `rt::mesh_swap` |
+| `linker.messenger.mesh` | 9/578 | 已对齐（`TransportMesh` 已接，`MESHRELAY165-OK`） | 第 77~80 步 3107/3108 `List<string>` + `AppState.mesh_history`；第 163 步 `MeshNodeInfo`/排序/`/api/mesh/{nodes,del,connect}`；第 164 步 `MeshInfo` + `rt::mesh_swap`；第 165 步 agent 接线（`connect_p2p_with_configure` / `mesh_swap.accept` / `mesh_waiting`） |
 | `linker.messenger.node` | 8/1069 | 已对齐 | 中继/穿透节点表 = 第 51~64 步 `signal/src/relay*.rs` / `reverse.rs`（`NodeReportTransfer`/`NodeTransfer` 语义） |
 | `linker.messenger.plan` | 6/628 | 已对齐 | 第 81 步 3201~3206 `PlanInfo` + `PlanMethod` |
 | `linker.messenger.rapp` | 2/44 | 已对齐（有偏差） | 第 150 步 `core::rapp` + agent `rapp::get()`（`advapi32` FFI）+ `GET /api/rapp`（C# 无调用方） |
@@ -296,6 +296,7 @@ C# 全仓实测：**53 处 `HasAccess(AccessValue.X)` + 22 处 `[Access(AccessVa
    （`SpeedLimit` 1:1、`swap_limit_bytes`、`swap` 双向透传、`MeshSwap`（= `swapDic`）配对）；rt 66→70 / core 220→221；
    4 个 rt 单测（含 `tokio::io::duplex` 两条真分帧隧道双向透传）；★ 未接线：agent 侧 `flag=="mesh"` 分流、
    `OnBegin` 反向连节点、`/api/mesh/connect` 真接、`watingDic` 与三节点冒烟 → 第 165 步。
+   ✅ **第 165 步**：`TransportMesh` ②——agent 接线：`rt::transfer::connect_p2p_with_configure` + `build_transport_info(...,configure)`；`/api/mesh/connect` 真发（逐节点 P2P + Begin(Mesh) + `mesh_waiting`）；目标侧 `OnBegin` 反向连中间节点；中间节点 `MeshSwap::accept` 对扣（limit = 本机 mesh.bandwidth）；`mesh_key_of` 唤醒 Success/Fail；agent 27→28；冒烟 `artifacts\s165-meshrelay.ps1` → **MESHRELAY165-OK**（A↔B 经 C：`transport:Mesh`/`type:2` 两端可见）；★ 偏差：`transport_type` 用 Udp（无 All=255）、中间节点对扣的隧道不进 connections
 ⑥ ~~发现中继地址映射 `maps` 实际为空~~ ✅ 第 155 步已完成
    （`discovery_maps_from_lans` = C# `BuildMaps` + `prepare_address_maps` = C# `PrepareAddressMaps`，已传进 `DiscoveryRelay::start`）。
 （`linker.discovery` 协议层与 socket 层 + `maps` / `linker.nat` 四件套 / `CountryTransfer` / `rapp` / `logger` / `SetMaps` / `Access` 权限位 / 服务端节点属性均已对齐，见上表。）

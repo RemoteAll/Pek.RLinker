@@ -599,6 +599,7 @@ impl Transfer {
         remote: WanPortInfo,
         protocol: WanPortProtocolType,
         transaction_id: &str,
+        configure: &[(String, String)],
     ) -> TunnelTransportInfo {
         let transport_type = if protocol.contains(WanPortProtocolType::TCP) {
             TunnelProtocolType::Tcp
@@ -631,9 +632,76 @@ impl Transfer {
         } else if self.kcp {
             info.configure.insert("kcp".to_string(), "1".to_string());
         }
+        // 第 165 步：调用方额外给的 configure（C# `TunnelTransfer.GetConnection` 的 `Configure = configures`）——
+        // 例如 `TransportMesh` 的 `flag=mesh` + `mesh={…}`；同键以调用方为准
+        for (k, v) in configure {
+            info.configure.insert(k.clone(), v.clone());
+        }
         info.local = local;
         info.remote = remote;
         info
+    }
+
+    /// 第 165 步：`TransportMesh` 用的「带 configure 的 P2P 连接」——
+    /// C# `tunnelTransfer.ConnectAsync(node, "mesh", configures, tunnelTypes:[TunnelType.P2P])`：
+    /// 只走 P2P 传输（端口映射 + P2P NAT），**不回退中继**；`configures` 原样进 `TunnelTransportInfo.Configure`
+    /// （`flag=mesh` + `mesh={NodeId,Key,TId}`）。
+    pub async fn connect_p2p_with_configure(
+        &self,
+        remote_machine_id: &str,
+        transaction_id: &str,
+        configure: &[(String, String)],
+    ) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
+        for name in [UDP_PORTMAP_NAME, TCP_PORTMAP_NAME] {
+            for proto in [WanPortProtocolType::UDP, WanPortProtocolType::TCP] {
+                if let Some(r) = self
+                    .connect_portmap(name, remote_machine_id, transaction_id, proto, configure)
+                    .await
+                {
+                    return Some(r);
+                }
+            }
+        }
+        for proto in [WanPortProtocolType::UDP, WanPortProtocolType::TCP] {
+            let Some(local) = self.build_wan_port_info(proto).await else {
+                continue;
+            };
+            let Some(remote) = self
+                .signal
+                .get_remote_wan_port(remote_machine_id, proto.0)
+                .await
+            else {
+                continue;
+            };
+            let info = self.build_transport_info(local, remote, proto, transaction_id, configure);
+            if info.remote_endpoints.is_empty() {
+                continue;
+            }
+            if !self.signal.send_begin(&info).await {
+                log::warn!(
+                    "BeginForward 未成功（对端 {remote_machine_id} 未回执 [1]），放弃该传输 {proto:?}"
+                );
+                continue;
+            }
+            let password = info.remote.machine_id.clone();
+            let result = match proto {
+                p if p.contains(WanPortProtocolType::TCP) => tcp_p2p_nat(&info, password, true).await,
+                _ => udp_p2p_nat(&info, password).await,
+            };
+            match result {
+                Some((mut conn, rx)) => {
+                    conn.direction = 0;
+                    conn.mode = 0;
+                    conn.type_ = 0;
+                    self.signal.send_success(&info).await;
+                    return Some((conn, rx));
+                }
+                None => {
+                    self.signal.send_fail(&info).await;
+                }
+            }
+        }
+        None
     }
 
     /// 主动打洞连接 `remote_machine_id`（默认通道 `default`，供 `/api/connect`、旧 mux / socks5 / 虚拟网卡用）。
@@ -659,7 +727,7 @@ impl Transfer {
         for name in [UDP_PORTMAP_NAME, TCP_PORTMAP_NAME] {
             for proto in [WanPortProtocolType::UDP, WanPortProtocolType::TCP] {
                 if let Some(r) = self
-                    .connect_portmap(name, remote_machine_id, transaction_id, proto)
+                    .connect_portmap(name, remote_machine_id, transaction_id, proto, &[])
                     .await
                 {
                     return Some(r);
@@ -673,7 +741,7 @@ impl Transfer {
             let Some(remote) = self.signal.get_remote_wan_port(remote_machine_id, proto.0).await else {
                 continue;
             };
-            let info = self.build_transport_info(local, remote, proto, transaction_id);
+            let info = self.build_transport_info(local, remote, proto, transaction_id, &[]);
             if info.remote_endpoints.is_empty() {
                 continue;
             }
@@ -746,6 +814,7 @@ impl Transfer {
         remote_machine_id: &str,
         transaction_id: &str,
         proto: WanPortProtocolType,
+        configure: &[(String, String)],
     ) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
         let Some(local) = self.build_wan_port_info(proto).await else {
             return None;
@@ -771,7 +840,7 @@ impl Transfer {
                 continue;
             }
             let mut info =
-                self.build_transport_info(local.clone(), remote.clone(), proto, transaction_id);
+                self.build_transport_info(local.clone(), remote.clone(), proto, transaction_id, configure);
             info.transport_name = name.to_string();
             info.direction = direction;
             if info.remote_endpoints.is_empty() {

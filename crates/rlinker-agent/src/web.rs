@@ -2443,6 +2443,10 @@ pub struct AppState {
     pub tunnel_direct: Mutex<crate::tunnel_direct::TunnelDirectState>,
     /// Mesh 历史（C# `IMeshStore.MeshHistory.History`：连过的对端机 ID，`3107 Nodes` 的应答）
     pub mesh_history: Mutex<Vec<String>>,
+    /// 第 165 步：C# `TransportMesh.swapDic` + `MeshSwapTransfer`（节点中继的数据面对扣）
+    pub mesh_swap: rlinker_rt::mesh_swap::MeshSwap,
+    /// 第 165 步：C# `TransportMesh.watingDic`（`MeshInfo.Key` → 等 `Success`/`Fail` 的等待者）
+    pub mesh_waiting: Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<bool>>>,
     /// 本机权限位（C# `IAccessStore.AccessBits`，由 `3009 AccessStrUpdate` 下发）
     pub access_bits: Mutex<Option<rlinker_core::access_signal::BitArrayWire>>,
     /// API 口令（C# `IApiStore.ApiPassword`，由 `3007 SetApiPassword` 下发）
@@ -7956,21 +7960,133 @@ where
         // C# `MeshApiController.Connect`：
         //   `info.Configures["flag"]="mesh"; info.Configures["mesh"]=new MeshInfo{NodeId}.ToJson();`
         //   `_ = tunnelTransfer.ConnectAsync(ToMachineId, TransactionId, Configures, tunnelTypes:[TunnelType.Mesh]);`
-        // 本实现缺 `TransportMesh`（`TransportMesh.cs` + `MeshSwapTransfer` 节点中继）→ 不做假连接，直接报错
-        log::warn!(
-            "mesh Connect 未执行：TransportMesh（节点中继，TunnelType.Mesh）未移植（to={} txn={} node={} key={} configure={:?}）",
-            info.to_machine_id,
-            info.transaction_id,
-            info.node_id,
-            info.mesh_key(&my_id),
-            info.configures()
-        );
-        return respond_json(
-            &mut stream,
-            200,
-            r#"{"ok":false,"error":"TransportMesh (TunnelType.Mesh) not implemented"}"#,
-        )
-        .await;
+        //   → `TransportMesh.ConnectAsync`：`nodes = meshNodeTransfer.GetNodeIds(Remote, info.NodeId)`
+        let Some(t) = state.get_transfer() else {
+            return respond_json(
+                &mut stream,
+                503,
+                r#"{"ok":false,"error":"not connected to server"}"#,
+            )
+            .await;
+        };
+        if info.to_machine_id.is_empty() {
+            return respond_json(
+                &mut stream,
+                400,
+                r#"{"ok":false,"error":"ToMachineId is empty"}"#,
+            )
+            .await;
+        }
+        // `GetNodeIds(remote, nodeId)` = `GetNodes(remote, nodeId).Where(Enabled).Select(NodeId)`
+        // （与 `/api/mesh/nodes` 同一条链路）
+        let history = state.mesh_history.lock().unwrap().clone();
+        let remote = t.signal.mesh_nodes_forward(&info.to_machine_id).await;
+        let offlines = t.signal.signin_offlines(&history).await;
+        let mut candidates: Vec<String> = Vec::new();
+        for h in &history {
+            if remote.iter().any(|r| r == h)
+                && !offlines.iter().any(|o| o == h)
+                && !candidates.iter().any(|n| n == h)
+            {
+                candidates.push(h.clone());
+            }
+        }
+        let nodes: Vec<String> = {
+            let g = state.tunnel_direct.lock().unwrap();
+            candidates
+                .into_iter()
+                .filter(|n| g.peer_mesh.get(n).map(|m| m.enabled).unwrap_or(false))
+                .collect()
+        };
+        if nodes.is_empty() {
+            log::warn!(
+                "mesh Connect：找不到可用的中间节点（to={} txn={} 历史 {} 个、远端回 {} 个、离线 {} 个）",
+                info.to_machine_id,
+                info.transaction_id,
+                history.len(),
+                remote.len(),
+                offlines.len()
+            );
+            return respond_json(
+                &mut stream,
+                200,
+                r#"{"ok":false,"error":"no enabled mesh node"}"#,
+            )
+            .await;
+        }
+        // C# `TransportMesh.ConnectAsync`：**fire and forget**，立刻回 `true`
+        let key = info.mesh_key(&my_id);
+        let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+        state.mesh_waiting.lock().unwrap().insert(key.clone(), tx);
+        let st = state.clone();
+        let info2 = info.clone();
+        let key2 = key.clone();
+        tokio::spawn(async move {
+            let mut rx = rx;
+            for node in nodes {
+                // `info.NodeId = node; Configure["mesh"] = info.ToJson(); Configure["flag"] = "mesh";`
+                let mut tag = rlinker_core::mesh_signal::MeshInfo {
+                    node_id: node.clone(),
+                    key: key2.clone(),
+                    t_id: info2.transaction_id.clone(),
+                };
+                let cfg = vec![
+                    ("flag".to_string(), "mesh".to_string()),
+                    ("mesh".to_string(), tag.to_json()),
+                ];
+                // `tunnelTransfer.ConnectAsync(node, "mesh", configures, tunnelTypes:[P2P])`
+                let Some((mut conn, conn_rx)) = t
+                    .connect_p2p_with_configure(&node, "mesh", &cfg)
+                    .await
+                else {
+                    log::warn!("mesh Connect：连中间节点 {node} 失败，试下一个");
+                    continue;
+                };
+                // C# 四行改写：`RemoteMachineId/RemoteMachineName/TransactionId/TransportName` + `Type = Mesh`
+                conn.remote_machine_id = info2.to_machine_id.clone();
+                conn.transaction_id = info2.transaction_id.clone();
+                conn.transport_name = "Mesh".to_string();
+                conn.type_ = rlinker_core::tunnel_signal::TUNNEL_TYPE_MESH;
+                // `SendConnectBegin(tunnelTransportInfo)`：`TransportName="Mesh"` / `TransportType=All`
+                // （注：本项目 `model::TunnelProtocolType` 只有 Tcp/Udp → 线上 transport_type 为 1/2，不是 255）
+                let mut begin = rlinker_core::model::TunnelTransportInfo::default();
+                begin.transaction_id = info2.transaction_id.clone();
+                begin.transport_name = "Mesh".to_string();
+                begin.transport_type = rlinker_core::model::TunnelProtocolType::Udp;
+                begin.ssl = true;
+                begin.configure = cfg.iter().cloned().collect();
+                begin.local.machine_id = my_id.clone();
+                begin.remote.machine_id = info2.to_machine_id.clone();
+                if !t.signal.send_begin(&begin).await {
+                    log::warn!(
+                        "mesh Connect：Begin（Mesh）发给 {} 未被受理，试下一个节点",
+                        info2.to_machine_id
+                    );
+                    continue;
+                }
+                log::info!(
+                    "mesh Connect：已连上中间节点 {node}，已向 {} 发 Begin(Mesh)，等 Success（key={key2}）",
+                    info2.to_machine_id
+                );
+                // C#：`tcs.Task.WaitAsync(600s)`；Success/Fail 由 `SignalEvent` 事件臂唤醒
+                match tokio::time::timeout(std::time::Duration::from_secs(600), &mut rx).await {
+                    Ok(Ok(true)) => {
+                        tag.node_id = node.clone();
+                        log::info!("mesh Connect：成功（目标={} 中间节点={node}）", info2.to_machine_id);
+                        st.register_tunnel(info2.to_machine_id.clone(), conn, conn_rx);
+                        return;
+                    }
+                    Ok(Ok(false)) => log::warn!("mesh Connect：中间节点 {node} 这条路对方回了失败"),
+                    _ => log::warn!("mesh Connect：等 Success 超时/通道关闭（node={node}）"),
+                }
+            }
+            st.mesh_waiting.lock().unwrap().remove(&key2);
+            log::warn!(
+                "mesh Connect：全部中间节点试完仍失败（to={} txn={key2}）",
+                info2.to_machine_id
+            );
+        });
+        return respond_json(&mut stream, 200, "true").await;
     }
 
     // ---- /api/plan/*（C# `PlanMessengerIds` 3201~3206 的发起侧 + 本机计划任务表）----
@@ -9767,6 +9883,17 @@ pub fn socks5_own_info(state: &AppState, my_id: &str) -> rlinker_core::socks5_si
     }
 }
 
+/// 第 165 步：从 `TunnelTransportInfo.Configure` 取 `MeshInfo.Key`（C# `Configure["mesh"].DeJson<MeshInfo>()`）。
+/// 用于 `SignalEvent::Success` / `Fail` 臂唤醒 `mesh_waiting`（C# `TransportMesh.OnSuccess/OnFail`）。
+pub fn mesh_key_of(info: &rlinker_core::model::TunnelTransportInfo) -> Option<String> {
+    let raw = info.configure.get("mesh")?;
+    let tag = rlinker_core::mesh_signal::MeshInfo::from_json(raw)?;
+    if tag.key.is_empty() {
+        return None;
+    }
+    Some(tag.key)
+}
+
 // ---------------------------------------------------------------------------
 // 第 162 步：`CounterDecenter`（C# `linker.messenger.decenter\CounterDecenter.cs`）
 // ---------------------------------------------------------------------------
@@ -11446,5 +11573,31 @@ mod tests {
             ]
         );
         assert!(parse_counter_payload(&[1, 0, 0]).is_err());
+    }
+
+    /// 第 165 步：`mesh_key_of`（= C# `Configure["mesh"].DeJson<MeshInfo>().Key`，唤醒 `watingDic` 用）。
+    #[test]
+    fn mesh_key_of_reads_configure_mesh_key() {
+        let mut info = rlinker_core::model::TunnelTransportInfo::default();
+        assert!(mesh_key_of(&info).is_none(), "没有 configure[\"mesh\"] → None");
+        info.configure.insert(
+            "mesh".to_string(),
+            rlinker_core::mesh_signal::MeshInfo {
+                node_id: "mid".to_string(),
+                key: "A@B@t1".to_string(),
+                t_id: "t1".to_string(),
+            }
+            .to_json(),
+        );
+        assert_eq!(mesh_key_of(&info).as_deref(), Some("A@B@t1"));
+        // Key 空白 → None（不等价于任何等待者）
+        info.configure.insert(
+            "mesh".to_string(),
+            rlinker_core::mesh_signal::MeshInfo::default().to_json(),
+        );
+        assert!(mesh_key_of(&info).is_none());
+        // 坏 JSON → None
+        info.configure.insert("mesh".to_string(), "oops".to_string());
+        assert!(mesh_key_of(&info).is_none());
     }
 }

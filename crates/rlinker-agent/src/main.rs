@@ -650,6 +650,9 @@ async fn main() -> anyhow::Result<()> {
             ..tunnel_direct::TunnelDirectState::new()
         }),
         mesh_history: Mutex::new(Vec::new()),
+        // 第 165 步：C# `TransportMesh`
+        mesh_swap: rlinker_rt::mesh_swap::MeshSwap::new(),
+        mesh_waiting: Mutex::new(std::collections::HashMap::new()),
         access_bits: Mutex::new(None),
         api_password: Mutex::new(None),
         access_nodes: Mutex::new(std::collections::HashMap::new()),
@@ -1646,6 +1649,73 @@ async fn main() -> anyhow::Result<()> {
                 let t = transfer.clone();
                 let st = state.clone();
                 let from = info.local.machine_id.clone();
+                // 第 165 步：`TransportMesh`（`TunnelType.Mesh` 节点中继）——
+                // `Configure["flag"] == "mesh"` 且 `mesh` 是 `MeshInfo` JSON 才算 mesh 流程
+                let mesh_flag = info
+                    .configure
+                    .get("flag")
+                    .map(|v| v == "mesh")
+                    .unwrap_or(false);
+                let mesh_tag = if mesh_flag {
+                    info.configure
+                        .get("mesh")
+                        .and_then(|v| rlinker_core::mesh_signal::MeshInfo::from_json(v))
+                } else {
+                    None
+                };
+                if info.transport_name == "Mesh" && mesh_flag {
+                    // C# `TransportMesh.OnBegin`：目标侧不答 P2P，而是**反过来去连中间节点**（同一份 configure）
+                    let tag = mesh_tag.unwrap_or_default();
+                    let configure: Vec<(String, String)> = info
+                        .configure
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    let txn = info.transaction_id.clone();
+                    // 服务端 `SuccessForward/FailForward` 按 `remote.machine_id` 路由（见 `control.rs:3097`）
+                    // → 回包前先对调 local/remote（与 `Transfer::on_begin` 里的 `swap` 同口径）
+                    let mut info = info;
+                    std::mem::swap(&mut info.local, &mut info.remote);
+                    let my_id = st.config.lock().unwrap().machine_id.clone();
+                    tokio::spawn(async move {
+                        log::info!(
+                            "mesh OnBegin：{from} 经中间节点 {} 连本机（key={} txn={txn}）→ 去连中间节点",
+                            tag.node_id,
+                            tag.key
+                        );
+                        if tag.node_id.is_empty() || tag.node_id == my_id {
+                            log::warn!(
+                                "mesh OnBegin：NodeId 为空或是本机（{}），回 Fail 给 {from}",
+                                tag.node_id
+                            );
+                            t.signal.send_fail(&info).await;
+                            return;
+                        }
+                        match t.connect_p2p_with_configure(&tag.node_id, "mesh", &configure).await {
+                            Some((mut conn, conn_rx)) => {
+                                // C#：`connection.RemoteMachineId = Remote.MachineId; TransactionId = …; Type = Mesh`
+                                conn.remote_machine_id = from.clone();
+                                conn.transaction_id = txn;
+                                conn.transport_name = "Mesh".to_string();
+                                conn.type_ = rlinker_core::tunnel_signal::TUNNEL_TYPE_MESH;
+                                t.signal.send_success(&info).await;
+                                log::info!(
+                                    "mesh OnBegin：已连上中间节点 {}，已回 Success 给 {from}",
+                                    tag.node_id
+                                );
+                                st.register_tunnel(from.clone(), conn, conn_rx);
+                            }
+                            None => {
+                                log::warn!(
+                                    "mesh OnBegin：连中间节点 {} 失败，回 Fail 给 {from}",
+                                    tag.node_id
+                                );
+                                t.signal.send_fail(&info).await;
+                            }
+                        }
+                    });
+                    continue;
+                }
                 tokio::spawn(async move {
                     log::info!("收到 {from} 的打洞请求(Begin)，开始同时打开");
                     if let Some((conn, rx)) = t.on_begin(info).await {
@@ -1655,14 +1725,50 @@ async fn main() -> anyhow::Result<()> {
                             conn.remote_addr,
                             conn.protocol
                         );
+                        // 第 165 步：C# `TransportMesh._OnConnected`（回调键 "mesh"）——
+                        // 中间节点：`MeshInfo.NodeId == 本机` → 进 `MeshSwap`（= `swapDic`）配对/对扣
+                        if let Some(tag) = mesh_tag {
+                            let my_id = st.config.lock().unwrap().machine_id.clone();
+                            if tag.node_id == my_id && !tag.key.is_empty() {
+                                let limit = rlinker_rt::mesh_swap::swap_limit_bytes(
+                                    st.tunnel_direct.lock().unwrap().mesh.bandwidth,
+                                );
+                                let paired = st.mesh_swap.accept(&tag.key, conn, rx, limit);
+                                log::info!(
+                                    "mesh 中间节点：key={} {}（pending={}，limit={limit} B/s）",
+                                    tag.key,
+                                    if paired { "已配对并起 swap" } else { "先到一半，挂表等待" },
+                                    st.mesh_swap.pending_len()
+                                );
+                                return;
+                            }
+                        }
                         st.register_tunnel(from.clone(), conn, rx);
                     } else {
                         log::warn!("打洞失败(应答方) 对端={from}");
                     }
                 });
             }
-            SignalEvent::Success { from, .. } => log::info!("对端 {from} 打洞成功"),
-            SignalEvent::Fail { from, .. } => log::warn!("对端 {from} 打洞失败"),
+            SignalEvent::Success { from, info } => {
+                log::info!("对端 {from} 打洞成功");
+                // 第 165 步：C# `TransportMesh.OnSuccess` → `watingDic[info.Key]` 置 true
+                if let Some(key) = web::mesh_key_of(&info) {
+                    if let Some(tx) = state.mesh_waiting.lock().unwrap().remove(&key) {
+                        let _ = tx.send(true);
+                        log::info!("mesh OnSuccess：key={key} 唤醒 mesh Connect（来自 {from}）");
+                    }
+                }
+            }
+            SignalEvent::Fail { from, info } => {
+                log::warn!("对端 {from} 打洞失败");
+                // 第 165 步：C# `TransportMesh.OnFail` → `watingDic[info.Key]` 置 false
+                if let Some(key) = web::mesh_key_of(&info) {
+                    if let Some(tx) = state.mesh_waiting.lock().unwrap().remove(&key) {
+                        let _ = tx.send(false);
+                        log::warn!("mesh OnFail：key={key} 唤醒 mesh Connect（失败，来自 {from}）");
+                    }
+                }
+            }
             SignalEvent::LeaseChange => {
                 // C# `TuntapClientMessenger.LeaseChange`（2211）→ `tuntapConfigTransfer.RefreshIP()`：重新申请 IP
                 // 第 136 步：改走 `auto_lease_ip`（同一条自动租约链路，本机没 VIP 时也能拿到）
