@@ -659,46 +659,60 @@ fn lease_info_from_json(v: &serde_json::Value) -> rlinker_core::tuntap_signal::L
     info
 }
 
+/// C# `TuntapPingTransfer.Ping()` 的 ping 目标筛选（1:1，第 188 步抽出以便单测）：
+/// 1. `Infos.Values.Where(c => c.IP != null && c.IP.Equals(IPAddress.Any) == false && (c.Status & TuntapStatus.Running) == TuntapStatus.Running)`
+///    —— 对端上报的 `Status` 必须含 `Running`（`own_tuntap_info` 现在按真实虚拟网卡设备状态上报，不再恒报 Running）；
+/// 2. 若 `Info.Switch` 没开 `AutoConnect` → 只留「已有已连接隧道（`tuntapProxy.Connections`）」或「自己」的项；
+/// 3. 自己（C# 的 `tuntapDecenter.Infos` 里含本机）在 `my_vip` 有值时也算一个目标。
+pub fn ping_targets(
+    peer_infos: &HashMap<String, rlinker_core::tuntap_signal::TuntapInfo>,
+    my_id: &str,
+    my_vip: Option<IpAddr>,
+    auto_connect: bool,
+    has_tunnel: impl Fn(&str) -> bool,
+) -> Vec<(String, Ipv4Addr)> {
+    use rlinker_core::tuntap_signal::STATUS_RUNNING;
+    let mut list: Vec<(String, Ipv4Addr)> = Vec::new();
+    for info in peer_infos.values() {
+        if info.machine_id.is_empty() || info.machine_id == my_id {
+            continue;
+        }
+        let Some([a, b, c, d]) = info.ip else { continue };
+        let ip = Ipv4Addr::new(a, b, c, d);
+        if ip == Ipv4Addr::UNSPECIFIED {
+            continue;
+        }
+        if info.status & STATUS_RUNNING != STATUS_RUNNING {
+            continue;
+        }
+        list.push((info.machine_id.clone(), ip));
+    }
+    // 自己（C# 的 `tuntapDecenter.Infos` 里含本机）
+    if let Some(IpAddr::V4(v)) = my_vip {
+        list.push((my_id.to_string(), v));
+    }
+    if auto_connect {
+        list
+    } else {
+        list.into_iter()
+            .filter(|(id, _)| id == my_id || has_tunnel(id))
+            .collect()
+    }
+}
+
 /// C# `TuntapPingTransfer.Ping()`：对每个「有虚拟 IP 且 `Status` 含 `Running`」的端（含自己）发一次 ICMP Echo
 /// （500ms 超时），把往返毫秒写进 `VnetState.delays`（不通写 `-1`）。
 ///
-/// C# 的过滤：
-/// 1. `Infos.Values.Where(c => c.IP != null && c.IP.Equals(IPAddress.Any) == false && (c.Status & TuntapStatus.Running) == TuntapStatus.Running)`；
-/// 2. 若 `Info.Switch` 没开 `AutoConnect` → 只留「已有已连接隧道（`tuntapProxy.Connections`）」或「自己」的项。
-///
-/// 返回 ping 的端数。
+/// 过滤规则见 `ping_targets`。返回 ping 的端数。
 pub async fn ping_peers(state: &Arc<AppState>, my_id: &str) -> usize {
-    use rlinker_core::tuntap_signal::{STATUS_RUNNING, SWITCH_AUTO_CONNECT};
+    use rlinker_core::tuntap_signal::SWITCH_AUTO_CONNECT;
     let (targets, auto_connect) = {
         let vn = state.vnet.lock().unwrap();
-        let mut list: Vec<(String, Ipv4Addr)> = Vec::new();
-        for info in vn.peer_infos.values() {
-            if info.machine_id.is_empty() || info.machine_id == my_id {
-                continue;
-            }
-            let Some([a, b, c, d]) = info.ip else { continue };
-            let ip = Ipv4Addr::new(a, b, c, d);
-            if ip == Ipv4Addr::UNSPECIFIED {
-                continue;
-            }
-            if info.status & STATUS_RUNNING != STATUS_RUNNING {
-                continue;
-            }
-            list.push((info.machine_id.clone(), ip));
-        }
-        // 自己（C# 的 `tuntapDecenter.Infos` 里含本机）
-        if let Some(IpAddr::V4(v)) = vn.my_vip {
-            list.push((my_id.to_string(), v));
-        }
         let auto_connect = (vn.tuntap_switch as u32) & SWITCH_AUTO_CONNECT == SWITCH_AUTO_CONNECT;
-        let list = if auto_connect {
-            list
-        } else {
-            list.into_iter()
-                .filter(|(id, _)| id == my_id || state.tuntap.has_peer(id))
-                .collect()
-        };
-        (list, auto_connect)
+        let targets = ping_targets(&vn.peer_infos, my_id, vn.my_vip, auto_connect, |id| {
+            state.tuntap.has_peer(id)
+        });
+        (targets, auto_connect)
     };
     let n = targets.len();
     if n == 0 {
@@ -1691,12 +1705,12 @@ pub fn remove_maps(vn: &mut VnetState) {
 /// `FecProfile`/`Discoverys`；本项目 `/api/vnet` 只维护 vip / 前缀 / 自报 LAN，其余字段取默认值。
 pub fn own_tuntap_info(state: &AppState, my_id: &str) -> rlinker_core::tuntap_signal::TuntapInfo {
     use rlinker_core::tuntap_signal::{
-        DiscoveryInfo, LanInfo, TuntapInfo, STATUS_RUNNING,
+        DiscoveryInfo, LanInfo, TuntapInfo, STATUS_NORMAL, STATUS_RUNNING,
     };
 
-    let (vip, prefix) = {
+    let (vip, prefix, device_running) = {
         let vn = state.vnet.lock().unwrap();
-        (vn.my_vip, vn.my_prefix)
+        (vn.my_vip, vn.my_prefix, vn.device.is_some())
     };
     // 第 149 步：本机 LAN 上报改走 `AgentConfig.vnet_lans`（C# `TuntapDecenter.GetData()` 的
     // `Info.Lans.Where(c => c.IP != null && !c.IP.Equals(Any))`；之前是拿 `peer_lans[my_id]` 顶替的）
@@ -1739,7 +1753,15 @@ pub fn own_tuntap_info(state: &AppState, my_id: &str) -> rlinker_core::tuntap_si
     };
     TuntapInfo {
         machine_id: my_id.to_string(),
-        status: STATUS_RUNNING,
+        // 第 188 步（C# `TuntapDecenter.GetData()`：`Status = tuntapTransfer.Status`）：只有虚拟网卡设备真的
+        // 在跑才报 `Running`，否则 `Normal`。原先把 `status` 写死为 `Running` → 虚拟网卡没起来的对端也被当
+        // `Running`，对端 `TuntapPingTransfer.Ping` 照常 ping 它的虚拟 IP → 500ms 超时写 -1 → 面板同时出现
+        // 「打洞成功（隧道在）」与「不通（虚拟 IP 不回 ICMP）」。
+        status: if device_running {
+            STATUS_RUNNING
+        } else {
+            STATUS_NORMAL
+        },
         ip,
         prefix_length: prefix,
         lans,
@@ -12453,5 +12475,65 @@ mod tests {
         }
         assert_eq!(list[3]["Name"], "LoggerShow");
         assert_eq!(list[3]["Text"], "日志列表");
+    }
+
+    /// 第 188 步：`ping_targets` = C# `TuntapPingTransfer.Ping()` 的两段 `Where`（1:1）——
+    /// 只 ping「上报 `Status` 含 `Running` 且有虚拟 IP」的对端（`own_tuntap_info` 已按真实设备状态上报）；
+    /// 关掉 `AutoConnect` 时只留自己与已有隧道的对端。
+    #[test]
+    fn ping_targets_require_peer_status_running_like_csharp() {
+        use rlinker_core::tuntap_signal::{TuntapInfo, STATUS_NORMAL, STATUS_RUNNING};
+        let mut peers: HashMap<String, TuntapInfo> = HashMap::new();
+        peers.insert(
+            "B".to_string(),
+            TuntapInfo {
+                machine_id: "B".to_string(),
+                status: STATUS_RUNNING,
+                ip: Some([10, 18, 18, 3]),
+                prefix_length: 24,
+                ..Default::default()
+            },
+        );
+        peers.insert(
+            "C".to_string(),
+            TuntapInfo {
+                machine_id: "C".to_string(),
+                status: STATUS_NORMAL,
+                ip: Some([10, 18, 18, 4]),
+                prefix_length: 24,
+                ..Default::default()
+            },
+        );
+        peers.insert(
+            "D".to_string(),
+            TuntapInfo {
+                machine_id: "D".to_string(),
+                status: STATUS_RUNNING,
+                ip: Some([0, 0, 0, 0]),
+                prefix_length: 24,
+                ..Default::default()
+            },
+        );
+        let my_vip = Some(IpAddr::V4(Ipv4Addr::new(10, 18, 18, 2)));
+        let got = ping_targets(&peers, "A", my_vip, true, |_| false);
+        let ids: Vec<&str> = got.iter().map(|(id, _)| id.as_str()).collect();
+        assert!(ids.contains(&"A"), "自己总在目标里: {ids:?}");
+        assert!(ids.contains(&"B"), "Running 且有 IP 的对端要 ping: {ids:?}");
+        assert!(!ids.contains(&"C"), "Status 非 Running 的对端不 ping（C# 同款过滤）: {ids:?}");
+        assert!(!ids.contains(&"D"), "IP=0.0.0.0 的对端不 ping: {ids:?}");
+        assert_eq!(got.len(), 2);
+        assert!(got
+            .iter()
+            .any(|(id, ip)| id == "B" && *ip == Ipv4Addr::new(10, 18, 18, 3)));
+
+        // AutoConnect 关：只留自己 + 已有隧道的 B
+        let got2 = ping_targets(&peers, "A", my_vip, false, |id| id == "B");
+        let ids2: Vec<&str> = got2.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids2.len(), 2);
+        assert!(ids2.contains(&"A") && ids2.contains(&"B"));
+        // 自己没虚拟 IP（未租约）→ 自己不入目标
+        let got3 = ping_targets(&peers, "A", None, true, |_| false);
+        assert_eq!(got3.len(), 1);
+        assert_eq!(got3[0].0, "B");
     }
 }

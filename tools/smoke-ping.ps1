@@ -53,8 +53,18 @@ try {
     Write-Output ("VNET-A: " + (PostApi 18590 '/api/vnet' '{"vip":"127.0.0.1","prefix":24,"switch":8,"peers":{"127.0.0.2":"B"}}'))
     Write-Output ("VNET-B: " + (PostApi 18591 '/api/vnet' '{"vip":"127.0.0.2","prefix":24,"switch":8,"peers":{"127.0.0.1":"A"}}'))
     Write-Output ("DEV-A: " + (PostApi 18590 '/api/vnet/device' '{"kind":"loopback","name":"rl-a"}'))
-    # 等 decenter 把两端 TuntapInfo 互报过去
-    Start-Sleep -Milliseconds 1500
+    # 第 188 步：`own_tuntap_info` 按真实虚拟网卡设备状态报 `Status`（C# `tuntapTransfer.Status`）→
+    # 两端都要起设备（loopback 即可），否则对端 Status 不是 Running，`TuntapPingTransfer.Ping` 同款过滤会把该端排除
+    Write-Output ("DEV-B: " + (PostApi 18591 '/api/vnet/device' '{"kind":"loopback","name":"rl-b"}'))
+    # 等 decenter 把两端 TuntapInfo 互报过去（A 看到 B 的 Status 含 Running=2 再 ping）
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt 10000) {
+        try {
+            $va = (GetApi 18590 '/api/vnet') | ConvertFrom-Json
+            if ($va.peer_infos -and $va.peer_infos.B -and (([int]$va.peer_infos.B.status) -band 2) -eq 2) { break }
+        } catch { }
+        Start-Sleep -Milliseconds 300
+    }
 } catch { Write-Output ("SETUP-ERR: " + $_.Exception.Message); $ok = $false }
 
 try {

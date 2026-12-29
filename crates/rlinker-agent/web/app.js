@@ -592,12 +592,27 @@ function renderOverview() {
       }
       // 网卡IP（照 C#：绿点 = 已与该对端建立 P2P 打洞隧道；点绿点 → 「与[x]的链接」窗口；点 IP → 配置本组的网络）
       const p2p = !!(conn && (conn.type === 0 || conn.type === undefined));
+      // 第 188 步：对端上报的 `TuntapInfo.Status` 不含 Running → 对端虚拟网卡没运行（`own_tuntap_info` 已按真实设备状态上报）
+      const peerNicDown = !me && pi ? ((Number(pi.status) & 2) !== 2) : false;
+      const delayTitle = '虚拟网卡 ICMP 延迟（C# TuntapPingTransfer：每 30s 一轮，ping 对端虚拟 IP，500ms 超时）\n'
+        + '「ICMP 不通」= 对端虚拟 IP 没回 ICMP（对端虚拟网卡没运行 / 系统防火墙拦了 ICMP），不是打洞或隧道不通；\n'
+        + '隧道级延迟（3s 一轮 PING/PONG）看左侧绿点弹窗「与[x]的链接」';
+      let ipDelay = '';
+      if (me) {
+        if (delay !== undefined && delay !== null) {
+          ipDelay = `<div class="csl-ms${delay < 0 ? ' bad' : ''}" title="${esc(delayTitle)}">${delay < 0 ? 'ICMP 不通' : delay + 'ms'}</div>`;
+        }
+      } else if (peerNicDown) {
+        ipDelay = `<div class="csl-sub" title="对端 TuntapInfo.Status 不含 Running：对端虚拟网卡没在运行（不做 ICMP 延迟测试）；打洞/隧道状态看左侧绿点">对端网卡未运行</div>`;
+      } else if (delay !== undefined && delay !== null) {
+        ipDelay = `<div class="csl-ms${delay < 0 ? ' bad' : ''}" title="${esc(delayTitle)}">${delay < 0 ? 'ICMP 不通' : delay + 'ms'}</div>`;
+      }
       const ipCell = `<div style="display:flex;align-items:center;gap:4px">`
         + `<span class="csl-dot csl-dot-btn${p2p ? '' : ' off'}" title="${p2p ? 'P2P 打洞成功：点击查看与 ' + esc(name) + ' 的链接' : '暂无隧道连接（点击查看链接）'}" onclick="openConnDialog('${idq}')"></span>`
         + (ip ? `<span class="csl-ip csl-ipclick" title="点击配置本组的网络" onclick="openNetDialog()">${esc(ip)}</span>`
               : '<span class="csl-sub csl-ipclick" title="点击配置本组的网络" onclick="openNetDialog()">—</span>')
         + '</div>'
-        + ((delay !== undefined && delay !== null) ? `<div class="csl-ms${delay < 0 ? ' bad' : ''}">${delay < 0 ? '不通' : delay + 'ms'}</div>` : '');
+        + ipDelay;
       // 代理转发（点击 → SOCKS5 弹窗）
       const skOn = !!(sk && sk.Status === 2);
       let skInner = '';
@@ -790,7 +805,7 @@ function renderConnDialog() {
     let d = '—', dcls = '';
     if (Number.isFinite(cd) && cd >= 0) { d = cd + 'ms'; }
     else if (delay !== undefined && delay !== null) {
-      if (delay >= 0) { d = delay + 'ms'; } else { d = '不通'; dcls = 'conn-bad'; }
+      if (delay >= 0) { d = delay + 'ms'; } else { d = 'ICMP 不通'; dcls = 'conn-bad'; }
     }
     // 中继节点：当前实际走的通道（不再只是按钮）
     const relayNow = t === 1 ? '当前：经中继节点转发'
