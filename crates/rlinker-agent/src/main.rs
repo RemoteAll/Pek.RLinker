@@ -201,6 +201,8 @@ fn parse_args() -> AgentConfig {
             }
             // 源代理（第 146 步）：--src-proxy 开（= C# `TuntapConfig.SrcProxy`）
             "--src-proxy" => cfg.vnet_src_proxy = true,
+            // 虚拟网卡适配器名（第 188 步：同机多实例各用一个名字，避免 wintun 适配器名冲突；默认 "rlinker"）
+            "--vnet-name" => cfg.vnet_name = args.next().unwrap_or(cfg.vnet_name),
             _ => {}
         }
     }

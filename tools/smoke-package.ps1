@@ -90,9 +90,9 @@ foreach ($n in @('RLINKER_TOKEN', 'RLINKER_AGENT_BASE', 'RLINKER_SIGNAL_BASE', '
     Remove-Item "Env:$n" -ErrorAction SilentlyContinue
 }
 $env:RUST_LOG = 'info'
-# 同机 4 个实例会抢同一块 wintun 适配器（默认名 rlinker）→ 开箱验收把虚拟网卡设备关掉；
-# 这不影响要验的「自动组网 / P2P 打洞 / 中继」（虚拟 IP 来自服务端租约，隧道走信号+端口映射）。
-$env:RLINKER_VNET_AUTO = '0'
+# 第 188 步：`own_tuntap_info` 按真实虚拟网卡设备状态上报 `Status`（C# `tuntapTransfer.Status`）→ 对端 `Status`
+# 不是 Running 时 `TuntapPingTransfer.Ping` / 自动组网都不会理它 → 开箱验收必须让虚拟网卡真起来。
+# 同机 4 个实例都用默认 wintun 适配器名 `rlinker` 会撞（os error 1247）→ A 走默认（无参），B/C/D 各带 `--vnet-name`。
 
 # ---- 1) 服务端：不带任何参数 ----
 $psig = Start-App $sigExe.FullName @() $srv 'signal.out.txt'
@@ -115,7 +115,7 @@ $tokA = Wait-Token 'a.out.txt' 'web 访问令牌: ([0-9a-f]{16})'
 Check '客户端 A 日志里取到随机程序令牌' ($tokA -ne '')
 
 # 客户端 B：同一台机上只把面板端口错开（其余全默认）
-$pb = Start-App $bExe @('--web-port', '61806') $bDir 'b.out.txt'
+$pb = Start-App $bExe @('--web-port', '61806', '--vnet-name', 'rlinker-b') $bDir 'b.out.txt'
 Check '客户端 B 面板端口 61806 监听' (WaitPort 61806 40000)
 $tokB = Wait-Token 'b.out.txt' 'web 访问令牌: ([0-9a-f]{16})'
 Check '客户端 B 日志里取到随机程序令牌' ($tokB -ne '')
@@ -178,11 +178,11 @@ if (Test-Path $scfg) {
     $sKey = [string]$s2.super_key; $sPwd = [string]$s2.super_password
 }
 Check '服务端首启自生成 super_key/super_password（不再是默认 snltty）' ($sKey -ne '' -and $sPwd -ne '' -and $sKey -ne 'snltty')
-$pc = Start-App $cExe @('--web-port', '61807', '--relay-only', '--super-key', $sKey, '--super-password', $sPwd) $cDir 'c.out.txt'
+$pc = Start-App $cExe @('--web-port', '61807', '--relay-only', '--super-key', $sKey, '--super-password', $sPwd, '--vnet-name', 'rlinker-c') $cDir 'c.out.txt'
 Check '客户端 C（--relay-only）面板端口 61807 监听' (WaitPort 61807 40000)
 $tokC = Wait-Token 'c.out.txt' 'web 访问令牌: ([0-9a-f]{16})'
 Check '客户端 C 日志里取到随机程序令牌' ($tokC -ne '')
-$pd = Start-App $dExe @('--web-port', '61808', '--relay-only', '--super-key', $sKey, '--super-password', $sPwd) $dDir 'd.out.txt'
+$pd = Start-App $dExe @('--web-port', '61808', '--relay-only', '--super-key', $sKey, '--super-password', $sPwd, '--vnet-name', 'rlinker-d') $dDir 'd.out.txt'
 Check '客户端 D（--relay-only）面板端口 61808 监听' (WaitPort 61808 40000)
 $tokD = Wait-Token 'd.out.txt' 'web 访问令牌: ([0-9a-f]{16})'
 Check '客户端 D 日志里取到随机程序令牌' ($tokD -ne '')
