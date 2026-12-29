@@ -156,6 +156,8 @@
 
 | `Servers[]` 数组形态（第 183 步） | C# `SignInClientServerInfo`（7 成员 `Name/Host/Host1/Hosts[]/UserId/SuperKey/SuperPassword`）→ `AgentConfig.servers`（serde 名 `Servers`），`servers_sync_first` 落盘前由扁平字段回写 / `servers_apply_first` 载入后补平（`main.rs` 读配置后调）；新单测 `servers_array_matches_csharp_signin_client_server_info` → agent **37**（`$minAgent=37`）；★ 文件结构仍扁平（vs C# 嵌套 `Client`/`Common`），`Servers[]` 只回写 `[0]`（多地址轮询走 `server_hosts` = C# `Hosts[]`） |
 
+| 打包开箱验收 + 默认中继修复（第 184 步） | 全量重打包 0.1.10（win-x64 / -server / -client / linux-x64，`PACK-CLEAN-OK`）；新 `tools\smoke-package.ps1`：解压 dist 最新 zip → 服务端**无参**起（61802/61803/61805、自生成 config/随机 web_password+super 口令+中继节点 ID）→ 客户端 A 无参 / B `--web-port 61806` → 服务端分配 24 hex machine_id 写回配置 → **自动组网 + P2P 打洞**（`type=0 UdpPortMap`）→ C/D 两端 `--relay-only` + super 口令 → `type=1 TcpRelay` → **SMOKE-PACKAGE-OK**；★ **真缺陷修复**：`main.rs` 的 `state.set_relay_host(...)` 原只在 `if cfg.relay_port != 0` 里 → 默认 `relay_port=0` 时中继节点表恒空 → `2103 Ask` 的 `GetNodes` 回空 → 客户端日志「中继 Ask 被拒或主控无节点」→ **默认配置下「打洞失败走中继」不可用**（现无条件调用，控制端口首字节 2 本来就当中继节点）；★ 核实并写入 `docs\部署文档.md` §2.4：中继许可走**白名单 / super**（无白名单且非 super → Bandwidth=-1、GetNodes 回空，C# 1:1），要开中继得把服务端首启生成的 super 口令填给该客户端或加 `Relay` 白名单；只一端 `--relay-only` 不够（对端默认会先 P2P 成功）；`tools\regression.ps1` 新增 `[17/17]`（exit 2 = SKIP；`-SkipPackage` 可跳） |
+
 ## 常用命令
 
 ```powershell
@@ -164,6 +166,7 @@ cargo test -p rlinker-rt             # 运行时单测（当前 35 个）
 cargo check --workspace              # 工作区编译
 cargo build --workspace --bins       # 出信令服务端 / agent 二进制
 .\tools\regression.ps1               # 一键回归（tests + check + Zig 对齐，退出码 0/1）
+.\tools\smoke-package.ps1           # 打包产物开箱验收（dist zip → 无参启动 → 自动组网 P2P → 走中继，SMOKE-PACKAGE-OK）
 .\tools\align-core.ps1               # Rust <-> Zig 对齐向量逐行对比（ALIGN-OK）
 .\tools\smoke.ps1                    # 端到端打洞冒烟（起服务端 + 两 agent）
 .\tools\smoke-relay.ps1              # 中继冒烟（--relay-only，2 端走 C# 中继节点 + TLS，RELAY-OK）

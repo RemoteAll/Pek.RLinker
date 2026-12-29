@@ -433,17 +433,20 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // 中继节点（C# `RelayServerResolver`，`ResolverType.Relay = 2`）：`relay_port` 非 0 才启用。
-    // 许可表先放进程内（C# 是主控 `AddRelay` 下发 + 节点 `2112 GetCache` 拉）；主控 2103/2105 待下一步接。
+    // 中继节点（C# `RelayServerResolver`，`ResolverType.Relay = 2`）：
+    // **控制端口**本来就会按首字节 2 分流当节点（`control.rs` 的 `RESOLVER_TYPE_RELAY` 分支），
+    // `--relay-port` 只是额外的「只接 relay」监听（默认 0 = 不额外开）。
+    // 本机节点必须**无条件**登记进中继主控的节点表（C# 启动即 `BuildShareKey` 把本机节点入表）：
+    // 第 184 步修 —— 原先只在 `--relay-port != 0` 时才 `set_relay_host`，而默认 `relay_port = 0`
+    // → 节点表恒空 → `2103 Ask` 的 `GetNodes` 回空 → 客户端日志「中继 Ask 被拒或主控无节点」
+    // （默认配置下「打洞失败自动走中继」整个不可用）。只能放在 `set_relay_identity` 之后：
+    // `apply_host` 要拿 node_id/name/master_key 算 shareKey。
+    state.set_relay_host(&format!("{host}:{control_port}"));
     if cfg.relay_port != 0 {
         let rp = cfg.relay_port;
         match TcpListener::bind((host.as_str(), rp)).await {
             Ok(l) => {
                 log::info!("relay node TCP listening on {host}:{rp}（ResolverType.Relay = 2）");
-                // 节点对外 `Host` 用**控制端口**：C# 一个 `ServicePort` 全角色（control 端口按首字节
-                // 1/2/9 分流：messenger / relay / node-connection），主控拨节点（首字节 9）与客户端走中继
-                // （首字节 2）都打这个端口；`--relay-port` 只是额外的只接 relay 的监听
-                state.set_relay_host(&format!("{host}:{control_port}"));
                 tokio::spawn(state.relay_node().serve(l));
             }
             Err(e) => log::error!("中继节点端口 {host}:{rp} 监听失败: {e}"),
