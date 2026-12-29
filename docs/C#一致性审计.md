@@ -111,6 +111,7 @@
     ✅ **第 174 步**：新增「管理」页（`panel-manage`）—— 白名单（`/api/wlist/{page,add,del}` 分页/新增/删除）、
     网络唤醒（`/api/wakeup/{list,add,remove,send}`）、防火墙（`/api/firewall/{get,add,remove,state}`）已给入口（浏览器实测全通）；
     ✅ **第 175 步**：新增「系统」页（`panel-sys`）—— 更新（`/api/updater/*` 13 端点）、权限（`/api/access/{getaccesss,setaccess,setapipassword,refresh}` + 自加的只读 `/api/access/values`）、动作参数（`/api/action/{setargs,getserverargs,setserverargs}`）已给入口（跨机改权限实测 403 生效）；白名单 `addorder/status/list` 三端点、防火墙 `check` 仍没入口。
+    ✅ **第 185 步**：Windows 客户端包自带 `wintun.dll`（`tools\wintun\wintun.dll` = C# 版同款 Wintun 0.14.1 x64，同 SHA-256），`tools\pack.ps1` 复制进 `win-x64` / `win-x64-client` 并自检 `PACK-WINTUN-OK`；**服务端包 `win-x64-server` 不带**（`rlinker-signal` 不建虚拟网卡，原先 113 步起一直漏带，用户部署日志 `加载 wintun.dll 失败 (os error 126)` 才发现）。
     ✅ **第 184 步**：全量重打包（0.1.10，含 Linux）+ 新 `tools\smoke-package.ps1` 打包产物**开箱验收**（无参启动 → 自动分配 ID → 自动组网 → P2P 打洞 → 打洞不可用走中继）；★ 顺带修**真缺陷**：`main.rs` 的 `set_relay_host` 原只在 `--relay-port != 0` 时调 → 默认 `relay_port = 0` 时中继节点表恒空、`2103 Ask` 回空、**默认配置下中继回退不可用**（现无条件调用；`--relay-port` 只是额外监听）；回归加 `[17/17]`（缺包/端口被占 → 显式 SKIP，`-SkipPackage` 可跳）。
     ✅ **第 183 步**：`Servers[]` 数组形态（C# `SignInClientServerInfo` 7 成员）落进 `rlinker-agent.config.json`，与扁平字段双向同步（`servers_sync_first` 落盘前回写 / `servers_apply_first` 载入后补平）；文件整体结构仍扁平（vs C# 嵌套多段）。
     ✅ **第 182 步**：面板小项收尾 —— ISP 短字徽标（离线替 C# `Tunnel.vue` 的 `imgMap` svg：电信/联通/移动/华为/AWS/阿里/京东/CF）、配置同步目标机弹窗改 C# `sync/Index.vue` 的穿梭框样式（左未选/右已选/→←/双击移栏）；语义不变（`Ids` 空 = 同组全部）。

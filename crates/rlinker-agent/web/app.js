@@ -713,7 +713,7 @@ async function delDevice(id, name) {
 }
 
 /* ── 与[x]的链接（照 C# 管理端：点网卡IP 左侧绿点打开；列：目标/服务器·事务·协议·延迟·通信·中继节点·操作）── */
-const connCtx = { open: false, peer: '', prev: {}, timer: null };
+const connCtx = { open: false, peer: '', prev: {}, timer: null, tick: 0 };
 const CONN_TXN = { tuntap: '虚拟网卡', forward: '端口转发', socks5: '代理转发', '': '打洞连接', default: '打洞连接' };
 const CONN_TYPES = { 0: '打洞', 1: '中继', 2: '节点' };
 function fmtRate(bps) {
@@ -734,7 +734,7 @@ function connRates(c, now) {
 }
 function openConnDialog(peer) {
   closeOpMenu();
-  connCtx.open = true; connCtx.peer = peer; connCtx.prev = {};
+  connCtx.open = true; connCtx.peer = peer; connCtx.prev = {}; connCtx.tick = 0;
   const dev = ((statusData && statusData._list) || []).find(n => n.machine_id === peer) || {};
   const name = ((dev.machine_name || '').trim()) || peer;
   $('conn-title').textContent = '与[' + name + ']的链接';
@@ -743,7 +743,15 @@ function openConnDialog(peer) {
   if (!connCtx.timer) {
     connCtx.timer = setInterval(async () => {
       if (!connCtx.open || document.hidden) return;
-      try { const st = await api('/api/status'); if (st && typeof st === 'object') statusData = Object.assign({}, statusData || {}, st); } catch (e) { }
+      try {
+        // 第 187 步：每 3 轮顺便拉一次 /api/vnet（延迟回退用）；连接行每秒刷
+        const [st, vn] = await Promise.all([
+          api('/api/status'),
+          (connCtx.tick++ % 3 === 0) ? api('/api/vnet').catch(() => null) : Promise.resolve(null),
+        ]);
+        if (st && typeof st === 'object') statusData = Object.assign({}, statusData || {}, st);
+        if (vn && typeof vn === 'object') statusData._vnet = vn;
+      } catch (e) { }
       if (connCtx.open) renderConnDialog();
     }, 1000);
   }
@@ -771,15 +779,29 @@ function renderConnDialog() {
     const r = connRates(c, now);
     const txnKey = (c.transaction_id || '').trim();
     const txn = CONN_TXN[txnKey] || txnKey || '打洞连接';
-    const typeName = CONN_TYPES[c.type] || CONN_TYPES[0] || '打洞';
-    const d = (delay !== undefined && delay !== null && delay >= 0) ? (delay + 'ms') : '—';
+    const t = (c.type === undefined || c.type === null) ? -1 : Number(c.type);
+    // 第 187 步：把「打洞成功 / 走中继 / 节点中继」直接写清楚（三色照 C# `ConnectionShow.vue` 的 p2p/relay/mesh）
+    const typeName = t === 0 ? '打洞成功（P2P 直连）'
+      : (t === 1 ? '中继（经中继节点）'
+      : (t === 2 ? '节点中继（Mesh）' : (CONN_TYPES[t] || '未知')));
+    const typeCls = t === 0 ? 'conn-ok' : (t === 1 ? 'conn-relay' : (t === 2 ? 'conn-mesh' : 'conn-dim'));
+    // 延迟：优先用隧道级 PING/PONG（C# `ITunnelConnection.Delay`，3s 一次）；没值时回退虚拟网卡 ICMP 延迟
+    const cd = Number(c.delay);
+    let d = '—', dcls = '';
+    if (Number.isFinite(cd) && cd >= 0) { d = cd + 'ms'; }
+    else if (delay !== undefined && delay !== null) {
+      if (delay >= 0) { d = delay + 'ms'; } else { d = '不通'; dcls = 'conn-bad'; }
+    }
+    // 中继节点：当前实际走的通道（不再只是按钮）
+    const relayNow = t === 1 ? '当前：经中继节点转发'
+      : (t === 2 ? '当前：经节点中继（Mesh）' : '当前：直连（未走中继）');
     html += `<tr>`
-      + `<td><div class="${c.type === 0 ? 'conn-ok' : ''}"><p class="mono">${esc(c.remote_addr || '')}</p><p class="conn-dim">ssl : ${c.ssl ? 'true' : 'false'}</p></div></td>`
+      + `<td><div class="${t === 0 ? 'conn-ok' : ''}"><p class="mono">${esc(c.remote_addr || '')}</p><p class="conn-dim">ssl : ${c.ssl ? 'true' : 'false'}</p></div></td>`
       + `<td>${esc(txn)}</td>`
-      + `<td><p class="mono">${esc(c.transport || '')}(${esc(String(c.protocol || '').toLowerCase())})</p><p class="conn-dim">${esc(typeName)}</p></td>`
-      + `<td>${esc(d)}</td>`
-      + `<td><p>up : ${fmtRate(r.up)}</p><p>down : ${fmtRate(r.down)}</p></td>`
-      + `<td><p>中继 : 选择节点</p><p>打洞 : <span class="conn-link" onclick="doConnect('${esc(connCtx.peer)}')">尝试打洞</span></p></td>`
+      + `<td><p class="mono">${esc(c.transport || '')}(${esc(String(c.protocol || '').toLowerCase())})</p><p class="${typeCls}">${esc(typeName)}</p></td>`
+      + `<td class="${dcls}" title="隧道级 PING/PONG 往返（C# ITunnelConnection.Delay，每 3s 一次）；没测到时回退虚拟网卡 ICMP 延迟">${esc(d)}</td>`
+      + `<td title="只统计走这条隧道的流量（虚拟网卡/端口转发/代理）；两机之间没有通信时永远是 0.00B/s"><p>up : ${fmtRate(r.up)}</p><p>down : ${fmtRate(r.down)}</p></td>`
+      + `<td><p>${esc(relayNow)}</p><p>打洞 : <span class="conn-link" onclick="doConnect('${esc(connCtx.peer)}')">尝试打洞</span></p></td>`
       + `<td><button class="conn-del" title="确定关闭此连接?" onclick="removeTunnel('${esc(connCtx.peer)}','${pq(txnKey)}')">🗑</button></td>`
       + `</tr>`;
   }
@@ -1336,6 +1358,8 @@ async function loadConfig() {
   $('cfg-gpwd').value = j.group_password || '';
   $('cfg-superkey').value = j.super_key || '';
   $('cfg-superpwd').value = j.super_password || '';
+  $('cfg-webuser').value = j.web_user || '';
+  $('cfg-webpwd').value = j.web_password || '';
   $('cfg-userid').value = j.userid || '';
   $('cfg-avatar').value = j.avatar || '';
   $('cfg-onlynode').checked = !!j.only_node;
@@ -1419,6 +1443,14 @@ function renderConfig() {
     <div class="muted">端口提示：客户端无需手开端口（出站 + 程序自动 UPnP/NAT-PMP 映射）；本面板端口 61804 仅远程访问时才需开放（本机 127.0.0.1 不用）；服务端对外必开 TCP 61802、UDP+TCP 61803。</div>
   </div>
   <div class="card">
+    <div class="section-title">客户端面板（本页面）</div>
+    <div class="row-2">
+      <div class="form-group"><label>面板账号（web_user；登录本面板的账号）</label><input id="cfg-webuser" type="text" placeholder="admin"></div>
+      <div class="form-group"><label>面板口令（web_password；登录本面板的密码）</label><div class="inp-row"><input id="cfg-webpwd" type="text"><button class="btn btn-ghost btn-sm" type="button" onclick="genSecret('cfg-webpwd', 16)">生成</button><button class="btn btn-ghost btn-sm" type="button" onclick="copyField('cfg-webpwd')">复制</button></div></div>
+    </div>
+    <div class="muted">就是你现在登录这个页面用的账号密码（不是 super 口令）；改完点「保存配置」<b>立即热更新</b>（不用重启），已登录的会话仍有效，下一次登录用新口令。口令留空 = 不修改。</div>
+  </div>
+  <div class="card">
     <div class="section-title">客户端自动升级（定时查服务端「客户端升级包」）</div>
     <div class="muted mb-16" id="up-meta">读取中…</div>
     <div class="row-2">
@@ -1458,6 +1490,8 @@ async function saveConfig() {
     group_password: ($('cfg-gpwd').value || '').trim(),
     super_key: $('cfg-superkey').value,
     super_password: $('cfg-superpwd').value,
+    web_user: ($('cfg-webuser').value || '').trim(),
+    web_password: ($('cfg-webpwd').value || '').trim(),
     userid: ($('cfg-userid').value || '').trim(),
     avatar: ($('cfg-avatar').value || '').trim(),
     only_node: $('cfg-onlynode').checked,

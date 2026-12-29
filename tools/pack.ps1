@@ -2,7 +2,9 @@
     [string]$Profile = 'fast',
     [switch]$SkipLinux,
     # 默认每次打包自动升 patch 版本（0.1.0 → 0.1.1）；不想升就传 -NoBump
-    [switch]$NoBump
+    [switch]$NoBump,
+    # Windows 客户端的 wintun.dll 路径（空 = 自动找 tools\wintun\wintun.dll / C# 目录）
+    [string]$WintunDll = ''
 )
 # Pek.RLinker 打包：构建 + 组装 dist\win-x64 / dist\linux-x64 + 打 zip + 反向自检
 # 用法：.\tools\pack.ps1            （Windows fast + Linux 交叉）
@@ -63,6 +65,14 @@ function Reset-Stage([string]$Dir) {
 }
 
 $winSrc = Join-Path $root ("target\" + $Profile)
+# Windows 客户端虚拟网卡驱动 wintun.dll（**服务端不需要**，只有 Windows 客户端建 TUN 时用）。
+# 来源：Wintun 0.14.1 x64（WireGuard LLC，GPL-2.0），与 C# 版 `src\linker\wintun-win-x64.dll` 同一文件
+# （SHA-256 E5DA8447DC2C320EDC0FC52FA01885C103DE8C118481F683643CACC3220DAFCE）。
+# 查找顺序：-WintunDll > tools\wintun\wintun.dll > C# 目录（本机）
+$wintunSrc = $WintunDll
+if (-not $wintunSrc -or -not (Test-Path $wintunSrc)) { $wintunSrc = Join-Path $root 'tools\wintun\wintun.dll' }
+if (-not (Test-Path $wintunSrc)) { $wintunSrc = 'E:\GitHub\linker\src\linker\wintun-win-x64.dll' }
+if (Test-Path $wintunSrc) { Write-Output ('WINTUN ' + $wintunSrc) } else { $wintunSrc = ''; Write-Output 'WINTUN-MISSING: 找不到 wintun.dll → 客户端包不带它（虚拟网卡不可用）；可用 -WintunDll 指定路径' }
 $winStage = Join-Path $root 'dist\win-x64'
 Reset-Stage $winStage
 foreach ($f in @('rlinker-signal.exe', 'rlinker-agent.exe')) {
@@ -70,6 +80,8 @@ foreach ($f in @('rlinker-signal.exe', 'rlinker-agent.exe')) {
     if (-not (Test-Path $p)) { Write-Output ("MISSING " + $p); exit 1 }
     Copy-Item $p $winStage -Force
 }
+# 全量包也带 wintun.dll（里面有 agent，客户端要用虚拟网卡）
+if ($wintunSrc) { Copy-Item $wintunSrc (Join-Path $winStage 'wintun.dll') -Force }
 Copy-Item (Join-Path $root 'docs\部署文档.md') (Join-Path $winStage '部署文档.md') -Force
 # 双击启停脚本（照 DH.IOT deploy\single 范式）：包根 .bat + tools\rlinker.ps1
 foreach ($b in @('启动.bat', '启动服务端.bat', '启动客户端.bat', '停止.bat', '状态.bat', '重启.bat')) {
@@ -99,6 +111,8 @@ Write-Output 'SERVER-STAGE-OK'
 $cliStage = Join-Path $root 'dist\win-x64-client'
 Reset-Stage $cliStage
 Copy-Item (Join-Path $winSrc 'rlinker-agent.exe') $cliStage -Force
+# Windows 客户端包自带 wintun.dll（否则虚拟网卡「加载 wintun.dll 失败」）
+if ($wintunSrc) { Copy-Item $wintunSrc (Join-Path $cliStage 'wintun.dll') -Force }
 Copy-Item (Join-Path $root 'docs\部署文档.md') (Join-Path $cliStage '部署文档.md') -Force
 foreach ($b in @('启动.bat', '启动客户端.bat', '停止.bat', '状态.bat', '重启.bat')) {
     Copy-Item (Join-Path $root $b) $cliStage -Force
@@ -184,6 +198,15 @@ if ($bad.Count -gt 0) {
     exit 1
 }
 Write-Output 'PACK-CLEAN-OK'
+
+# 3b) wintun.dll 自检：带 agent 的 Windows 包必须有；服务端包必须没有（rlinker-signal 不建虚拟网卡）
+if ($wintunSrc) {
+    foreach ($d in @($winStage, $cliStage)) {
+        if (-not (Test-Path (Join-Path $d 'wintun.dll'))) { Write-Output ('PACK-WINTUN-MISSING: ' + $d); exit 1 }
+    }
+    if (Test-Path (Join-Path $srvStage 'wintun.dll')) { Write-Output 'PACK-WINTUN-ON-SERVER: 服务端包不该带 wintun.dll'; exit 1 }
+    Write-Output 'PACK-WINTUN-OK'
+}
 
 # 4) 打 zip
 $outFiles = @()

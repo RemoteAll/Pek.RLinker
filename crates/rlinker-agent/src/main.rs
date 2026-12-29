@@ -460,7 +460,15 @@ async fn main() -> anyhow::Result<()> {
         };
         let password = if config.web_password.trim().is_empty() {
             let gen = format!("{:016x}", rand::random::<u64>());
-            log::warn!("未指定 --web-password，已随机生成面板密码（账号 {user}）: {gen}");
+            log::warn!(
+                "未指定 --web-password，已随机生成面板密码（账号 {user}）: {gen}（已写入配置，可到面板「配置 → 客户端面板」修改）"
+            );
+            // 第 186 步：随机生成的口令要落盘（与服务端 `config.rs::load_or_init` 一致）——
+            // 以前不落盘 → 每次重启换一个口令，日志里旧口令就失效（用户找不到改密码的地方）。
+            config.web_password = gen.clone();
+            if let Err(e) = web::save_agent_config(&config) {
+                log::warn!("面板随机口令写入配置失败：{e}");
+            }
             gen
         } else {
             config.web_password.trim().to_string()

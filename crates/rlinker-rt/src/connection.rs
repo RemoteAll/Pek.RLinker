@@ -6,7 +6,7 @@
 //! - 心跳：空闲 ≥3s 发 PING，对端回 PONG；收到 FIN 关闭。
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,6 +37,8 @@ pub struct TunnelConn {
     pub type_: u8,
     tx: mpsc::Sender<Wire>,
     closed: Arc<AtomicBool>,
+    /// C# `ITunnelConnection.Delay`：隧道级 PING/PONG 往返毫秒（-1 = 还没测到）
+    delay_ms: Arc<AtomicI32>,
 }
 
 #[derive(Clone)]
@@ -64,6 +66,14 @@ impl TunnelConn {
     /// 连接关闭标志（共享句柄）：上层拿它过滤已断开的连接（`/api/status` 连接列表）。
     pub fn closed_flag(&self) -> Arc<AtomicBool> {
         self.closed.clone()
+    }
+    /// C# `ITunnelConnection.Delay`：隧道级 PING/PONG 往返毫秒（-1 = 还没测到）。
+    pub fn delay(&self) -> i32 {
+        self.delay_ms.load(Ordering::Relaxed)
+    }
+    /// 延迟句柄（宿主 `ConnInfo` 共享读；每 3s 心跳刷新一次）。
+    pub fn delay_handle(&self) -> Arc<AtomicI32> {
+        self.delay_ms.clone()
     }
 }
 
@@ -120,11 +130,31 @@ fn now_ms() -> u32 {
     BASE.get_or_init(Instant::now).elapsed().as_millis() as u32
 }
 
+/// Unix 毫秒（记录 PING 发出时刻，算往返用）。
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 收到 PONG：`Delay = now - 上次发 PING 的时刻`（C# `TunnelConnection*.ProcessPong`）。
+fn record_pong(ping_at: &Arc<AtomicU64>, delay_ms: &Arc<AtomicI32>) {
+    let t = ping_at.load(Ordering::Relaxed);
+    if t == 0 {
+        return;
+    }
+    let d = unix_ms().saturating_sub(t) as i32;
+    delay_ms.store(d, Ordering::Relaxed);
+}
+
 /// 从 KCP 已就绪的消息里取数据/处理控制帧；返回 (待发送的 KCP 报文, 应用数据列表, 是否 FIN)。
 fn kcp_process_ready(
     k: &mut rlinker_core::kcp::Kcp,
     crypto: Option<&SymmetricGcm>,
     now: u32,
+    ping_at: &Arc<AtomicU64>,
+    delay_ms: &Arc<AtomicI32>,
 ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, bool) {
     let mut msgs: Vec<Vec<u8>> = Vec::new();
     let mut fin = false;
@@ -151,7 +181,7 @@ fn kcp_process_ready(
                     k.flush_pending(now);
                 }
             }
-            FLAG_PONG => {}
+            FLAG_PONG => record_pong(ping_at, delay_ms),
             FLAG_FIN => fin = true,
             _ => {}
         }
@@ -317,6 +347,9 @@ pub async fn start_udp_recv(
     } else {
         None
     };
+    // C# `ITunnelConnection.Delay`（隧道级 PING/PONG 往返）：`ping_at` = 上次发 PING 的毫秒时刻
+    let delay_ms = Arc::new(AtomicI32::new(-1));
+    let ping_at = Arc::new(AtomicU64::new(0));
     // 数据报来源（三个接收分支各取一次；只有一条分支会执行）
     let inbox: Option<mpsc::Receiver<Vec<u8>>> = match recv {
         UdpRecv::Socket => None,
@@ -381,6 +414,8 @@ pub async fn start_udp_recv(
             let closed = closed.clone();
             let kcp = kcp.clone();
             let out_tx = out_tx.clone();
+            let ping_at = ping_at.clone();
+            let delay_ms = delay_ms.clone();
             let mut inbox = inbox;
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 64 * 1024];
@@ -403,7 +438,7 @@ pub async fn start_udp_recv(
                         if rc != 0 {
                             log::debug!("kcp input 非法报文: rc={rc}（{n} 字节）");
                         }
-                        kcp_process_ready(&mut k, crypto.as_deref(), now)
+                        kcp_process_ready(&mut k, crypto.as_deref(), now, &ping_at, &delay_ms)
                     };
                     for p in pkts {
                         let dest = crate::net::v4_to_v6_mapped_if_needed(&sock, remote);
@@ -432,6 +467,8 @@ pub async fn start_udp_recv(
             let closed = closed.clone();
             let kcp = kcp.clone();
             let out_tx = out_tx.clone();
+            let ping_at = ping_at.clone();
+            let delay_ms = delay_ms.clone();
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_millis(KCP_INTERVAL_MS)).await;
@@ -442,7 +479,7 @@ pub async fn start_udp_recv(
                     let (pkts, msgs, fin) = {
                         let mut k = kcp.lock().unwrap();
                         k.update(now);
-                        kcp_process_ready(&mut k, crypto.as_deref(), now)
+                        kcp_process_ready(&mut k, crypto.as_deref(), now, &ping_at, &delay_ms)
                     };
                     for p in pkts {
                         let dest = crate::net::v4_to_v6_mapped_if_needed(&sock, remote);
@@ -608,6 +645,8 @@ pub async fn start_udp_recv(
             let pending = pending.clone();
             let notify = notify.clone();
             let out_tx = out_tx.clone();
+            let ping_at = ping_at.clone();
+            let delay_ms = delay_ms.clone();
             let mut inbox = inbox;
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 64 * 1024];
@@ -669,7 +708,7 @@ pub async fn start_udp_recv(
                                     );
                                 }
                             }
-                            FLAG_PONG => {}
+                            FLAG_PONG => record_pong(&ping_at, &delay_ms),
                             FLAG_FIN => {
                                 stop = true;
                             }
@@ -713,6 +752,8 @@ pub async fn start_udp_recv(
         let sock = socket.clone();
         let crypto = crypto.clone();
         let closed = closed.clone();
+        let ping_at = ping_at.clone();
+        let delay_ms = delay_ms.clone();
         let mut inbox = inbox;
         tokio::spawn(async move {
             let mut buf = vec![0u8; 64 * 1024];
@@ -742,7 +783,7 @@ pub async fn start_udp_recv(
                         let dest = crate::net::v4_to_v6_mapped_if_needed(&sock, from);
                         let _ = sock.send_to(&pong, dest).await;
                     }
-                    FLAG_PONG => {}
+                    FLAG_PONG => record_pong(&ping_at, &delay_ms),
                     FLAG_FIN => {
                         closed.store(true, Ordering::Relaxed);
                         break;
@@ -759,6 +800,7 @@ pub async fn start_udp_recv(
     {
         let htx = tx.clone();
         let closed = closed.clone();
+        let ping_at = ping_at.clone();
         tokio::spawn(async move {
             loop {
                 if closed.load(Ordering::Relaxed) {
@@ -769,6 +811,7 @@ pub async fn start_udp_recv(
                     return;
                 }
                 let payload = rand::random::<u64>().to_le_bytes().to_vec();
+                ping_at.store(unix_ms(), Ordering::Relaxed);
                 if htx.send(Wire::Ctrl(FLAG_PING, payload)).await.is_err() {
                     return;
                 }
@@ -790,6 +833,7 @@ pub async fn start_udp_recv(
         type_: 0,
         tx,
         closed,
+        delay_ms,
     };
     (conn, out_rx)
 }
@@ -831,6 +875,9 @@ where
     } else {
         None
     };
+    // C# `ITunnelConnection.Delay`（隧道级 PING/PONG 往返）
+    let delay_ms = Arc::new(AtomicI32::new(-1));
+    let ping_at = Arc::new(AtomicU64::new(0));
 
     // 发送任务：逐条写 `[len:2 LE][body]`
     {
@@ -861,6 +908,8 @@ where
         let crypto = crypto.clone();
         let closed = closed.clone();
         let ptx = tx.clone();
+        let ping_at = ping_at.clone();
+        let delay_ms = delay_ms.clone();
         tokio::spawn(async move {
             use tokio::io::AsyncReadExt;
             let mut acc: Vec<u8> = Vec::new();
@@ -898,7 +947,7 @@ where
                             let payload = rand::random::<u64>().to_le_bytes().to_vec();
                             let _ = ptx.send(Wire::Ctrl(FLAG_PONG, payload)).await;
                         }
-                        FLAG_PONG => {}
+                        FLAG_PONG => record_pong(&ping_at, &delay_ms),
                         FLAG_FIN => {
                             closed.store(true, Ordering::Relaxed);
                             break 'outer;
@@ -915,6 +964,7 @@ where
     {
         let htx = tx.clone();
         let closed = closed.clone();
+        let ping_at = ping_at.clone();
         tokio::spawn(async move {
             loop {
                 if closed.load(Ordering::Relaxed) {
@@ -925,6 +975,7 @@ where
                     return;
                 }
                 let payload = rand::random::<u64>().to_le_bytes().to_vec();
+                ping_at.store(unix_ms(), Ordering::Relaxed);
                 if htx.send(Wire::Ctrl(FLAG_PING, payload)).await.is_err() {
                     return;
                 }
@@ -946,6 +997,7 @@ where
         type_: 0,
         tx,
         closed,
+        delay_ms,
     };
     (conn, out_rx)
 }
@@ -983,5 +1035,44 @@ mod start_stream_tests {
         assert_eq!(rb.recv().await.unwrap(), b"hello".to_vec());
         assert!(cb.send(b"world".to_vec()).await);
         assert_eq!(ra.recv().await.unwrap(), b"world".to_vec());
+    }
+
+    /// 第 187 步：隧道级心跳（3s 一次 PING）会算出 `Delay`（C# `ITunnelConnection.Delay`）——
+    /// 初始 -1，收到 PONG 后 ≥ 0。
+    #[tokio::test]
+    async fn tunnel_delay_records_ping_pong() {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let (ca, _ra) = start_stream(
+            a,
+            addr,
+            "B".to_string(),
+            "t".to_string(),
+            "TcpRelay".to_string(),
+            false,
+            None,
+        )
+        .await;
+        let (_cb, _rb) = start_stream(
+            b,
+            addr,
+            "A".to_string(),
+            "t".to_string(),
+            "TcpRelay".to_string(),
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(ca.delay(), -1, "刚建立时还没测到延迟");
+        let mut got = -1;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            got = ca.delay();
+            if got >= 0 {
+                break;
+            }
+        }
+        assert!(got >= 0, "收到 PONG 后 Delay 应为 >= 0，实测 {got}");
+        assert!(got < 3000, "本地 duplex 的往返应远小于 3s，实测 {got}");
     }
 }

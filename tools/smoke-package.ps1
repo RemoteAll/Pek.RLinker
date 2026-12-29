@@ -82,12 +82,17 @@ $dDir = (Get-ChildItem $dDir -Recurse -Filter 'rlinker-agent.exe' | Select-Objec
 # 每个客户端用「各自解压出来的那份」exe（开箱验收不共用一份.exe）
 $aExe = Join-Path $aDir 'rlinker-agent.exe'; $bExe = Join-Path $bDir 'rlinker-agent.exe'
 $cExe = Join-Path $cDir 'rlinker-agent.exe'; $dExe = Join-Path $dDir 'rlinker-agent.exe'
+Check 'Windows 客户端包自带 wintun.dll（虚拟网卡驱动）' (Test-Path (Join-Path $aDir 'wintun.dll'))
+Check '服务端包不带 wintun.dll（服务端不建虚拟网卡）' (-not (Test-Path (Join-Path $srv 'wintun.dll')))
 
 # 清掉一切可能影响「默认值」的环境变量（开箱 = 什么都不设）
 foreach ($n in @('RLINKER_TOKEN', 'RLINKER_AGENT_BASE', 'RLINKER_SIGNAL_BASE', 'RLINKER_VNET_AUTO', 'RLINKER_FLOW_REPORT', 'RLINKER_SIGNIN_ENABLED', 'RLINKER_SIGNIN_ANONYMOUS')) {
     Remove-Item "Env:$n" -ErrorAction SilentlyContinue
 }
 $env:RUST_LOG = 'info'
+# 同机 4 个实例会抢同一块 wintun 适配器（默认名 rlinker）→ 开箱验收把虚拟网卡设备关掉；
+# 这不影响要验的「自动组网 / P2P 打洞 / 中继」（虚拟 IP 来自服务端租约，隧道走信号+端口映射）。
+$env:RLINKER_VNET_AUTO = '0'
 
 # ---- 1) 服务端：不带任何参数 ----
 $psig = Start-App $sigExe.FullName @() $srv 'signal.out.txt'

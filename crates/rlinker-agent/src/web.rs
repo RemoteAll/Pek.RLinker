@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -339,6 +339,9 @@ pub struct ConnInfo {
     pub tx_bytes: Arc<AtomicU64>,
     #[serde(skip)]
     pub rx_bytes: Arc<AtomicU64>,
+    /// C# `ITunnelConnection.Delay`：隧道级 PING/PONG 往返毫秒（-1 = 还没测到）
+    #[serde(skip)]
+    pub delay: Arc<AtomicI32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2911,6 +2914,7 @@ impl AppState {
     ) -> ConnInfo {
         let tx_bytes = Arc::new(AtomicU64::new(0));
         let rx_bytes = Arc::new(AtomicU64::new(0));
+        let delay = conn.delay_handle();
         let info = ConnInfo {
             peer: peer.clone(),
             protocol: format!("{:?}", conn.protocol),
@@ -2924,6 +2928,7 @@ impl AppState {
             closed: Some(conn.closed_flag()),
             tx_bytes: tx_bytes.clone(),
             rx_bytes: rx_bytes.clone(),
+            delay,
         };
         self.connections.lock().unwrap().push(info.clone());
         // C# `MeshNodeTransfer.OnConnected` → `MeshStore.AddHistory(connection)`：
@@ -4781,6 +4786,7 @@ where
                         "type": c.type_,
                         "tx_bytes": c.tx_bytes.load(Ordering::Relaxed),
                         "rx_bytes": c.rx_bytes.load(Ordering::Relaxed),
+                        "delay": c.delay.load(Ordering::Relaxed),
                     })
                 })
                 .collect()
@@ -12263,6 +12269,43 @@ mod tests {
         assert!(js.contains("function loadSysSync") && js.contains("function sysSyncAsk"));
         assert!(js.contains("/api/firewall/check") && js.contains("function fwCheck"));
         assert!(src.contains("\"Checked\".to_string()"), "firewall/get 要回 Checked");
+        assert!(html.contains("/assets/app.js?v=") && html.contains("/assets/app.css?v="));
+    }
+
+    /// 第 186 步：面板「配置」页可以改**现在登录用的面板账号口令**（`web_user` / `web_password`）——
+    /// 后端 `/api/config` 早已支持并热更新 `PanelSession`，缺的只是客户端面板的输入框；
+    /// 另外首次随机生成的面板口令要落盘（与服务端 `load_or_init` 一致，不再每次重启换口令）。
+    #[test]
+    fn panel_config_page_allows_changing_panel_password() {
+        let js = include_str!("../web/app.js");
+        let html = include_str!("../web/index.html");
+        let src = include_str!("web.rs");
+        let main_src = include_str!("main.rs");
+        // 配置页有「客户端面板（本页面）」卡：账号 + 口令（生成/复制）
+        assert!(js.contains("客户端面板（本页面）"), "配置页要有「客户端面板」卡");
+        assert!(js.contains("id=\"cfg-webuser\""), "面板账号输入框");
+        assert!(js.contains("id=\"cfg-webpwd\""), "面板口令输入框");
+        assert!(js.contains("genSecret('cfg-webpwd'"), "面板口令可一键生成");
+        assert!(js.contains("copyField('cfg-webpwd')"), "面板口令可复制");
+        // 读：GET /api/config → 回填；写：POST /api/config 带 web_user / web_password
+        assert!(js.contains("j.web_user"), "loadConfig 要回填 web_user");
+        assert!(js.contains("j.web_password"), "loadConfig 要回填 web_password");
+        assert!(
+            js.contains("web_user: ($('cfg-webuser')"),
+            "saveConfig 要提交 web_user"
+        );
+        assert!(
+            js.contains("web_password: ($('cfg-webpwd')"),
+            "saveConfig 要提交 web_password"
+        );
+        // 后端：认这两个键 + 保存后 set_account 热更新（已签发令牌不动）
+        assert!(src.contains("v.get(\"web_user\")") && src.contains("v.get(\"web_password\")"));
+        assert!(src.contains("state.panel.set_account("), "保存后要热更新面板账号");
+        // 首次随机口令落盘
+        assert!(
+            main_src.contains("config.web_password = gen.clone()"),
+            "随机生成的客户端面板口令要写回配置"
+        );
         assert!(html.contains("/assets/app.js?v=") && html.contains("/assets/app.css?v="));
     }
 
