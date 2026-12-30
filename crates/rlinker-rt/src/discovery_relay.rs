@@ -96,6 +96,26 @@ fn bind_tun_socket(tun_ip: Ipv4Addr, port: u16, group: Option<Ipv4Addr>, ttl: u8
     Ok(sock)
 }
 
+/// 第 191 步：等 `<tun_ip>` 在系统里真的可用（能 bind 上去），最多等 `timeout`。
+///
+/// 起因：现场日志 `发现中继：TUN 侧绑定失败（… tun=10.18.18.4）: os error 10049`（`WSAEADDRNOTAVAIL`）——
+/// 虚拟网卡刚建好、`configure_address` 返回时地址可能还在 tentative/DAD，立刻绑 `<tunIp>:<port>` 失败，
+/// 6 个协议全被跳过 → **局域网发现中继根本不工作**（直到重启 agent）。
+/// 这里改成：启动前等到可绑（300ms 一次）再启。
+pub async fn wait_tun_ip_ready(tun_ip: Ipv4Addr, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Ok(s) = bind_tun_socket(tun_ip, 0, None, 64) {
+            drop(s);
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+}
+
 /// C# `DiscoveryRelaySession.CreateLanResponseSocket`：绑 `(lanIp, 0)`，按该网卡设组播选项。
 fn bind_lan_response_socket(
     protocol: &DiscoveryProtocolInfo,
@@ -524,6 +544,8 @@ impl DiscoveryRelay {
         let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
         let stop = Arc::new(AtomicBool::new(false));
         let mut started = 0usize;
+        // 第 191 步：TUN 侧绑定失败聚合（协议:端口(错误)，末尾一条 warn）
+        let mut tun_bind_failures: Vec<String> = Vec::new();
 
         for protocol in protocols {
             if protocol.disabled {
@@ -576,11 +598,9 @@ impl DiscoveryRelay {
                     }
                 },
                 Err(e) => {
-                    log::warn!(
-                        "发现中继：TUN 侧绑定失败（协议 {} port={} tun={tun_ip}）: {e}",
-                        protocol.name,
-                        protocol.port
-                    );
+                    // 第 191 步：聚合成一条（原来每个协议一条 warn，6 条例 10049 看不出根因）；
+                    // 真正的修法是在 agent 侧先 `wait_tun_ip_ready`（见那里）
+                    tun_bind_failures.push(format!("{}:{}({e})", protocol.name, protocol.port));
                     continue;
                 }
             };
@@ -727,6 +747,14 @@ impl DiscoveryRelay {
             started += 1;
         }
 
+        if !tun_bind_failures.is_empty() {
+            log::warn!(
+                "发现中继：TUN 侧绑定失败 {} 个协议（tun={tun_ip}）：{}；已启动 {started} 个会话 —— \
+                 多半是虚拟 IP 还没在系统里就绪（agent 启动前会先等 15s），失败协议本轮到下次启动才会重试",
+                tun_bind_failures.len(),
+                tun_bind_failures.join(", ")
+            );
+        }
         if started > 0 {
             *self.inner.lock().unwrap() = Some(Running { stop, handles });
         } else {
@@ -860,5 +888,29 @@ mod tests {
 
         // 再停一次是幂等的
         relay.stop();
+    }
+
+    /// 第 191 步：`wait_tun_ip_ready` —— 本机已配的地址（127.0.0.1）立刻为真；
+    /// 未配置的地址（TEST-NET-3 `203.0.113.7`）在短超时内为假（对应现场 `os error 10049`）。
+    #[tokio::test]
+    async fn wait_tun_ip_ready_true_for_assigned_false_for_unassigned() {
+        assert!(
+            wait_tun_ip_ready(
+                Ipv4Addr::new(127, 0, 0, 1),
+                std::time::Duration::from_millis(500)
+            )
+            .await,
+            "回环地址可绑 → 立刻就绪"
+        );
+        let t0 = std::time::Instant::now();
+        assert!(
+            !wait_tun_ip_ready(
+                Ipv4Addr::new(203, 0, 113, 7),
+                std::time::Duration::from_millis(600)
+            )
+            .await,
+            "未分配的地址绑不上 → 超时返回 false"
+        );
+        assert!(t0.elapsed() >= std::time::Duration::from_millis(500), "要等到超时才算失败");
     }
 }

@@ -7,9 +7,9 @@ $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 $fail = 0
 $minCore = 230
-$minRt = 77
-$minAgent = 40
-$minSignal = 61
+$minRt = 78
+$minAgent = 41
+$minSignal = 63
 
 function Run-Tests($pkg, $minPassed, $label) {
     $out = & cargo test -p $pkg 2>&1

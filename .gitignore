@@ -51,3 +51,4 @@ Update/
 # 升级替换时旧程序让位/备份副本（Windows `.old-<时间戳>` / `.bak-<时间戳>`）
 *.old-*
 *.bak-*
+__pycache__/

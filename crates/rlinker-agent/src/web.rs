@@ -2033,7 +2033,7 @@ pub async fn start_vnet_device(
     log::info!("虚拟网卡已启动: kind={dev_kind} name={dev_name}");
     // 局域网发现中继（第 140 步；C# `TuntapDiscoveryTransfer.SetupSuccess` → `StartRelay(tunIp, protocols, maps)`）：
     // 虚拟网卡起来后按 `vnet_discoverys` 配置为每个启用协议起 LAN/TUN 双 socket 会话
-    let n = start_discovery_relay(state);
+    let n = start_discovery_relay(state).await;
     if n > 0 {
         log::info!("局域网发现中继：已启动 {n} 个协议会话（C# TuntapDiscoveryTransfer.SetupSuccess）");
     }
@@ -2110,7 +2110,11 @@ pub fn discovery_maps_from_lans(
 }
 
 /// C# `TuntapDiscoveryTransfer.SetupSuccess`：`StartRelay(Info.IP, BuildProtocols(), BuildMaps())`。
-pub fn start_discovery_relay(state: &Arc<AppState>) -> usize {
+///
+/// ★ 第 191 步：先把「等虚拟 IP 在系统里真的可绑」（`rt::discovery_relay::wait_tun_ip_ready`，最多 15s）。
+/// 现场日志 `发现中继：TUN 侧绑定失败（… tun=10.18.18.4）: os error 10049` 就是虚拟网卡刚配地址、
+/// 地址还在 tentative/DAD 时就绑 `<tunIp>:<port>` → 6 个协议全被跳过、发现中继等于没起。
+pub async fn start_discovery_relay(state: &Arc<AppState>) -> usize {
     let (tun_ip, prefix) = {
         let vn = state.vnet.lock().unwrap();
         match vn.my_vip {
@@ -2132,6 +2136,13 @@ pub fn start_discovery_relay(state: &Arc<AppState>) -> usize {
     if enabled == 0 {
         log::debug!("局域网发现中继：配置里所有协议都被禁用，跳过启动");
         return 0;
+    }
+    // 第 191 步：等虚拟 IP 就绪（可 bind）再起会话；超时也给一条可定位的 warn，然后照旧试启
+    if !rlinker_rt::discovery_relay::wait_tun_ip_ready(tun_ip, Duration::from_secs(15)).await {
+        log::warn!(
+            "局域网发现中继：等虚拟 IP {tun_ip} 在系统里就绪超时（15s）——虚拟网卡地址可能没配上，\
+             本次仍尝试启动（可能报 `TUN 侧绑定失败 … os error 10049`）"
+        );
     }
     let lan_ips: Vec<Ipv4Addr> = rlinker_rt::net::local_ipv4s()
         .into_iter()
@@ -4845,7 +4856,7 @@ where
             // 客户端自动升级状态（第 134 步）
             "upgrade": {
                 "enabled": cfg.upgrade_auto,
-                "url": state.auto_upgrade.url_of(&cfg.server_host),
+                "url": state.auto_upgrade.url_of(&cfg.server_host, cfg.control_port),
                 "url_configured": cfg.upgrade_url,
                 "interval": cfg.upgrade_interval,
                 "platform": crate::auto_upgrade::platform_tag(),
@@ -5104,8 +5115,11 @@ where
         if !authorized(&headers, query, &state.token) {
             return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
         }
-        let host = state.config.lock().unwrap().server_host.clone();
-        let body = match state.auto_upgrade.check_once(&host).await {
+        let (host, control_port) = {
+            let cfg = state.config.lock().unwrap();
+            (cfg.server_host.clone(), cfg.control_port)
+        };
+        let body = match state.auto_upgrade.check_once(&host, control_port).await {
             Ok(Some(v)) => serde_json::json!({
                 "ok": true,
                 "new_version": v,
@@ -5118,8 +5132,8 @@ where
             }),
             Err(e) => {
                 log::warn!(
-                    "自动升级：手动检查失败（源 {}，服务端主机 {host}）：{e}",
-                    state.auto_upgrade.url_of(&host)
+                    "自动升级：手动检查失败（候选升级源 {}，服务端主机 {host}）：{e}",
+                    state.auto_upgrade.urls_of(&host, control_port).join(" , ")
                 );
                 serde_json::json!({ "ok": false, "error": e })
             }

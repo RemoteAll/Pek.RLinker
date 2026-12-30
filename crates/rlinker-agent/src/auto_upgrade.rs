@@ -9,8 +9,12 @@
 //! 4. 写进 `{部署根}/Upgrade/rlinker-agent-<ver>[.exe]`（`.tmp` 写完再改名，避免半截文件被扫到）；
 //! 5. `rlinker_rt::self_upgrade` 5 秒内发现 → `-selftest` 自检 → 原子替换 → 交接重启（无需停服）。
 //!
-//! `upgrade_url` 为空时按 `server_host` + 服务端面板默认端口 `61805` 推导
-//! （`http://{server_host}:61805`）；面板「配置」页可改。
+//! `upgrade_url` 为空时自动推导升级源（第 134 步起、第 191 步修正）：
+//! 1. 先试 **控制端口** `http://{server_host}:{control_port}`（登录/信令都走它，客户端一定连得通；
+//!    服务端 0.1.17+ 在该端口用首字节 `G` 提供同一份 `/upgrade/agent/*`）；
+//! 2. 再试服务端面板`http://{server_host}:61805`（旧服务端只在那里提供；部署文档建议 61805 仅运维网段开放，
+//!    所以它不能做唯一源——现场就是 `检查失败（源 http://120.79.187.148:61805）`）；
+//! 3. 两个都不行 → 一条 warn（带两个 URL 与各自错误）。面板「配置」页可直接写 `upgrade_url` 指定。
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -100,36 +104,71 @@ impl AutoUpgrade {
         c.auto = auto;
     }
 
-    /// 解析出有效的服务端面板地址：`upgrade_url` 非空用它；否则 `http://{server_host}:61805`。
-    pub fn url_of(&self, server_host: &str) -> String {
+    /// 候选升级源（按优先级）：`upgrade_url` 非空就只用它；
+    /// 否则 `http://{host}:{control_port}` → `http://{host}:61805`（旧服务端的面板）。
+    /// `server_host` 自带端口（`1.2.3.4:61802` / `域名:端口`）时视为完整地址，只出一条。
+    pub fn urls_of(&self, server_host: &str, control_port: u16) -> Vec<String> {
         let u = self.cfg.lock().unwrap().url.trim().to_string();
         if !u.is_empty() {
-            return u.trim_end_matches('/').to_string();
+            return vec![u.trim_end_matches('/').to_string()];
         }
         let h = server_host.trim();
         if h.is_empty() {
-            return String::new();
+            return Vec::new();
         }
-        let host = if h.contains(':') && !h.starts_with('[') {
+        if h.contains(':') && !h.starts_with('[') {
             // 形如 `1.2.3.4:61805` 或 `domain:port`（已带端口）
-            h.to_string()
-        } else {
-            format!("{h}:{DEFAULT_PANEL_PORT}")
-        };
-        format!("http://{host}")
+            return vec![format!("http://{h}")];
+        }
+        let ctl = if control_port == 0 { 61802 } else { control_port };
+        let mut out = vec![format!("http://{h}:{ctl}")];
+        let panel = format!("http://{h}:{DEFAULT_PANEL_PORT}");
+        if panel != out[0] {
+            out.push(panel);
+        }
+        out
+    }
+
+    /// 主升级源（状态展示 / 日志用）：候选表的第一项。
+    pub fn url_of(&self, server_host: &str, control_port: u16) -> String {
+        self.urls_of(server_host, control_port)
+            .into_iter()
+            .next()
+            .unwrap_or_default()
     }
 
     /// 检查一次并（如有新版本）下载落盘到 `Upgrade/`。返回 `Ok(Some(版本))` 表示已投放待替换。
-    pub async fn check_once(&self, server_host: &str) -> Result<Option<String>, String> {
-        let base = self.url_of(server_host);
-        if base.is_empty() {
+    pub async fn check_once(
+        &self,
+        server_host: &str,
+        control_port: u16,
+    ) -> Result<Option<String>, String> {
+        let bases = self.urls_of(server_host, control_port);
+        if bases.is_empty() {
             return Err("升级源为空（upgrade_url 未配置且 server_host 为空）".to_string());
         }
-        let cat_url = format!("{base}/upgrade/agent/catalog");
-        let raw = rlinker_rt::self_upgrade::http_get_bytes(&cat_url, CATALOG_TIMEOUT, CATALOG_MAX)
-            .await?;
+        let mut errs: Vec<String> = Vec::new();
+        let mut fetched: Option<(String, Vec<u8>)> = None;
+        for base in &bases {
+            let cat_url = format!("{base}/upgrade/agent/catalog");
+            match rlinker_rt::self_upgrade::http_get_bytes(&cat_url, CATALOG_TIMEOUT, CATALOG_MAX)
+                .await
+            {
+                Ok(raw) => {
+                    fetched = Some((base.clone(), raw));
+                    break;
+                }
+                Err(e) => {
+                    log::debug!("自动升级：升级源 {base} 不可用（{e}），试下一个候选");
+                    errs.push(format!("{cat_url} → {e}"));
+                }
+            }
+        }
+        let Some((base, raw)) = fetched else {
+            return Err(format!("所有升级源都不可用（{}）", errs.join("；")));
+        };
         let v: serde_json::Value = serde_json::from_slice(&raw)
-            .map_err(|e| format!("解析 {cat_url} 返回的 JSON 失败：{e}"))?;
+            .map_err(|e| format!("解析 {base}/upgrade/agent/catalog 返回的 JSON 失败：{e}"))?;
         let list = v
             .get("packages")
             .and_then(|p| p.as_array())
@@ -233,18 +272,18 @@ impl AutoUpgrade {
         tokio::spawn(async move {
             tokio::time::sleep(FIRST_DELAY).await;
             loop {
-                let (auto, interval, host, connected) = {
+                let (auto, interval, host, control_port, connected) = {
                     let cfg = me.cfg.lock().unwrap().clone();
-                    let host = {
+                    let (host, control_port) = {
                         let st = state.config.lock().unwrap();
-                        st.server_host.clone()
+                        (st.server_host.clone(), st.control_port)
                     };
                     let connected = state.connected.load(Ordering::SeqCst);
-                    (cfg.auto, cfg.interval, host, connected)
+                    (cfg.auto, cfg.interval, host, control_port, connected)
                 };
                 // 未连上信令（还没登录成功）先不检查——下次再来
                 if auto && connected {
-                    match me.check_once(&host).await {
+                    match me.check_once(&host, control_port).await {
                         Ok(Some(v)) => {
                             // 已投放，等 self_upgrade 替换重启（5 秒内）；期间继续按周期等下轮
                             log::info!("自动升级：等待 v{v} 自检替换（本进程将被重启）");
@@ -252,9 +291,10 @@ impl AutoUpgrade {
                         Ok(None) => {}
                         Err(e) => {
                             log::warn!(
-                                "自动升级：检查失败（源 {}，服务端主机 {host}）：{e}；下轮（{}s 后）重试",
-                                me.url_of(&host),
-                                interval
+                                "自动升级：检查失败（候选升级源 {}，服务端主机 {host}，控制端口 {control_port}）：{e}；\
+                                 下轮（{interval}s 后）重试 —— 若一直失败：① 服务端需 0.1.17+（控制端口才提供升级目录）；\
+                                 ② 或确认服务端 61805 面板端口对客户端开放；③ 或在面板配置 `upgrade_url`，或 `upgrade_auto=false` 关闭。",
+                                me.urls_of(&host, control_port).join(" , ")
                             );
                             me.set_status(&format!("检查失败：{e}"), "");
                         }
@@ -282,4 +322,44 @@ fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 第 191 步：默认升级源 = 先控制端口（客户端一定连得通）、再 61805 面板；
+    /// `upgrade_url` 显式配置时只用它；`server_host` 自带端口时只出一条。
+    #[test]
+    fn urls_of_prefers_control_port_then_panel() {
+        let a = AutoUpgrade::new(std::path::PathBuf::from("."));
+        assert_eq!(
+            a.urls_of("120.79.187.148", 61802),
+            vec![
+                "http://120.79.187.148:61802".to_string(),
+                "http://120.79.187.148:61805".to_string()
+            ],
+            "控制端口优先，61805 面板做后备"
+        );
+        // 自定义控制端口（如 62102）→ 仍是「自定义端口 → 61805」
+        assert_eq!(
+            a.urls_of("srv.example", 62102),
+            vec![
+                "http://srv.example:62102".to_string(),
+                "http://srv.example:61805".to_string()
+            ]
+        );
+        // control_port=0（没填）→ 用默认 61802
+        assert_eq!(a.url_of("1.2.3.4", 0), "http://1.2.3.4:61802");
+        // server_host 自带端口 → 视为完整地址，只出一条
+        assert_eq!(a.urls_of("1.2.3.4:7000", 61802), vec!["http://1.2.3.4:7000".to_string()]);
+        // server_host 为空 → 无候选
+        assert!(a.urls_of("", 61802).is_empty());
+        // 显式 upgrade_url → 只用它（去尾斜杠）
+        a.set_cfg("http://up.example:9000/", 600, true);
+        assert_eq!(
+            a.urls_of("120.79.187.148", 61802),
+            vec!["http://up.example:9000".to_string()]
+        );
+    }
 }

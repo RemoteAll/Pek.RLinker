@@ -165,6 +165,15 @@
     - C# `SignInClientServerInfo` 是**多服务器数组**（`Servers[]`，每项自带 `Name/Host/Host1/Hosts/SuperKey/SuperPassword/UserId`），
       本项目是单主地址 + 备用列表（`server_host` / `control_port` / `server_host1` / `server_hosts`），结构不等价；
       `Servers[]` 数组形态未做。
+17. **控制端口上的免鉴权 HTTP（本项目自加，第 191 步）**：`ResolverType` 分流加了首字节 `G`（0x47，与 0/1/2/7/9/222 不冲突），
+    只服务 `/upgrade/agent/{catalog,download}`（与面板 `61805` 共用 `signal::web::upgrade_agent_http`）。
+    原因：客户端自动升级本是我们自加的（C# 走 `static.snltty.com` 的 `UpdaterHelper`），而部署文档建议 `61805` 只对运维网段开放
+    → 客户端默认升级源不能只指 `61805`；现在 `AutoUpgrade` 候选源 = **控制端口 → 61805 面板**（旧服务端）。
+    C# 侧看到该首字节会当未知 `ResolverType` 断开（不影响 messenger 互通）。
+18. **发现中继启动前等虚拟 IP 就绪（第 191 步）**：`start_vnet_device` → `configure_address` 返回后 Windows 地址可能还在
+    tentative/DAD → 立刻 `bind(<tunIp>:<port>)` 报 `WSAEADDRNOTAVAIL(10049)`（现场 6 条 `发现中继：TUN 侧绑定失败`），
+    6 个协议全被跳过 = 发现中继没起。修：`rt::discovery_relay::wait_tun_ip_ready(tun_ip, 15s)`（300ms 试绑）+ 失败日志聚合一条。
+    ★ C# 侧没有这个等待（`TuntapDiscoveryTransfer.SetupSuccess` 直接 `StartRelay`），属于**我们自己的可靠性改进**，不改协议。
 
 ## 三、待做（批 D 余项，按优先级）
 
@@ -318,3 +327,33 @@ C# 全仓实测：**53 处 `HasAccess(AccessValue.X)` + 22 处 `[Access(AccessVa
 ⑥ ~~发现中继地址映射 `maps` 实际为空~~ ✅ 第 155 步已完成
    （`discovery_maps_from_lans` = C# `BuildMaps` + `prepare_address_maps` = C# `PrepareAddressMaps`，已传进 `DiscoveryRelay::start`）。
 （`linker.discovery` 协议层与 socket 层 + `maps` / `linker.nat` 四件套 / `CountryTransfer` / `rapp` / `logger` / `SetMaps` / `Access` 权限位 / 服务端节点属性均已对齐，见上表。）
+
+---
+
+## 六、机械对账（`tools\audit-parity.py`，第 191 步）
+
+> 用户原话：「**再做整体复刻对比，确保两个语言的功能是一样的，不能每次都是我使用时才发现不一致**」
+
+以前的对账是手工逐步骤登记的（漏了就只能等用户用到才发现）。本步加**可复跑的机械对账脚本**：
+`python tools\audit-parity.py`（C# 源默认 `E:\GitHub\linker\src`，`--cs <dir>` / `--out <md>` 可改）
+→ 报告 `artifacts\parity-audit.md`，三类：
+
+| 类 | 比对内容 | 结果（第 191 步跑） |
+|---|---|---|
+| A 信令消息 id | C# `*MessengerIds.cs` 的 `enum X : ushort { Name = N }`（**180 条**）↔ Rust `pub const NAME: u16 = N`（283 条），**按数值**对齐 | **缺 0 条**。Rust 独有值 = 对内常量 / 端口 / 枚举位（如 61805、32802…），不是遗漏 |
+| B HTTP API | C# 全部 21 个 `*ApiController` 的 **148 个 public 动作** ↔ agent `web.rs` 的 `/api/...` 路由 | 34 条未同名命中 → 人工分类见下 |
+| C 提供者名 | C# `IDecenter.Name` 5 个（tuntap/socks5/access/counter/tunnel）、`ISync` 9 个 ↔ Rust `DECENTER_NAME_*` / `SYNC_NAMES` | **全有**（第 177 步 ISync 9/9） |
+
+### B 类 34 条的人工分类
+- **纯命名差异（等价）**：`Logger.GetConfig/SetConfig`=`/api/logger/config`；`Mesh.GetNodes/DelNodes`=`/api/mesh/{nodes,del}`；
+  `Reverse.AddClient/RemoveClient/TestLocal`=`/api/reverse/{add,remove,test}`；
+  `Tunnel.GetMapping/GetMappingLocal/GetTransports/GetNetwork`=`/api/tunnel/{mapping,mappinglocal,transports,network}`；
+  `Tuntap.GetId`=`/api/tuntap/id`；`Tuntap.SubscribeForwardTest`=`/api/tuntap/forwardtest`；
+  `Updater.GetSecretKey/GetServer/GetMsg/GetCurrent`=`/api/updater/{secretkey,server,msg,current}`；
+  `Channel.Get/Remove`=`/api/status` + `/api/tunnel/remove`（审计 §二 已记等价）。
+- **API 路径换成等价能力**：`Tuntap.CalcNetwork/CalcNetworks/CalcSubNetwork/AddNetwork/GetNetwork`
+  → `/api/lease/network`（增/取网段）+ 面板「配置本组的网络」实时算（第 130 步）。
+- **待补（4 条，下一步候选）**：
+  1. `SignIn.SetGroups` / `SignIn.SetServers`——C# 只写 `signInClientStore.Groups/Servers`（不重登）；我们是 `/api/config` 覆盖等价能力，但**端点名不同**；
+  2. `Tunnel.Operating`——`tunnelTransfer.Operating` + `OperatingVersion` 增量拉取（面板打洞进度）；
+  3. `Wakeup.ComNames`——C# 列串口/HID 名给面板选；我们 `agent::wakeup::com_names()` 已有，但没暴露 HTTP。

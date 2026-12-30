@@ -242,31 +242,15 @@ where
     // ---------------- 客户端升级包分发（第 134 步，**免鉴权**）----------------
     // 客户端（rlinker-agent）定时 GET 目录 → 有比本机新的版本 → 下载 → 写进自己的
     // `{部署根}/Upgrade/` → `rlinker_rt::self_upgrade` 5 秒内自检 → 替换 → 交接重启。
-    if method == "GET" && path == "/upgrade/agent/catalog" {
-        let store = agent_pkg_store();
-        let pkgs: Vec<serde_json::Value> =
-            store.list().into_iter().map(|p| p.to_json()).collect();
-        let body = serde_json::json!({
-            "ok": true,
-            "app": "rlinker-agent",
-            "app_version": env!("CARGO_PKG_VERSION"),
-            "packages": pkgs,
-        });
-        return respond_json(&mut stream, 200, &body.to_string()).await;
-    }
-    if method == "GET" && path == "/upgrade/agent/download" {
-        let file = query_param(query, "file").unwrap_or_default();
-        let store = agent_pkg_store();
-        match store.read(&file) {
-            Ok(data) => {
-                return respond_download(&mut stream, &file, "application/octet-stream", &data)
-                    .await
-            }
-            Err(e) => {
-                let body = serde_json::json!({"ok": false, "error": format!("读升级包失败：{e}")});
-                return respond_json(&mut stream, 404, &body.to_string()).await;
-            }
+    // ★ 第 191 步：路由收敛到 `upgrade_agent_http()`，**控制端口（61802）上的 HTTP 分发共用同一份实现**
+    //   （`control.rs` 首字节 `G`）—— 部署文档建议 61805 面板只对运维网段开放，客户端自动升级不能依赖它。
+    if let Some((code, ctype, body)) = upgrade_agent_http(method, path, query) {
+        if code == 200 && path == "/upgrade/agent/download" {
+            let file = query_param(query, "file").unwrap_or_default();
+            return respond_download(&mut stream, &file, ctype, &body).await;
         }
+        let text = String::from_utf8_lossy(&body).to_string();
+        return respond_json(&mut stream, code, &text).await;
     }
 
     // ---------------- 静态资源 ----------------
@@ -1075,6 +1059,54 @@ where
 
 // ───────────────────────── 升级包助手（第 134 步）─────────────────────────
 
+/// 客户端升级包分发（第 134 步）：`GET /upgrade/agent/catalog` / `GET /upgrade/agent/download?file=…`，
+/// **免鉴权**。返回 `(HTTP 状态码, Content-Type, body)`；路径/方法不匹配 → `None`。
+///
+/// ★ 第 191 步：面板（61805）与**控制端口**（61802，`ResolverType` 分流首字节 `G`）共用这一份实现。
+/// 起因：部署文档 §3 建议 61805 只对运维网段开放，而客户端 `AutoUpgrade` 默认升级源原先只指向 61805 →
+/// 现场日志 `自动升级：检查失败（源 http://<server>:61805）GET /upgrade/agent/catalog 失败`，
+/// 客户端永远拿不到升级目录。现在默认走**客户端一定连得上的控制端口**。
+pub fn upgrade_agent_http(
+    method: &str,
+    path: &str,
+    query: &str,
+) -> Option<(u16, &'static str, Vec<u8>)> {
+    if method != "GET" {
+        return None;
+    }
+    if path == "/upgrade/agent/catalog" {
+        let store = agent_pkg_store();
+        let pkgs: Vec<serde_json::Value> =
+            store.list().into_iter().map(|p| p.to_json()).collect();
+        let body = serde_json::json!({
+            "ok": true,
+            "app": "rlinker-agent",
+            "app_version": env!("CARGO_PKG_VERSION"),
+            "packages": pkgs,
+        });
+        return Some((
+            200,
+            "application/json; charset=utf-8",
+            body.to_string().into_bytes(),
+        ));
+    }
+    if path == "/upgrade/agent/download" {
+        let file = query_param(query, "file").unwrap_or_default();
+        let store = agent_pkg_store();
+        return Some(match store.read(&file) {
+            Ok(data) => (200, "application/octet-stream", data),
+            Err(e) => (
+                404,
+                "application/json; charset=utf-8",
+                serde_json::json!({"ok": false, "error": format!("读升级包失败（{file}）：{e}")})
+                    .to_string()
+                    .into_bytes(),
+            ),
+        });
+    }
+    None
+}
+
 /// 当前运行平台标签（与 `tools\pack.ps1` 的 zip 名一致：`win-x64` / `linux-x64`）。
 pub fn platform_tag() -> &'static str {
     if cfg!(target_os = "windows") {
@@ -1298,5 +1330,32 @@ mod tests {
         assert!(authorized("x-token: abc123\r\n", "", tok));
         assert!(authorized("", "token=abc123&x=1", tok));
         assert!(!authorized("x-token: wrong\r\n", "", tok));
+    }
+
+    /// 第 191 步：升级分发路由（面板 61805 与**控制端口** 61802 的 HTTP 分发共用）——
+    /// 目录返回 200 JSON（带 `packages`）、下载不存在 → 404 JSON、别的路径/方法 → `None`。
+    #[test]
+    fn upgrade_agent_http_routes_catalog_and_download() {
+        let (code, ctype, body) =
+            upgrade_agent_http("GET", "/upgrade/agent/catalog", "").expect("catalog 路由要在");
+        assert_eq!(code, 200);
+        assert!(ctype.starts_with("application/json"));
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["app"], "rlinker-agent");
+        assert!(v["packages"].is_array(), "目录必须带 packages 数组");
+
+        // 下载一个不存在的包：404 JSON（路径命中）
+        let (code, _, body) =
+            upgrade_agent_http("GET", "/upgrade/agent/download", "file=no-such-file.zip").unwrap();
+        assert_eq!(code, 404);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"], false);
+        assert!(v["error"].as_str().unwrap().contains("no-such-file.zip"));
+
+        // 其它路径 / 非 GET → None（交给后续路由）
+        assert!(upgrade_agent_http("GET", "/", "").is_none());
+        assert!(upgrade_agent_http("POST", "/upgrade/agent/catalog", "").is_none());
+        assert!(upgrade_agent_http("GET", "/api/status", "").is_none());
     }
 }

@@ -115,6 +115,15 @@ const RESOLVER_TYPE_RELAY: u8 = 2;
 /// 首字节：C# `ResolverType.NodeConnection` = 9（主控拨节点后发的 `SignIn` 等节点管理消息；
 /// C# `NodeConnectionResolver` → `messengerResolver.BeginReceiveServer`，与 messenger 同样 TLS + 同套消息）。
 const RESOLVER_TYPE_NODE_CONNECTION: u8 = 9;
+/// 首字节：`'G'`（0x47）—— **本项目自加**（第 191 步）：控制端口上的免鉴权 HTTP，
+/// 只服务 `/upgrade/agent/{catalog,download}`（客户端自动升级分发）。
+///
+/// 为什么加在控制端口：部署文档 §3 建议服务端面板 `61805` 只对运维网段开放，而客户端
+/// `AutoUpgrade` 原先默认升级源只指向 `61805` → 现场 `自动升级：检查失败（源 http://<server>:61805）`，
+/// 永远拿不到升级目录；控制端口 `61802`（TCP）是客户端**必须**连得上的端口（登录/信令都走它）。
+///
+/// 不与 `ResolverType` 既有值冲突（1/2/9/222 是数值，HTTP 首字节是大写字母 `G`）。
+const RESOLVER_TYPE_HTTP_GET: u8 = b'G';
 /// 首字节：C# `ResolverType.Export` = 222（`linker.messenger.store.file\ExportResolver`，第 158 步）：
 /// `[u32 LE len][MemoryPack 字符串(ExportSaveInfo JSON)]` → 回 MemoryPack 字符串（Save 回 key / Get 回 value）。
 const RESOLVER_TYPE_EXPORT: u8 = rlinker_core::config_export::EXPORT_RESOLVER_TYPE;
@@ -2571,8 +2580,90 @@ async fn handle_client(stream: TcpStream, peer: SocketAddr, acceptor: TlsAccepto
             // 第 158 步：C# `ExportResolver.Resolve`（`ResolverType = 222`）—— 配置导出的跨节点临时存取
             export_resolver_resolve(stream, peer).await;
         }
+        RESOLVER_TYPE_HTTP_GET => {
+            // 第 191 步：控制端口上的免鉴权 HTTP（只 `/upgrade/agent/*`），客户端自动升级默认走这里
+            control_http(stream, peer).await;
+        }
         other => log::warn!("control 连接 {peer} 的 ResolverType 首字节 {other} 未知，断开"),
     }
+}
+
+/// 只认 `GET <path>` 一行（首字节 `G` 已在 `handle_client` 消费）；给 JSON 一个 404 提示。
+fn http_req_parts(head: &str) -> (String, String, String) {
+    let req_line = head.lines().next().unwrap_or("");
+    let mut it = req_line.split_whitespace();
+    let method = it.next().unwrap_or("").to_string();
+    let full = it.next().unwrap_or("/").to_string();
+    let (path, query) = match full.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (full.clone(), String::new()),
+    };
+    (method, path, query)
+}
+
+/// 第 191 步：控制端口上的免鉴权 HTTP（首字节 `G`）——
+/// 复用服务端面板的 `web::upgrade_agent_http`（`/upgrade/agent/catalog`、`/upgrade/agent/download?file=…`）。
+/// 其它路径一律 404 JSON（带可用路径提示），读完请求头即回、`Connection: close`。
+async fn control_http(mut stream: TcpStream, peer: SocketAddr) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // 已消费首字节 `G`，这里补回去重建请求行
+    let mut raw: Vec<u8> = vec![b'G'];
+    let mut tmp = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    for _ in 0..16 {
+        let n = match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp)).await {
+            Ok(Ok(n)) => n,
+            _ => 0,
+        };
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = Some(pos);
+            break;
+        }
+        if raw.len() > 16 * 1024 {
+            break;
+        }
+    }
+    let Some(he) = header_end else {
+        log::debug!("control HTTP（{peer}）：请求头不完整或超 16KB，断开");
+        return;
+    };
+    let head = String::from_utf8_lossy(&raw[..he]).to_string();
+    let (method, path, query) = http_req_parts(&head);
+    let (code, ctype, body) = match crate::web::upgrade_agent_http(&method, &path, &query) {
+        Some(v) => v,
+        None => (
+            404u16,
+            "application/json; charset=utf-8",
+            br#"{"ok":false,"error":"not found","hint":"GET /upgrade/agent/catalog"}"#.to_vec(),
+        ),
+    };
+    let reason = match code {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        _ => "Error",
+    };
+    let head_out = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    log::debug!(
+        "control HTTP（{peer}）：{method} {path} → {code}（{} 字节）",
+        body.len()
+    );
+    if let Err(e) = stream.write_all(head_out.as_bytes()).await {
+        log::debug!("control HTTP（{peer}）回写响应头失败: {e}");
+        return;
+    }
+    if let Err(e) = stream.write_all(&body).await {
+        log::debug!("control HTTP（{peer}）回写响应体失败: {e}");
+        return;
+    }
+    let _ = stream.shutdown().await;
 }
 
 // ---------------- messenger（C# 对齐，TLS） ----------------
@@ -9821,5 +9912,25 @@ apnic|JP|ipv4|5.6.7.0|1024|20110101|allocated\n";
         assert_eq!(relay_settle_node_bytes(1, 1000, 11, 100, 12), Some((GB, 12)));
         // 首次结算（DataMonth 默认 0）→ 也是满额
         assert_eq!(relay_settle_node_bytes(2, 0, 0, 0, 12), Some((2 * GB, 12)));
+    }
+
+    /// 第 191 步：控制端口 HTTP（首字节 `G`）的请求行解析 + 分发目标（只 `/upgrade/agent/*`）。
+    #[test]
+    fn control_http_request_line_and_upgrade_routes() {
+        let (m, p, q) = http_req_parts("GET /upgrade/agent/catalog HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert_eq!((m.as_str(), p.as_str(), q.as_str()), ("GET", "/upgrade/agent/catalog", ""));
+
+        let (m, p, q) =
+            http_req_parts("GET /upgrade/agent/download?file=rlinker-agent-0.1.17-win-x64.zip HTTP/1.1\r\n\r\n");
+        assert_eq!(m, "GET");
+        assert_eq!(p, "/upgrade/agent/download");
+        assert_eq!(q, "file=rlinker-agent-0.1.17-win-x64.zip");
+        // 分发：catalog / download 命中；其它路径 → None（控制端口回 404 JSON）
+        assert!(crate::web::upgrade_agent_http(&m, &p, &q).is_some());
+        assert!(crate::web::upgrade_agent_http("GET", "/upgrade/agent/catalog", "").is_some());
+        assert!(crate::web::upgrade_agent_http("GET", "/api/status", "").is_none());
+        // 首字节必须是 'G'（不与 ResolverType 的 0/1/2/7/9/222 冲突）
+        assert_eq!(RESOLVER_TYPE_HTTP_GET, 0x47);
+        assert!(![0u8, 1, 2, 7, 9, 222].contains(&RESOLVER_TYPE_HTTP_GET));
     }
 }
