@@ -5,6 +5,7 @@ members = [
     "crates/rlinker-rt",
     "crates/rlinker-signal",
     "crates/rlinker-agent",
+    "crates/rlinker-mobile",
 ]
 # Tauri 桌面壳为独立构建（不引入主工作区，避免重型依赖拖慢核心）
 exclude = ["src-tauri"]

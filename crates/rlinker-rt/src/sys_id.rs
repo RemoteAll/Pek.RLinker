@@ -119,7 +119,9 @@ pub fn system_id() -> String {
         let id = fs::read_to_string(&path).unwrap_or_default();
         format!("{id}↓{}↓{}", whoami(), os_description())
     }
-    #[cfg(target_os = "linux")]
+    // 注意：OpenHarmony 的 Rust target（`*-unknown-linux-ohos`）`target_os` 是 `linux`、`target_env` 是 `ohos`，
+    // 所以这里要排除 `target_env = "ohos"`（它走下面手机端的文件型 machine-id）。
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     {
         let mut cpu = fs::read_to_string("/etc/machine-id").unwrap_or_default().trim().to_string();
         if cpu.is_empty() || cpu.contains("No such file or directory") {
@@ -138,7 +140,36 @@ pub fn system_id() -> String {
             .unwrap_or_default();
         format!("{cpu}↓{}↓{}", whoami(), os_description())
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    // 手机端（Android / 鸿蒙，第 202 步）：没有 `/etc/machine-id` 可写，改为 App 私有目录下的
+    // `machine-id.txt`（`rlinker-mobile` 把 env `RLINKER_MACHINE_ID_FILE` 指到部署根；没有则回落 temp）。
+    // 必须非空：`machineKey` 为空会让服务端登录参数校验直接报 `get machine key fail`。
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
+    {
+        let path = std::env::var("RLINKER_MACHINE_ID_FILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("rlinker-machine-id.txt"));
+        let mut id = fs::read_to_string(&path)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if id.is_empty() {
+            id = new_guid();
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&path, &id);
+        }
+        format!("{id}↓{}↓{}", whoami(), os_description())
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        target_env = "ohos"
+    )))]
     {
         String::new()
     }

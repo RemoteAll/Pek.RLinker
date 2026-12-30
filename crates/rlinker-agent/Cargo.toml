@@ -8,6 +8,12 @@ license.workspace = true
 name = "rlinker-agent"
 path = "src/main.rs"
 
+# 第 202 步：逻辑主体在 lib（`rlinker_agent::run`），桌面/无头用 bin 薄壳；手机端（`crates/rlinker-mobile`）
+# 把同一个库链进 App 进程。
+[lib]
+name = "rlinker_agent"
+path = "src/lib.rs"
+
 [dependencies]
 rlinker-core = { path = "../rlinker-core" }
 rlinker-rt = { path = "../rlinker-rt" }

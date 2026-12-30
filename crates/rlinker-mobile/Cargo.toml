@@ -1,0 +1,16 @@
+[package]
+name = "rlinker-mobile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# 手机端（Android / 鸿蒙）FFI 库：把 rlinker-agent 引擎链进 App 进程（见 src/lib.rs）。
+# cdylib：Android JNI / 鸿蒙 NAPI 用；staticlib：iOS 等需要静态链接的场景。
+[lib]
+name = "rlinker_mobile"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+rlinker-agent = { path = "../rlinker-agent" }
+rlinker-rt = { path = "../rlinker-rt" }
+log = { workspace = true }

@@ -13124,7 +13124,7 @@ mod tests {
     #[test]
     fn config_sync_providers_cover_all_csharp_isync() {
         let src = include_str!("web.rs");
-        let main_src = include_str!("main.rs");
+        let main_src = include_str!("lib.rs");
         let js = include_str!("../web/app.js");
         let html = include_str!("../web/index.html");
         for name in rlinker_core::sync_signal::SYNC_NAMES {
@@ -13157,7 +13157,7 @@ mod tests {
         let js = include_str!("../web/app.js");
         let html = include_str!("../web/index.html");
         let src = include_str!("web.rs");
-        let main_src = include_str!("main.rs");
+        let main_src = include_str!("lib.rs");
         // 配置页有「客户端面板（本页面）」卡：账号 + 口令（生成/复制）
         assert!(js.contains("客户端面板（本页面）"), "配置页要有「客户端面板」卡");
         assert!(js.contains("id=\"cfg-webuser\""), "面板账号输入框");
@@ -13296,7 +13296,7 @@ mod tests {
     #[test]
     fn firewall_rules_wired_at_startup_and_setup_success() {
         let src = include_str!("web.rs");
-        let main_src = include_str!("main.rs");
+        let main_src = include_str!("lib.rs");
         // 两处调用点
         assert!(
             main_src.contains("rlinker_rt::tun::firewall_write(&[])"),

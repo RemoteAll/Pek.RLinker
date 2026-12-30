@@ -24,6 +24,6 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 # 注意：与 agent/signal 的 `dhrust` 声明共用同一路径，feature 并集（log-bridge / net-tls）不影响本 crate。
 dhrust = { path = "../../../DH.RustBase" }
 
-# Linux /dev/net/tun 用（ioctl / open）；其他平台不引入
-[target.'cfg(target_os = "linux")'.dependencies]
+# Linux /dev/net/tun 用（ioctl / open）+ 手机端外部 fd（Android/鸿蒙 fcntl）；其他平台不引入
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

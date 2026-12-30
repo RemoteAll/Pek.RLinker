@@ -13,12 +13,16 @@ use tokio::sync::Notify;
 #[cfg(windows)]
 use tokio::sync::mpsc;
 
-/// 统一虚拟网卡设备（系统 TUN / 进程内回环）。
+/// 统一虚拟网卡设备（系统 TUN / 进程内回环 / 外部 fd）。
 pub enum VnetDevice {
     #[cfg(target_os = "linux")]
     Tun(LinuxTun),
     #[cfg(windows)]
     Wintun(WintunDevice),
+    /// 外部 fd：Android `VpnService.Builder.establish()` / 鸿蒙 `VpnExtensionAbility` 建好的 tun fd
+    /// （raw IP 包读写，无 4 字节前缀）。平台层先 `set_external_fd(fd)`，再 `create("fd", name)` 接管。
+    #[cfg(unix)]
+    ExternalFd(ExternalFdTun),
     Loopback(LoopbackDevice),
 }
 
@@ -45,9 +49,31 @@ impl VnetDevice {
                     ))
                 }
             }
+            // 手机端（Android VpnService / 鸿蒙 VpnExtensionAbility）：平台层把 tun fd 交给
+            // `set_external_fd(fd)`，这里接管该 fd 作为虚拟网卡设备（地址/路由由平台层配置，不走 `ip`）。
+            "fd" => {
+                #[cfg(unix)]
+                {
+                    let fd = take_external_fd().ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "未收到外部 TUN fd：平台层需先调用 set_external_fd(fd)\n· Android：VpnService.Builder.establish() 的 fd\n· 鸿蒙：VpnExtensionAbility 的 tun fd",
+                        )
+                    })?;
+                    return Ok(VnetDevice::ExternalFd(ExternalFdTun::from_raw_fd(fd, name)?));
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = name;
+                    Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "当前平台不支持外部 fd 虚拟网卡（kind=fd 仅 unix 版 Android/鸿蒙/桌面可用）",
+                    ))
+                }
+            }
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("未知虚拟网卡类型 {other:?}（可选 os / loopback）"),
+                format!("未知虚拟网卡类型 {other:?}（可选 os / fd / loopback）"),
             )),
         }
     }
@@ -58,6 +84,8 @@ impl VnetDevice {
             VnetDevice::Tun(_) => "os",
             #[cfg(windows)]
             VnetDevice::Wintun(_) => "os",
+            #[cfg(unix)]
+            VnetDevice::ExternalFd(_) => "fd",
             VnetDevice::Loopback(_) => "loopback",
         }
     }
@@ -68,6 +96,8 @@ impl VnetDevice {
             VnetDevice::Tun(t) => t.name.clone(),
             #[cfg(windows)]
             VnetDevice::Wintun(w) => w.name.clone(),
+            #[cfg(unix)]
+            VnetDevice::ExternalFd(t) => t.name.clone(),
             VnetDevice::Loopback(l) => l.name.clone(),
         }
     }
@@ -78,6 +108,8 @@ impl VnetDevice {
             VnetDevice::Tun(t) => t.closed.load(Ordering::Relaxed),
             #[cfg(windows)]
             VnetDevice::Wintun(w) => w.closed.load(Ordering::Relaxed),
+            #[cfg(unix)]
+            VnetDevice::ExternalFd(t) => t.closed.load(Ordering::Relaxed),
             VnetDevice::Loopback(l) => l.closed.load(Ordering::Relaxed),
         }
     }
@@ -89,6 +121,8 @@ impl VnetDevice {
             VnetDevice::Tun(t) => t.read_packet(buf).await,
             #[cfg(windows)]
             VnetDevice::Wintun(w) => w.read_packet(buf).await,
+            #[cfg(unix)]
+            VnetDevice::ExternalFd(t) => t.read_packet(buf).await,
             VnetDevice::Loopback(l) => l.read_packet(buf).await,
         }
     }
@@ -100,6 +134,8 @@ impl VnetDevice {
             VnetDevice::Tun(t) => t.write_packet(pkt).await,
             #[cfg(windows)]
             VnetDevice::Wintun(w) => w.write_packet(pkt).await,
+            #[cfg(unix)]
+            VnetDevice::ExternalFd(t) => t.write_packet(pkt).await,
             VnetDevice::Loopback(l) => l.write_packet(pkt).await,
         }
     }
@@ -117,6 +153,8 @@ impl VnetDevice {
             VnetDevice::Tun(t) => t.close(),
             #[cfg(windows)]
             VnetDevice::Wintun(w) => w.close(),
+            #[cfg(unix)]
+            VnetDevice::ExternalFd(t) => t.close(),
             VnetDevice::Loopback(l) => l.close(),
         }
     }
@@ -240,6 +278,120 @@ impl LinuxTun {
 
     pub fn close(&self) {
         // 非持久化 tun：fd 关闭即销毁设备；这里只置标志让桥接任务退出。
+        self.closed.store(true, Ordering::SeqCst);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 外部 fd 的 TUN 设备（Android VpnService / 鸿蒙 VpnExtensionAbility）
+//
+// 与 LinuxTun 的唯一区别：fd 不是自己 `open(/dev/net/tun)+TUNSETIFF` 建的，而是平台层
+// （Kotlin 的 `VpnService.Builder.establish()` / ArkTS 的 VpnExtensionAbility）建好后交过来。
+// 包格式同为 raw IP（IFF_NO_PI），所以读写逻辑一致。fd 的生命周期移交本库（close 时关闭）。
+// ---------------------------------------------------------------------------
+
+/// 待消费的外部 TUN fd（平台层 `set_external_fd` 写入，`create("fd", name)` 取走）。
+static PENDING_EXTERNAL_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// 把平台层拿到的 tun fd 交给本库；之后 `VnetDevice::create("fd", name)` 会接管它。
+pub fn set_external_fd(fd: i32) {
+    PENDING_EXTERNAL_FD.store(fd, Ordering::SeqCst);
+}
+
+/// 取走并清空待用的外部 fd。
+pub fn take_external_fd() -> Option<i32> {
+    let fd = PENDING_EXTERNAL_FD.swap(-1, Ordering::SeqCst);
+    if fd >= 0 {
+        Some(fd)
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+pub struct ExternalFdTun {
+    name: String,
+    file: tokio::io::unix::AsyncFd<std::fs::File>,
+    closed: AtomicBool,
+}
+
+#[cfg(unix)]
+impl ExternalFdTun {
+    /// 接管外部 tun fd（raw IP 包读写）。需要 fd 有效；本函数会把它置为 `O_NONBLOCK`。
+    pub fn from_raw_fd(fd: i32, name: &str) -> io::Result<Self> {
+        use std::os::unix::io::FromRawFd;
+        if fd < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("外部 TUN fd 非法: {fd}"),
+            ));
+        }
+        // AsyncFd 要求非阻塞：VpnService 的 fd 默认是阻塞的，这里置 O_NONBLOCK
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        // SAFETY: File 拥有有效 fd，且在 AsyncFd 存活期间不会被替换/关闭。
+        let afd = unsafe { tokio::io::unix::AsyncFd::register(file) }.map_err(|e| {
+            let (_, cause) = e.into_parts();
+            io::Error::new(
+                cause.kind(),
+                format!("注册外部 TUN fd {fd} 到 tokio 失败: {cause}"),
+            )
+        })?;
+        Ok(Self {
+            name: name.to_string(),
+            file: afd,
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    pub async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
+        use std::io::Read;
+        loop {
+            if self.closed.load(Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::NotConnected, "TUN 设备已关闭"));
+            }
+            let mut guard = self.file.readable().await?;
+            match guard.try_io(|inner| {
+                let mut f = inner.get_ref();
+                f.read(buf)
+            }) {
+                Ok(Ok(n)) => return Ok(n),
+                Ok(Err(e)) => return Err(e),
+                Err(_would_block) => continue,
+            }
+        }
+    }
+
+    pub async fn write_packet(&self, pkt: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        loop {
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(io::Error::new(io::ErrorKind::NotConnected, "TUN 设备已关闭"));
+            }
+            let mut guard = self.file.writable().await?;
+            match guard.try_io(|inner| {
+                let mut f = inner.get_ref();
+                f.write(pkt)
+            }) {
+                Ok(Ok(n)) if n == pkt.len() => return Ok(()),
+                Ok(Ok(n)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        format!("TUN 写包不完整: {n}/{} 字节", pkt.len()),
+                    ))
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_would_block) => continue,
+            }
+        }
+    }
+
+    pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
     }
 }
@@ -970,6 +1122,33 @@ mod tests {
         assert!(d.as_loopback().is_some());
         let e = VnetDevice::create("bogus", "x").await;
         assert!(e.is_err());
+    }
+
+    /// 第 202 步：外部 fd 设备（Android VpnService / 鸿蒙 VpnExtensionAbility 同形态）。
+    /// 没给 fd 时 `create("fd")` 报错；`set_external_fd` 后接管该 fd，读写 raw 包（无 4 字节前缀）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_fd_device_roundtrip() {
+        use std::os::unix::io::IntoRawFd;
+        // 没给 fd → 明确报错（不能悄悄回落）
+        let e = VnetDevice::create("fd", "vpn0").await;
+        assert!(e.is_err(), "未 set_external_fd 时 create(\"fd\") 应报错");
+        // 用 UnixDatagram pair 模拟「平台层给的 tun fd」：对端写一个包 → 设备读出 → 设备写回 → 对端收到
+        let (a, b) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        b.send(b"pkt-from-os").unwrap();
+        set_external_fd(a.into_raw_fd());
+        let dev = VnetDevice::create("fd", "vpn0").await.unwrap();
+        assert_eq!(dev.kind(), "fd");
+        assert_eq!(dev.name(), "vpn0");
+        let mut buf = [0u8; 128];
+        let n = dev.read_packet(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"pkt-from-os");
+        dev.write_packet(b"pkt-to-os").await.unwrap();
+        let mut b2 = [0u8; 128];
+        let m = b.recv(&mut b2).unwrap();
+        assert_eq!(&b2[..m], b"pkt-to-os");
+        dev.close();
+        assert!(dev.read_packet(&mut buf).await.is_err(), "close 后读应报错");
     }
 
     /// 第 193 步：`firewall_netsh_commands` 逐字对齐 C# `FireWallHelper`。
