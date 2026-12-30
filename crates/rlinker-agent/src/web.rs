@@ -10290,6 +10290,33 @@ pub fn counter_refresh(state: &AppState) {
     g.push_seq = g.push_seq.wrapping_add(1);
 }
 
+/// C# `IDecenter.Force`（第 190 步）：`TuntapDecenter.Force => tuntapInfos.Count < 2`；
+/// `Socks5Decenter` / `AccessDecenter` / `TunnelDecenter` 同形（C# 的 `GetData()` 之后
+/// `DecenterClientTransfer.GetData` 会 `AddData(本机数据)`，所以**自己也算一条**）。
+///
+/// 本项目各 `*_infos` / `peer_*` 表只放对端（自己不入表），故 `local_peers + 1 < 2` ⟺ `local_peers == 0`。
+///
+/// ★ 缺了它就会出「重启后同组在线对端的网卡 IP / 网络列 / socks5 全空」：
+/// 服务端 `DecenterCache.seen[本机]` 记着上一条连接的版本，重启后 `Pull(force=false)` 判定
+/// 「没变化」回 0 条 → 本机永远拿不到对端数据，要等对端数据变化或服务端重启才恢复。
+pub fn decenter_force(local_peers: usize) -> bool {
+    local_peers + 1 < 2
+}
+
+/// C# `CounterDecenter.Force => CountDic.Count < 2`（`CountDic` 第一层是**计数项名**，
+/// 自己 `GetData → AddData` 也会进表，故等价「`values ∪ count_dic` 的不同 key 数 < 2」）。
+pub fn counter_decenter_force(state: &AppState) -> bool {
+    let g = state.counter.lock().unwrap();
+    counter_force_of(&g)
+}
+
+pub fn counter_force_of(g: &CounterState) -> bool {
+    let mut keys: std::collections::BTreeSet<&str> =
+        g.values.keys().map(|k| k.as_str()).collect();
+    keys.extend(g.count_dic.keys().map(|k| k.as_str()));
+    keys.len() < 2
+}
+
 /// C# `CounterDecenter.GetData()`：`serialize(List<(string key, string ownId, int value)>)`
 /// → 线格式 `[i32 count][string key][string machine_id][i32 value]…`（见 core `decenter_signal::counter_payload`）。
 pub fn counter_own_payload(state: &AppState, my_id: &str) -> Vec<u8> {
@@ -12535,5 +12562,35 @@ mod tests {
         let got3 = ping_targets(&peers, "A", None, true, |_| false);
         assert_eq!(got3.len(), 1);
         assert_eq!(got3[0].0, "B");
+    }
+
+    /// 第 190 步：C# `IDecenter.Force`（`*Infos.Count < 2`，自己算一条）——
+    /// 本机表没有对端 → `Pull(force=true)` 全量拉；已有对端 → `force=false`。
+    /// 缺了它：客户端重启后服务端 `DecenterCache.seen[本机]` 仍是对端缓存的当前版本 →
+    /// `Pull(force=false)` 回 0 条 → 面板上同组在线对端的网卡 IP / 网络列 / socks5 全空。
+    #[test]
+    fn decenter_force_matches_csharp_count_less_than_two() {
+        // tuntap / socks5 / access / tunnel：`local_peers + 1 < 2` ⟺ 没有对端
+        assert!(decenter_force(0), "本地表为空（只有自己）→ 强制全量拉");
+        assert!(!decenter_force(1), "有一个对端 → 增量拉");
+        assert!(!decenter_force(5));
+
+        // counter：`CountDic.Count < 2` —— 第一层是计数项名（自己也会进表）
+        let mut g = CounterState::default();
+        assert!(counter_force_of(&g), "一项都没有 → 强制");
+        g.values.insert("firewall".to_string(), 1);
+        assert!(counter_force_of(&g), "只有 1 个计数项 → 强制");
+        g.values.insert("wakeup".to_string(), 2);
+        assert!(!counter_force_of(&g), "≥2 个计数项 → 增量");
+        // 自己的 values 与对端 count_dic 同名（同一 key）只算 1 个
+        let mut g2 = CounterState::default();
+        g2.values.insert("firewall".to_string(), 1);
+        g2.count_dic.insert(
+            "firewall".to_string(),
+            [("B".to_string(), 3)].into_iter().collect(),
+        );
+        assert!(counter_force_of(&g2), "同名 key 仍只算 1 项");
+        g2.count_dic.insert("forward".to_string(), Default::default());
+        assert!(!counter_force_of(&g2), "不同 key 共 2 项 → 增量");
     }
 }

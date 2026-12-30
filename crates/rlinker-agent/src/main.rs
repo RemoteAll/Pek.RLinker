@@ -1261,8 +1261,11 @@ async fn main() -> anyhow::Result<()> {
                     need_push = true;
                     continue;
                 }
-                // C# `SyncData`：Push 后跟一次 Pull（force=false，只拉对端有变化的数据）
-                match t.signal.decenter_pull(DECENTER_NAME_TUNTAP, false).await {
+                // C# `SyncData`：Push 后跟一次 Pull；`force` = C# `IDecenter.Force`
+                // （`TuntapDecenter.Force => tuntapInfos.Count < 2`，第 190 步）——
+                // 本机表还没有对端（重启/首启）→ 强制全量拉，否则服务端 `seen` 记着上条连接的版本会回 0 条。
+                let force = web::decenter_force(st.vnet.lock().unwrap().peer_infos.len());
+                match t.signal.decenter_pull(DECENTER_NAME_TUNTAP, force).await {
                     Some(list) => {
                         let mut changed = 0usize;
                         {
@@ -1294,7 +1297,11 @@ async fn main() -> anyhow::Result<()> {
                             }
                         }
                     }
-                    None => log::debug!("decenter Pull：服务端暂无对端数据"),
+                    None => {
+                        log::debug!("decenter Pull：服务端暂无对端数据");
+                        // C# `DecenterClientTransfer.SyncData`：Pull 回 `Helper.FalseArray` → `PushVersion.Increment()`（下一轮重来）
+                        need_push = true;
+                    }
                 }
             }
         });
@@ -1342,7 +1349,9 @@ async fn main() -> anyhow::Result<()> {
                     need_push = true;
                     continue;
                 }
-                match t.signal.decenter_pull(DECENTER_NAME_SOCKS5, false).await {
+                // C# `Socks5Decenter.Force => socks5Infos.Count < 2`（第 190 步）
+                let force = web::decenter_force(st.socks5_infos.lock().unwrap().len());
+                match t.signal.decenter_pull(DECENTER_NAME_SOCKS5, force).await {
                     Some(list) => {
                         let mut changed = 0usize;
                         for d in &list {
@@ -1370,7 +1379,10 @@ async fn main() -> anyhow::Result<()> {
                             log::info!("decenter Pull(socks5)：更新 {changed} 个对端 Socks5Info");
                         }
                     }
-                    None => log::debug!("decenter Pull(socks5)：服务端暂无对端数据"),
+                    None => {
+                        log::debug!("decenter Pull(socks5)：服务端暂无对端数据");
+                        need_push = true;
+                    }
                 }
             }
         });
@@ -1411,7 +1423,9 @@ async fn main() -> anyhow::Result<()> {
                     need_push = true;
                     continue;
                 }
-                match t.signal.decenter_pull(DECENTER_NAME_ACCESS, false).await {
+                // C# `AccessDecenter.Force => Accesss.Count < 2`（第 190 步）
+                let force = web::decenter_force(st.access_nodes.lock().unwrap().len());
+                match t.signal.decenter_pull(DECENTER_NAME_ACCESS, force).await {
                     Some(list) => {
                         let mut changed = 0usize;
                         for d in &list {
@@ -1441,7 +1455,10 @@ async fn main() -> anyhow::Result<()> {
                             log::info!("decenter Pull(access)：更新 {changed} 个对端权限位图");
                         }
                     }
-                    None => log::debug!("decenter Pull(access)：服务端暂无对端数据"),
+                    None => {
+                        log::debug!("decenter Pull(access)：服务端暂无对端数据");
+                        need_push = true;
+                    }
                 }
             }
         });
@@ -1487,7 +1504,9 @@ async fn main() -> anyhow::Result<()> {
                     need_push = true;
                     continue;
                 }
-                match t.signal.decenter_pull(DECENTER_NAME_COUNTER, false).await {
+                // C# `CounterDecenter.Force => CountDic.Count < 2`（第 190 步）
+                let force = web::counter_decenter_force(&st);
+                match t.signal.decenter_pull(DECENTER_NAME_COUNTER, force).await {
                     Some(list) => {
                         let mut changed = 0usize;
                         for d in &list {
@@ -1497,7 +1516,10 @@ async fn main() -> anyhow::Result<()> {
                             log::info!("decenter Pull(counter)：更新 {changed} 条对端计数");
                         }
                     }
-                    None => log::debug!("decenter Pull(counter)：服务端暂无对端数据"),
+                    None => {
+                        log::debug!("decenter Pull(counter)：服务端暂无对端数据");
+                        need_push = true;
+                    }
                 }
             }
         });
@@ -1544,7 +1566,9 @@ async fn main() -> anyhow::Result<()> {
                     need_push = true;
                     continue;
                 }
-                match t.signal.decenter_pull(DECENTER_NAME_TUNNEL, false).await {
+                // C# `TunnelDecenter.Force => Config.Count < 2`（第 190 步）
+                let force = web::decenter_force(st.tunnel_direct.lock().unwrap().peer_tunnel.len());
+                match t.signal.decenter_pull(DECENTER_NAME_TUNNEL, force).await {
                     Some(list) => {
                         let mut changed = 0usize;
                         for d in &list {
@@ -1573,7 +1597,10 @@ async fn main() -> anyhow::Result<()> {
                             log::info!("decenter Pull(tunnel)：更新 {changed} 个对端的 mesh 配置");
                         }
                     }
-                    None => log::debug!("decenter Pull(tunnel)：服务端暂无对端数据"),
+                    None => {
+                        log::debug!("decenter Pull(tunnel)：服务端暂无对端数据");
+                        need_push = true;
+                    }
                 }
             }
         });
