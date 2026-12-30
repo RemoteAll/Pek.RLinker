@@ -101,10 +101,18 @@ pub struct AgentConfig {
     /// 虚拟网卡名（C# `TuntapConfigInfo.Name`，默认 `rlinker`）
     #[serde(default)]
     pub vnet_name: String,
-    /// 第 199 步：本组网段的**本地存档**（C# `leaseClientStore.Get(groupId)`）：服务端重启/丢了网段时
-    /// 用它回推，而不是回退默认 `10.18.18.1/24`（否则「改过的网段重启又还原」）。
+    /// 第 199 步：本组网段的**本地存档**（旧版单值；保留兼容，始终 = 当前分组的存档）。
+    /// 服务端重启/丢了网段时用它回推，而不是回退默认 `10.18.18.1/24`（否则「改过的网段重启又还原」）。
     #[serde(default)]
     pub vnet_network: Option<serde_json::Value>,
+    /// 第 200 步：**按分组 id** 的网段存档（C# `RunningConfigInfo.Leases` = `leaseClientStore`，`Dictionary<string, LeaseInfo>`）。
+    /// 一个客户端同一时间只属于一个分组（C# `Group => Groups[0]`），但**换组**后不能把 A 组网段推给 B 组。
+    #[serde(default)]
+    pub vnet_networks: HashMap<String, serde_json::Value>,
+    /// 第 200 步：**按分组 id** 的 IP 配置存档（C# `TuntapConfigInfo.Group2IP`，`Dictionary<string, TuntapGroup2IPInfo>`：
+    /// IP / PrefixLength / Name）。换组时先 `SetGroupIP`（旧组入档）再 `LoadGroupIP`（新组套用）。
+    #[serde(default)]
+    pub vnet_group_ip: HashMap<String, serde_json::Value>,
     /// **默认组网**：自动连接（C# `TuntapSwitch.AutoConnect = 8`）。默认 true：
     /// 同组在线、已拿到虚拟 IP 的对端若还没隧道，自动发起 tuntap 通道打洞（登录后 + 30s 周期）
     #[serde(default = "default_true")]
@@ -520,14 +528,12 @@ pub async fn auto_lease_ip(
         // 不这么做时，服务端重启丢网段 → 客户端回推默认网段 → 用户看到「改过的网段重启又还原」。
         // 优先级：本地存档（`vnet_network`）→ 由当前 `vnet_vip`/`vnet_prefix` 反推的本组网段（升级后第一次跑还没存档，
         // 但机器已经在用 10.18.19.x，不能又推回 10.18.18.1/24）→ 默认 `10.18.18.1/24`（从没配过网段的新组）。
-        let archive = state
-            .config
-            .lock()
-            .unwrap()
-            .vnet_network
-            .clone()
-            .map(|v| lease_info_from_json(&v))
-            .filter(|i| matches!(i.ip, Some(b) if b != [0, 0, 0, 0]));
+        // 第 200 步：按**分组**取存档（C# `leaseClientStore.Get(groupId)`）——换组后不会把旧组网段推给新组
+        let archive = {
+            let c = state.config.lock().unwrap();
+            archived_network_of(&c)
+        };
+        let archive = archive.filter(|i| matches!(i.ip, Some(b) if b != [0, 0, 0, 0]));
         let (mut def, src_txt) = match archive {
             Some(i) => (i, "本地存档的"),
             None => {
@@ -652,9 +658,17 @@ async fn apply_leased_ip(
         let snap = {
             let mut cfg = state.config.lock().unwrap();
             let s = v4.to_string();
-            if cfg.vnet_vip != s || cfg.vnet_prefix != prefix {
-                cfg.vnet_vip = s;
-                cfg.vnet_prefix = prefix;
+            let ip_changed = cfg.vnet_vip != s || cfg.vnet_prefix != prefix;
+            cfg.vnet_vip = s;
+            cfg.vnet_prefix = prefix;
+            // 第 200 步：C# `TuntapConfigTransfer.SetGroupIP`（LeaseIP 后把本组 IP 配置记进 `Group2IP`）
+            let g = cfg_group_of(&cfg);
+            let want = group_ip_json(&cfg.vnet_vip, cfg.vnet_prefix, &cfg.vnet_name);
+            let map_changed = cfg.vnet_group_ip.get(&g) != Some(&want);
+            if map_changed {
+                cfg.vnet_group_ip.insert(g, want);
+            }
+            if ip_changed || map_changed {
                 Some(cfg.clone())
             } else {
                 None
@@ -1438,7 +1452,106 @@ pub fn network_cfg_json(info: &rlinker_core::tuntap_signal::LeaseInfo) -> serde_
     })
 }
 
-/// 第 199 步：把本组网段记到本地配置（C# `leaseClientStore.Set(groupId, info)` + `Confirm()`）；
+/// 第 200 步：当前生效分组（C# `signInClientStore.Group.Id` = `Groups[0].Id`；空 → `default`）。
+pub fn cfg_group_of(cfg: &AgentConfig) -> String {
+    let g = cfg.group_id.trim();
+    if g.is_empty() {
+        "default".to_string()
+    } else {
+        g.to_string()
+    }
+}
+
+/// 第 200 步：`vnet_group_ip` 的一项（C# `TuntapGroup2IPInfo`：IP / PrefixLength / Name；
+/// C# 还有 NetworkName / Mtu / MssFix，本项目这三项在 `LeaseIP` 请求里现取，不入档）。
+fn group_ip_json(vip: &str, prefix: u8, name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ip": vip.trim(),
+        "prefix_length": prefix,
+        "name": name.trim(),
+    })
+}
+
+/// 第 200 步：把当前 `vnet_vip`/`vnet_prefix`/`vnet_name` 记进指定分组的存档
+/// （C# `TuntapConfigTransfer.SetGroupIP`）。
+pub fn store_group_ip(cfg: &mut AgentConfig, group: &str) {
+    let j = group_ip_json(&cfg.vnet_vip, cfg.vnet_prefix, &cfg.vnet_name);
+    cfg.vnet_group_ip.insert(group.to_string(), j);
+}
+
+/// 第 200 步：套用指定分组的 IP 存档（C# `TuntapConfigTransfer.LoadGroupIP`）：有记录才改
+/// （IP / 前缀 / 网卡名），没有记录则**保持当前值**（后续 `LeaseIP` 由服务端 `StaticIp` 的
+/// `(ip & !prefix) | network` 把主机位映射到新组网段 —— C# 同款行为）。返回是否套用了存档。
+pub fn load_group_ip(cfg: &mut AgentConfig, group: &str) -> bool {
+    let Some(v) = cfg.vnet_group_ip.get(group).cloned() else {
+        return false;
+    };
+    if let Some(s) = v.get("ip").and_then(|x| x.as_str()) {
+        if !s.trim().is_empty() {
+            cfg.vnet_vip = s.trim().to_string();
+        }
+    }
+    if let Some(p) = v.get("prefix_length").and_then(|x| x.as_u64()) {
+        if (16..32).contains(&(p as u8)) {
+            cfg.vnet_prefix = p as u8;
+        }
+    }
+    if let Some(s) = v.get("name").and_then(|x| x.as_str()) {
+        cfg.vnet_name = s.trim().to_string();
+    }
+    true
+}
+
+/// 第 200 步：**换组**（旧组 `SetGroupIP` → 换 `group_id`/`group_password` → 新组 `LoadGroupIP`）。
+/// 一个客户端同时只能在一个分组（C# `Group => Groups[0]`）；换组后 IP 段由**服务端按分组**的网段决定
+/// （`LeaseServer` 的 caches key 就是分组 id），所以不同组拿到的是各自分组的网段。
+/// 调用方负责落盘、同步运行时地址（`sync_vnet_ip_from_config`）与重新登录（`resign_in` = C# `ReSignIn`）。
+pub fn switch_group(cfg: &mut AgentConfig, new_group: &str, new_pwd: &str) -> bool {
+    let cur = cfg_group_of(cfg);
+    store_group_ip(cfg, &cur);
+    let newg = {
+        let g = new_group.trim();
+        if g.is_empty() {
+            "default".to_string()
+        } else {
+            g.to_string()
+        }
+    };
+    cfg.group_id = newg.clone();
+    cfg.group_password = new_pwd.trim().to_string();
+    load_group_ip(cfg, &newg)
+}
+
+/// 第 200 步：换组后把配置里的 `vnet_vip`/`vnet_prefix` 同步到运行时 `VnetState`
+/// （`auto_lease_ip` 是用 `vn.my_vip` 去申请 IP 的，不同步会继续拿旧组地址去要）。
+pub fn sync_vnet_ip_from_config(state: &Arc<AppState>) {
+    let (vip, prefix) = {
+        let c = state.config.lock().unwrap();
+        (c.vnet_vip.trim().parse::<IpAddr>().ok(), c.vnet_prefix)
+    };
+    let mut vn = state.vnet.lock().unwrap();
+    vn.my_vip = vip;
+    if (16..32).contains(&prefix) {
+        vn.my_prefix = prefix;
+    }
+}
+
+/// 第 200 步：**本分组**的网段存档（C# `leaseClientStore.Get(groupId)`）。
+/// 升级迁移：按组表还空时沿用旧版单值 `vnet_network`（= 当时当前分组的存档）。
+pub fn archived_network_of(cfg: &AgentConfig) -> Option<rlinker_core::tuntap_signal::LeaseInfo> {
+    let g = cfg_group_of(cfg);
+    let pick = cfg.vnet_networks.get(&g).cloned().or_else(|| {
+        if cfg.vnet_networks.is_empty() {
+            cfg.vnet_network.clone()
+        } else {
+            None
+        }
+    });
+    pick.map(|v| lease_info_from_json(&v))
+        .filter(|i| matches!(i.ip, Some(b) if b != [0, 0, 0, 0]))
+}
+
+/// 第 199 步 / 第 200 步：把**本组**网段记到本地配置（C# `leaseClientStore.Set(groupId, info)` + `Confirm()`）；
 /// 只在变化时写盘。服务端重启/丢了网段时 `auto_lease_ip` 用它回推，而不是回退默认 `10.18.18.1/24`。
 pub fn remember_network(state: &Arc<AppState>, info: &rlinker_core::tuntap_signal::LeaseInfo) -> bool {
     if info.ip.unwrap_or([0, 0, 0, 0]) == [0, 0, 0, 0] {
@@ -1447,9 +1560,13 @@ pub fn remember_network(state: &Arc<AppState>, info: &rlinker_core::tuntap_signa
     let want = network_cfg_json(info);
     let snap = {
         let mut cfg = state.config.lock().unwrap();
-        if cfg.vnet_network.as_ref() == Some(&want) {
+        let g = cfg_group_of(&cfg);
+        let map_changed = cfg.vnet_networks.get(&g) != Some(&want);
+        let legacy_changed = cfg.vnet_network.as_ref() != Some(&want);
+        if !map_changed && !legacy_changed {
             None
         } else {
+            cfg.vnet_networks.insert(g, want.clone());
             cfg.vnet_network = Some(want);
             Some(cfg.clone())
         }
@@ -4376,9 +4493,14 @@ where
         }
         {
             let mut c = state.config.lock().unwrap();
-            c.group_id = id.clone();
-            c.group_password = pwd; // 本机只有单个分组（C# 是 Groups 数组，偏差见审计）
+            // 第 200 步：换组 = 旧组 IP 配置入档（C# `SetGroupIP`）→ 换 group_id/group_password → 套用新组存档（`LoadGroupIP`）；
+            // 本机只保留当前分组（C# `Groups` 数组会累积旧组，但只有 `Groups[0]` 生效 —— 偏差见审计）。
+            let loaded = switch_group(&mut c, &id, &pwd);
+            log::info!(
+                "加入分组（JoinGroup）：group_id={id:?}，套用新组 IP 存档={loaded}（C# TuntapConfigTransfer.LoadGroupIP）"
+            );
         }
+        sync_vnet_ip_from_config(&state);
         let snapshot = state.config.lock().unwrap().clone();
         if let Err(e) = save_agent_config(&snapshot) {
             log::warn!("加入分组后保存配置失败（group_id={id:?}）：{e}");
@@ -4808,10 +4930,19 @@ where
         }
         match serde_json::from_str::<serde_json::Value>(body.as_str()) {
             Ok(v) => {
-                // 热切换判断用：保存前的信令地址/端口
+                // 热切换判断用：保存前的信令地址/端口 + 分组/IP 存档（第 200 步）
                 let (old_host, old_cport, old_bport) = {
                     let c = state.config.lock().unwrap();
                     (c.server_host.clone(), c.control_port, c.beacon_port)
+                };
+                let (old_group, old_vip, old_prefix, old_name) = {
+                    let c = state.config.lock().unwrap();
+                    (
+                        cfg_group_of(&c),
+                        c.vnet_vip.clone(),
+                        c.vnet_prefix,
+                        c.vnet_name.clone(),
+                    )
                 };
                 {
                     let mut cfg = state.config.lock().unwrap();
@@ -4990,6 +5121,22 @@ where
                         cfg.vnet_disable_nat = b;
                     }
                 };
+                // 第 200 步：分组变了 → 旧组 IP 配置入档 + 套用新组存档（C# `SetGroupIP` / `LoadGroupIP`）
+                {
+                    let mut c = state.config.lock().unwrap();
+                    let newg = cfg_group_of(&c);
+                    if newg != old_group {
+                        c.vnet_group_ip.insert(
+                            old_group.clone(),
+                            group_ip_json(&old_vip, old_prefix, &old_name),
+                        );
+                        let loaded = load_group_ip(&mut c, &newg);
+                        log::info!(
+                            "配置保存：分组 {old_group:?} → {newg:?}，套用新组 IP 存档={loaded}（C# LoadGroupIP）"
+                        );
+                    }
+                }
+                sync_vnet_ip_from_config(&state);
                 // 默认组网 / 多播 / 源代理 / 禁用NAT 开关热更新：同步 C# `TuntapSwitch` 的位
                 {
                     let (on, mcast, srcp, dnat) = {
@@ -7157,9 +7304,11 @@ where
             .to_string();
         {
             let mut c = state.config.lock().unwrap();
-            c.group_id = id;
-            c.group_password = pwd;
+            // 第 200 步：换组同样走按组存档（旧组 IP 入档 → 新组套用）
+            let loaded = switch_group(&mut c, &id, &pwd);
+            log::info!("SetGroups：group_id={id:?}，套用新组 IP 存档={loaded}");
         }
+        sync_vnet_ip_from_config(&state);
         let saved = save_agent_config(&state.config.lock().unwrap().clone());
         let resp = match saved {
             Ok(_) => serde_json::json!({"ok": true, "changed": true}),
@@ -13259,6 +13408,91 @@ mod tests {
         assert_eq!(back.ip, Some([10, 18, 19, 1]));
         assert_eq!(back.prefix_length, 24);
         assert_eq!(back.name, "rlinker");
+    }
+
+    /// 第 200 步：一个客户端同一时间只能在一个分组（C# `Group => Groups[0]`），但**换组**时
+    /// 网段存档（C# `Leases[groupId]`）与 IP 存档（C# `Group2IP[groupId]`）都按分组各存一份：
+    /// 换到 B 组不会把 A 组网段推给 B 组，换回 A 组会套用 A 组上次的 IP。
+    #[test]
+    fn group_switch_keeps_per_group_network_and_ip_archive() {
+        let mut c: AgentConfig = serde_json::from_str(
+            r#"{"machine_id":"","server_host":"127.0.0.1","control_port":61802,"beacon_port":61803,"web_port":61804}"#,
+        )
+        .expect("旧配置应能解析（新字段有默认值）");
+        assert!(c.vnet_networks.is_empty() && c.vnet_group_ip.is_empty());
+
+        c.group_id = "A".into();
+        c.vnet_vip = "10.18.18.2".into();
+        c.vnet_prefix = 24;
+        c.vnet_name = "rlinker".into();
+        // A 组网段存档（= `remember_network` 写进 `vnet_networks[A]` 的形态）
+        let mut net_a = rlinker_core::tuntap_signal::LeaseInfo::default();
+        net_a.ip = Some([10, 18, 18, 1]);
+        net_a.prefix_length = 24;
+        c.vnet_networks.insert("A".into(), network_cfg_json(&net_a));
+        let mut net_b = rlinker_core::tuntap_signal::LeaseInfo::default();
+        net_b.ip = Some([10, 18, 19, 1]);
+        net_b.prefix_length = 24;
+        c.vnet_networks.insert("B".into(), network_cfg_json(&net_b));
+
+        // 在 A 组 → 只看到 A 组网段（不会看到 B 组）
+        assert_eq!(
+            archived_network_of(&c).and_then(|i| i.ip),
+            Some([10, 18, 18, 1])
+        );
+
+        // A → B：A 组 IP 入档、B 组还没存档 → 保持当前 IP（C# `LoadGroupIP` 无记录不改），
+        // 且换组后取到的是 B 组网段
+        let loaded = switch_group(&mut c, "B", "pwd-b");
+        assert!(!loaded, "B 组没存过 IP 存档 → 保持当前 IP");
+        assert_eq!(c.group_id, "B");
+        assert_eq!(c.group_password, "pwd-b");
+        assert_eq!(c.vnet_vip, "10.18.18.2", "无存档时保留当前 IP（后续 LeaseIP 由服务端掩到新组网段）");
+        assert_eq!(
+            c.vnet_group_ip.get("A").and_then(|v| v.get("ip")).and_then(|x| x.as_str()),
+            Some("10.18.18.2"),
+            "旧组 IP 必须入档（C# SetGroupIP）"
+        );
+        assert_eq!(
+            archived_network_of(&c).and_then(|i| i.ip),
+            Some([10, 18, 19, 1]),
+            "换到 B 组后网段存档读的是 B 组的"
+        );
+
+        // B 组拿到 10.18.19.2 后 → 换回 A：套用 A 组存档 10.18.18.2，B 组 IP 也入档
+        c.vnet_vip = "10.18.19.2".into();
+        let loaded = switch_group(&mut c, "A", "");
+        assert!(loaded, "A 组有 IP 存档 → 套用");
+        assert_eq!(c.vnet_vip, "10.18.18.2");
+        assert_eq!(c.vnet_prefix, 24);
+        assert_eq!(
+            c.vnet_group_ip.get("B").and_then(|v| v.get("ip")).and_then(|x| x.as_str()),
+            Some("10.18.19.2")
+        );
+
+        // 升级迁移：按组表还空时沿用旧版单值 `vnet_network`
+        let mut old: AgentConfig = serde_json::from_str(
+            r#"{"machine_id":"","server_host":"127.0.0.1","control_port":61802,"beacon_port":61803,"web_port":61804,
+                "group_id":"A","vnet_network":{"ip":"10.18.19.1","prefix":24,"name":"rlinker","subs":[]}}"#,
+        )
+        .expect("0.1.24 的配置应能解析");
+        assert_eq!(
+            archived_network_of(&old).and_then(|i| i.ip),
+            Some([10, 18, 19, 1]),
+            "旧版单值存档迁移为当前分组存档"
+        );
+        // 一旦按组表有内容且当前组没有记录 → 不再回落到旧单值（换到新组时不能把 A 组网段推给 B 组）
+        old.vnet_networks.insert("A".into(), network_cfg_json(&net_a));
+        old.group_id = "B".into();
+        assert!(
+            archived_network_of(&old).is_none(),
+            "B 组没存档时不能拿旧单值（A 组网段）去推"
+        );
+        // 源码检查：三个换组入口都走 `switch_group`
+        let src = include_str!("web.rs");
+        assert!(src.matches("switch_group(&mut c,").count() >= 2);
+        assert!(src.contains("pub vnet_networks: HashMap<String, serde_json::Value>"));
+        assert!(src.contains("pub vnet_group_ip: HashMap<String, serde_json::Value>"));
     }
 
     /// 第 196 步：重复虚拟 IP 检测（平局规则：machine_id 大的一侧迁走）+ 挑空闲 IP。

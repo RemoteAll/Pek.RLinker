@@ -175,6 +175,12 @@
     6 个协议全被跳过 = 发现中继没起。修：`rt::discovery_relay::wait_tun_ip_ready(tun_ip, 15s)`（300ms 试绑）+ 失败日志聚合一条。
     ★ C# 侧没有这个等待（`TuntapDiscoveryTransfer.SetupSuccess` 直接 `StartRelay`），属于**我们自己的可靠性改进**，不改协议。
 
+19. **`Groups[]` 只保留当前组（第 200 步）**：C# `ConfigClientInfo.Groups` 是数组，`JoinGroup` 把新组 `Insert(0, …)` 累积历史
+    （`ConfigApiController.cs:336-338`），运行期只用 `Groups[0]`（`SignInClientStore.cs:8`）；本项目 `AgentConfig.group_id`
+    是单个字符串 → 切回旧组要重新用分享码加入。**同时多组 C# 也不支持**（`SignInClientTransfer.cs:250` 只报 `Group.Id`；
+    `SignInClientState.Connection` 单连接；无遍历 `Groups` 的代码）。按组存档（`vnet_networks` = C# `Leases[groupId]`、
+    `vnet_group_ip` = C# `Group2IP[groupId]`）第 200 步已补齐。
+
 ## 三、待做（批 D 余项，按优先级）
 
 | # | 项 | C# 依据 | 说明（含难点/依赖） |
