@@ -8,7 +8,7 @@ Set-Location $root
 $fail = 0
 $minCore = 231
 $minRt = 81
-$minAgent = 44
+$minAgent = 45
 $minSignal = 63
 
 function Run-Tests($pkg, $minPassed, $label) {

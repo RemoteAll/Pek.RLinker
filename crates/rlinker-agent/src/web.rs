@@ -3288,7 +3288,20 @@ impl AppState {
         rx_bytes: Arc<AtomicU64>,
     ) {
         let transport = conn.transport_name.clone();
+        // 第 198 步：用连接的 `closed_flag()` Arc 当**身份标记**：老连接的收尾任务只能在「自己还是当前那条」时
+        // 才把 peer 从 `tuntap_tunnels` 里摘掉。原来无条件摘 → 旧连接收尾时把**新连接**摘了 → 出包又触发
+        // `spawn_ensure_tuntap_channel` 再建一条 → 越建越多（现场：同一对端 103 条「虚拟网卡」连接、
+        // 面板「与[x]的链接」一屏都是、对端还 ICMP 不通）。
+        let mark = conn.closed_flag();
         let (tx, mut tx_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+        // 先登记新连接（再关旧的、再接 proxy），避免旧连接收尾时把刚建的新连接误摘
+        let prev = self.tuntap_tunnels.lock().unwrap().insert(peer.clone(), conn.clone());
+        if let Some(old) = prev {
+            // 同一对端来了新隧道 → 把旧的关掉（C# `TuntapProxy.Connections[machineId]` 每对端只有一条）。
+            // 原来不关 → 旧的 `closed` 一直 false → `/api/status` 的 `connections` 越积越多。
+            old.close();
+            log::info!("虚拟网卡通道隧道已替换：对端 {peer}（已关闭旧连接；新连接 {transport}）");
+        }
         self.tuntap.add_peer(&peer, tx);
         {
             let conn = conn.clone();
@@ -3305,18 +3318,28 @@ impl AppState {
         {
             let st = self.clone();
             let peer = peer.clone();
+            let mark = mark.clone();
             let mut rx = rx;
             tokio::spawn(async move {
                 while let Some(pkt) = rx.recv().await {
                     rx_bytes.fetch_add(pkt.len() as u64, Ordering::Relaxed);
                     st.tuntap.handle_incoming(&peer, pkt).await;
                 }
-                st.tuntap.remove_peer(&peer);
-                st.tuntap_tunnels.lock().unwrap().remove(&peer);
-                log::info!("虚拟网卡通道隧道已断开：对端 {peer}");
+                let same = {
+                    let g = st.tuntap_tunnels.lock().unwrap();
+                    g.get(&peer)
+                        .map(|c| Arc::ptr_eq(&c.closed_flag(), &mark))
+                        .unwrap_or(false)
+                };
+                if same {
+                    st.tuntap.remove_peer(&peer);
+                    st.tuntap_tunnels.lock().unwrap().remove(&peer);
+                    log::info!("虚拟网卡通道隧道已断开：对端 {peer}");
+                } else {
+                    log::debug!("旧虚拟网卡通道隧道收尾（对端 {peer} 已有更新的连接，不摘 peer）");
+                }
             });
         }
-        self.tuntap_tunnels.lock().unwrap().insert(peer.clone(), conn);
         log::info!("虚拟网卡通道隧道已接入 TuntapProxy：对端 {peer}（{transport}）");
     }
 
@@ -3537,12 +3560,27 @@ impl AppState {
         rx_bytes: Arc<AtomicU64>,
     ) {
         let transport = conn.transport_name.clone();
+        // 第 198 步：与 `attach_tuntap_channel` 同样的身份标记 + 替换即关旧连接
+        // （原来无条件 `remove_peer`/`remove` → 旧连接收尾会把新连接摘掉 → 反复重建）
+        let mark = conn.closed_flag();
         let proxy = if socks5 {
             self.socks5_proxy.clone()
         } else {
             self.forward_proxy.clone()
         };
         let (tx, mut tx_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+        let prev = if socks5 {
+            self.socks5_tunnels.lock().unwrap().insert(peer.clone(), conn.clone())
+        } else {
+            self.forward_tunnels.lock().unwrap().insert(peer.clone(), conn.clone())
+        };
+        if let Some(old) = prev {
+            old.close();
+            log::info!(
+                "{} 通道隧道已替换：对端 {peer}（已关闭旧连接；新连接 {transport}）",
+                if socks5 { "socks5" } else { "forward" }
+            );
+        }
         proxy.add_peer(&peer, tx);
         {
             let conn = conn.clone();
@@ -3559,6 +3597,7 @@ impl AppState {
         {
             let st = self.clone();
             let peer = peer.clone();
+            let mark = mark.clone();
             let mut rx = rx;
             let proxy = proxy.clone();
             tokio::spawn(async move {
@@ -3566,25 +3605,35 @@ impl AppState {
                     rx_bytes.fetch_add(pkt.len() as u64, Ordering::Relaxed);
                     proxy.input(&peer, pkt).await;
                 }
-                proxy.remove_peer(&peer);
-                if socks5 {
-                    st.socks5_tunnels.lock().unwrap().remove(&peer);
+                let cur = if socks5 {
+                    st.socks5_tunnels.lock().unwrap().get(&peer).map(|c| c.closed_flag())
                 } else {
-                    st.forward_tunnels.lock().unwrap().remove(&peer);
+                    st.forward_tunnels.lock().unwrap().get(&peer).map(|c| c.closed_flag())
+                };
+                let same = cur.map(|c| Arc::ptr_eq(&c, &mark)).unwrap_or(false);
+                if same {
+                    proxy.remove_peer(&peer);
+                    if socks5 {
+                        st.socks5_tunnels.lock().unwrap().remove(&peer);
+                    } else {
+                        st.forward_tunnels.lock().unwrap().remove(&peer);
+                    }
+                    log::info!(
+                        "{} 通道隧道已断开：对端 {peer}",
+                        if socks5 { "socks5" } else { "forward" }
+                    );
+                } else {
+                    log::debug!(
+                        "旧{} 通道隧道收尾（对端 {peer} 已有更新的连接，不摘 peer）",
+                        if socks5 { "socks5" } else { "forward" }
+                    );
                 }
-                log::info!(
-                    "{} 通道隧道已断开：对端 {peer}",
-                    if socks5 { "socks5" } else { "forward" }
-                );
             });
         }
-        if socks5 {
-            self.socks5_tunnels.lock().unwrap().insert(peer.clone(), conn);
-            log::info!("socks5 通道隧道已接入 ForwardProxy：对端 {peer}（{transport}）");
-        } else {
-            self.forward_tunnels.lock().unwrap().insert(peer.clone(), conn);
-            log::info!("forward 通道隧道已接入 ForwardProxy：对端 {peer}（{transport}）");
-        }
+        log::info!(
+            "{} 通道隧道已接入 ForwardProxy：对端 {peer}（{transport}）",
+            if socks5 { "socks5" } else { "forward" }
+        );
     }
 
     /// 确保有到 `peer` 的指定通道隧道（对齐 C# `Channel.ConnectTunnel(machineId)`；已有则复用）。
@@ -12806,6 +12855,12 @@ mod tests {
         assert!(css.contains("overflow-wrap:anywhere"), "值太长要能换行而不是溢出去");
         assert!(css.contains(".stat .stat-val.ip{font-size:20px"), "IP/前缀这类长值用 20px");
         assert!(js.contains("class=\"stat-val ip mono\""), "本机虚拟 IP 卡片要加 ip 类");
+        // 第 197 步：本机行不显示 ICMP 延迟（ping 自己恒 0ms 没意义）
+        assert!(js.contains("本机这一行不显示 ICMP 延迟"), "本机行不要 csl-ms");
+        assert!(
+            js.contains("if (me) {\r\n        ipDelay = '';"),
+            "me 分支不再拼 csl-ms"
+        );
     }
 
     /// 第 177 步：配置同步 `ISync` 提供者补齐（9/9）—— 发送侧 `sync_data_of` / 接收侧
@@ -12960,6 +13015,22 @@ mod tests {
         assert_eq!(c2.userid, "uid-1");
         assert_eq!(c2.super_key, "sk");
         assert_eq!(c2.super_password, "sp");
+    }
+
+    /// 第 198 步：**同一对端的新隧道替换旧隧道**时要「关旧连接 + 旧连接的收尾只摘自己」——
+    /// 原来新建时既不关旧连接、旧连接收尾又无条件 `tuntap.remove_peer/remove` 把**新连接**摘掉 →
+    /// 出包再按需建连 → 越建越多（现场：同一对端 103 条「虚拟网卡」连接、面板「与[x]的链接」一屏都是、对端 ICMP 不通）。
+    #[test]
+    fn channel_replace_closes_old_and_guards_cleanup() {
+        let src = include_str!("web.rs");
+        assert!(src.contains("虚拟网卡通道隧道已替换：对端 {peer}（已关闭旧连接；新连接 {transport}）"));
+        assert!(
+            src.contains("Arc::ptr_eq(&c.closed_flag(), &mark)"),
+            "旧连接收尾要判是不是自己"
+        );
+        assert!(src.contains("旧虚拟网卡通道隧道收尾"), "不是自己就别摘 peer");
+        assert!(src.contains("通道隧道已替换：对端 {peer}（已关闭旧连接；新连接 {transport}）"));
+        assert!(src.contains("Arc::ptr_eq(&c, &mark)"), "forward/socks5 同样要判身份");
     }
 
     /// 第 193 步：Windows 防火墙放行（C# `linker.libs\FireWallHelper`）移植 ——

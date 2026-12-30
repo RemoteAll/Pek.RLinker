@@ -597,11 +597,11 @@ function renderOverview() {
       const delayTitle = '虚拟网卡 ICMP 延迟（C# TuntapPingTransfer：每 30s 一轮，ping 对端虚拟 IP，500ms 超时）\n'
         + '「ICMP 不通」= 对端虚拟 IP 没回 ICMP（对端虚拟网卡没运行 / 系统防火墙拦了 ICMP），不是打洞或隧道不通；\n'
         + '隧道级延迟（3s 一轮 PING/PONG）看左侧绿点弹窗「与[x]的链接」';
+      // 第 197 步：**本机这一行不显示 ICMP 延迟**（ping 自己恒 0ms 没意义；后端仍照 C# `TuntapPingTransfer` 含自己，
+      // 只是这一列不展示；对端的「ICMP 不通 / Nms」保留）
       let ipDelay = '';
       if (me) {
-        if (delay !== undefined && delay !== null) {
-          ipDelay = `<div class="csl-ms${delay < 0 ? ' bad' : ''}" title="${esc(delayTitle)}">${delay < 0 ? 'ICMP 不通' : delay + 'ms'}</div>`;
-        }
+        ipDelay = '';
       } else if (peerNicDown) {
         ipDelay = `<div class="csl-sub" title="对端 TuntapInfo.Status 不含 Running：对端虚拟网卡没在运行（不做 ICMP 延迟测试）；打洞/隧道状态看左侧绿点">对端网卡未运行</div>`;
       } else if (delay !== undefined && delay !== null) {
@@ -1161,7 +1161,9 @@ async function loadVnet() {
     html += '</table>';
   }
   const delays = j.delays || {};
-  const dks = Object.keys(delays);
+  // 第 197 步：这张「对端延迟」表也只列对端（本机 ping 自己恒 0ms，不展示）
+  const meDelays = (statusData && statusData.machine_id) || '';
+  const dks = Object.keys(delays).filter((k) => k !== meDelays);
   if (dks.length) {
     html += '<div class="section-title" style="margin-top:12px">对端延迟</div><table class="svc-table"><tr><th>机 ID</th><th>延迟(ms)</th></tr>';
     for (const k of dks) html += `<tr><td class="mono">${esc(k)}</td><td>${delays[k] < 0 ? '<span class="bad-txt">不通</span>' : esc(delays[k])}</td></tr>`;
