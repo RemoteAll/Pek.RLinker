@@ -604,6 +604,9 @@ pub async fn auto_lease_ip(
                 }
             }
             let _ = sync_os_routes(state).await;
+            // 第 193 步：虚拟 IP 变了要把防火墙的 `localip=` 规则跟着刷新（= C# 租约到位后 adapter 再跑
+            // `SetupSuccess` → `FireWallHelper.Write(exe, IP, PrefixLength, lans)`）；否则对端 ping 仍显示「ICMP 不通」。
+            firewall_write_vnet(state).await;
         }
         log::info!("自动租约（{reason}）：本机虚拟 IP → {v4}/{prefix}（已持久化{}）",
             if running { " + 已配到虚拟网卡" } else { "" });
@@ -2049,6 +2052,9 @@ pub async fn start_vnet_device(
     // 网段映射（第 151 步；C# `TuntapAdapter.SetupSuccess` → `SetMaps()`，数据源=本机 `vnet_lans`）
     let map_count = set_maps(state);
     log::debug!("网段映射已重建：{map_count} 条（C# TuntapAdapter.SetMaps）");
+    // 防火墙放行（第 193 步；C# `TuntapAdapter.SetupSuccess` 末尾 → `FireWallHelper.Write(exe, IP, PrefixLength, lans)`）
+    // —— 不写这条，wintun 虚拟网卡上的入站 ICMP 被 Windows 防火墙拦 → 对端 ping 超时显示「ICMP 不通」。
+    firewall_write_vnet(state).await;
     Ok(VnetDeviceInfo {
         kind: dev_kind,
         name: dev_name,
@@ -2295,6 +2301,60 @@ pub fn nat_items_from_lans(lans: &[VnetLanCfg], disable_nat: bool) -> Vec<(Ipv4A
         }
     }
     items
+}
+
+/// 第 193 步：C# `TuntapAdapter.SetupSuccess()` 里
+/// `FireWallHelper.Write(exe, Info.IP, Info.PrefixLength, Info.Lans.Where(c => c.IP != null && !Any).Select(c => (c.IP, c.MapIP, c.PrefixLength)))`
+/// 的**网段表**：虚拟 IP/前缀一条 + `vnet_lans` 里「有 IP、非 Any」的每项。
+///
+/// 注意两处照抄 C#：① **不筛 `Disabled`**（C# 的 `Where` 只看 IP 非空非 Any）；② 网段取
+/// `MapIP == Any ? IP : MapIP`，前缀用 `PrefixLength`（不是 `MapPrefixLength`）。
+pub fn firewall_nets_of_state(state: &Arc<AppState>) -> Vec<(Ipv4Addr, u8)> {
+    let lans = state.config.lock().unwrap().vnet_lans.clone();
+    let (vip, vprefix) = {
+        let vn = state.vnet.lock().unwrap();
+        (vn.my_vip, vn.my_prefix)
+    };
+    firewall_nets_of(vip, vprefix, &lans)
+}
+
+/// 上一函数的纯版本（便于单测）：`vip`/`vprefix` 来自 `VnetState`，`lans` 来自 `AgentConfig.vnet_lans`。
+pub fn firewall_nets_of(
+    vip: Option<IpAddr>,
+    vprefix: u8,
+    lans: &[VnetLanCfg],
+) -> Vec<(Ipv4Addr, u8)> {
+    let mut nets: Vec<(Ipv4Addr, u8)> = Vec::new();
+    if let Some(IpAddr::V4(ip)) = vip {
+        if !ip.is_unspecified() && vprefix > 0 {
+            nets.push((ip, vprefix));
+        }
+    }
+    for l in lans {
+        let li = l.to_lan_info();
+        let Some(ipp) = li.ip else { continue };
+        if ipp == [0, 0, 0, 0] {
+            continue;
+        }
+        let ip = Ipv4Addr::from(ipp);
+        let mapped = li
+            .map_ip
+            .filter(|m| *m != [0, 0, 0, 0])
+            .map(Ipv4Addr::from);
+        nets.push((mapped.unwrap_or(ip), li.prefix_length));
+    }
+    nets
+}
+
+/// 第 193 步：C# `TuntapAdapter.SetupSuccess()` 尾部的 `FireWallHelper.Write(...)` —— 给虚拟 IP 与每个 LAN 网段
+/// 加 Windows 防火墙入站放行（`localip={ip}/{prefix}`），让对端能 ping 通本机虚拟 IP（面板的「ICMP 不通」）。
+pub async fn firewall_write_vnet(state: &Arc<AppState>) {
+    let nets = firewall_nets_of_state(state);
+    if nets.is_empty() {
+        log::debug!("防火墙规则：虚拟网卡还没有可放行的网段（虚拟 IP 未分配）");
+        return;
+    }
+    let _ = rlinker_rt::tun::firewall_write(&nets).await;
 }
 
 /// C# `TuntapAdapter.SetNat()`（第 149 步）：`DisableNat == false` 时取 `Lans` 里「有 IP、非 Any、未禁用」的项，
@@ -5565,6 +5625,8 @@ where
         }
         // 系统虚拟网卡运行中：按 C# `AddRoute` 的差异语义同步系统路由（尽力而为）
         let route_errors = sync_os_routes(&state).await;
+        // 第 193 步：虚拟 IP/前缀或 LAN 网段改了 → 防火墙的 `localip=` 规则跟着刷新
+        firewall_write_vnet(&state).await;
         let resp = {
             let vn = state.vnet.lock().unwrap();
             let ds = effective_discoverys(&state.config.lock().unwrap());
@@ -12638,6 +12700,84 @@ mod tests {
         assert_eq!(c2.userid, "uid-1");
         assert_eq!(c2.super_key, "sk");
         assert_eq!(c2.super_password, "sp");
+    }
+
+    /// 第 193 步：Windows 防火墙放行（C# `linker.libs\FireWallHelper`）移植 ——
+    /// 启动写 `program=` 规则（C# `Program.cs:18`），虚拟网卡起来后写 `localip=` 网段规则
+    /// （C# `TuntapAdapter.SetupSuccess`）。不写这条，Windows 防火墙拦 wintun 上的入站 ICMP →
+    /// 对端 `TuntapPingTransfer` ping 超时 → 面板显示「ICMP 不通」。
+    #[test]
+    fn firewall_rules_wired_at_startup_and_setup_success() {
+        let src = include_str!("web.rs");
+        let main_src = include_str!("main.rs");
+        // 两处调用点
+        assert!(
+            main_src.contains("rlinker_rt::tun::firewall_write(&[])"),
+            "启动要写 program 规则（C# Program.cs:18 FireWallHelper.Write(exe)）"
+        );
+        assert!(
+            src.contains("firewall_write_vnet(state).await;"),
+            "虚拟网卡起来后要写网段规则（C# TuntapAdapter.SetupSuccess）"
+        );
+        // 虚拟 IP 到位（自动租约）与 `/api/vnet` 改配置后也要刷新 `localip=` 规则
+        assert!(
+            src.matches("firewall_write_vnet(state).await;").count() >= 2,
+            "自动租约把 IP 配到网卡后要刷新防火墙规则"
+        );
+        assert!(
+            src.contains("firewall_write_vnet(&state).await;"),
+            "/api/vnet 保存后要刷新防火墙规则"
+        );
+        // 网段表：虚拟 IP 一条 + vnet_lans「有 IP、非 Any」每项（不筛 Disabled；MapIP 非 Any 取 MapIP；前缀用 PrefixLength）
+        let lans = vec![
+            VnetLanCfg {
+                ip: "192.168.10.0".into(),
+                prefix_length: 24,
+                disabled: true, // 照 C# 不筛 Disabled
+                map_ip: String::new(),
+                map_prefix_length: 0,
+                remark: String::new(),
+            },
+            VnetLanCfg {
+                ip: "172.16.0.0".into(),
+                prefix_length: 16,
+                disabled: false,
+                map_ip: "10.9.0.0".into(),
+                map_prefix_length: 30, // 前缀要取 PrefixLength(16) 不是 MapPrefixLength(30)
+                remark: String::new(),
+            },
+            VnetLanCfg {
+                ip: String::new(), // 空 IP / Any → 跳过
+                prefix_length: 24,
+                disabled: false,
+                map_ip: "10.9.9.0".into(),
+                map_prefix_length: 24,
+                remark: String::new(),
+            },
+        ];
+        let nets = firewall_nets_of(Some(IpAddr::V4(Ipv4Addr::new(10, 18, 18, 3))), 24, &lans);
+        assert_eq!(
+            nets,
+            vec![
+                (Ipv4Addr::new(10, 18, 18, 3), 24u8),
+                (Ipv4Addr::new(192, 168, 10, 0), 24u8),
+                (Ipv4Addr::new(10, 9, 0, 0), 16u8),
+            ]
+        );
+        // 还没分配虚拟 IP → 只剩 LAN 项；没有任何项 → 空
+        let only_lans = firewall_nets_of(None, 0, &lans);
+        assert_eq!(only_lans.len(), 2);
+        assert!(firewall_nets_of(Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), 0, &[]).is_empty());
+        // rt 侧的 netsh 命令文本（6 delete + add）
+        let cmds = rlinker_rt::tun::firewall_netsh_commands(
+            r"C:\x\rlinker-agent.exe",
+            &nets,
+        );
+        assert_eq!(cmds.len(), 6 + 1 + nets.len());
+        assert!(cmds.iter().any(|c| c.contains(&"program=C:\\x\\rlinker-agent.exe".to_string())));
+        assert!(cmds
+            .iter()
+            .any(|c| c.contains(&"localip=10.18.18.3/24".to_string())));
     }
 
     /// 第 175 步：面板「系统」页（更新 / 权限 / 动作参数）接线 + `GET /api/access/values` 载荷。

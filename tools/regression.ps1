@@ -7,8 +7,8 @@ $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 $fail = 0
 $minCore = 230
-$minRt = 79
-$minAgent = 42
+$minRt = 80
+$minAgent = 43
 $minSignal = 63
 
 function Run-Tests($pkg, $minPassed, $label) {

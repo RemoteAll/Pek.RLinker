@@ -821,6 +821,121 @@ pub async fn remove_route(device_name: &str, network: Ipv4Addr, prefix: u8) -> i
     }
 }
 
+// ——————————————————————————————————————————————————————————————————————————————
+// Windows 防火墙放行（1:1 移植 C# `linker.libs\FireWallHelper.cs`，第 193 步）
+//
+// 为什么必须有：wintun 虚拟网卡在 Windows 上默认被防火墙当作「公用网络」，
+// 入站 ICMP 回显（以及任何入站）会被拦 → 对端 `TuntapPingTransfer` 的 ping 超时 →
+// 面板显示「ICMP 不通」。C# 在 `linker\Program.cs:18`（启动）与
+// `TuntapAdapter.SetupSuccess()`（虚拟网卡起来后）各写一遍规则，Rust 侧此前完全没移植。
+// ——————————————————————————————————————————————————————————————————————————————
+
+/// C# `FireWallHelper.Windows(fileName)` / `Windows(fileName, ip, prefixLength, lans)` 展开成 netsh 命令序列。
+///
+/// 两条重载在 C# 里都是「先删 6 个可能的旧规则名，再加 `program={exe}` 全协议入站放行」，
+/// 网卡那条再额外给虚拟 IP 与每个 LAN 网段各加一条 `localip={ip}/{prefix}`。
+/// 这里合并成一个纯函数：`nets` 为空 = 启动时那条（`Program.cs:18`）；非空 = `SetupSuccess` 那条。
+pub fn firewall_netsh_commands(exe: &str, nets: &[(Ipv4Addr, u8)]) -> Vec<Vec<String>> {
+    // C# `string name = Path.GetFileNameWithoutExtension(fileName);`
+    let name = std::path::Path::new(exe)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("rlinker-agent")
+        .to_string();
+    let head = |verb: &str| {
+        vec![
+            "advfirewall".to_string(),
+            "firewall".to_string(),
+            verb.to_string(),
+            "rule".to_string(),
+        ]
+    };
+    let mut out: Vec<Vec<String>> = Vec::new();
+    // C#：delete name="{name}" / "{name}.exe" / "{name}-any" / "{name}-tcp" / "{name}-udp" / "{name}-icmp"
+    for del in [
+        name.clone(),
+        format!("{name}.exe"),
+        format!("{name}-any"),
+        format!("{name}-tcp"),
+        format!("{name}-udp"),
+        format!("{name}-icmp"),
+    ] {
+        let mut c = head("delete");
+        c.push(format!("name={del}"));
+        out.push(c);
+    }
+    let add = |extra: Vec<String>| {
+        let mut c = head("add");
+        c.push(format!("name={name}-any"));
+        c.push("dir=in".to_string());
+        c.push("action=allow".to_string());
+        c.push("protocol=any".to_string());
+        c.extend(extra);
+        c.push("enable=yes".to_string());
+        c
+    };
+    out.push(add(vec![format!("program={exe}")]));
+    for (ip, prefix) in nets {
+        out.push(add(vec![format!("localip={ip}/{prefix}")]));
+    }
+    out
+}
+
+/// C# `FireWallHelper.Write(...)`：按 [`firewall_netsh_commands`] 逐条跑 `netsh`（Windows；其它平台空操作）。
+///
+/// 需要管理员权限。C# 用 `CommandHelper.Windows` 逐条执行并吞掉异常；这里按日志规范：
+/// `add` 失败 → `warn!`（带命令与输出片段 + 需管理员提示），`delete` 失败（规则本来不存在，正常）→ `debug!`。
+pub async fn firewall_write(nets: &[(Ipv4Addr, u8)]) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        // C# `Process.GetCurrentProcess().MainModule.FileName`：当前 exe 全路径
+        let exe = match std::env::current_exe() {
+            Ok(p) => {
+                let s = p.to_string_lossy().to_string();
+                // `current_exe` 在 Windows 上可能带 `\\?\` 前缀，netsh 不认
+                s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+            }
+            Err(e) => {
+                log::warn!("写防火墙规则：取当前 exe 路径失败（需 program= 参数）：{e}");
+                return Ok(());
+            }
+        };
+        let cmds = firewall_netsh_commands(&exe, nets);
+        let total = cmds.len();
+        let mut add_failed = 0usize;
+        for (i, args) in cmds.iter().enumerate() {
+            let is_add = args.get(2).map(|s| s == "add").unwrap_or(false);
+            let what = format!("Windows 防火墙规则（{}/{total} 条）", i + 1);
+            if let Err(e) = run_cmd("netsh", args, &what).await {
+                if is_add {
+                    add_failed += 1;
+                    log::warn!(
+                        "写防火墙规则失败（需管理员权限，否则对端 ping 不通会显示「ICMP 不通」）；cmd: netsh {} → {e}",
+                        args.join(" ")
+                    );
+                } else {
+                    // 旧规则不存在时 netsh 返回非 0 —— C# 同样忽略
+                    log::debug!("清理旧防火墙规则（忽略）：netsh {} → {e}", args.join(" "));
+                }
+            }
+        }
+        if add_failed == 0 {
+            log::info!(
+                "防火墙规则已写入：{total} 条（program + {} 个网段，C# FireWallHelper.Write）",
+                nets.len()
+            );
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = nets;
+        log::debug!("防火墙规则：仅 Windows 需要（C# FireWallHelper 也是只处理 Windows）");
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -855,5 +970,69 @@ mod tests {
         assert!(d.as_loopback().is_some());
         let e = VnetDevice::create("bogus", "x").await;
         assert!(e.is_err());
+    }
+
+    /// 第 193 步：`firewall_netsh_commands` 逐字对齐 C# `FireWallHelper`。
+    /// 启动那条（nets 空）= 6 delete + 1 add(program)；虚拟网卡那条再每网段加一条 `localip=`。
+    #[test]
+    fn firewall_netsh_commands_match_csharp_firewall_helper() {
+        let exe = r"C:\Apps\rlinker-agent.exe";
+        let program_only = firewall_netsh_commands(exe, &[]);
+        assert_eq!(program_only.len(), 7, "6 条 delete + 1 条 add(program)");
+        // C# 的 6 个旧规则名
+        let dels: Vec<String> = program_only[..6]
+            .iter()
+            .map(|c| c[4].clone())
+            .collect();
+        assert_eq!(
+            dels,
+            vec![
+                "name=rlinker-agent".to_string(),
+                "name=rlinker-agent.exe".to_string(),
+                "name=rlinker-agent-any".to_string(),
+                "name=rlinker-agent-tcp".to_string(),
+                "name=rlinker-agent-udp".to_string(),
+                "name=rlinker-agent-icmp".to_string(),
+            ]
+        );
+        for c in &program_only[..6] {
+            assert_eq!(c[0], "advfirewall");
+            assert_eq!(c[1], "firewall");
+            assert_eq!(c[2], "delete");
+            assert_eq!(c[3], "rule");
+        }
+        let add = &program_only[6];
+        assert_eq!(
+            add,
+            &vec![
+                "advfirewall".to_string(),
+                "firewall".to_string(),
+                "add".to_string(),
+                "rule".to_string(),
+                "name=rlinker-agent-any".to_string(),
+                "dir=in".to_string(),
+                "action=allow".to_string(),
+                "protocol=any".to_string(),
+                format!("program={exe}"),
+                "enable=yes".to_string(),
+            ]
+        );
+        // 虚拟网卡那条：vnet 网段 + 一个 LAN 网段 → 6 delete + 3 add
+        let nets = vec![
+            (Ipv4Addr::new(10, 18, 18, 3), 24u8),
+            (Ipv4Addr::new(192, 168, 1, 0), 24u8),
+        ];
+        let with_net = firewall_netsh_commands(exe, &nets);
+        assert_eq!(with_net.len(), 9);
+        assert_eq!(with_net[7][4], "name=rlinker-agent-any");
+        assert!(with_net[7].contains(&"localip=10.18.18.3/24".to_string()));
+        assert!(with_net[8].contains(&"localip=192.168.1.0/24".to_string()));
+        // program 规则与网段规则都必须 dir=in / action=allow / protocol=any / enable=yes
+        for c in &with_net[6..] {
+            assert!(c.contains(&"dir=in".to_string()));
+            assert!(c.contains(&"action=allow".to_string()));
+            assert!(c.contains(&"protocol=any".to_string()));
+            assert!(c.contains(&"enable=yes".to_string()));
+        }
     }
 }

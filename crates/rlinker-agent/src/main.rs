@@ -421,6 +421,11 @@ async fn main() -> anyhow::Result<()> {
         logger_store.set_logger_type(config.log_level);
     }
     logger_store.set_size(config.log_size);
+    // 第 193 步：C# `linker\Program.cs:18` → `FireWallHelper.Write(exe)`：启动即给本程序加 Windows 防火墙
+    // 入站全协议放行（`program=` 规则）。没有这条，wintun 虚拟网卡上的入站 ICMP 被防火墙拦 →
+    // 对端 `TuntapPingTransfer` ping 超时 → 面板显示「ICMP 不通」。
+    // 虚拟网卡起来后 `SetupSuccess` 还会再补 `localip=` 网段规则（`web::firewall_write_vnet`）。
+    let _ = rlinker_rt::tun::firewall_write(&[]).await;
     // 自升级（不依赖星尘）：把新版 exe 丢进 `{部署根}/Upgrade/` 即自动自检→替换→重启
     {
         let bin = std::env::current_exe()

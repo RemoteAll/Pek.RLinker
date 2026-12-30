@@ -234,7 +234,7 @@
 | `linker.fec` | 17/5196 | 已对齐 | `core::fec` + `tools/align-cs-fec.ps1`（§一） |
 | `linker.forward` | 8/922 | 已对齐 | `core::forward` + `rt::forward_proxy`（17 字节报头，向量 111 条） |
 | `linker.kcp` | 6/2331 | 已对齐 | `rt` KCP 层 + `tools/smoke-kcp.ps1` |
-| `linker.libs` | 57/9383 | 形态不同（等价） | MemoryPack/定时/加密等基础件 → `dhrust` + `core::mp` |
+| `linker.libs` | 57/9383 | 形态不同（等价） | MemoryPack/定时/加密等基础件 → `dhrust` + `core::mp`；**`FireWallHelper.cs` 第 193 步已移植**（`rt::tun::{firewall_netsh_commands,firewall_write}` + agent 启动 / `start_vnet_device` 两处调用，= C# `Program.cs:18` 与 `TuntapAdapter.SetupSuccess`） |
 | `linker.messenger` | 10/1280 | 已对齐 | `rt::messenger_conn`（裸帧心跳）+ `rlinker-signal/src/control.rs`（`ResolverType` 分流） |
 | `linker.messenger.access` | 5/348 | 已对齐 | 第 88 步 `core::access_signal`（3003~3010）+ signal + agent `/api/access/*`；第 151 步补 `AccessValue` 66 项 + `has_access` |
 | `linker.messenger.action` | 9/726 | 已对齐（第 169~171 步） | 第 88 步 3601~3604 + agent `/api/action/*`；第 169 步 `SignInArgsAction` 客户端侧：登录 args 带 `SNLTTY_ACTION_ARGS`（动态 > 静态）+ `action_dyn_arg` 落盘；第 170 步服务端 `SignInArgsAction.Validate`（Bottom，`action_signin_url`）；第 171 步 `RelayValidatorAction`（`2103 Ask`，`action_relay_url`）+ `ReverseValidatorAction`（`2349 StartForward`，`action_reverse_url`）；三处均配 `core::action_signal::{json_arg_info_json,json_arg_replace}` + signal `action::excute_actions`，冒烟 ACTIONVALIDATE170-OK / ACTIONRELAY171-OK；**未移植**：`RelayNodeUrl`（`Validate(userid, fromMachine, nodes)`）—— C# 仓内无调用方（死代码） |
@@ -361,7 +361,8 @@ C# 全仓实测：**53 处 `HasAccess(AccessValue.X)` + 22 处 `[Access(AccessVa
 ### 第 192 步：上面 4 条「待补」已补掉（机械对账重跑）
 - 补齐：POST /api/signin/setgroups（[Access(Group)]，空数组不改，生效组 = 第 0 个，只落盘不重登）、POST /api/signin/setservers（[Access(Config)]，回 	rue）、
   POST /api/tunnel/operating（Operating + OperatingVersion 增量：rt OperatingTable/operating_key/OperatingGuard，在 connect_channel/connect_p2p_with_configure/on_begin 打点）、
-  POST /api/wakeup/comnames 与 /api/wakeup/hidids（裸机 ID 正文；自己 → 本机枚举，否则 3410/3412 转发；equest_target_is_self 认裸文本）。
+  POST /api/wakeup/comnames 与 /api/wakeup/hidids（裸机 ID 正文；自己 → 本机枚举，否则 3410/3412 转发；
+equest_target_is_self 认裸文本）。
 - python tools\audit-parity.py 重跑：**B 类未同名 34 → 29**；剩下 29 条逐条核过全是命名差异/等价路径（WhiteList.*=/api/wlist/*、Tunnel.Get*=/api/tunnel/{mapping,mappinglocal,transports,network}、
   Updater.Get*=/api/updater/*、Tuntap.GetId=/api/tuntap/id、Tuntap.SubscribeForwardTest=/api/tuntap/forwardtest、Tuntap.Calc*/AddNetwork/GetNetwork=/api/lease/network+面板算法、
   Logger.Get/SetConfig=/api/logger/config、Mesh.GetNodes/DelNodes=/api/mesh/{nodes,del}、Reverse.*=/api/reverse/*、Channel.Get/Remove=/api/status+/api/tunnel/remove）；
