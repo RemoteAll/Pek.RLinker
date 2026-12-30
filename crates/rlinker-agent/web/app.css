@@ -85,9 +85,10 @@ main{padding:20px 24px;max-width:1320px;margin:0 auto;position:relative;z-index:
 .card{padding:20px 24px;margin-bottom:16px}
 .card.drop-active{outline:2px dashed var(--brand-500);outline-offset:2px;background:rgba(91,91,255,.06)}
 .card h2{font-size:15px;font-weight:600;margin-bottom:16px;display:flex;align-items:center;gap:8px}
-.stats-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:12px}
+.stats-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
 .stat{padding:16px;background:rgba(255,255,255,0.03);border-radius:var(--radius-md);text-align:center;border:1px solid var(--border-subtle)}
-.stat .stat-val{font-size:26px;font-weight:700;margin-bottom:4px;letter-spacing:-0.02em}
+.stat .stat-val{font-size:26px;font-weight:700;margin-bottom:4px;letter-spacing:-0.02em;line-height:1.2;overflow-wrap:anywhere}
+.stat .stat-val.ip{font-size:20px;letter-spacing:0}
 .stat .stat-lbl{font-size:11px;color:var(--text-tertiary);text-transform:uppercase;letter-spacing:0.5px}
 .status-indicator{display:inline-flex;align-items:center;gap:10px;padding:10px 18px;border-radius:var(--radius-xl);font-size:14px;font-weight:600}
 .status-indicator.running{background:var(--green-bg);color:var(--green)}

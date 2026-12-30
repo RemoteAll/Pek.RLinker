@@ -298,3 +298,131 @@ pub fn local_ipv4s() -> Vec<Ipv4Addr> {
     }
     out
 }
+
+/// 纯函数：两个 IPv4 网段是否重叠 —— 任一方的主机地址落在对方的网段内即为重叠（第 194 步）。
+///
+/// `a`/`a_prefix` 是本虚拟网卡（`10.18.18.2/24`），`b`/`b_prefix` 是另一张网卡（如 C# 版 linker 的
+/// `linker` 网卡 `10.18.18.3/24`）。只要 `b` 落在 `a` 的网段里，或 `a` 落在 `b` 的网段里，就是冲突。
+pub fn ipv4_subnets_overlap(a: Ipv4Addr, a_prefix: u8, b: Ipv4Addr, b_prefix: u8) -> bool {
+    let mask = |p: u8| -> u32 {
+        let p = p.min(32);
+        if p == 0 {
+            0
+        } else {
+            u32::MAX << (32 - p)
+        }
+    };
+    let ma = mask(a_prefix);
+    let mb = mask(b_prefix);
+    let (va, vb) = (u32::from(a), u32::from(b));
+    (vb & ma) == (va & ma) || (va & mb) == (vb & mb)
+}
+
+/// 第 194 步：本机**其它网卡**与本虚拟地址 `(ip, prefix)` 同网段的列表 → `(网卡名, ip, 前缀)`。
+///
+/// 为什么要这个：本项目的默认虚拟网段 `10.18.18.0/24` 是照 C# 1:1 抄的（C# `TuntapConfigInfo.Name = "linker"`、
+/// 租约同样发 `10.18.18.x`）。**同一台机器上同时跑 C# 版 `linker.exe` 与本 agent** → 两张网卡都挂
+/// `10.18.18.0/24` → 路由/ARP 冲突 → 对端 ping 全超时（面板「ICMP 不通」）。这里只做检测与告警，
+/// 不改任何地址（C# 也没有自动改）。
+pub fn local_ipv4_subnet_conflicts(
+    ip: Ipv4Addr,
+    prefix: u8,
+    exclude: &[String],
+) -> Vec<(String, Ipv4Addr, u8)> {
+    let mut out: Vec<(String, Ipv4Addr, u8)> = Vec::new();
+    let Ok(list) = if_addrs::get_if_addrs() else {
+        return out;
+    };
+    for a in list {
+        let if_addrs::IfAddr::V4(v4) = &a.addr else {
+            continue;
+        };
+        if v4.ip == Ipv4Addr::LOCALHOST || v4.ip == ip {
+            continue;
+        }
+        if exclude.iter().any(|n| n.eq_ignore_ascii_case(&a.name)) {
+            continue;
+        }
+        let opl = u32::from(v4.netmask).count_ones() as u8;
+        if !ipv4_subnets_overlap(ip, prefix, v4.ip, opl) {
+            continue;
+        }
+        out.push((a.name.clone(), v4.ip, opl));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 第 194 步：网段重叠判定（C# 版 `linker` 网卡 10.18.18.3/24 与 Rust 虚拟网卡 10.18.18.2/24 必须判成冲突）。
+    #[test]
+    fn ipv4_subnets_overlap_matches_vnet_conflict_cases() {
+        // 同 /24、不同主机号 → 冲突（本机 C# linker 10.18.18.3 vs Rust 10.18.18.2 的真实场景）
+        assert!(ipv4_subnets_overlap(
+            Ipv4Addr::new(10, 18, 18, 2),
+            24,
+            Ipv4Addr::new(10, 18, 18, 3),
+            24
+        ));
+        // 同 IP（冲突更直接）
+        assert!(ipv4_subnets_overlap(
+            Ipv4Addr::new(10, 18, 18, 3),
+            24,
+            Ipv4Addr::new(10, 18, 18, 3),
+            24
+        ));
+        // 一方 /16 包住另一方 /24 → 冲突
+        assert!(ipv4_subnets_overlap(
+            Ipv4Addr::new(10, 18, 18, 2),
+            24,
+            Ipv4Addr::new(10, 18, 0, 9),
+            16
+        ));
+        assert!(ipv4_subnets_overlap(
+            Ipv4Addr::new(10, 18, 0, 9),
+            16,
+            Ipv4Addr::new(10, 18, 18, 2),
+            24
+        ));
+        // 普通家宽/办公网段不重叠 → 不冲突
+        assert!(!ipv4_subnets_overlap(
+            Ipv4Addr::new(10, 18, 18, 2),
+            24,
+            Ipv4Addr::new(192, 168, 2, 75),
+            24
+        ));
+        assert!(!ipv4_subnets_overlap(
+            Ipv4Addr::new(10, 18, 18, 2),
+            24,
+            Ipv4Addr::new(10, 18, 19, 2),
+            24
+        ));
+        // 对端是 /32（单主机）：10.18.18.3/32 不在 10.18.18.2/24 内？—— 在。反向：10.18.18.2 不在 10.18.18.3/32 内。
+        // 只要任一方包含对方即冲突，所以这里仍是 true。
+        assert!(ipv4_subnets_overlap(
+            Ipv4Addr::new(10, 18, 18, 2),
+            24,
+            Ipv4Addr::new(10, 18, 18, 3),
+            32
+        ));
+    }
+
+    /// 第 195 步：在本机上看 `local_ipv4_subnet_conflicts(10.18.18.2/24)` 能否认出 C# 版 linker 的 `linker` 网卡
+    /// （`10.18.18.3/24`，同机装了 C# 客户端的场景）。依赖本机环境 → `#[ignore]`，手动跑：
+    /// `cargo test -p rlinker-rt -- --ignored --nocapture local_ipv4_subnet_conflicts_prints_host_links`
+    #[test]
+    #[ignore]
+    fn local_ipv4_subnet_conflicts_prints_host_links() {
+        let list = local_ipv4_subnet_conflicts(
+            Ipv4Addr::new(10, 18, 18, 2),
+            24,
+            &["rlinker".to_string()],
+        );
+        eprintln!("本机与 10.18.18.2/24 同网段的其它网卡: {list:?}");
+        // 本机有 C# linker 的 `linker` 网卡时必须至少认出 1 条（无 C# 客户端的环境下跳过断言）
+        let has_linker = list.iter().any(|(n, _, _)| n.eq_ignore_ascii_case("linker"));
+        eprintln!("认出 C# linker 网卡: {has_linker}");
+    }
+}

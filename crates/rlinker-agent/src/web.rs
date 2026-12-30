@@ -394,6 +394,12 @@ pub struct VnetState {
     /// C# `TuntapInfo.Delay`（本地字段、不上线）：各端的 ICMP 往返毫秒（-1 = 不通）；机 ID → 毫秒。
     /// 由 `ping_peers`（C# `TuntapPingTransfer.Ping`）写、`/api/vnet` 暴露
     pub delays: HashMap<String, i32>,
+    /// 第 194 步：虚拟网段冲突列表（本机别的网卡占了同一网段，典型是同一台机器上跑着 C# 版 `linker.exe`
+    /// 的 wintun 网卡 `linker` `10.18.18.x/24`）→ `/api/vnet` 的 `conflicts` + 面板提示
+    pub conflicts: Vec<String>,
+    /// 第 194 步：ping 不通时本端自修复（重写防火墙规则）的上次时间（毫秒）与累计次数
+    pub last_fw_repair_ms: u64,
+    pub fw_repair_count: u32,
     /// C# `TuntapInfo.Switch` 的位（`SWITCH_AUTO_CONNECT = 8`，默认 0 = 不开自动连接）
     pub tuntap_switch: i32,
     /// 最近收到的 IP 包记录（诊断用，最多 256 条）
@@ -424,6 +430,9 @@ impl Default for VnetState {
             dst_map: rlinker_core::nat::LinkerDstMapping::new(),
             local_lans: Vec::new(),
             delays: HashMap::new(),
+            conflicts: Vec::new(),
+            last_fw_repair_ms: 0,
+            fw_repair_count: 0,
             tuntap_switch: 0,
             rx: Vec::new(),
             device: None,
@@ -607,6 +616,8 @@ pub async fn auto_lease_ip(
             // 第 193 步：虚拟 IP 变了要把防火墙的 `localip=` 规则跟着刷新（= C# 租约到位后 adapter 再跑
             // `SetupSuccess` → `FireWallHelper.Write(exe, IP, PrefixLength, lans)`）；否则对端 ping 仍显示「ICMP 不通」。
             firewall_write_vnet(state).await;
+            // 第 194 步：IP 变了要重算网段冲突
+            detect_vnet_conflicts(state);
         }
         log::info!("自动租约（{reason}）：本机虚拟 IP → {v4}/{prefix}（已持久化{}）",
             if running { " + 已配到虚拟网卡" } else { "" });
@@ -738,9 +749,11 @@ pub async fn ping_peers(state: &Arc<AppState>, my_id: &str) -> usize {
         };
         results.push((id, d));
     }
-    let mut vn = state.vnet.lock().unwrap();
-    for (id, d) in &results {
-        vn.delays.insert(id.clone(), *d);
+    {
+        let mut vn = state.vnet.lock().unwrap();
+        for (id, d) in &results {
+            vn.delays.insert(id.clone(), *d);
+        }
     }
     log::debug!(
         "Ping：{n} 个端 → {}",
@@ -750,6 +763,35 @@ pub async fn ping_peers(state: &Arc<AppState>, my_id: &str) -> usize {
             .collect::<Vec<_>>()
             .join(" ")
     );
+    // —— 第 194 步：「ICMP 不通」的自处理（本端）——
+    // 对端不通但**隧道在** → 说明不是打洞/隧道问题，大概率是本机（或被对方拦）的防火墙规则丢了/没写进去。
+    // 本端节流（60s）重写一次防火墙规则（幂等），并把自修复次数暴露在 `/api/vnet` 的 `firewall_repairs`。
+    let failed_with_tunnel = results
+        .iter()
+        .filter(|(id, d)| *d < 0 && id.as_str() != my_id && state.tuntap.has_peer(id.as_str()))
+        .count();
+    if failed_with_tunnel > 0 {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let do_repair = {
+            let mut vn = state.vnet.lock().unwrap();
+            if now_ms.saturating_sub(vn.last_fw_repair_ms) >= 60_000 {
+                vn.last_fw_repair_ms = now_ms;
+                vn.fw_repair_count = vn.fw_repair_count.saturating_add(1);
+                vn.fw_repair_count
+            } else {
+                0
+            }
+        };
+        if do_repair > 0 {
+            log::warn!(
+                "Ping：{failed_with_tunnel} 个对端 ICMP 不通但隧道在 → 本端自动重写防火墙规则（第 {do_repair} 次；若仍不通请看 /api/vnet 的 conflicts 是否有网段冲突）"
+            );
+            firewall_write_vnet(state).await;
+        }
+    }
     n
 }
 
@@ -1265,6 +1307,10 @@ fn vnet_json(vn: &VnetState, discoverys: &[DiscoverySaveCfg]) -> serde_json::Val
         },
         // C# `TuntapInfo.Delay`（本地字段、不上线）：ICMP 往返毫秒（-1 = 不通）
         "delays": vn.delays.iter().map(|(k, v)| (k.clone(), *v)).collect::<HashMap<String, i32>>(),
+        // 第 194 步：虚拟网段冲突（本机别的网卡与虚拟网卡同网段，如 C# 版 linker 的 `linker` 网卡）
+        "conflicts": &vn.conflicts,
+        // 第 194 步：ping 不通时本端自修复（节流重写防火墙规则）的累计次数
+        "firewall_repairs": vn.fw_repair_count,
         // C# `TuntapInfo`（decenter 同步来的对端网卡信息：网卡 IP / 名称 / 转发数 / MTU）
         // ——面板「设备列表」的 网卡IP / 显示项 列用
         "peer_infos": vn
@@ -2055,6 +2101,8 @@ pub async fn start_vnet_device(
     // 防火墙放行（第 193 步；C# `TuntapAdapter.SetupSuccess` 末尾 → `FireWallHelper.Write(exe, IP, PrefixLength, lans)`）
     // —— 不写这条，wintun 虚拟网卡上的入站 ICMP 被 Windows 防火墙拦 → 对端 ping 超时显示「ICMP 不通」。
     firewall_write_vnet(state).await;
+    // 第 194 步：同机还有别的网卡占同一虚拟网段（如 C# 版 linker 的 `linker` 网卡）→ 告警（/api/vnet 的 conflicts）
+    detect_vnet_conflicts(state);
     Ok(VnetDeviceInfo {
         kind: dev_kind,
         name: dev_name,
@@ -2344,6 +2392,43 @@ pub fn firewall_nets_of(
         nets.push((mapped.unwrap_or(ip), li.prefix_length));
     }
     nets
+}
+
+/// 第 194 步：检测本机是否存在**虚拟网段冲突** —— 本机别的网卡占了同一网段（典型：同一台机器上还跑着
+/// C# 版 `linker.exe`，它建 wintun 网卡 `linker` 并占 `10.18.18.x/24`，与本项目默认虚拟网段 `10.18.18.0/24`
+/// （照 C# 1:1）完全相同 → 路由/ARP 冲突 → 对端 ping 全超时、面板「ICMP 不通」）。
+///
+/// 只检测 + 告警（写 `VnetState.conflicts` → `/api/vnet` 的 `conflicts`），不改地址（C# 也没有自动改）。
+pub fn detect_vnet_conflicts(state: &Arc<AppState>) -> Vec<String> {
+    let (vip, prefix, dev) = {
+        let vn = state.vnet.lock().unwrap();
+        (vn.my_vip, vn.my_prefix, vn.device_name.clone())
+    };
+    let Some(IpAddr::V4(v4)) = vip else {
+        return Vec::new();
+    };
+    if v4.is_unspecified() || prefix == 0 {
+        return Vec::new();
+    }
+    let exclude: Vec<String> = dev.into_iter().collect();
+    let list = rlinker_rt::net::local_ipv4_subnet_conflicts(v4, prefix, &exclude);
+    let out: Vec<String> = list
+        .iter()
+        .map(|(name, ip, pl)| format!("{name} {ip}/{pl}"))
+        .collect();
+    let mut vn = state.vnet.lock().unwrap();
+    if vn.conflicts != out {
+        if out.is_empty() {
+            log::info!("虚拟网段冲突已解除（之前：{}）", vn.conflicts.join("、"));
+        } else {
+            log::warn!(
+                "虚拟网段冲突：本机网卡 {} 与本机虚拟地址 {v4}/{prefix} 同网段 → 对端 ICMP 会不通（两套客户端不要同机并存；停掉另一套或改「配置本组的网络」网段）",
+                out.join("、")
+            );
+        }
+        vn.conflicts = out.clone();
+    }
+    out
 }
 
 /// 第 193 步：C# `TuntapAdapter.SetupSuccess()` 尾部的 `FireWallHelper.Write(...)` —— 给虚拟 IP 与每个 LAN 网段
@@ -5627,6 +5712,8 @@ where
         let route_errors = sync_os_routes(&state).await;
         // 第 193 步：虚拟 IP/前缀或 LAN 网段改了 → 防火墙的 `localip=` 规则跟着刷新
         firewall_write_vnet(&state).await;
+        // 第 194 步：网段改了要重算同机网段冲突
+        detect_vnet_conflicts(&state);
         let resp = {
             let vn = state.vnet.lock().unwrap();
             let ds = effective_discoverys(&state.config.lock().unwrap());
@@ -12546,6 +12633,16 @@ mod tests {
         for k in ["RouteLevelPlus", "NeedReboot", "CountryCode", "\"Nat\"", "MachineName"] {
             assert!(src.contains(k), "字段名要照 C# PascalCase：{k}");
         }
+        // 第 194 步：统计卡片不能超出框 —— `auto-fill` 会在右侧留空轨、把卡片压回 160px（本机虚拟 IP
+        // 「10.18.18.3/24」在 26px 下撑出卡片外），改 `auto-fit` + 值加 `overflow-wrap:anywhere`
+        // + 长值（IP/前缀）用 `.stat-val.ip` 小号字。
+        let css = include_str!("../web/app.css");
+        let scss = include_str!("../../rlinker-signal/web/app.css");
+        assert!(!css.contains("auto-fill"), "统计卡片要用 auto-fit 铺满（否则右侧空轨导致卡片变窄）");
+        assert!(!scss.contains("auto-fill"), "服务端面板同款 CSS 也要改");
+        assert!(css.contains("overflow-wrap:anywhere"), "值太长要能换行而不是溢出去");
+        assert!(css.contains(".stat .stat-val.ip{font-size:20px"), "IP/前缀这类长值用 20px");
+        assert!(js.contains("class=\"stat-val ip mono\""), "本机虚拟 IP 卡片要加 ip 类");
     }
 
     /// 第 177 步：配置同步 `ISync` 提供者补齐（9/9）—— 发送侧 `sync_data_of` / 接收侧
@@ -12778,6 +12875,16 @@ mod tests {
         assert!(cmds
             .iter()
             .any(|c| c.contains(&"localip=10.18.18.3/24".to_string())));
+        // 第 194 步：同机网段冲突检测（本机另跑 C# linker 的 `linker` 网卡 10.18.18.x/24）+ ping 不通自修复
+        assert!(src.contains("pub fn detect_vnet_conflicts"));
+        assert!(src.contains("detect_vnet_conflicts(state);"));
+        assert!(src.contains("detect_vnet_conflicts(&state);"));
+        assert!(src.contains("\"conflicts\": &vn.conflicts"));
+        assert!(src.contains("fn local_ipv4_subnet_conflicts"));
+        assert!(src.contains("last_fw_repair_ms"), "ping 不通时的节流自修复");
+        let js = include_str!("../web/app.js");
+        assert!(js.contains("vn.conflicts"), "面板要显示网段冲突提示");
+        assert!(js.contains("⚠ 网段冲突"));
     }
 
     /// 第 175 步：面板「系统」页（更新 / 权限 / 动作参数）接线 + `GET /api/access/values` 载荷。

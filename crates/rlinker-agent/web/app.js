@@ -523,7 +523,7 @@ function renderOverview() {
     <div class="stat"><div class="stat-val ${s.connected ? 'ok-txt' : 'bad-txt'}">${s.connected ? '已连接' : '未连接'}</div><div class="stat-lbl">信令服务</div></div>
     <div class="stat"><div class="stat-val">${online} / ${list.length}</div><div class="stat-lbl">在线设备 / 同组</div></div>
     <div class="stat"><div class="stat-val">${conns.length}</div><div class="stat-lbl">隧道连接</div></div>
-    <div class="stat"><div class="stat-val mono">${esc(vn.vip || '未配')}${vn.vip && vn.prefix ? '/' + vn.prefix : ''}</div><div class="stat-lbl">本机虚拟 IP</div></div>
+    <div class="stat"><div class="stat-val ip mono">${esc(vn.vip || '未配')}${vn.vip && vn.prefix ? '/' + vn.prefix : ''}</div><div class="stat-lbl">本机虚拟 IP</div></div>
   </div>`;
 
   html += '<div class="card"><div class="section-title">设备列表（同组，点单元格即可配置对应项）</div>';
@@ -607,12 +607,18 @@ function renderOverview() {
       } else if (delay !== undefined && delay !== null) {
         ipDelay = `<div class="csl-ms${delay < 0 ? ' bad' : ''}" title="${esc(delayTitle)}">${delay < 0 ? 'ICMP 不通' : delay + 'ms'}</div>`;
       }
+      // 第 194 步：本机虚拟网段冲突（本机别的网卡占同一网段，如 C# 版 linker 的 `linker` 网卡）→ 面板提示
+      let conflictWarn = '';
+      if (me && vn.conflicts && vn.conflicts.length) {
+        conflictWarn = `<div class="csl-ms bad" title="${esc('虚拟网段冲突：本机网卡 ' + vn.conflicts.join('、') + ' 与虚拟网卡同网段（如同一台机器上同时跑着 C# 版 linker）。路由/ARP 冲突 → 对端 ping 全超时（ICMP 不通）。请停掉另一套客户端，或在「配置本组的网络」里改网段')}">⚠ 网段冲突</div>`;
+      }
       const ipCell = `<div style="display:flex;align-items:center;gap:4px">`
         + `<span class="csl-dot csl-dot-btn${p2p ? '' : ' off'}" title="${p2p ? 'P2P 打洞成功：点击查看与 ' + esc(name) + ' 的链接' : '暂无隧道连接（点击查看链接）'}" onclick="openConnDialog('${idq}')"></span>`
         + (ip ? `<span class="csl-ip csl-ipclick" title="点击配置本组的网络" onclick="openNetDialog()">${esc(ip)}</span>`
               : '<span class="csl-sub csl-ipclick" title="点击配置本组的网络" onclick="openNetDialog()">—</span>')
         + '</div>'
-        + ipDelay;
+        + ipDelay
+        + conflictWarn;
       // 代理转发（点击 → SOCKS5 弹窗）
       const skOn = !!(sk && sk.Status === 2);
       let skInner = '';
