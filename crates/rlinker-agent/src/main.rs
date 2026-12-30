@@ -67,6 +67,7 @@ fn parse_args() -> AgentConfig {
         vnet_vip: String::new(),
         vnet_prefix: 24,
         vnet_name: String::new(),
+        vnet_network: None,
         // 默认组网（第 137 步）：默认打开 C# 的「自动连接」（同组设备自动打洞建隧道）
         vnet_auto_connect: true,
         // 广播/多播走发现中继（第 138 步；C# `TuntapSwitch.Multicast = 16`）：默认关，广播包 SendAll

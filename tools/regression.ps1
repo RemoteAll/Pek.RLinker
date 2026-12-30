@@ -8,8 +8,8 @@ Set-Location $root
 $fail = 0
 $minCore = 231
 $minRt = 81
-$minAgent = 45
-$minSignal = 63
+$minAgent = 46
+$minSignal = 64
 
 function Run-Tests($pkg, $minPassed, $label) {
     $out = & cargo test -p $pkg 2>&1

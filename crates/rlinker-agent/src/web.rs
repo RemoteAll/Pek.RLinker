@@ -101,6 +101,10 @@ pub struct AgentConfig {
     /// 虚拟网卡名（C# `TuntapConfigInfo.Name`，默认 `rlinker`）
     #[serde(default)]
     pub vnet_name: String,
+    /// 第 199 步：本组网段的**本地存档**（C# `leaseClientStore.Get(groupId)`）：服务端重启/丢了网段时
+    /// 用它回推，而不是回退默认 `10.18.18.1/24`（否则「改过的网段重启又还原」）。
+    #[serde(default)]
+    pub vnet_network: Option<serde_json::Value>,
     /// **默认组网**：自动连接（C# `TuntapSwitch.AutoConnect = 8`）。默认 true：
     /// 同组在线、已拿到虚拟 IP 的对端若还没隧道，自动发起 tuntap 通道打洞（登录后 + 30s 周期）
     #[serde(default = "default_true")]
@@ -511,18 +515,63 @@ pub async fn auto_lease_ip(
         None => true,
     };
     if missing {
-        let mut def = LeaseInfo::default();
-        def.ip = Some(DEFAULT_VNET_NETWORK.0);
-        def.prefix_length = DEFAULT_VNET_NETWORK.1;
+        // 第 199 步：先用**本地存档的网段**回推（= C# `LeaseClientTreansfer.LeaseExpTask`：`GetNetwork()` 拿到 Any →
+        // `leaseClientStore.Get(groupId)` 有值就 `AddNetwork(info)` 回推）；只有从没存过才用默认 `10.18.18.1/24`。
+        // 不这么做时，服务端重启丢网段 → 客户端回推默认网段 → 用户看到「改过的网段重启又还原」。
+        // 优先级：本地存档（`vnet_network`）→ 由当前 `vnet_vip`/`vnet_prefix` 反推的本组网段（升级后第一次跑还没存档，
+        // 但机器已经在用 10.18.19.x，不能又推回 10.18.18.1/24）→ 默认 `10.18.18.1/24`（从没配过网段的新组）。
+        let archive = state
+            .config
+            .lock()
+            .unwrap()
+            .vnet_network
+            .clone()
+            .map(|v| lease_info_from_json(&v))
+            .filter(|i| matches!(i.ip, Some(b) if b != [0, 0, 0, 0]));
+        let (mut def, src_txt) = match archive {
+            Some(i) => (i, "本地存档的"),
+            None => {
+                let from_vip = {
+                    let cfg = state.config.lock().unwrap();
+                    let v4 = cfg.vnet_vip.trim().parse::<Ipv4Addr>().ok();
+                    let p = cfg.vnet_prefix;
+                    match v4 {
+                        Some(v4) if (16..32).contains(&p) && !v4.is_unspecified() => {
+                            let mask: u32 = u32::MAX << (32 - p);
+                            let gw = (u32::from(v4) & mask) | 1;
+                            let mut i = LeaseInfo::default();
+                            i.ip = Some(Ipv4Addr::from(gw).octets());
+                            i.prefix_length = p;
+                            Some(i)
+                        }
+                        _ => None,
+                    }
+                };
+                match from_vip {
+                    Some(i) => (i, "由当前 VIP 反推的"),
+                    None => {
+                        let mut d = LeaseInfo::default();
+                        d.ip = Some(DEFAULT_VNET_NETWORK.0);
+                        d.prefix_length = DEFAULT_VNET_NETWORK.1;
+                        (d, "默认")
+                    }
+                }
+            }
+        };
         def.name = match state.config.lock().unwrap().vnet_name.trim() {
             "" => "rlinker".to_string(),
             n => n.to_string(),
         };
-        def.subs = Vec::new();
         let sent = t.signal.lease_add_network(&def).await;
+        let ip_txt = def
+            .ip
+            .map(|b| format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]))
+            .unwrap_or_default();
         log::info!(
-            "自动租约（{reason}）：服务端本分组还没有网段 → 已推送默认网段 10.18.18.1/24（send_ok={sent}；可在「配置本组的网络」里改）"
+            "自动租约（{reason}）：服务端本分组没有网段 → 已回推{src_txt}网段 {ip_txt}/{}（send_ok={sent}）",
+            def.prefix_length
         );
+        let _ = remember_network(state, &def);
         net = Some(def);
         // `LeaseAddNetwork` 是 SendOnly：给服务端一点处理时间再 LeaseIP
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -531,6 +580,10 @@ pub async fn auto_lease_ip(
         let mut vn = state.vnet.lock().unwrap();
         vn.lease_info = Some(n.clone());
         derive_lan_routes(&mut vn, &my_id);
+    }
+    // 第 199 步：服务端给了网段 → 存一份到配置（C# `leaseClientStore.Set(groupId, info)` + `Confirm()`）
+    if let Some(n) = &net {
+        let _ = remember_network(state, n);
     }
     // 2) 申请 IP（C# `LeaseIp(Info.IP, Info.PrefixLength, Info.NetworkName, Info.Name, Mtu, MssFix, VlsmStatus)`）
     let (cur_vip, cur_prefix) = {
@@ -1361,6 +1414,56 @@ fn lease_info_json(info: &rlinker_core::tuntap_signal::LeaseInfo) -> serde_json:
         "sub_name": info.sub_name,
         "vlsm_status": info.vlsm_status,
     })
+}
+
+/// 第 199 步：网段 → 配置存档 JSON（含 `subs`，供 `lease_info_from_json` 往返）。
+pub fn network_cfg_json(info: &rlinker_core::tuntap_signal::LeaseInfo) -> serde_json::Value {
+    let ip_s = |b: Option<[u8; 4]>| {
+        b.map(|b| format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]))
+            .unwrap_or_default()
+    };
+    serde_json::json!({
+        "ip": ip_s(info.ip),
+        "prefix": info.prefix_length,
+        "name": info.name,
+        "subs": info
+            .subs
+            .iter()
+            .map(|s| serde_json::json!({
+                "ip": ip_s(s.ip),
+                "prefix": s.prefix_length,
+                "name": s.name,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// 第 199 步：把本组网段记到本地配置（C# `leaseClientStore.Set(groupId, info)` + `Confirm()`）；
+/// 只在变化时写盘。服务端重启/丢了网段时 `auto_lease_ip` 用它回推，而不是回退默认 `10.18.18.1/24`。
+pub fn remember_network(state: &Arc<AppState>, info: &rlinker_core::tuntap_signal::LeaseInfo) -> bool {
+    if info.ip.unwrap_or([0, 0, 0, 0]) == [0, 0, 0, 0] {
+        return false;
+    }
+    let want = network_cfg_json(info);
+    let snap = {
+        let mut cfg = state.config.lock().unwrap();
+        if cfg.vnet_network.as_ref() == Some(&want) {
+            None
+        } else {
+            cfg.vnet_network = Some(want);
+            Some(cfg.clone())
+        }
+    };
+    if let Some(c) = snap {
+        if let Err(e) = save_agent_config(&c) {
+            log::warn!(
+                "保存网段存档失败（{}）：{e}",
+                agent_config_path().display()
+            );
+        }
+        return true;
+    }
+    false
 }
 
 /// 从 query 字符串里取一个参数（`a=1&b=2`）。本项目只需要极简形式。
@@ -5941,6 +6044,8 @@ where
             }
         }
         let change_sent = t.signal.lease_change().await;
+        // 第 199 步：自己刚提交的网段记到本地存档（服务端重启后靠它回推）
+        let _ = remember_network(&state, &info);
         let new_vip = match auto_lease_ip(&state, "改网段").await {
             Ok(v) => v,
             Err(e) => {
@@ -5965,6 +6070,8 @@ where
         };
         let resp = match t.signal.lease_get_network().await {
             Some(info) => {
+                // 第 199 步：从服务端拿到的网段也存一份到本地（C# `GetNetwork` 里的 `leaseClientStore.Set`）
+                let _ = remember_network(&state, &info);
                 // C# `TuntapConfigTransfer.networkInfo`：本机租约/网络配置（VLSM 钩子的 status / enable_sub 来源）
                 let my_id = state.config.lock().unwrap().machine_id.clone();
                 {
@@ -13126,6 +13233,32 @@ mod tests {
         assert!(src.contains("pub fn pick_free_vip"));
         assert!(src.contains("pub async fn fix_duplicate_vip"));
         assert!(js.contains("本机新虚拟 IP "));
+    }
+
+    /// 第 199 步：**本组网段本地存档**（C# `leaseClientStore`）—— 服务端重启/丢了网段时客户端回推「存档的网段」，
+    /// 而不是回退默认 `10.18.18.1/24`（用户现场「网段已经改过的，为什么重启又还原了」）。
+    #[test]
+    fn group_network_is_remembered_locally_and_repushed_when_server_lost_it() {
+        let src = include_str!("web.rs");
+        assert!(src.contains("pub vnet_network: Option<serde_json::Value>"));
+        assert!(src.contains("fn remember_network"));
+        assert!(src.contains("pub fn network_cfg_json"));
+        // 缺网段时优先级：本地存档 → 由当前 VIP 反推 → DEFAULT_VNET_NETWORK
+        assert!(src.contains("(i, \"本地存档的\")"));
+        assert!(src.contains("由当前 VIP 反推的"));
+        assert!(src.contains("let _ = remember_network(state, &def);"));
+        // 三处记住：auto_lease 拿到网段、POST /api/lease/network、GET /api/lease/network
+        assert!(src.matches("remember_network(").count() >= 4, "至少 3 处调用 + 定义");
+        // 往返：network_cfg_json → lease_info_from_json
+        let mut info = rlinker_core::tuntap_signal::LeaseInfo::default();
+        info.ip = Some([10, 18, 19, 1]);
+        info.prefix_length = 24;
+        info.name = "rlinker".to_string();
+        let j = network_cfg_json(&info);
+        let back = lease_info_from_json(&j);
+        assert_eq!(back.ip, Some([10, 18, 19, 1]));
+        assert_eq!(back.prefix_length, 24);
+        assert_eq!(back.name, "rlinker");
     }
 
     /// 第 196 步：重复虚拟 IP 检测（平局规则：machine_id 大的一侧迁走）+ 挑空闲 IP。

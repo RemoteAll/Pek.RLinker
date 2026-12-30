@@ -10,6 +10,7 @@ mod control;
 // 国家过滤的 APNIC 下载/读文件任务（C# `CountryTransfer.Worker`，第 148 步）
 mod country;
 mod db;
+mod lease_store;
 mod reverse;
 mod reverse_proxy;
 mod sign_store;
@@ -328,6 +329,8 @@ async fn main() -> anyhow::Result<()> {
     };
     state.open_white_list_db(&db);
     state.open_sign_db(&db);
+    // 第 199 步：每分组网段也落盘（否则服务端重启后网段丢了，客户端会回推默认 10.18.18.1/24 → 「改过的网段重启又还原」）
+    state.open_lease_db(&db);
     state.set_sign_clean_days(cfg.sign_clean_days);
     let control_listener = TcpListener::bind((host.as_str(), control_port)).await?;
     log::info!("control TCP listening on {host}:{control_port}（ResolverType 分流：1=messenger(TLS)）");

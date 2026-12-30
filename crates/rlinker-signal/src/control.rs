@@ -1369,6 +1369,8 @@ pub struct SignalState {
     decenters: Decenters,
     /// IP 租约（C# `LeaseServerTreansfer`：2208~2213）
     lease: Arc<Mutex<LeaseServer>>,
+    /// 第 199 步：每分组网段落盘（`lease_networks` 表；C# `leaseServerStore`）
+    lease_store: crate::lease_store::LeaseStore,
     /// 生成新机 ID 用的进程内随机前缀（MongoDB ObjectId 的 5 字节随机段）。
     id_random: [u8; 5],
     /// C# `SignInConfigServerInfo.SuperKey/SuperPassword`（`super` 判定用；C# DEBUG 默认 `Helper.GlobalString`）。
@@ -1456,6 +1458,7 @@ impl SignalState {
             relay_master,
             decenters: Arc::new(Mutex::new(HashMap::new())),
             lease: Arc::new(Mutex::new(LeaseServer::new())),
+            lease_store: crate::lease_store::LeaseStore::new(),
             id_random,
             // C# DEBUG：`SignInConfigServerInfo.SuperKey/SuperPassword = Helper.GlobalString`（"snltty"）
             super_cred: Arc::new(Mutex::new(("snltty".to_string(), "snltty".to_string()))),
@@ -1668,6 +1671,12 @@ impl SignalState {
     /// 打开登录记录表（同一个 SQLite 文件里的 `signs` 表；C# 是 LiteDB 的 `signs` 集合）。
     pub fn open_sign_db(&self, path: &str) -> bool {
         self.signs.open_db(path)
+    }
+
+    /// 第 199 步：打开租约网段表（同一个 SQLite 文件里的 `lease_networks` 表）：启动时把分组网段载回
+    /// `SignalState.lease`，以后 `LeaseAddNetwork` 改网段时落盘（修「改过的网段重启又还原」）。
+    pub fn open_lease_db(&self, path: &str) -> bool {
+        self.lease_store.open_into(path, &self.lease)
     }
 
     /// C# `SignInConfigServerInfo.CleanDays`（`--sign-clean-days`，默认 7）。
@@ -5105,6 +5114,9 @@ async fn handle_messenger(
                 let mut lease = state.lease.lock().unwrap();
                 let _ = lease.cleanup(now);
                 lease.add_network(&group, &info, now);
+                drop(lease);
+                // 第 199 步：网段变更落盘（否则服务端重启后又没了 → 客户端回推默认网段）
+                state.lease_store.save(&group, &info);
                 log::info!(
                     "LeaseAddNetwork：分组 {group} 网段 {:?}/{} 子网 {} 个",
                     info.ip,
