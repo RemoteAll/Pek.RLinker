@@ -1,11 +1,25 @@
 #!/usr/bin/env bash
 # Linux 实机冒烟：信令 + 两 agent（环回）+ 打洞 + 面板同端口 HTTP/HTTPS + 面板账号登录。
-# 用法（WSL）：bash /mnt/g/Code/Rust/Pek.RLinker/tools/smoke-linux.sh [bin目录]
+# 用法（WSL）：bash tools/smoke-linux.sh [bin目录]
+#   bin 目录缺省：target/x86_64-unknown-linux-gnu/debug（有则用）否则 dist/linux-x64
 set -u
-BIN=${1:-/mnt/g/Code/Rust/Pek.RLinker/target/x86_64-unknown-linux-gnu/debug}
-ART=/mnt/g/Code/Rust/Pek.RLinker/artifacts
-LOG=$ART/linux-smoke
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+if [ "${1:-}" != "" ]; then
+  BIN="$1"
+elif [ -x "$ROOT/target/x86_64-unknown-linux-gnu/debug/rlinker-agent" ]; then
+  BIN="$ROOT/target/x86_64-unknown-linux-gnu/debug"
+else
+  BIN="$ROOT/dist/linux-x64"
+fi
+ART="$ROOT/artifacts"
+LOG="$ART/linux-smoke"
 mkdir -p "$LOG"
+# 产物复制到独立工作目录，配置/日志/证书都落在工作目录里，不污染 dist / target
+WORK="$LOG/bin"
+rm -rf "$WORK"; mkdir -p "$WORK"
+cp "$BIN/rlinker-agent" "$BIN/rlinker-signal" "$WORK/" || { echo "COPY-BIN-FAIL: $BIN"; exit 1; }
+chmod +x "$WORK/rlinker-agent" "$WORK/rlinker-signal"
+echo "BIN=$BIN WORK=$WORK"
 CPORT=18900; BPORT=18901; WA=18910; WB=18911
 
 wait_port() { # port timeout_ms
@@ -20,16 +34,16 @@ wait_port() { # port timeout_ms
 cleanup() { for pid in ${PIDS:-}; do kill -9 "$pid" 2>/dev/null; done; }
 trap cleanup EXIT
 
-rm -f "$BIN/rlinker-agent.config.json"
-rm -rf "$BIN/Config/keys" "$BIN/Config/panel-sessions.json"
+rm -f "$WORK/rlinker-agent.config.json"
+rm -rf "$WORK/Config/keys" "$WORK/Config/panel-sessions.json"
 
-"$BIN/rlinker-signal" --host 127.0.0.1 --control-port $CPORT --beacon-port $BPORT > "$LOG/sig.out" 2> "$LOG/sig.err" &
+"$WORK/rlinker-signal" --host 127.0.0.1 --control-port $CPORT --beacon-port $BPORT > "$LOG/sig.out" 2> "$LOG/sig.err" &
 PIDS="$!"
 wait_port $CPORT 20000 || echo SIGNAL-PORT-NOT-LISTENING
 
-"$BIN/rlinker-agent" --machine-id A --server 127.0.0.1 --control-port $CPORT --beacon-port $BPORT --web-port $WA --token test --web-password testpw --web-tls > "$LOG/a.out" 2> "$LOG/a.err" &
+"$WORK/rlinker-agent" --machine-id A --server 127.0.0.1 --control-port $CPORT --beacon-port $BPORT --web-port $WA --token test --web-password testpw --web-tls > "$LOG/a.out" 2> "$LOG/a.err" &
 PIDS="$PIDS $!"
-"$BIN/rlinker-agent" --machine-id B --server 127.0.0.1 --control-port $CPORT --beacon-port $BPORT --web-port $WB --token test --web-password testpw > "$LOG/b.out" 2> "$LOG/b.err" &
+"$WORK/rlinker-agent" --machine-id B --server 127.0.0.1 --control-port $CPORT --beacon-port $BPORT --web-port $WB --token test --web-password testpw > "$LOG/b.out" 2> "$LOG/b.err" &
 PIDS="$PIDS $!"
 wait_port $WA 40000 || echo AGENT-A-NOT-READY
 wait_port $WB 40000 || echo AGENT-B-NOT-READY
@@ -58,7 +72,8 @@ echo "CONNECT: $r"
 if echo "$r" | grep -q '"ok":true'; then chk CONNECT 1; else chk CONNECT 0; fi
 
 if [ -e /dev/net/tun ]; then echo "TUN-DEVICE=yes"; else echo "TUN-DEVICE=no"; fi
-if [ -d "$BIN/Config/keys" ]; then echo "CERT-DIR-OK"; else echo "CERT-DIR-MISSING"; fi
+# 部署根（配置/证书/日志落点）= exe 所在目录的上一级（dhrust::io::app_base_dir），两个位置都看看
+if [ -d "$LOG/Config/keys" ] || [ -d "$WORK/Config/keys" ]; then echo "CERT-DIR-OK"; else echo "CERT-DIR-MISSING"; fi
 
 if [ $ok = 1 ]; then echo LINUX-SMOKE-OK; else echo LINUX-SMOKE-FAIL; fi
 exit $((1-ok))

@@ -767,12 +767,15 @@ async fn main() -> anyhow::Result<()> {
     // 虚拟网卡默认启用（用户口径「虚拟网卡是要默认就启用吧」）：启动即建虚拟网卡并套用配置里的
     // `vnet_vip` / `vnet_prefix` / `vnet_name`（`rlinker-agent.config.json`），免每次手动点「启动」；
     // `vnet_auto=false` 或环境变量 `RLINKER_VNET_AUTO=0` 可关。
+    // ★ 命令行已给 `--vnet-ip` 时跳过这里：否则本块与登录后的 `parse_vnet_cli` 分支会**并发**各跑
+    //   一次 `start_vnet_device`（同一 tun 名）→ 第一个建好、第二个 `stop_vnet_device` 关掉它再
+    //   `create` 时 Linux `TUNSETIFF` 回 EBUSY（设备 fd 还没释放）→ 两端互掐，最终虚拟网卡起不来。
     {
         let env_off = matches!(
             std::env::var("RLINKER_VNET_AUTO").ok().as_deref(),
             Some("0") | Some("false") | Some("off")
         );
-        if config.vnet_auto && !env_off {
+        if config.vnet_auto && !env_off && parse_vnet_cli().is_none() {
             let st = state.clone();
             let name = {
                 let n = config.vnet_name.trim();
