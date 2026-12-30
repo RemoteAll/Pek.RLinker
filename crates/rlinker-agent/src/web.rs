@@ -400,6 +400,8 @@ pub struct VnetState {
     /// 第 194 步：ping 不通时本端自修复（重写防火墙规则）的上次时间（毫秒）与累计次数
     pub last_fw_repair_ms: u64,
     pub fw_repair_count: u32,
+    /// 第 196 步：检测到「同组两台机器同一个虚拟 IP」时本端迁走（重新申请空闲 IP）的上次时间（毫秒）
+    pub last_dup_fix_ms: u64,
     /// C# `TuntapInfo.Switch` 的位（`SWITCH_AUTO_CONNECT = 8`，默认 0 = 不开自动连接）
     pub tuntap_switch: i32,
     /// 最近收到的 IP 包记录（诊断用，最多 256 条）
@@ -433,6 +435,7 @@ impl Default for VnetState {
             conflicts: Vec::new(),
             last_fw_repair_ms: 0,
             fw_repair_count: 0,
+            last_dup_fix_ms: 0,
             tuntap_switch: 0,
             rx: Vec::new(),
             device: None,
@@ -553,6 +556,19 @@ pub async fn auto_lease_ip(
     let Some(got) = t.signal.lease_ip(&req).await else {
         return Err("LeaseIP 无响应（信令超时）".to_string());
     };
+    Ok(apply_leased_ip(state, reason, &got, req.prefix_length).await)
+}
+
+/// 第 196 步：把一次 `LeaseIP` 的结果落到本机（从 `auto_lease_ip` 抽出，供「重复 IP 自愈」复用）：
+/// 写 `vn.{my_vip,my_prefix,lease_info}` → 持久化到 `rlinker-agent.config.json` →
+/// 运行中的虚拟网卡改地址 + 同步路由 + 重写防火墙规则 + 重算网段冲突。
+async fn apply_leased_ip(
+    state: &Arc<AppState>,
+    reason: &str,
+    got: &rlinker_core::tuntap_signal::LeaseInfo,
+    fallback_prefix: u8,
+) -> Option<(Ipv4Addr, u8)> {
+    let my_id = state.config.lock().unwrap().machine_id.clone();
     let ip_bytes = match got.ip {
         Some(b) if b != [0, 0, 0, 0] => b,
         _ => {
@@ -560,14 +576,14 @@ pub async fn auto_lease_ip(
                 "自动租约（{reason}）：服务端返回 IP=0.0.0.0（分组网段 {:?}），本次拿不到地址",
                 got.ip
             );
-            return Ok(None);
+            return None;
         }
     };
     let v4 = Ipv4Addr::new(ip_bytes[0], ip_bytes[1], ip_bytes[2], ip_bytes[3]);
     let prefix = if (16..32).contains(&got.prefix_length) {
         got.prefix_length
     } else {
-        req.prefix_length
+        fallback_prefix
     };
     let changed = {
         let mut vn = state.vnet.lock().unwrap();
@@ -624,7 +640,94 @@ pub async fn auto_lease_ip(
     } else {
         log::debug!("自动租约（{reason}）：本机虚拟 IP 未变（{v4}/{prefix}）");
     }
-    Ok(Some((v4, prefix)))
+    Some((v4, prefix))
+}
+
+/// 第 196 步：本机虚拟 IP 与同组对端**重复**时返回那个对端机 ID。
+/// 平局规则：只有 `my_id` 字典序较大的一侧负责迁走（避免两台同时换 IP）。
+/// `peer_infos` 是 decenter 同步来的对端 `TuntapInfo`（里面有它们上报的虚拟 IP）。
+pub fn duplicate_vip_peer(
+    peer_infos: &HashMap<String, rlinker_core::tuntap_signal::TuntapInfo>,
+    my_id: &str,
+    my_vip: Option<IpAddr>,
+) -> Option<String> {
+    let Some(IpAddr::V4(me)) = my_vip else {
+        return None;
+    };
+    for (key, info) in peer_infos {
+        let pid = if info.machine_id.is_empty() {
+            key.as_str()
+        } else {
+            info.machine_id.as_str()
+        };
+        if pid == my_id {
+            continue;
+        }
+        let Some([a, b, c, d]) = info.ip else { continue };
+        if Ipv4Addr::new(a, b, c, d) == me && my_id > pid {
+            return Some(pid.to_string());
+        }
+    }
+    None
+}
+
+/// 第 196 步：在 `network/prefix` 里挑一个**没被任何已知端占用**的虚拟 IP（从 `network+2` 起，跳过网关 `.1`
+/// 与广播地址）；`used` 传本机 + 对端当前的虚拟 IP。找不到 → `None`。
+pub fn pick_free_vip(network: Ipv4Addr, prefix: u8, used: &[Ipv4Addr]) -> Option<Ipv4Addr> {
+    let prefix = prefix.min(32);
+    if prefix < 16 || prefix >= 32 {
+        return None;
+    }
+    let mask: u32 = u32::MAX << (32 - prefix);
+    let net = u32::from(network) & mask;
+    let bcast = net | !mask;
+    let first = net.saturating_add(2);
+    let last = bcast.saturating_sub(1);
+    for v in first..=last {
+        let ip = Ipv4Addr::from(v);
+        if !used.contains(&ip) {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+/// 第 196 步：**重复 IP 自愈** —— 重新申请一个本网段里没人用的 IP 并应用（= C# `RefreshIP` 的
+/// 「重新 LeaseIP + 应用」，只是请求的 IP 换成挑好的空闲 IP）。
+pub async fn fix_duplicate_vip(state: &Arc<AppState>) -> Result<Option<(Ipv4Addr, u8)>, String> {
+    let Some(t) = state.get_transfer() else {
+        return Err("尚未连接信令".to_string());
+    };
+    let (vip, prefix, used, mut req) = {
+        let vn = state.vnet.lock().unwrap();
+        let Some(IpAddr::V4(me)) = vn.my_vip else {
+            return Err("本机还没有虚拟 IP".to_string());
+        };
+        let mut used: Vec<Ipv4Addr> = vec![me];
+        for i in vn.peer_infos.values() {
+            if let Some([a, b, c, d]) = i.ip {
+                let ip = Ipv4Addr::new(a, b, c, d);
+                if !ip.is_unspecified() && !used.contains(&ip) {
+                    used.push(ip);
+                }
+            }
+        }
+        let req = vn.lease_info.clone().unwrap_or_default();
+        (me, vn.my_prefix, used, req)
+    };
+    let Some(candidate) = pick_free_vip(vip, prefix, &used) else {
+        return Err(format!("网段 {vip}/{prefix} 里没有空闲 IP 了"));
+    };
+    req.ip = Some(candidate.octets());
+    req.prefix_length = prefix;
+    let Some(got) = t.signal.lease_ip(&req).await else {
+        return Err("LeaseIP 无响应（信令超时）".to_string());
+    };
+    log::info!(
+        "重复 IP 自愈：申请空闲地址 {candidate}/{prefix} → 服务端回 {:?}",
+        got.ip
+    );
+    Ok(apply_leased_ip(state, "重复 IP", &got, prefix).await)
 }
 
 /// JSON → `LeaseInfo`（租约管理入口用）。
@@ -790,6 +893,40 @@ pub async fn ping_peers(state: &Arc<AppState>, my_id: &str) -> usize {
                 "Ping：{failed_with_tunnel} 个对端 ICMP 不通但隧道在 → 本端自动重写防火墙规则（第 {do_repair} 次；若仍不通请看 /api/vnet 的 conflicts 是否有网段冲突）"
             );
             firewall_write_vnet(state).await;
+        }
+    }
+    // —— 第 196 步：重复虚拟 IP 自愈（同组两台机器同一个 IP → machine_id 大的一侧迁走）——
+    let dup_peer = {
+        let vn = state.vnet.lock().unwrap();
+        duplicate_vip_peer(&vn.peer_infos, my_id, vn.my_vip)
+    };
+    if let Some(peer) = dup_peer {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let do_fix = {
+            let mut vn = state.vnet.lock().unwrap();
+            if now_ms.saturating_sub(vn.last_dup_fix_ms) >= 60_000 {
+                vn.last_dup_fix_ms = now_ms;
+                true
+            } else {
+                false
+            }
+        };
+        if do_fix {
+            let my_vip_str = {
+                let vn = state.vnet.lock().unwrap();
+                vn.my_vip.map(|i| i.to_string()).unwrap_or_default()
+            };
+            log::warn!(
+                "虚拟 IP 重复：本机与对端 {peer} 都是 {my_vip_str} → 本机 machine_id 较大，重新申请一个空闲虚拟 IP"
+            );
+            match fix_duplicate_vip(state).await {
+                Ok(Some((v4, p))) => log::info!("虚拟 IP 重复自愈：{v4}/{p}"),
+                Ok(None) => log::warn!("虚拟 IP 重复自愈：没拿到新地址"),
+                Err(e) => log::warn!("虚拟 IP 重复自愈失败：{e}"),
+            }
         }
     }
     n
@@ -5741,7 +5878,33 @@ where
             return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
         };
         let ok = t.signal.lease_add_network(&info).await;
-        let resp = serde_json::json!({"ok": ok});
+        // 第 196 步（对齐 C# `TuntapApiController.AddNetwork`）：
+        //   `leaseClientTreansfer.AddNetwork(info)` → `leaseClientTreansfer.LeaseChange()`（2212 → 服务端广播 2211
+        //   给同组其它端 → 它们 `RefreshIP()`）→ 自己 `tuntapConfigTransfer.RefreshIP()`（重新取网段 + LeaseIP + 应用）。
+        // 之前只发了 2208 → 本机与同组其它端都不会重新申请 IP → 「改成 19 保存刷新还是 18」。
+        // `LeaseAddNetwork` 是 SendOnly 无回执：等 `GetNetwork` 返回刚提交的网段再往下走（最多 ~1.2s）
+        let want_ip = info.ip.unwrap_or([0, 0, 0, 0]);
+        let want_pl = info.prefix_length;
+        for _ in 0..10 {
+            match t.signal.lease_get_network().await {
+                Some(n) if n.ip.unwrap_or([0, 0, 0, 0]) == want_ip && n.prefix_length == want_pl => break,
+                _ => tokio::time::sleep(Duration::from_millis(120)).await,
+            }
+        }
+        let change_sent = t.signal.lease_change().await;
+        let new_vip = match auto_lease_ip(&state, "改网段").await {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("改网段：本机重新申请虚拟 IP 失败：{e}");
+                None
+            }
+        };
+        let resp = serde_json::json!({
+            "ok": ok,
+            "lease_change_sent": change_sent,
+            "vip": new_vip.map(|(v4, _)| v4.to_string()),
+            "prefix": new_vip.map(|(_, p)| p),
+        });
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
     if method == "GET" && path == "/api/lease/network" {
@@ -12885,6 +13048,62 @@ mod tests {
         let js = include_str!("../web/app.js");
         assert!(js.contains("vn.conflicts"), "面板要显示网段冲突提示");
         assert!(js.contains("⚠ 网段冲突"));
+        // 第 196 步：改网段要重新申请 IP（C# AddNetwork → LeaseChange → RefreshIP）+ 重复 VIP 自愈
+        assert!(src.contains("let change_sent = t.signal.lease_change().await;"));
+        assert!(src.contains("auto_lease_ip(&state, \"改网段\")"));
+        assert!(src.contains("pub fn duplicate_vip_peer"));
+        assert!(src.contains("pub fn pick_free_vip"));
+        assert!(src.contains("pub async fn fix_duplicate_vip"));
+        assert!(js.contains("本机新虚拟 IP "));
+    }
+
+    /// 第 196 步：重复虚拟 IP 检测（平局规则：machine_id 大的一侧迁走）+ 挑空闲 IP。
+    #[test]
+    fn duplicate_vip_peer_and_pick_free_vip_match_rules() {
+        use rlinker_core::tuntap_signal::TuntapInfo;
+        let mk = |id: &str, ip: [u8; 4]| {
+            let mut i = TuntapInfo::default();
+            i.machine_id = id.to_string();
+            i.ip = Some(ip);
+            i
+        };
+        let mut infos: HashMap<String, TuntapInfo> = HashMap::new();
+        infos.insert("B".to_string(), mk("B", [10, 18, 18, 2]));
+        infos.insert("C".to_string(), mk("C", [10, 18, 18, 4]));
+        // A（小于 B）与 B 同 IP → A 不迁（让 B 迁）
+        assert_eq!(
+            duplicate_vip_peer(&infos, "A", Some(IpAddr::V4(Ipv4Addr::new(10, 18, 18, 2)))),
+            None
+        );
+        // D（大于 B）与 B 同 IP → D 迁
+        assert_eq!(
+            duplicate_vip_peer(&infos, "D", Some(IpAddr::V4(Ipv4Addr::new(10, 18, 18, 2)))),
+            Some("B".to_string())
+        );
+        // 不重复 → None；无 VIP → None
+        assert_eq!(
+            duplicate_vip_peer(&infos, "D", Some(IpAddr::V4(Ipv4Addr::new(10, 18, 18, 9)))),
+            None
+        );
+        assert_eq!(duplicate_vip_peer(&infos, "D", None), None);
+        // 挑空闲 IP：.2/.3 被占 → .4（.1 网关跳过）
+        let used = vec![
+            Ipv4Addr::new(10, 18, 18, 2),
+            Ipv4Addr::new(10, 18, 18, 3),
+        ];
+        assert_eq!(
+            pick_free_vip(Ipv4Addr::new(10, 18, 18, 1), 24, &used),
+            Some(Ipv4Addr::new(10, 18, 18, 4))
+        );
+        // /30：只有 .2 一个可用 → 被占后 None
+        assert_eq!(
+            pick_free_vip(Ipv4Addr::new(10, 18, 19, 1), 30, &[]),
+            Some(Ipv4Addr::new(10, 18, 19, 2))
+        );
+        assert_eq!(
+            pick_free_vip(Ipv4Addr::new(10, 18, 19, 1), 30, &[Ipv4Addr::new(10, 18, 19, 2)]),
+            None
+        );
     }
 
     /// 第 175 步：面板「系统」页（更新 / 权限 / 动作参数）接线 + `GET /api/access/values` 载荷。

@@ -252,12 +252,16 @@ impl LeaseServer {
             out.ip = Some(to_ip(existing).octets());
             return out;
         }
-        // 0.0.0.0 → 动态分配；否则先试静态分配，失败（返回 1）再动态
+        // 0.0.0.0 → 动态分配；否则先试静态分配，失败（不在范围/落在子网 = 1；**已被别人占用 = 0**）再动态
         let mut new_ip_value = if in_ip == 0 {
             Self::dynamic_ip(user_id, cache, now, ip_days)
         } else {
             let s = Self::static_ip(user_id, in_ip, cache, ip_days, now);
-            if s == 1 {
+            // 第 196 步（**故意偏离 C#**）：C# 在「请求的静态 IP 已被其它端占用」时 `StaticIp` 返回 0，
+            // 不进动态分配，而是在 `newIPValue <= 1` 里把**那个被占用的 IP 原样回给请求方** ——
+            // 现场就是这样多台机器都拿到了同一个虚拟 IP（同 config 部署 / 租约表丢失后再次申请）。
+            // 这里改成和「不在范围 / 落在子网」一样：回退动态分配（第一台空闲 IP）。
+            if s <= 1 {
                 Self::dynamic_ip(user_id, cache, now, ip_days)
             } else {
                 s
@@ -284,6 +288,17 @@ impl LeaseServer {
     fn exists_ip(user_id: &str, ip: u32, cache: &mut LeaseCacheInfo, now: i64) -> u32 {
         if let Some(idx) = cache.users.iter().position(|c| c.id == user_id) {
             let self_ip = cache.users[idx].ip;
+            // 第 196 步：我的记录与**别的用户重复**（历史遗留的重复 IP / 同 config 部署）→ 丢掉我的记录，
+            // 走下面的重新分配（C# 没有这一段，C# 会把重复的 IP 一直原样回给你，永远不会自愈）。
+            let dup = cache
+                .users
+                .iter()
+                .enumerate()
+                .any(|(i, c)| i != idx && c.id != user_id && c.ip == self_ip);
+            if dup {
+                cache.users.remove(idx);
+                return 0;
+            }
             let valid = ip == self_ip && cache.in_range(ip) && !cache.in_sub(ip);
             if valid || ip == 0 {
                 let u = &mut cache.users[idx];
@@ -459,19 +474,41 @@ mod tests {
         // 静态申请到子网里的地址 → 失败，改动态（10.10.0.2）
         let a = s.lease_ip("u1", "g", &network_info("10.10.0.130", 24), 1000);
         assert_eq!(a.ip, Some([10, 10, 0, 2]));
-        // 静态申请一个别人占着的地址：C# `StaticIp` 的 `InLease` 命中 → 返回 0（**不是** 1，所以不回退到动态），
-        // 然后 `newIPValue <= 1` 只把网络号修一下原样回给请求方（C# 原样行为）
+        // 静态申请一个别人占着的地址：第 196 步起**回退动态分配**（C# 原样是把 .2 原样回给请求方 → 重复 IP）
         let b = s.lease_ip("u2", "g", &network_info("10.10.0.2", 24), 1000);
-        assert_eq!(b.ip, Some([10, 10, 0, 2]));
-        // 动态到 10.10.0.3（u1 占了 .2，u2 没入表）；之后再往后的地址不会进子网段（128/25）
+        assert_eq!(b.ip, Some([10, 10, 0, 3]));
+        // 动态到 10.10.0.4（u1 占了 .2、u2 占了 .3）；之后再往后的地址不会进子网段（128/25）
         let c = s.lease_ip("u3", "g", &network_info("0.0.0.0", 24), 1000);
-        assert_eq!(c.ip, Some([10, 10, 0, 3]));
+        assert_eq!(c.ip, Some([10, 10, 0, 4]));
         // 子网里选子网申请 → 用子网缓存，前缀变成 25
         let mut sub_req = network_info("0.0.0.0", 24);
         sub_req.sub_name = "sub1".to_string();
         let d = s.lease_ip("u4", "g", &sub_req, 1000);
         assert_eq!(d.prefix_length, 25);
         assert_eq!(d.ip, Some([10, 10, 0, 130]));
+    }
+
+    /// 第 196 步：**重复 IP 自愈** —— 历史遗留的「两个用户同 IP」记录，任一方再申请时丢掉自己的重复记录并
+    /// 重新动态分配（现场：多台机器同一个虚拟 IP；C# 会一直把重复 IP 原样回给你）。
+    #[test]
+    fn legacy_duplicate_vip_self_heals_on_next_lease() {
+        let mut s = LeaseServer::new();
+        s.add_network("g", &network_info("10.10.0.1", 24), 1000);
+        let a = s.lease_ip("u1", "g", &network_info("10.10.0.2", 24), 1000);
+        assert_eq!(a.ip, Some([10, 10, 0, 2]));
+        // 手工造一条「历史遗留」的重复记录：u3 也是 10.10.0.2（模拟升级前 C# 行为留下的脏数据）
+        s.caches.get_mut("g").unwrap().users.push(LeaseCacheUserInfo {
+            id: "u3".to_string(),
+            ip: v("10.10.0.2"),
+            last_time: 1000,
+        });
+        // u3 再申请（带着自己的重复 IP）→ 丢掉自己的重复记录 → .2 被 u1 占着 → 回退动态 → 拿到 .3
+        let b = s.lease_ip("u3", "g", &network_info("10.10.0.2", 24), 1001);
+        assert_eq!(b.ip, Some([10, 10, 0, 3]));
+        // 表里不再有重复：u1=.2、u3=.3
+        let users = &s.caches["g"].users;
+        assert_eq!(users.iter().filter(|u| u.ip == v("10.10.0.2")).count(), 1);
+        assert!(users.iter().any(|u| u.id == "u3" && u.ip == v("10.10.0.3")));
     }
 
     #[test]

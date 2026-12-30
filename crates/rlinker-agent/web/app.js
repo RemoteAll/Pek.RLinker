@@ -915,7 +915,13 @@ async function submitNetDialog() {
   if (!c) { toast('网络前缀或掩码非法（掩码 16~31）', 'error'); return; }
   const body = { ip: u32ToIp4(c.gw), prefix: c.prefix, name: ($('net-name').value || '').trim() };
   const j = await api('/api/lease/network', { method: 'POST', body: JSON.stringify(body) });
-  if (j && j.ok) { toast('本组网络已提交（网关 ' + body.ip + '/' + c.prefix + '）', 'success'); closeNetDialog(); }
+  if (j && j.ok) {
+    // 第 196 步：改网段后服务端会重申请书 + 广播同组其它端重新申请 → 把新 VIP 一起提示并立即刷新
+    const nv = j.vip ? ('，本机新虚拟 IP ' + j.vip + (j.prefix ? '/' + j.prefix : '')) : '';
+    toast('本组网络已提交（网关 ' + body.ip + '/' + c.prefix + nv + '）', 'success');
+    closeNetDialog();
+    loadStatus();
+  }
   else { toast('提交失败：' + ((j && j.error) || '未知原因'), 'error'); }
 }
 function closeDevice() {
