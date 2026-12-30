@@ -357,3 +357,12 @@ C# 全仓实测：**53 处 `HasAccess(AccessValue.X)` + 22 处 `[Access(AccessVa
   1. `SignIn.SetGroups` / `SignIn.SetServers`——C# 只写 `signInClientStore.Groups/Servers`（不重登）；我们是 `/api/config` 覆盖等价能力，但**端点名不同**；
   2. `Tunnel.Operating`——`tunnelTransfer.Operating` + `OperatingVersion` 增量拉取（面板打洞进度）；
   3. `Wakeup.ComNames`——C# 列串口/HID 名给面板选；我们 `agent::wakeup::com_names()` 已有，但没暴露 HTTP。
+
+### 第 192 步：上面 4 条「待补」已补掉（机械对账重跑）
+- 补齐：POST /api/signin/setgroups（[Access(Group)]，空数组不改，生效组 = 第 0 个，只落盘不重登）、POST /api/signin/setservers（[Access(Config)]，回 	rue）、
+  POST /api/tunnel/operating（Operating + OperatingVersion 增量：rt OperatingTable/operating_key/OperatingGuard，在 connect_channel/connect_p2p_with_configure/on_begin 打点）、
+  POST /api/wakeup/comnames 与 /api/wakeup/hidids（裸机 ID 正文；自己 → 本机枚举，否则 3410/3412 转发；equest_target_is_self 认裸文本）。
+- python tools\audit-parity.py 重跑：**B 类未同名 34 → 29**；剩下 29 条逐条核过全是命名差异/等价路径（WhiteList.*=/api/wlist/*、Tunnel.Get*=/api/tunnel/{mapping,mappinglocal,transports,network}、
+  Updater.Get*=/api/updater/*、Tuntap.GetId=/api/tuntap/id、Tuntap.SubscribeForwardTest=/api/tuntap/forwardtest、Tuntap.Calc*/AddNetwork/GetNetwork=/api/lease/network+面板算法、
+  Logger.Get/SetConfig=/api/logger/config、Mesh.GetNodes/DelNodes=/api/mesh/{nodes,del}、Reverse.*=/api/reverse/*、Channel.Get/Remove=/api/status+/api/tunnel/remove）；
+  **A 类缺 0、C 类全有**。

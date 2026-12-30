@@ -6647,6 +6647,121 @@ where
         t.signal.signin_delete(&machine_id).await;
         return respond_json(&mut stream, 200, r#"{"ok":true}"#).await;
     }
+    if method == "POST" && path == "/api/signin/setgroups" {
+        // 第 192 步：C# `SignInApiController.SetGroups`（`[Access(Group)]`）：
+        // body = `SignInClientGroupInfo[]`（`[{Name,Id,Password}]`，也容忍单个对象）；
+        // C# `SetGroups(null/空数组)` → 直接 return（不改配置）；否则整份换掉 → 生效组 = 第 0 个（C# `Group => Groups[0]`）；
+        // C# 只 `config.Data.Update()`（落盘），**不** ReSignIn（源码里那一行是注释掉的）。
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let first = match &v {
+            serde_json::Value::Array(a) => a.first().cloned(),
+            serde_json::Value::Object(_) => Some(v.clone()),
+            _ => None,
+        };
+        let Some(first) = first else {
+            // C#：空数组 → 什么都不做（返回 void）
+            return respond_json(&mut stream, 200, r#"{"ok":true,"changed":false}"#).await;
+        };
+        let id = first
+            .get("Id")
+            .or_else(|| first.get("id"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let pwd = first
+            .get("Password")
+            .or_else(|| first.get("password"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        {
+            let mut c = state.config.lock().unwrap();
+            c.group_id = id;
+            c.group_password = pwd;
+        }
+        let saved = save_agent_config(&state.config.lock().unwrap().clone());
+        let resp = match saved {
+            Ok(_) => serde_json::json!({"ok": true, "changed": true}),
+            Err(e) => serde_json::json!({"ok": false, "error": e}),
+        };
+        return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/signin/setservers" {
+        // 第 192 步：C# `SignInApiController.SetServers`（`[Access(Config)]`，返回 bool）：
+        // body = `SignInClientServerInfo`（`Name/Host/Host1/Hosts/UserId/SuperKey/SuperPassword`）；
+        // C# `SetServer(server)` → `Servers = [server]` + `Update()`（不 ReSignIn）。
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let v: serde_json::Value = match serde_json::from_str(body.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                return respond_json(
+                    &mut stream,
+                    400,
+                    &format!(r#"{{"ok":false,"error":"bad json: {e}"}}"#),
+                )
+                .await
+            }
+        };
+        let s = |k: &str| -> String {
+            v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+        };
+        let srv = AgentServerCfg {
+            name: s("Name"),
+            host: s("Host"),
+            host1: s("Host1"),
+            hosts: v
+                .get("Hosts")
+                .and_then(|x| x.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            user_id: s("UserId"),
+            super_key: s("SuperKey"),
+            super_password: s("SuperPassword"),
+        };
+        {
+            let mut c = state.config.lock().unwrap();
+            // 扁平字段跟着改（我们的配置文件是扁平的，`Servers[0]` 与它双向同步）
+            c.server_host = srv.host.clone();
+            c.server_host1 = srv.host1.clone();
+            c.server_hosts = srv.hosts.clone();
+            c.userid = srv.user_id.clone();
+            c.super_key = srv.super_key.clone();
+            c.super_password = srv.super_password.clone();
+            c.servers = vec![srv];
+        }
+        // ★ 先取快照再 match：否则 `state.config.lock()` 的临时 guard 会活到整个 match 结束、
+        //   跨 `.await` → future 不是 Send（编译报 `future cannot be sent between threads safely`）
+        let saved = {
+            let cfg = state.config.lock().unwrap().clone();
+            save_agent_config(&cfg)
+        };
+        match saved {
+            Ok(_) => return respond_json(&mut stream, 200, "true").await,
+            Err(e) => {
+                let body = serde_json::json!({"ok": false, "error": e}).to_string();
+                return respond_json(&mut stream, 200, &body).await;
+            }
+        }
+    }
     if method == "POST" && path == "/api/signin/setorder" {
         // C# `SignInApiController.SetOrder`（`10 SetOrder`，SendOnly）：body `["B","A"]` 或 `{"ids":[...]}`
         if !authorized(&headers, query, &state.token) {
@@ -7807,6 +7922,26 @@ where
         };
         let resp = serde_json::json!({"ok": true, "list": ips});
         return respond_json(&mut stream, 200, &resp.to_string()).await;
+    }
+    if method == "POST" && path == "/api/tunnel/operating" {
+        // 第 192 步：C# `TunnelApiController.Operating`（无 `[Access]`，只过全局 Web+Api）。
+        // `param.Content` 是上次拿到的 `HashCode`（纯数字文本；也兼容 JSON 数字）：
+        // 版本相等 → 只回 `HashCode`；不等 → 回 `{List, HashCode}`。
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let hash: u64 = body.trim().trim_matches('"').parse().unwrap_or(0);
+        let (list, version) = match state.get_transfer() {
+            Some(t) => t.operating.snapshot(),
+            None => (std::collections::HashMap::new(), 0u64),
+        };
+        // C# `OperatingVersion.Eq(hashCode, out version)`：相等 → `List` 保持 null（C# 序列化会把 null 属性写出来）
+        let resp = if hash == version {
+            serde_json::json!({ "List": serde_json::Value::Null, "HashCode": version }).to_string()
+        } else {
+            serde_json::json!({ "List": list, "HashCode": version }).to_string()
+        };
+        return respond_json(&mut stream, 200, &resp).await;
     }
 
     // ---- /api/sync/*（C# `SyncApiController`：`SyncTreansfer.GetNames/Sync`）----
@@ -9280,6 +9415,41 @@ where
         let resp = serde_json::json!({"ok": ok});
         return respond_json(&mut stream, 200, &resp.to_string()).await;
     }
+    if method == "POST" && path == "/api/wakeup/comnames" {
+        // 第 192 步：C# `WakeupApiController.ComNames`——`param.Content` 是**机 ID 原文**（不是 JSON 对象）：
+        // 自己/空 → `wakeupTransfer.ComNames()`；否则 `ComsForward`(3410) → 对端 3409 回 `List<string>`。
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let target = body.trim().trim_matches('"').to_string();
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let list: Vec<String> = if target.is_empty() || target == my_id {
+            crate::wakeup::com_names()
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.wakeup_coms_forward(&target).await,
+                None => Vec::new(),
+            }
+        };
+        return respond_json(&mut stream, 200, &serde_json::json!(list).to_string()).await;
+    }
+    if method == "POST" && path == "/api/wakeup/hidids" {
+        // 第 192 步：C# `WakeupApiController.HidIds`——同上（`HidsForward`(3412) → 对端 3411）
+        if !authorized(&headers, query, &state.token) {
+            return respond_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized"}"#).await;
+        }
+        let target = body.trim().trim_matches('"').to_string();
+        let my_id = state.config.lock().unwrap().machine_id.clone();
+        let list: Vec<String> = if target.is_empty() || target == my_id {
+            crate::wakeup::hid_ids()
+        } else {
+            match state.get_transfer() {
+                Some(t) => t.signal.wakeup_hids_forward(&target).await,
+                None => Vec::new(),
+            }
+        };
+        return respond_json(&mut stream, 200, &serde_json::json!(list).to_string()).await;
+    }
 
     respond_json(&mut stream, 404, r#"{"ok":false,"error":"not found"}"#).await
 }
@@ -10032,6 +10202,7 @@ pub fn access_bits_now(state: &AppState) -> rlinker_core::access_signal::BitArra
 
 /// 请求体/查询里的「目标机 ID」（C# 各控制器的 `MachineId`/`Target`/`Id`）。
 /// 空 / 没给 / 等于本机 ID → 视为**自己**（C# 的 `Self` 分档）；否则是「其它设备」（`Other` 分档）。
+/// 第 192 步：`Wakeup.ComNames/HidIds` 的 `param.Content` 是**裸机 ID 文本**（非 JSON），这里也认。
 fn request_target_is_self(state: &AppState, query: &str, body: &str) -> bool {
     let my_id = state.config.lock().unwrap().machine_id.clone();
     let mut target = String::new();
@@ -10046,6 +10217,12 @@ fn request_target_is_self(state: &AppState, query: &str, body: &str) -> bool {
                     break;
                 }
             }
+        }
+    } else {
+        // 裸文本（可能带 JSON 引号）：`param.Content` = 机 ID
+        let s = body.trim().trim_matches('"');
+        if !s.is_empty() && !s.contains(' ') && !s.contains('\n') {
+            target = s.to_string();
         }
     }
     if target.is_empty() {
@@ -10121,8 +10298,9 @@ fn access_check(
             av::FORWARD_OTHER,
             "ForwardOther",
         )),
-        // `WakeupApiController.cs:41/44/69/72/92/96/166/171`
-        "/api/wakeup/list" | "/api/wakeup/add" | "/api/wakeup/remove" | "/api/wakeup/send" => {
+        // `WakeupApiController.cs:41/44/69/72/92/96/166/171`（含第 192 步的 ComNames/HidIds）
+        "/api/wakeup/list" | "/api/wakeup/add" | "/api/wakeup/remove" | "/api/wakeup/send"
+        | "/api/wakeup/comnames" | "/api/wakeup/hidids" => {
             need.push(pick(
                 av::WAKEUP_SELF,
                 "WakeupSelf",
@@ -10156,6 +10334,9 @@ fn access_check(
         "/api/signin/setname" => need.push((av::RENAME_SELF, "RenameSelf")),
         // `SignInApiController.cs:112`（Del `[Access(Config)]`）
         "/api/signin/delete" => need.push((av::CONFIG, "Config")),
+        // 第 192 步：`SignInApiController.SetGroups`（`:82` `[Access(Group)]`）/ `SetServers`（`:90` `[Access(Config)]`）
+        "/api/signin/setgroups" => need.push((av::GROUP, "Group")),
+        "/api/signin/setservers" => need.push((av::CONFIG, "Config")),
         // `SignInApiController.cs:93`（SetServers `[Access(Config)]`）；分组段见 `:37/41/81`（`Group`）
         "/api/config" if method == "POST" => {
             need.push((av::CONFIG, "Config"));
@@ -12606,5 +12787,43 @@ mod tests {
         assert!(counter_force_of(&g2), "同名 key 仍只算 1 项");
         g2.count_dic.insert("forward".to_string(), Default::default());
         assert!(!counter_force_of(&g2), "不同 key 共 2 项 → 增量");
+    }
+
+    /// 第 192 步：机械对账（`tools\audit-parity.py`）里 4 条「真缺」的 C# 端点补齐 ——
+    /// `SignIn.SetGroups` / `SignIn.SetServers` / `Tunnel.Operating` / `Wakeup.ComNames`（+ `Wakeup.HidIds`），
+    /// 且都挂了 C# 对应的 `[Access(...)]` 权限位。
+    #[test]
+    fn parity_gap_endpoints_from_audit_are_wired() {
+        let src = include_str!("web.rs");
+        for ep in [
+            "/api/signin/setgroups",
+            "/api/signin/setservers",
+            "/api/tunnel/operating",
+            "/api/wakeup/comnames",
+            "/api/wakeup/hidids",
+        ] {
+            assert!(
+                src.contains(&format!("path == \"{ep}\"")),
+                "缺端点 {ep}（第 192 步机械对账补的）"
+            );
+        }
+        // 权限位：SetGroups `[Access(Group)]`、SetServers `[Access(Config)]`、ComNames/HidIds → Wakeup 位
+        assert!(
+            src.contains("\"/api/signin/setgroups\" => need.push((av::GROUP"),
+            "SetGroups 要挂 Group 权限位"
+        );
+        assert!(
+            src.contains("\"/api/signin/setservers\" => need.push((av::CONFIG"),
+            "SetServers 要挂 Config 权限位"
+        );
+        assert!(
+            src.contains("\"/api/wakeup/comnames\" | \"/api/wakeup/hidids\" =>"),
+            "ComNames/HidIds 要挂 Wakeup 位"
+        );
+        // C# `WakeupApiController.ComNames` 的 `param.Content` 是裸机 ID 文本 → 门控要认裸文本目标
+        assert!(
+            src.contains("param.Content` = 机 ID"),
+            "request_target_is_self 要认裸机 ID 文本"
+        );
     }
 }

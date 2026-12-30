@@ -168,6 +168,7 @@ cargo test -p rlinker-rt             # 运行时单测（当前 35 个）
 cargo check --workspace              # 工作区编译
 cargo build --workspace --bins       # 出信令服务端 / agent 二进制
 .\tools\regression.ps1               # 一键回归（tests + check + Zig 对齐，退出码 0/1）
+python tools\audit-parity.py         # C#(E:\GitHub\linker) ↔ Rust 机械对账（消息 id / HTTP 动作 / ISync·IDecenter）→ artifacts\parity-audit.md
 .\tools\smoke-package.ps1           # 打包产物开箱验收（dist zip → 无参启动 → 自动组网 P2P → 走中继，SMOKE-PACKAGE-OK）
 .\tools\align-core.ps1               # Rust <-> Zig 对齐向量逐行对比（ALIGN-OK）
 .\tools\smoke.ps1                    # 端到端打洞冒烟（起服务端 + 两 agent）

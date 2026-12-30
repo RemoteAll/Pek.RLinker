@@ -169,6 +169,83 @@ fn wan_port_fields_of(
     )
 }
 
+/// 第 192 步：C# `OperatingMultipleManager`（`linker.libs\OperatingManager.cs`）——
+/// `tunnelTransfer.Operating`（`ConcurrentDictionary<string,bool>`：正在进行中的连接尝试，值恒 `true`）+
+/// `OperatingVersion`（`VersionManager`：每次 `StartOperation`/`StopOperation` 各 +1）。
+/// `TunnelApiController.Operating` 用它们做「变了才回列表」的增量拉取。
+#[derive(Default)]
+pub struct OperatingTable {
+    map: std::sync::Mutex<std::collections::HashMap<String, bool>>,
+    version: std::sync::atomic::AtomicU64,
+}
+
+impl OperatingTable {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// C# `StartOperation(key)`：`DataVersion.Increment()` + `dicOperating.TryAdd(key, true)`。
+    /// 返回 `true` = 本次新建（已在表里 → `false`，C# 同）。
+    pub fn start(&self, key: &str) -> bool {
+        self.version
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut g = self.map.lock().unwrap();
+        if g.contains_key(key) {
+            return false;
+        }
+        g.insert(key.to_string(), true);
+        true
+    }
+
+    /// C# `StopOperation(key)`：`DataVersion.Increment()` + `dicOperating.TryRemove(key)`。
+    pub fn stop(&self, key: &str) {
+        self.version
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.map.lock().unwrap().remove(key);
+    }
+
+    /// C# `Operating` + `OperatingVersion` 快照。
+    pub fn snapshot(&self) -> (std::collections::HashMap<String, bool>, u64) {
+        let g = self.map.lock().unwrap().clone();
+        (
+            g,
+            self.version.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+}
+
+/// C# `TunnelTransfer.BuildKey(remoteMachineId, transactionId, flag)`：
+/// flag 空（或全空白）→ `"{remote}@{txn}"`，否则 `"{remote}@{txn}@{flag}"`。
+pub fn operating_key(remote_machine_id: &str, transaction_id: &str, flag: &str) -> String {
+    if flag.trim().is_empty() {
+        format!("{remote_machine_id}@{transaction_id}")
+    } else {
+        format!("{remote_machine_id}@{transaction_id}@{flag}")
+    }
+}
+
+/// `StartOperation(key)` + `Drop` 时 `StopOperation(key)`（= C# `StartOperationAsync(key, autoStop:true)` 的 try/finally）。
+pub struct OperatingGuard {
+    table: Arc<OperatingTable>,
+    key: String,
+}
+
+impl OperatingGuard {
+    pub fn new(table: Arc<OperatingTable>, key: &str) -> Self {
+        table.start(key);
+        Self {
+            table,
+            key: key.to_string(),
+        }
+    }
+}
+
+impl Drop for OperatingGuard {
+    fn drop(&mut self) {
+        self.table.stop(&self.key);
+    }
+}
+
 /// 打洞编排器。
 #[derive(Clone)]
 pub struct Transfer {
@@ -193,6 +270,8 @@ pub struct Transfer {
     pub udp_port_map: Arc<UdpPortMap>,
     /// C# `TransportTcpPortMap`（`Order = 2`）
     pub tcp_port_map: Arc<TcpPortMap>,
+    /// 第 192 步：C# `tunnelTransfer.Operating` + `OperatingVersion`（`/api/tunnel/operating` 的数据源）
+    pub operating: Arc<OperatingTable>,
 }
 
 impl Transfer {
@@ -309,6 +388,7 @@ impl Transfer {
             share: Arc::new(std::sync::Mutex::new(share)),
             udp_port_map,
             tcp_port_map: Arc::new(TcpPortMap::new()),
+            operating: OperatingTable::new(),
         }
     }
 
@@ -671,6 +751,16 @@ impl Transfer {
         transaction_id: &str,
         configure: &[(String, String)],
     ) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
+        // 第 192 步：C# `ConnectAsync` 的 `operating.StartOperationAsync(BuildKey(remote, txn, flag), autoStop:true)`
+        let flag = configure
+            .iter()
+            .find(|(k, _)| k == "flag")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| "default".to_string());
+        let _op = OperatingGuard::new(
+            self.operating.clone(),
+            &operating_key(remote_machine_id, transaction_id, &flag),
+        );
         for name in [UDP_PORTMAP_NAME, TCP_PORTMAP_NAME] {
             for proto in [WanPortProtocolType::UDP, WanPortProtocolType::TCP] {
                 if let Some(r) = self
@@ -739,6 +829,12 @@ impl Transfer {
         remote_machine_id: &str,
         transaction_id: &str,
     ) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
+        // 第 192 步：C# `ConnectAsync` 的 `operating.StartOperationAsync(BuildKey(remote, txn, flag), autoStop:true)`
+        // （默认 configure 无 `flag` → C# 取 "default"）
+        let _op = OperatingGuard::new(
+            self.operating.clone(),
+            &operating_key(remote_machine_id, transaction_id, "default"),
+        );
         if !self.relay_only {
         // 端口映射传输：C# `TransportUdpPortMap`（Order 1）/ `TransportTcpPortMap`（Order 2），
         // 两者 `AllowWanPortProtocolType = Tcp | Udp` → 按协议表顺序 UDP → TCP 各试一次，
@@ -1122,6 +1218,15 @@ impl Transfer {
         &self,
         mut info: TunnelTransportInfo,
     ) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
+        // 第 192 步：C# `OnBegin` 的 `operating.StartOperationAsync(key, autoStop:false, …)`：
+        // key 用**对端（发起方）机 ID**（= C# `Remote.MachineId`；本项目 swap 前 `info.local` 就是对端）
+        let _op = {
+            let flag = info.configure.get("flag").cloned().unwrap_or_default();
+            OperatingGuard::new(
+                self.operating.clone(),
+                &operating_key(&info.local.machine_id, &info.transaction_id, &flag),
+            )
+        };
         // 交换：本端成为 local，对端成为 remote
         std::mem::swap(&mut info.local, &mut info.remote);
         // 中继（C# `TunnelTransportInfo.Configure["relay"]` 存在 → `TransportRelay.OnBegin`）
@@ -1316,5 +1421,43 @@ mod tests {
         };
         let (ips, _, _, _) = wan_port_fields_of(&with_any, Some("10.0.0.1".parse().unwrap()));
         assert_eq!(ips, vec!["10.0.0.1".parse::<IpAddr>().unwrap()]);
+    }
+
+    /// 第 192 步：C# `TunnelTransfer.BuildKey` + `OperatingMultipleManager`（`/api/tunnel/operating` 的数据源）——
+    /// 键格式、Start/Stop 的版本递增、`TryAdd` 语义（已在表里 → `start` 返回 false）、守卫 Drop 自动 stop。
+    #[test]
+    fn operating_table_and_key_match_csharp() {
+        // BuildKey：flag 空/全空白 → `remote@txn`；否则 `remote@txn@flag`
+        assert_eq!(operating_key("B", "tuntap", ""), "B@tuntap");
+        assert_eq!(operating_key("B", "tuntap", "  "), "B@tuntap");
+        assert_eq!(operating_key("B", "tuntap", "mesh"), "B@tuntap@mesh");
+        assert_eq!(operating_key("B", "default", "default"), "B@default@default");
+
+        let t = OperatingTable::new();
+        let (list, v0) = t.snapshot();
+        assert!(list.is_empty());
+        // Start：建 key → true，版本 +1
+        assert!(t.start("B@tuntap@mesh"));
+        let (list, v1) = t.snapshot();
+        assert_eq!(list.get("B@tuntap@mesh"), Some(&true), "值恒 true（C# ConcurrentDictionary<string,bool>）");
+        assert!(v1 > v0, "StartOperation → DataVersion.Increment");
+        // 重复 Start：TryAdd 失败 → false，版本仍 +1（C# 在 TryAdd 之前就 Increment）
+        assert!(!t.start("B@tuntap@mesh"));
+        let (_, v2) = t.snapshot();
+        assert_eq!(v2, v1 + 1);
+        // 作用域守卫：进去就 start，离开（Drop）就 stop
+        {
+            let _g = OperatingGuard::new(t.clone(), "C@default@default");
+            let (list, _) = t.snapshot();
+            assert!(list.contains_key("C@default@default"));
+        }
+        let (list, v3) = t.snapshot();
+        assert!(!list.contains_key("C@default@default"), "Drop → StopOperation");
+        assert!(v3 > v2);
+        // Stop 不存在的 key 也 +1（C# 无条件 Increment）
+        let (_, v4) = t.snapshot();
+        t.stop("no-such-key");
+        let (_, v5) = t.snapshot();
+        assert_eq!(v5, v4 + 1);
     }
 }
