@@ -888,6 +888,12 @@ pub fn ping_targets(
 /// 对端自身拦 ICMP（无管理员 / 版本旧）时本端再重写也没用，之前会每 60s 无限重跑 8 条 `netsh`。
 pub const FW_REPAIR_MAX: u32 = 3;
 
+/// 第 203 步：`ping_peers` 里「隧道在但 ICMP 一直不通」时**重建 tuntap 隧道**的每对端次数上限。
+/// 2026-12-31 现场：对端（机 ID 更小）发起、本机作应答方建出的 `UdpP2PNAT` 是**单向半开**
+/// （`tx=1018962 / rx=0`）→ 它占着 `tuntap_tunnels[对端]`、双方都不会再自动重建 → 一直 ICMP 不通。
+/// 本端防火墙重写到上限仍不通 → 关掉这条隧道并**本端主动发起**重建（60s 间隔、每对端最多 3 次）。
+pub const TUNNEL_REBUILD_MAX: u32 = 3;
+
 /// C# `TuntapPingTransfer.Ping()`：对每个「有虚拟 IP 且 `Status` 含 `Running`」的端（含自己）发一次 ICMP Echo
 /// （500ms 超时），把往返毫秒写进 `VnetState.delays`（不通写 `-1`）。
 ///
@@ -980,6 +986,53 @@ pub async fn ping_peers(state: &Arc<AppState>, my_id: &str) -> usize {
                 "Ping：对端 ICMP 仍不通（{}），本端防火墙已重写 {FW_REPAIR_MAX} 次 → 不再重复；问题多半在**对端**：① 对端 agent 需管理员权限才能写防火墙规则（日志搜「写防火墙规则失败」）；② 对端虚拟网卡没运行；③ 对端客户端版本旧（防火墙放行是 0.1.19+ 才有的）",
                 failed_ids.join(",")
             );
+        }
+        // —— 第 203 步：防火墙重写到上限仍不通 → 隧道本身可能是**单向半开**那条 → 关掉并本端主动重建 ——
+        // 实测（2026-12-31）：对端机 ID 更小 → auto_connect 由对端发起、本机作应答方；
+        // 打洞建出的 UdpP2PNAT `tx=1018962 / rx=0`（只发不收）→ 它占着 `tuntap_tunnels[对端]`，
+        // 双方都以为「隧道在」不再重建 → 一直 ICMP 不通。这里按 60s 节流、每对端最多 `TUNNEL_REBUILD_MAX` 次
+        // 关掉这条隧道，**本端主动** `ensure_channel(对端, "tuntap")`（= `/api/connect` 那条发起方打洞路径）。
+        let fw_exhausted = {
+            let vn = state.vnet.lock().unwrap();
+            vn.fw_repair_count >= FW_REPAIR_MAX
+        };
+        if fw_exhausted {
+            let mut todo: Vec<(String, u32)> = Vec::new();
+            {
+                static REBUILD_AT: std::sync::OnceLock<
+                    Mutex<HashMap<String, (u32, u64)>>,
+                > = std::sync::OnceLock::new();
+                let m = REBUILD_AT.get_or_init(|| Mutex::new(HashMap::new()));
+                let mut g = m.lock().unwrap();
+                for id in &failed_ids {
+                    let (n, last) = g.get(id).copied().unwrap_or((0, 0));
+                    if n >= TUNNEL_REBUILD_MAX || now_ms.saturating_sub(last) < 60_000 {
+                        continue;
+                    }
+                    g.insert(id.clone(), (n + 1, now_ms));
+                    todo.push((id.clone(), n + 1));
+                }
+            }
+            for (peer, n) in todo {
+                let old = state.tuntap_tunnels.lock().unwrap().remove(&peer);
+                state.tuntap.remove_peer(&peer);
+                if let Some(c) = old {
+                    c.close();
+                }
+                log::warn!(
+                    "Ping：对端 {peer} 的 tuntap 隧道在但 ICMP 一直不通（防火墙已重写 {FW_REPAIR_MAX} 次）→ 关掉这条隧道并本端主动重建（第 {n}/{TUNNEL_REBUILD_MAX} 次）"
+                );
+                let st = state.clone();
+                tokio::spawn(async move {
+                    match st
+                        .ensure_channel(&peer, rlinker_rt::transfer::CHANNEL_TUNTAP)
+                        .await
+                    {
+                        Ok(()) => log::info!("Ping：tuntap 隧道已重建（对端 {peer}）"),
+                        Err(e) => log::warn!("Ping：tuntap 隧道重建失败（对端 {peer}）：{e}"),
+                    }
+                });
+            }
         }
     }
     // —— 第 196 步：重复虚拟 IP 自愈（同组两台机器同一个 IP → machine_id 大的一侧迁走）——
@@ -13817,5 +13870,18 @@ mod tests {
             !src.contains("firewall_write(&[])"),
             "启动不得只写 program 规则（会把 localip 规则删掉）"
         );
+    }
+
+    /// 第 203 步：「隧道在但 ICMP 一直不通」的自愈 —— 防火墙重写到上限后**关掉那条隧道并本端主动重建**
+    /// （现场：对端机 ID 更小 → 一直由对端发起、本机作应答方；那条 UdpP2PNAT 单向半开 `tx=1018962 / rx=0`）。
+    #[test]
+    fn half_open_tuntap_tunnel_is_rebuilt_after_firewall_repairs_exhausted() {
+        let src = include_str!("web.rs");
+        assert!(src.contains("pub const TUNNEL_REBUILD_MAX: u32 = 3;"));
+        assert!(src.contains("state.tuntap_tunnels.lock().unwrap().remove(&peer)"));
+        assert!(src.contains("state.tuntap.remove_peer(&peer);"));
+        assert!(src.contains(".ensure_channel(&peer, rlinker_rt::transfer::CHANNEL_TUNTAP)"));
+        assert!(src.contains("关掉这条隧道并本端主动重建"));
+        assert!(src.contains("n >= TUNNEL_REBUILD_MAX || now_ms.saturating_sub(last) < 60_000"));
     }
 }

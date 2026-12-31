@@ -46,13 +46,55 @@ async fn recv_timeout(
     }
 }
 
+/// 第 203 步：`UdpP2PNAT` 打洞 socket 绑定。
+///
+/// 原实现 `net::bind_udp_dual(local_port).ok()?` 有两个坑（2026-12-31 现场实测）：
+/// 1. **应答方**的 `local_port` 是「对端转过来的本机旧 STUN 探测端口」（`WanPortInfo.local`），
+///    那个 socket 早关了，端口可能被系统保留（Windows `os error 10013`）或被别的程序占 →
+///    `bind` 失败 → `?` 直接 `None`（无日志、不换端口、不重试）→ 现场成千上万条「打洞失败(应答方)」；
+/// 2. `bind_udp_dual` 带 `SO_REUSEADDR`：Windows 下同端口再绑一个 socket 会把数据报**抢走**
+///    → 隧道「在」却单向（实测 `tx=1018962 / rx=0`）。
+///
+/// 这里改成：**独占绑定**（不设 `SO_REUSEADDR`）→ 失败顺延 `port+1..=port+8` → 再失败绑随机端口。
+/// 端口空闲时结果与 C# 一致（绑首选端口）。返回 `(socket, 实际端口, 首选端口失败的说明)`。
+fn bind_p2p_udp(prefer: u16) -> Option<(tokio::net::UdpSocket, u16, Option<String>)> {
+    let mut first_err: Option<String> = None;
+    if prefer != 0 {
+        match net::bind_udp_dual_exclusive(prefer) {
+            Ok(s) => return Some((s, prefer, None)),
+            Err(e) => first_err = Some(e.to_string()),
+        }
+        for step in 1..=8u16 {
+            let Some(p) = prefer.checked_add(step) else { break };
+            if let Ok(s) = net::bind_udp_dual_exclusive(p) {
+                return Some((s, p, first_err));
+            }
+        }
+    }
+    match net::bind_udp_dual_exclusive(0) {
+        Ok(s) => {
+            let p = s.local_addr().map(|a| a.port()).unwrap_or(0);
+            Some((s, p, first_err))
+        }
+        Err(e) => {
+            log::error!("UdpP2PNAT 打洞 socket 绑定彻底失败（首选端口 {prefer}）：{e}");
+            None
+        }
+    }
+}
+
 /// UDP 同时打开打洞。
 pub async fn udp_p2p_nat(
     info: &TunnelTransportInfo,
     password: String,
 ) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
     let local_port = info.local.local.port();
-    let sock = net::bind_udp_dual(local_port).ok()?;
+    let (sock, bound_port, bind_warn) = bind_p2p_udp(local_port)?;
+    if let Some(why) = bind_warn {
+        log::warn!(
+            "UdpP2PNAT 打洞绑本地 UDP {local_port} 失败（{why}）→ 改用 {bound_port} 独占绑定（对端按我们发包的源地址回包，不影响打洞）"
+        );
+    }
     let sock = Arc::new(sock);
     tokio::time::sleep(Duration::from_millis(500)).await;
 
@@ -249,5 +291,35 @@ pub(crate) fn udp_mode_of(info: &TunnelTransportInfo) -> UdpMode {
         UdpMode::Kcp
     } else {
         UdpMode::Raw
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 第 203 步：首选端口空闲 → 原样独占绑定（与 C# 一致，无告警）。
+    #[tokio::test]
+    async fn bind_p2p_udp_uses_preferred_port_when_free() {
+        let probe = net::bind_udp_dual_exclusive(0).expect("probe bind");
+        let free = probe.local_addr().unwrap().port();
+        drop(probe);
+        let (sock, port, warn) = bind_p2p_udp(free).expect("bind free port");
+        assert_eq!(port, free);
+        assert!(warn.is_none());
+        assert_eq!(sock.local_addr().unwrap().port(), free);
+    }
+
+    /// 第 203 步：首选端口被占（=应答方拿到的旧 STUN 端口）→ **不抢同一个端口**（Windows 会抢包），
+    /// 顺延到别的空闲端口并带上失败原因（旧实现这里直接 `ok()?` → 整场打洞失败且无日志）。
+    #[tokio::test]
+    async fn bind_p2p_udp_falls_back_when_port_taken() {
+        let holder = net::bind_udp_dual_exclusive(0).expect("holder bind");
+        let taken = holder.local_addr().unwrap().port();
+        let (sock, port, warn) = bind_p2p_udp(taken).expect("fallback bind");
+        assert_ne!(port, taken, "被占端口不能复用（SO_REUSEADDR 会让数据报被抢走）");
+        assert_eq!(sock.local_addr().unwrap().port(), port);
+        assert!(warn.is_some(), "换端口要带首选端口失败原因");
+        drop(holder);
     }
 }
