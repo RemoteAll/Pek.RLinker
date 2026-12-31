@@ -160,6 +160,52 @@ pub fn ipv4_checksum_valid(packet: &[u8]) -> bool {
     checksum(&packet[..ihl]) == 0
 }
 
+/// 第 201 步：若 `packet` 是 **ICMPv4 Echo Request**（IPv4 协议 1、ICMP type 8 code 0），
+/// 返回对应的 **Echo Reply**（源/目的互换、type 改 0、TTL 128、重算 IPv4 头校验和与 ICMP 校验和）。
+///
+/// 用途（agent 在对端侧**用户态直接回包**）：C# 靠 `FireWallHelper` 给虚拟 IP 写 `localip=` 防火墙规则，
+/// 让 Windows 内核替它回 ICMP；规则没写进去（对端没管理员 / 版本旧 / 防火墙被别的策略盖住）时，
+/// 对端 `TuntapPingTransfer` ping 本机超时 → 面板显示「ICMP 不通」。用户态回包不依赖任何系统防火墙。
+pub fn icmp_echo_reply(packet: &[u8]) -> Option<Vec<u8>> {
+    if !is_ipv4(packet) {
+        return None;
+    }
+    let ihl = (packet[0] & 0x0f) as usize * 4;
+    if ihl < IPV4_MIN_HEADER || packet.len() < ihl + 8 {
+        return None;
+    }
+    if packet[9] != 1 {
+        return None; // 不是 ICMP
+    }
+    // 总长度以 IP 头的 total_length 为准（wintun 读出的缓冲可能带尾部填充）
+    let total = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+    let end = if total >= ihl + 8 && total <= packet.len() {
+        total
+    } else {
+        packet.len()
+    };
+    // ICMP type 8 = Echo Request，code 0
+    if packet[ihl] != 8 || packet[ihl + 1] != 0 {
+        return None;
+    }
+    let mut out = packet[..end].to_vec();
+    out[8] = 128; // TTL（Windows 回包同值）
+    out[12..16].copy_from_slice(&packet[16..20]); // src = 原 dst（本机虚拟 IP）
+    out[16..20].copy_from_slice(&packet[12..16]); // dst = 原 src（请求方）
+    // ICMP：type 0（Echo Reply），校验和重算
+    out[ihl] = 0;
+    out[ihl + 2] = 0;
+    out[ihl + 3] = 0;
+    let ic = checksum(&out[ihl..end]);
+    out[ihl + 2..ihl + 4].copy_from_slice(&ic.to_be_bytes());
+    // IPv4 头校验和重算
+    out[10] = 0;
+    out[11] = 0;
+    let csum = checksum(&out[..ihl]);
+    out[10..12].copy_from_slice(&csum.to_be_bytes());
+    Some(out)
+}
+
 /// 递减 IPv4 TTL 并重算头校验和；TTL<=1 或非法包返回 false（应丢弃）。
 pub fn decrement_ttl(packet: &mut [u8]) -> bool {
     if !is_ipv4(packet) {
@@ -276,5 +322,35 @@ mod tests {
         assert_eq!(ipv4_protocol(&icmp), Some(1));
         assert!(ipv4_checksum_valid(&icmp));
         assert_eq!(ipv4_ttl(&icmp), Some(64));
+    }
+
+    /// 第 201 步：ICMP Echo Request → Echo Reply（agent 用户态直接回包，不依赖对端防火墙）。
+    #[test]
+    fn icmp_echo_request_becomes_valid_echo_reply() {
+        // 手工造一个 Echo Request：type=8 code=0 checksum=? id=0x1234 seq=1 + 4 字节载荷
+        let mut icmp = vec![8u8, 0, 0, 0, 0x12, 0x34, 0x00, 0x01, b'p', b'i', b'n', b'g'];
+        let c = checksum(&icmp);
+        icmp[2..4].copy_from_slice(&c.to_be_bytes());
+        let pkt = build_ipv4_proto(
+            Ipv4Addr::new(10, 18, 19, 4),
+            Ipv4Addr::new(10, 18, 19, 2),
+            1,
+            &icmp,
+        );
+        let reply = icmp_echo_reply(&pkt).expect("echo request 应能回 reply");
+        assert_eq!(ipv4_src(&reply), Some(IpAddr::V4(Ipv4Addr::new(10, 18, 19, 2))), "源 = 原目的");
+        assert_eq!(ipv4_dest(&reply), Some(IpAddr::V4(Ipv4Addr::new(10, 18, 19, 4))), "目的 = 原源");
+        assert!(ipv4_checksum_valid(&reply), "IPv4 头校验和必须合法");
+        assert_eq!(ipv4_ttl(&reply), Some(128));
+        let body = ipv4_payload(&reply).expect("载荷");
+        assert_eq!(body[0], 0, "type=0 Echo Reply");
+        assert_eq!(body[1], 0);
+        assert_eq!(checksum(body), 0, "ICMP 校验和必须合法（含校验和字段整体算为 0）");
+        assert_eq!(&body[4..], &[0x12, 0x34, 0x00, 0x01, b'p', b'i', b'n', b'g'], "id/seq/载荷原样带回");
+        // 不是 Echo Request 的包（Echo Reply / 非 ICMP / 太短）→ None
+        assert!(icmp_echo_reply(&reply).is_none(), "reply 不应再被当成 request");
+        let udp = build_ipv4_proto(Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(2, 2, 2, 2), 17, b"x");
+        assert!(icmp_echo_reply(&udp).is_none());
+        assert!(icmp_echo_reply(&[0u8; 4]).is_none());
     }
 }

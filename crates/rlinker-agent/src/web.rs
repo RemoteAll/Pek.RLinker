@@ -884,6 +884,10 @@ pub fn ping_targets(
     }
 }
 
+/// 第 201 步：`ping_peers` 里「对端 ICMP 不通但隧道在」时本端重写防火墙规则的**次数上限**。
+/// 对端自身拦 ICMP（无管理员 / 版本旧）时本端再重写也没用，之前会每 60s 无限重跑 8 条 `netsh`。
+pub const FW_REPAIR_MAX: u32 = 3;
+
 /// C# `TuntapPingTransfer.Ping()`：对每个「有虚拟 IP 且 `Status` 含 `Running`」的端（含自己）发一次 ICMP Echo
 /// （500ms 超时），把往返毫秒写进 `VnetState.delays`（不通写 `-1`）。
 ///
@@ -936,30 +940,46 @@ pub async fn ping_peers(state: &Arc<AppState>, my_id: &str) -> usize {
     // —— 第 194 步：「ICMP 不通」的自处理（本端）——
     // 对端不通但**隧道在** → 说明不是打洞/隧道问题，大概率是本机（或被对方拦）的防火墙规则丢了/没写进去。
     // 本端节流（60s）重写一次防火墙规则（幂等），并把自修复次数暴露在 `/api/vnet` 的 `firewall_repairs`。
-    let failed_with_tunnel = results
+    // 第 201 步：加上限 `FW_REPAIR_MAX`（否则对端自身拦 ICMP 时，本端每 60s 无限重跑 8 条 netsh）。
+    let failed_ids: Vec<String> = results
         .iter()
         .filter(|(id, d)| *d < 0 && id.as_str() != my_id && state.tuntap.has_peer(id.as_str()))
-        .count();
+        .map(|(id, _)| id.clone())
+        .collect();
+    let failed_with_tunnel = failed_ids.len();
     if failed_with_tunnel > 0 {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        let do_repair = {
+        let (do_repair, exhausted) = {
             let mut vn = state.vnet.lock().unwrap();
-            if now_ms.saturating_sub(vn.last_fw_repair_ms) >= 60_000 {
+            if vn.fw_repair_count >= FW_REPAIR_MAX {
+                // 已经重试到上限：只提示一次（之后安静），不再周期性调 netsh
+                let first = vn.fw_repair_count == FW_REPAIR_MAX;
+                if first {
+                    vn.fw_repair_count = vn.fw_repair_count.saturating_add(1);
+                }
+                (0u32, first)
+            } else if now_ms.saturating_sub(vn.last_fw_repair_ms) >= 60_000 {
                 vn.last_fw_repair_ms = now_ms;
                 vn.fw_repair_count = vn.fw_repair_count.saturating_add(1);
-                vn.fw_repair_count
+                (vn.fw_repair_count, false)
             } else {
-                0
+                (0u32, false)
             }
         };
         if do_repair > 0 {
             log::warn!(
-                "Ping：{failed_with_tunnel} 个对端 ICMP 不通但隧道在 → 本端自动重写防火墙规则（第 {do_repair} 次；若仍不通请看 /api/vnet 的 conflicts 是否有网段冲突）"
+                "Ping：{failed_with_tunnel} 个对端 ICMP 不通但隧道在（{}）→ 本端重写防火墙规则（第 {do_repair}/{FW_REPAIR_MAX} 次；若仍不通请看 /api/vnet 的 conflicts 是否有网段冲突）",
+                failed_ids.join(",")
             );
             firewall_write_vnet(state).await;
+        } else if exhausted {
+            log::warn!(
+                "Ping：对端 ICMP 仍不通（{}），本端防火墙已重写 {FW_REPAIR_MAX} 次 → 不再重复；问题多半在**对端**：① 对端 agent 需管理员权限才能写防火墙规则（日志搜「写防火墙规则失败」）；② 对端虚拟网卡没运行；③ 对端客户端版本旧（防火墙放行是 0.1.19+ 才有的）",
+                failed_ids.join(",")
+            );
         }
     }
     // —— 第 196 步：重复虚拟 IP 自愈（同组两台机器同一个 IP → machine_id 大的一侧迁走）——
@@ -2723,6 +2743,20 @@ pub fn firewall_nets_of_state(state: &Arc<AppState>) -> Vec<(Ipv4Addr, u8)> {
     firewall_nets_of(vip, vprefix, &lans)
 }
 
+/// 第 201 步：**启动时**（`VnetState` 还没套配置前）用配置算防火墙放行网段。
+/// C# `Program.cs:18` 只写 `program=` 规则（先删 6 个同名规则）→ 会把上次运行留下的 `localip=` 规则删掉；
+/// 如果随后 `start_vnet_device` 没走到 / 失败 / 网卡未启用，规则就丢了 → 对端 ping 本机「ICMP 不通」。
+/// 这里启动就带上本机虚拟 IP 与 LAN 网段（C# `SetupSuccess` 那次写的内容），不留窗口期。
+pub fn firewall_nets_from_cfg(cfg: &AgentConfig) -> Vec<(Ipv4Addr, u8)> {
+    let vip = cfg
+        .vnet_vip
+        .trim()
+        .parse::<Ipv4Addr>()
+        .ok()
+        .map(IpAddr::V4);
+    firewall_nets_of(vip, cfg.vnet_prefix, &cfg.vnet_lans)
+}
+
 /// 上一函数的纯版本（便于单测）：`vip`/`vprefix` 来自 `VnetState`，`lans` 来自 `AgentConfig.vnet_lans`。
 pub fn firewall_nets_of(
     vip: Option<IpAddr>,
@@ -2861,7 +2895,8 @@ pub async fn set_nat(state: &Arc<AppState>) -> bool {
 /// C# `CommandHelper.PowerShell("Get-NetNat", ...)` 的输出里是否已含 `{network}/{prefix}`。
 /// 8s 超时；执行失败/超时 → 当没有（返回 `false`）。
 async fn netnat_contains(needle: &str) -> bool {
-    let fut = tokio::process::Command::new("powershell")
+    // 第 201 步：不弹控制台窗口（C# `CommandHelper.PowerShell` 也是 `CreateNoWindow = true`）
+    let fut = rlinker_rt::tun::hidden_tokio_command("powershell")
         .args(["-NoProfile", "-Command", "Get-NetNat"])
         .output();
     match tokio::time::timeout(Duration::from_secs(8), fut).await {
@@ -3699,6 +3734,19 @@ impl AppState {
                     (vn.my_vip, vn.device.clone(), resolve_peer(&vn, dst4))
                 };
                 if Some(IpAddr::V4(dst4)) == my_vip || broadcast {
+                    // 第 201 步：**ICMP Echo Request 由本机用户态直接回 Echo Reply** ——
+                    // 不依赖 Windows 防火墙的 `localip=` 放行规则（那需要管理员权限；对端旧版本 / 未提权 /
+                    // 被别的策略盖住时，对端的 `TuntapPingTransfer` ping 本机超时 → 面板「ICMP 不通」）。
+                    // 回完后不再写网卡 → Windows 不会再回一份，不会出现双份 reply。
+                    if Some(IpAddr::V4(dst4)) == my_vip {
+                        if let Some(reply) = vnet::icmp_echo_reply(&pkt) {
+                            let ok = st.tuntap.send_to(&from_peer, reply).await;
+                            log::debug!(
+                                "ICMP echo request → 本机直接回 Echo Reply（from={from_peer}，dst={dst4}，sent={ok}）"
+                            );
+                            continue;
+                        }
+                    }
                     // C# `LinkerTunDeviceAdapter.ExecWriteHook`：`flags = Next | Write`，逐个钩子
                     // `flags |= add; flags &= ~del;`（`Next` 了了就 break），最后只有 `Write` 还在才真的写网卡。
                     let allow_write = {
@@ -13298,10 +13346,13 @@ mod tests {
         let src = include_str!("web.rs");
         let main_src = include_str!("lib.rs");
         // 两处调用点
+        // 第 201 步：启动那次不再只写 program 规则（`firewall_write(&[])` 会先删掉上次的 `localip=` 规则），
+        // 改成带本机网段（`firewall_nets_from_cfg`= 本机 VIP + LAN），不留「删了没补回」的空窗
         assert!(
-            main_src.contains("rlinker_rt::tun::firewall_write(&[])"),
-            "启动要写 program 规则（C# Program.cs:18 FireWallHelper.Write(exe)）"
+            main_src.contains("rlinker_rt::tun::firewall_write(&startup_fw_nets)"),
+            "启动要写 program + 本机网段规则（C# Program.cs:18 的超集，第 201 步）"
         );
+        assert!(main_src.contains("web::firewall_nets_from_cfg(&config)"));
         assert!(
             src.contains("firewall_write_vnet(state).await;"),
             "虚拟网卡起来后要写网段规则（C# TuntapAdapter.SetupSuccess）"
@@ -13728,6 +13779,43 @@ mod tests {
         assert!(
             src.contains("param.Content` = 机 ID"),
             "request_target_is_self 要认裸机 ID 文本"
+        );
+    }
+
+    /// 第 201 步：① 子进程不弹控制台窗口（powershell Get-NetNat 走 `hidden_tokio_command`）；
+    /// ② 「对端 ICMP 不通但隧道在」的本端防火墙自修复加上限（不再每 60s 无限重跑 netsh）；
+    /// ③ 面板「ICMP 不通」tooltip 区分「没隧道」与「隧道在但对端没回 ICMP」。
+    #[test]
+    fn console_windows_are_suppressed_and_firewall_repair_is_capped() {
+        let src = include_str!("web.rs");
+        assert!(src.contains("rlinker_rt::tun::hidden_tokio_command(\"powershell\")"));
+        assert!(
+            !src.contains("tokio::process::Command::new(\"powershell\")"),
+            "Get-NetNat 不能再裸起 powershell（会弹控制台窗）"
+        );
+        assert!(src.contains("pub const FW_REPAIR_MAX: u32 = 3;"));
+        assert!(src.contains("vn.fw_repair_count >= FW_REPAIR_MAX"));
+        assert!(src.contains("对端 agent 需管理员权限才能写防火墙规则"));
+        let js = include_str!("../web/app.js");
+        assert!(js.contains("本机到该对端：隧道在（P2P）"));
+        assert!(js.contains("对端防火墙未放行（对端 agent 需管理员"));
+        assert!(include_str!("../web/index.html").contains("app.js?v=28"));
+        // 第 201 步（ICMP 不通根治）：对端 agent 收到 ICMP Echo Request 后用户态直接回 Echo Reply
+        assert!(src.contains("vnet::icmp_echo_reply(&pkt)"));
+        assert!(src.contains("ICMP echo request → 本机直接回 Echo Reply"));
+        assert!(src.contains("pub fn firewall_nets_from_cfg"));
+    }
+
+    /// 第 201 步：启动那一次防火墙写入就带本机网段（C# `Program.cs:18` 只写 program 规则 →
+    /// 会把上次运行的 `localip=` 规则先删掉；若 `start_vnet_device` 没走到/失败，规则就永久丢了）。
+    #[test]
+    fn startup_firewall_write_includes_vnet_nets() {
+        let src = include_str!("lib.rs");
+        assert!(src.contains("web::firewall_nets_from_cfg(&config)"));
+        assert!(src.contains("rlinker_rt::tun::firewall_write(&startup_fw_nets)"));
+        assert!(
+            !src.contains("firewall_write(&[])"),
+            "启动不得只写 program 规则（会把 localip 规则删掉）"
         );
     }
 }

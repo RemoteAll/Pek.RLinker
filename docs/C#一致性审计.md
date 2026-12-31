@@ -181,6 +181,12 @@
     `SignInClientState.Connection` 单连接；无遍历 `Groups` 的代码）。按组存档（`vnet_networks` = C# `Leases[groupId]`、
     `vnet_group_ip` = C# `Group2IP[groupId]`）第 200 步已补齐。
 
+20. **ICMP Echo 由 agent 用户态直接回（第 201 步，主动偏离）**：C# 靠 `FireWallHelper` 写 `localip=` 规则让 Windows 内核回
+    Echo Reply（需管理员；规则没写进去时对端面板显示「ICMP 不通」）。本项目在既有系统规则之外，**额外**由
+    `agent spawn_vnet_rx` 对 `dst == my_vip` 的 ICMP Echo Request 用 `core::vnet::icmp_echo_reply` 直接造 Echo Reply
+    经隧道发回（不写网卡，避免双份 reply），并把启动那次防火墙写入改成带本机网段（`firewall_nets_from_cfg`）。
+    同时把全部 Windows 子进程加 `CREATE_NO_WINDOW`（= C# `CommandHelper.Execute` 的 `CreateNoWindow = true`，这条**对齐** C#）。
+
 ## 三、待做（批 D 余项，按优先级）
 
 | # | 项 | C# 依据 | 说明（含难点/依赖） |

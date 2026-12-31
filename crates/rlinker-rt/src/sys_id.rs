@@ -23,8 +23,9 @@ fn new_guid() -> String {
 }
 
 /// C# `CommandHelper.Execute("whoami", ...).TrimNewLineAndWhiteSapce()`
+/// （第 201 步：用 `hidden_std_command` 不弹控制台窗口，= C# `CreateNoWindow = true`）
 fn whoami() -> String {
-    Command::new("whoami")
+    crate::tun::hidden_std_command("whoami")
         .output()
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -34,7 +35,7 @@ fn whoami() -> String {
 /// Windows 系统版本（`major`, `minor`, `build`）。来源 = `cmd /C ver` 的 `[Version 10.0.22631.4317]`。
 #[cfg(target_os = "windows")]
 fn windows_version() -> (u32, u32, u32) {
-    let out = Command::new("cmd")
+    let out = crate::tun::hidden_std_command("cmd")
         .args(["/C", "ver"])
         .output()
         .ok()

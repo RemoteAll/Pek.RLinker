@@ -605,7 +605,12 @@ function renderOverview() {
       } else if (peerNicDown) {
         ipDelay = `<div class="csl-sub" title="对端 TuntapInfo.Status 不含 Running：对端虚拟网卡没在运行（不做 ICMP 延迟测试）；打洞/隧道状态看左侧绿点">对端网卡未运行</div>`;
       } else if (delay !== undefined && delay !== null) {
-        ipDelay = `<div class="csl-ms${delay < 0 ? ' bad' : ''}" title="${esc(delayTitle)}">${delay < 0 ? 'ICMP 不通' : delay + 'ms'}</div>`;
+        // 第 201 步：「ICMP 不通」把本机到该对端的隧道状态一起写进 tooltip（区分「没隧道」与「隧道在但对端没回 ICMP」）
+        const linkTxt = p2p ? '本机到该对端：隧道在（P2P）' : (conn ? '本机到该对端：隧道在中继' : '本机到该对端：暂无隧道');
+        const badHint = delay < 0
+          ? '\n' + linkTxt + (conn ? ' → 对端没回 ICMP：对端防火墙未放行（对端 agent 需管理员，且 0.1.19+ 才写规则）/ 对端虚拟网卡没运行 / 对端版本旧' : ' → 先让打洞/连接建立起来')
+          : '';
+        ipDelay = `<div class="csl-ms${delay < 0 ? ' bad' : ''}" title="${esc(delayTitle + badHint)}">${delay < 0 ? 'ICMP 不通' : delay + 'ms'}</div>`;
       }
       // 第 194 步：本机虚拟网段冲突（本机别的网卡占同一网段，如 C# 版 linker 的 `linker` 网卡）→ 面板提示
       let conflictWarn = '';

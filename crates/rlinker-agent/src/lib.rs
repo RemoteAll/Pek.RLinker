@@ -444,7 +444,10 @@ pub async fn run() -> anyhow::Result<()> {
     // 入站全协议放行（`program=` 规则）。没有这条，wintun 虚拟网卡上的入站 ICMP 被防火墙拦 →
     // 对端 `TuntapPingTransfer` ping 超时 → 面板显示「ICMP 不通」。
     // 虚拟网卡起来后 `SetupSuccess` 还会再补 `localip=` 网段规则（`web::firewall_write_vnet`）。
-    let _ = rlinker_rt::tun::firewall_write(&[]).await;
+    // 第 201 步：启动这一下就把本机虚拟 IP / LAN 网段一起写进去（C# 只写 program 规则 → 会把上次
+    // 留下的 `localip=` 规则先删掉；若 `start_vnet_device` 没走到 / 失败，规则就永久丢了 → 对端「ICMP 不通」）。
+    let startup_fw_nets = web::firewall_nets_from_cfg(&config);
+    let _ = rlinker_rt::tun::firewall_write(&startup_fw_nets).await;
     // 自升级（不依赖星尘）：把新版 exe 丢进 `{部署根}/Upgrade/` 即自动自检→替换→重启
     // 手机端（Android/鸿蒙）跳过：App 沙箱里没有独立 exe 可替换，`current_exe` 是 app_process。
     if !cfg!(any(target_os = "android", target_env = "ohos")) {

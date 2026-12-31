@@ -1230,7 +1230,8 @@ fn probe_selftest_version(prog: &[u8]) -> Option<String> {
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
     }
     // 带 3 秒上限（避免错包/挂起把上传请求拖死）：spawn → try_wait 轮询 → 超时 kill
-    let mut child = std::process::Command::new(&path)
+    // 第 201 步：不弹控制台窗口（`-selftest` 探包时服务端不会闪黑框）
+    let mut child = rlinker_rt::tun::hidden_std_command(&path.to_string_lossy())
         .arg("-selftest")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

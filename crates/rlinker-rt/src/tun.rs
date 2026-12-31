@@ -811,10 +811,39 @@ pub fn close_device(device: &Arc<VnetDevice>) {
 // 地址与路由配置（Linux: ip / Windows: netsh，需要 root / 管理员）
 // ---------------------------------------------------------------------------
 
+/// Windows `CREATE_NO_WINDOW`（`0x08000000`）—— 对齐 C# `CommandHelper.Execute` 的 `CreateNoWindow = true`。
+///
+/// 父进程没有可见控制台（被星尘 / `Start-Process -WindowStyle Hidden` / 服务方式启动）时，
+/// `netsh` / `powershell` / `cmd` 这类控制台子进程会**新建一个可见的 conhost 窗口** → 每调一次闪一个黑框
+/// （用户现场「经常性的弹出控制台，很影响使用」）。加上这个标志子进程同样有控制台但不显示窗口。
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// 起一个**不弹控制台窗口**的 tokio 子进程命令（Windows 设 `CREATE_NO_WINDOW`；其它平台原样）。
+pub fn hidden_tokio_command(program: &str) -> tokio::process::Command {
+    let mut c = tokio::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
+}
+
+/// 同上，`std::process::Command` 版（`sys_id` 的 `whoami` / `cmd /C ver` 等一次性调用）。
+pub fn hidden_std_command(program: &str) -> std::process::Command {
+    let mut c = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
+}
+
 async fn run_cmd(program: &str, args: &[String], what: &str) -> io::Result<String> {
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        tokio::process::Command::new(program).args(args).output(),
+        hidden_tokio_command(program).args(args).output(),
     )
     .await
     .map_err(|_| {
@@ -1213,5 +1242,27 @@ mod tests {
             assert!(c.contains(&"protocol=any".to_string()));
             assert!(c.contains(&"enable=yes".to_string()));
         }
+    }
+
+    /// 第 201 步：C# `CommandHelper.Execute` 是 `CreateNoWindow = true` —— 我们的 netsh/powershell/cmd
+    /// 子进程同样不得弹控制台窗口（否则每次 netsh 闪一个黑框，用户「经常性的弹出控制台」）。
+    #[test]
+    fn child_processes_do_not_flash_console_windows() {
+        let src = include_str!("tun.rs");
+        assert!(src.contains("pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;"));
+        assert!(src.contains("c.creation_flags(CREATE_NO_WINDOW);"));
+        // 全文件只能在 `hidden_*_command` 里裸起一次（用 concat! 拆开，免得断言自己的字面量被算进去）
+        let bare = concat!("tokio::process::Command", "::new");
+        assert_eq!(
+            src.matches(bare).count(),
+            1,
+            "netsh/route/ip 必须走 hidden_tokio_command"
+        );
+        assert!(src.contains("hidden_tokio_command(program).args(args).output()"));
+        // sys_id 的 whoami / cmd /C ver 也走 hidden_std_command
+        let sys = include_str!("sys_id.rs");
+        assert!(sys.contains("hidden_std_command(\"whoami\")"));
+        assert!(sys.contains("hidden_std_command(\"cmd\")"));
+        assert!(!sys.contains("Command::new(\"cmd\")"), "cmd /C ver 不能裸起");
     }
 }
