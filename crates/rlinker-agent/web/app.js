@@ -421,6 +421,11 @@ function refreshSigninList() {
     }
   }).catch(() => { _listAt = Date.now(); }).then(() => { _listPending = false; });
 }
+/* 第 206 步：立即强制刷新设备名单（删除 / 改名等写操作后 —— 清 8s 缓存再取一次，否则看起来像「操作无效」） */
+function refreshSigninListNow() {
+  _listAt = 0;
+  refreshSigninList();
+}
 async function loadStatus(silent) {
   try {
     refreshSigninList();
@@ -675,7 +680,7 @@ async function renameDevice(id) {
   const v = await dlgPrompt('修改设备名', '输入新的设备名称（对方在线时由服务端转发 4 SetNameForward → 3 SetName）：', { value: cur, placeholder: '设备名' });
   if (v === null || v === undefined) return;
   const j = await api('/api/signin/setname', { method: 'POST', body: JSON.stringify({ id: id, name: (v || '').trim(), avatar: '' }) });
-  if (j && j.ok) { toast('已改名', 'success'); loadStatus(); }
+  if (j && j.ok) { toast('已改名', 'success'); refreshSigninListNow(); loadStatus(); }
   else { toast('改名失败：' + ((j && j.error) || '未知原因'), 'error'); }
 }
 async function setDefaultRelay(id) {
@@ -734,7 +739,12 @@ async function delDevice(id, name) {
   const ok = await dlgConfirm('删除设备', '确定把「' + name + '」从登录名单里删除？（服务端 2 Delete：删记录与在线表）', '删除', true);
   if (!ok) return;
   const j = await api('/api/signin/delete', { method: 'POST', body: JSON.stringify({ machine_id: id }) });
-  if (j && j.ok) { toast('已发送删除请求', 'success'); }
+  if (j && j.ok) {
+    toast('已删除（移出名单）', 'success');
+    // 第 206 步：删除后**立即**刷设备名单（原来要等 8s 缓存过期，看上去像「删除无效」）
+    refreshSigninListNow();
+    loadStatus();
+  }
   else { toast('删除失败：' + ((j && j.error) || '未知原因'), 'error'); }
 }
 

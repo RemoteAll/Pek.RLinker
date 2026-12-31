@@ -3128,18 +3128,40 @@ async fn handle_messenger(
             }
             SIGNIN_DELETE => {
                 // C# `Delete`（2）：`TryGet(conn.Id, machineid)`（同组且在线）→ `TryRemove`（删记录，不回包）
+                // 第 206 步：C# 的 `TryGet(from, to)` 要求目标**在线**（`Clients.TryGetValue(to)`）→ **离线设备删不掉**
+                // （现场「删除无效」）；这里目标离线时按 `signs` 记录做同组校验，同样删除。
                 let Some(from) = machine_id.clone() else {
-                    log::warn!("Delete 未登录（conn_id={conn_id}），忽略");
+                    log::warn!("从机未登录（conn_id={conn_id}）发来 Delete，忽略");
                     continue;
                 };
                 let target = parse_string_payload(&wrap.payload).unwrap_or_default();
-                if state.lookup(&from, &target).is_some() {
+                if target.trim().is_empty() {
+                    log::warn!("Delete：{from} 请求的目标机 ID 为空，忽略");
+                    continue;
+                }
+                let online = state.lookup(&from, &target).is_some();
+                let offline_same_group = {
+                    let from_group = state
+                        .clients
+                        .lock()
+                        .unwrap()
+                        .get(&from)
+                        .map(|e| e.group_id.clone());
+                    let to_group = state.signs.get(&target).map(|r| r.group_id);
+                    match (from_group, to_group) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => false,
+                    }
+                };
+                if online || offline_same_group {
                     // C# `signCaching.TryRemove`：`Clients.TryRemove` + `signInStore.Delete(cache.Id)`
                     let ok = state.signs.remove(&target);
                     state.clients.lock().unwrap().remove(&target);
-                    log::info!("Delete：{from} 删除登录记录 {target} → {ok}");
+                    log::info!(
+                        "Delete：{from} 删除登录记录 {target}（online={online}）→ {ok}"
+                    );
                 } else {
-                    log::warn!("Delete：{from} → {target} 不在线或不同组，忽略");
+                    log::warn!("Delete：{from} → {target} 不在线/无记录/不同组，忽略");
                 }
             }
             SIGNIN_SET_NAME_FORWARD => {
@@ -9944,5 +9966,14 @@ apnic|JP|ipv4|5.6.7.0|1024|20110101|allocated\n";
         // 首字节必须是 'G'（不与 ResolverType 的 0/1/2/7/9/222 冲突）
         assert_eq!(RESOLVER_TYPE_HTTP_GET, 0x47);
         assert!(![0u8, 1, 2, 7, 9, 222].contains(&RESOLVER_TYPE_HTTP_GET));
+    }
+
+    /// 第 206 步：`2 Delete` 目标**离线**也要删（C# `TryGet(from, to)` 要求 `Clients` 有 to → 离线删不掉）。
+    #[test]
+    fn signin_delete_also_removes_offline_records_in_same_group() {
+        let src = include_str!("control.rs");
+        assert!(src.contains("offline_same_group"));
+        assert!(src.contains("Delete：{from} 删除登录记录 {target}（online={online}）→ {ok}"));
+        assert!(src.contains("if online || offline_same_group"));
     }
 }

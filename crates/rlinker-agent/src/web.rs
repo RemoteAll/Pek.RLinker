@@ -7391,7 +7391,18 @@ where
         let Some(t) = state.get_transfer() else {
             return respond_json(&mut stream, 200, r#"{"ok":false,"error":"尚未连接信令"}"#).await;
         };
-        t.signal.signin_delete(&machine_id).await;
+        // 第 206 步：`2 Delete` 是 SendOnly —— 发送失败时原来也回 `ok:true`（前端提示「已发送删除请求」但根本没发）。
+        if !t.signal.signin_delete(&machine_id).await {
+            log::warn!(
+                "/api/signin/delete 发送 2 Delete 失败（machine_id={machine_id}）：信令写通道不可用"
+            );
+            return respond_json(
+                &mut stream,
+                200,
+                r#"{"ok":false,"error":"发送 2 Delete 失败（信令连接不可用）"}"#,
+            )
+            .await;
+        }
         return respond_json(&mut stream, 200, r#"{"ok":true}"#).await;
     }
     if method == "POST" && path == "/api/signin/setgroups" {
@@ -13889,7 +13900,7 @@ mod tests {
         let js = include_str!("../web/app.js");
         assert!(js.contains("本机到该对端：隧道在（P2P）"));
         assert!(js.contains("对端防火墙未放行（对端 agent 需管理员"));
-        assert!(include_str!("../web/index.html").contains("app.js?v=28"));
+        assert!(include_str!("../web/index.html").contains("app.js?v=29"));
         // 第 201 步（ICMP 不通根治）：对端 agent 收到 ICMP Echo Request 后用户态直接回 Echo Reply
         assert!(src.contains("vnet::icmp_echo_reply(&pkt)"));
         assert!(src.contains("ICMP echo request → 本机直接回 Echo Reply"));
@@ -13932,5 +13943,23 @@ mod tests {
         let lib = include_str!("lib.rs");
         assert!(lib.contains("收到 3 SetName 写配置失败（重启会丢新名字）"));
         assert!(lib.contains("web::save_agent_config(&snapshot)"));
+    }
+
+    /// 第 206 步：「删除无效」—— ① 删除/改名后**立即**刷设备名单（原来 8s 缓存内看起来没变化）；
+    /// ② `2 Delete` 是 SendOnly，发送失败不再假报 `ok:true`。
+    #[test]
+    fn delete_and_rename_refresh_device_list_immediately_and_report_send_failure() {
+        let js = include_str!("../web/app.js");
+        assert!(js.contains("function refreshSigninListNow()"), "要有立即刷新名单的 helper");
+        assert!(js.contains("toast('已删除（移出名单）', 'success');"));
+        assert!(
+            js.contains("refreshSigninListNow();\n    loadStatus();")
+                || js.contains("refreshSigninListNow();\r\n    loadStatus();"),
+            "删除成功后要立即刷名单"
+        );
+        assert!(js.contains("toast('已改名', 'success'); refreshSigninListNow(); loadStatus();"));
+        let src = include_str!("web.rs");
+        assert!(src.contains("/api/signin/delete 发送 2 Delete 失败（machine_id={machine_id}）：信令写通道不可用"));
+        assert!(include_str!("../web/index.html").contains("app.js?v=29"));
     }
 }
