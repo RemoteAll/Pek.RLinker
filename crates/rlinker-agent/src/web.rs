@@ -7540,10 +7540,16 @@ where
         let my_id = state.config.lock().unwrap().machine_id.clone();
         if info.id == my_id {
             // C# `SignInApiController.SetName` 自己分支：`SetName` + `SetAvatar` → `ReSignIn()`（第 104 步）
-            {
+            // 第 204 步：C# `SignInClientStore.SetName/SetAvatar` 会 `config.Data.Update()` **落盘**；
+            // 我们原来只改内存 → 重启 / 影子自升级 / 重置配置后名字丢回 hostname。
+            let snapshot = {
                 let mut c = state.config.lock().unwrap();
                 c.machine_name = info.name.clone();
                 c.avatar = info.avatar.clone();
+                c.clone()
+            };
+            if let Err(e) = save_agent_config(&snapshot) {
+                log::warn!("改名后写配置失败（重启会丢新名字）：{e}");
             }
             return match state.resign_in().await {
                 Ok(machine_id) => {
@@ -13883,5 +13889,17 @@ mod tests {
         assert!(src.contains(".ensure_channel(&peer, rlinker_rt::transfer::CHANNEL_TUNTAP)"));
         assert!(src.contains("关掉这条隧道并本端主动重建"));
         assert!(src.contains("n >= TUNNEL_REBUILD_MAX || now_ms.saturating_sub(last) < 60_000"));
+    }
+
+    /// 第 204 步：改名要落盘（C# `SignInClientStore.SetName/SetAvatar` 的 `config.Data.Update()`）——
+    /// 否则重启 / 影子自升级 / 重置配置后名字丢回 hostname。
+    #[test]
+    fn set_name_persists_to_config_like_csharp_signin_client_store() {
+        let src = include_str!("web.rs");
+        assert!(src.contains("改名后写配置失败（重启会丢新名字）"));
+        assert!(src.contains("c.machine_name = info.name.clone();"));
+        let lib = include_str!("lib.rs");
+        assert!(lib.contains("收到 3 SetName 写配置失败（重启会丢新名字）"));
+        assert!(lib.contains("web::save_agent_config(&snapshot)"));
     }
 }

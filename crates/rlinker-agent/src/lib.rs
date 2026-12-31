@@ -2531,10 +2531,16 @@ pub async fn run() -> anyhow::Result<()> {
                 // C# `SignInClientMessenger.Name`（客户端收 `3 SetName`）：改本机名/头像 → `ReSignIn()`
                 let st = state.clone();
                 tokio::spawn(async move {
-                    {
+                    // 第 204 步：C# `SignInClientStore.SetName/SetAvatar` 落盘（`config.Data.Update()`）——
+                    // 原来只改内存 → 重启 / 影子自升级后名字丢回 hostname。
+                    let snapshot = {
                         let mut c = st.config.lock().unwrap();
                         c.machine_name = info.name.clone();
                         c.avatar = info.avatar.clone();
+                        c.clone()
+                    };
+                    if let Err(e) = web::save_agent_config(&snapshot) {
+                        log::warn!("收到 3 SetName 写配置失败（重启会丢新名字）：{e}");
                     }
                     log::info!(
                         "收到 3 SetName（id={} name={}）：改名后重新登录",
