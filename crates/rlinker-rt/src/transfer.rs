@@ -238,6 +238,22 @@ impl OperatingGuard {
             key: key.to_string(),
         }
     }
+
+    /// 第 205 步：对齐 C# `StartOperationAsync(key, autoStop, hasIn, hasOut: null)` 的**去重语义** ——
+    /// `key` 已在「进行中」表里 → 返回 `None`（调用方放弃本次，C# 走 hasOut 直接返回 `null`）。
+    ///
+    /// 原来 `new()` 丢弃了 `table.start()` 的返回值 → 并发重复调用各自打洞（实测 2026-12-31：
+    /// 对端 2 分钟内 8,575 次 Begin / 本机 6,151 次「打洞失败(应答方)」、隧道被反复替换 →
+    /// 面板「一会儿通一会儿不通」）。
+    pub fn try_new(table: Arc<OperatingTable>, key: &str) -> Option<Self> {
+        if !table.start(key) {
+            return None;
+        }
+        Some(Self {
+            table,
+            key: key.to_string(),
+        })
+    }
 }
 
 impl Drop for OperatingGuard {
@@ -751,16 +767,19 @@ impl Transfer {
         transaction_id: &str,
         configure: &[(String, String)],
     ) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
-        // 第 192 步：C# `ConnectAsync` 的 `operating.StartOperationAsync(BuildKey(remote, txn, flag), autoStop:true)`
+        // 第 192 步 + 第 205 步：C# `ConnectAsync` 的
+        // `operating.StartOperationAsync(BuildKey(remote, txn, flag), autoStop:true, hasIn, hasOut: null)` ——
+        // **key 已在「进行中」表里 → 放弃本次**（C# hasOut 直接返回 null）。
         let flag = configure
             .iter()
             .find(|(k, _)| k == "flag")
             .map(|(_, v)| v.clone())
             .unwrap_or_else(|| "default".to_string());
-        let _op = OperatingGuard::new(
-            self.operating.clone(),
-            &operating_key(remote_machine_id, transaction_id, &flag),
-        );
+        let op_key = operating_key(remote_machine_id, transaction_id, &flag);
+        let Some(_op) = OperatingGuard::try_new(self.operating.clone(), &op_key) else {
+            log::debug!("{remote_machine_id} 正在打洞（{op_key}），放弃本次重复发起");
+            return None;
+        };
         for name in [UDP_PORTMAP_NAME, TCP_PORTMAP_NAME] {
             for proto in [WanPortProtocolType::UDP, WanPortProtocolType::TCP] {
                 if let Some(r) = self
@@ -829,12 +848,14 @@ impl Transfer {
         remote_machine_id: &str,
         transaction_id: &str,
     ) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
-        // 第 192 步：C# `ConnectAsync` 的 `operating.StartOperationAsync(BuildKey(remote, txn, flag), autoStop:true)`
-        // （默认 configure 无 `flag` → C# 取 "default"）
-        let _op = OperatingGuard::new(
-            self.operating.clone(),
-            &operating_key(remote_machine_id, transaction_id, "default"),
-        );
+        // 第 192 步 + 第 205 步：C# `ConnectAsync` 的 `operating.StartOperationAsync(key, autoStop:true, hasIn, hasOut: null)`
+        // （默认 configure 无 `flag` → C# 取 "default"）—— key 已在进行中就**放弃本次**
+        // （原来并发重复调用各自打洞 → 对端 2 分钟 8,575 次 Begin 的风暴）。
+        let op_key = operating_key(remote_machine_id, transaction_id, "default");
+        let Some(_op) = OperatingGuard::try_new(self.operating.clone(), &op_key) else {
+            log::debug!("{remote_machine_id} 正在打洞（{op_key}），放弃本次重复发起");
+            return None;
+        };
         if !self.relay_only {
         // 端口映射传输：C# `TransportUdpPortMap`（Order 1）/ `TransportTcpPortMap`（Order 2），
         // 两者 `AllowWanPortProtocolType = Tcp | Udp` → 按协议表顺序 UDP → TCP 各试一次，
@@ -1218,14 +1239,23 @@ impl Transfer {
         &self,
         mut info: TunnelTransportInfo,
     ) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
-        // 第 192 步：C# `OnBegin` 的 `operating.StartOperationAsync(key, autoStop:false, …)`：
-        // key 用**对端（发起方）机 ID**（= C# `Remote.MachineId`；本项目 swap 前 `info.local` 就是对端）
+        // 第 192 步 + 第 205 步：C# `OnBegin` 的 `operating.StartOperationAsync(key, autoStop:false, hasIn, hasOut)`：
+        // key 用**对端（发起方）机 ID**（= C# `Remote.MachineId`；本项目 swap 前 `info.local` 就是对端）；
+        // key 已在处理中 → 走 C# 的 hasOut 分支：`StopOperation(key)` + `SendConnectFail` 后放弃。
         let _op = {
             let flag = info.configure.get("flag").cloned().unwrap_or_default();
-            OperatingGuard::new(
-                self.operating.clone(),
-                &operating_key(&info.local.machine_id, &info.transaction_id, &flag),
-            )
+            let key = operating_key(&info.local.machine_id, &info.transaction_id, &flag);
+            match OperatingGuard::try_new(self.operating.clone(), &key) {
+                Some(g) => g,
+                None => {
+                    self.operating.stop(&key);
+                    // swap 后 `info.remote` 才是对端（与下面正常失败分支的 `send_fail` 同方向）
+                    std::mem::swap(&mut info.local, &mut info.remote);
+                    let _ = self.signal.send_fail(&info).await;
+                    log::debug!("OnBegin：已有同 key 的打洞在进行（{key}），回 Fail 并放弃");
+                    return None;
+                }
+            }
         };
         // 交换：本端成为 local，对端成为 remote
         std::mem::swap(&mut info.local, &mut info.remote);
@@ -1459,5 +1489,26 @@ mod tests {
         t.stop("no-such-key");
         let (_, v5) = t.snapshot();
         assert_eq!(v5, v4 + 1);
+    }
+
+    /// 第 205 步：`OperatingGuard::try_new` 的去重语义（= C# `StartOperationAsync(key, autoStop, hasIn, hasOut: null)`：
+    /// key 已在「进行中」→ 返回 null 放弃，不再并发打洞）。
+    #[test]
+    fn operating_guard_try_new_rejects_duplicate_key() {
+        let t = OperatingTable::new();
+        let g1 = OperatingGuard::try_new(t.clone(), "B@tuntap@default").expect("第一次应成功");
+        assert!(
+            OperatingGuard::try_new(t.clone(), "B@tuntap@default").is_none(),
+            "同 key 并发必须被拒（否则并发风暴：2 分钟 8,575 次 Begin）"
+        );
+        assert!(
+            OperatingGuard::try_new(t.clone(), "C@tuntap@default").is_some(),
+            "不同 key 各自独立"
+        );
+        drop(g1);
+        assert!(
+            OperatingGuard::try_new(t.clone(), "B@tuntap@default").is_some(),
+            "前一个结束（Drop→Stop）后可再打洞"
+        );
     }
 }

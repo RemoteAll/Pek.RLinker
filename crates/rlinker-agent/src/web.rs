@@ -3974,6 +3974,20 @@ impl AppState {
         if exists {
             return Ok(());
         }
+        // 第 205 步：同一 `(对端, 通道)` 已有打洞在跑 → **不重复发起**（C# `OperatingManager` 的 hasOut → null 语义）。
+        // 原来并发 `ensure_channel`（每个出包各 `spawn_ensure_tuntap_channel` 一次）会各自打洞 →
+        // 实测 2026-12-31：对端 2 分钟 8,575 次 Begin、本机 6,151 次「打洞失败(应答方)」、隧道被反复替换
+        // → 面板「一会儿通一会儿不通」。
+        let inflight_key = format!("{peer}@{channel}");
+        {
+            let m = ENSURE_INFLIGHT.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+            if !m.lock().unwrap().insert(inflight_key.clone()) {
+                return Err(format!(
+                    "正在与对端 {peer} 建立 {channel} 通道（已在打洞，不重复发起）"
+                ));
+            }
+        }
+        let _inflight = EnsureInflightGuard(inflight_key);
         let Some(transfer) = self.get_transfer() else {
             return Err("未连接信令服务".to_string());
         };
@@ -4014,9 +4028,26 @@ impl AppState {
                         }
                     }
                 }
+                Err(e) if e.contains("已在打洞") => {
+                    log::debug!("按需建 tuntap 通道跳过（对端 {peer}）：{e}")
+                }
                 Err(e) => log::warn!("按需建立 tuntap 通道失败（对端 {peer}）: {e}"),
             }
         });
+    }
+}
+
+/// 第 205 步：`ensure_channel` 的 in-flight 集合（`peer@channel`）——同一对端通道已有打洞在跑就不重复发起。
+static ENSURE_INFLIGHT: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+struct EnsureInflightGuard(String);
+
+impl Drop for EnsureInflightGuard {
+    fn drop(&mut self) {
+        if let Some(m) = ENSURE_INFLIGHT.get() {
+            m.lock().unwrap().remove(&self.0);
+        }
     }
 }
 
