@@ -131,6 +131,10 @@ fn now_ms() -> u32 {
 }
 
 /// Unix 毫秒（记录 PING 发出时刻，算往返用）。
+/// 第 209 步：UDP 隧道多少毫秒没收到**任何**数据报就判死链（心跳 PING 每 3s 一次 → 5 次无回应）。
+/// 依据：实测「隧道在但 ICMP 12 小时不通」（第 679 次防火墙重写都无效），直到信令重连触发重建才恢复。
+pub const DEAD_RX_TIMEOUT_MS: u64 = 15_000;
+
 fn unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -350,6 +354,8 @@ pub async fn start_udp_recv(
     // C# `ITunnelConnection.Delay`（隧道级 PING/PONG 往返）：`ping_at` = 上次发 PING 的毫秒时刻
     let delay_ms = Arc::new(AtomicI32::new(-1));
     let ping_at = Arc::new(AtomicU64::new(0));
+    // 第 209 步：最近一次收到数据报的毫秒时刻（UDP 死链检测用）；初值 = 建连时刻
+    let last_rx_ms = Arc::new(AtomicU64::new(unix_ms()));
     // 数据报来源（三个接收分支各取一次；只有一条分支会执行）
     let inbox: Option<mpsc::Receiver<Vec<u8>>> = match recv {
         UdpRecv::Socket => None,
@@ -416,6 +422,7 @@ pub async fn start_udp_recv(
             let out_tx = out_tx.clone();
             let ping_at = ping_at.clone();
             let delay_ms = delay_ms.clone();
+            let last_rx_ms = last_rx_ms.clone();
             let mut inbox = inbox;
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 64 * 1024];
@@ -428,6 +435,7 @@ pub async fn start_udp_recv(
                         log::warn!("udp recv 结束（{}）", if inbox.is_some() { "inbox 关闭" } else { "socket 出错" });
                         break;
                     };
+                    last_rx_ms.store(unix_ms(), Ordering::Relaxed);
                     if n == 0 {
                         continue;
                     }
@@ -647,6 +655,7 @@ pub async fn start_udp_recv(
             let out_tx = out_tx.clone();
             let ping_at = ping_at.clone();
             let delay_ms = delay_ms.clone();
+            let last_rx_ms = last_rx_ms.clone();
             let mut inbox = inbox;
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 64 * 1024];
@@ -660,6 +669,7 @@ pub async fn start_udp_recv(
                         log::warn!("udp recv 结束（{}）", if inbox.is_some() { "inbox 关闭" } else { "socket 出错" });
                         break;
                     };
+                    last_rx_ms.store(unix_ms(), Ordering::Relaxed);
                     if n == 0 {
                         continue;
                     }
@@ -754,6 +764,7 @@ pub async fn start_udp_recv(
         let closed = closed.clone();
         let ping_at = ping_at.clone();
         let delay_ms = delay_ms.clone();
+        let last_rx_ms = last_rx_ms.clone();
         let mut inbox = inbox;
         tokio::spawn(async move {
             let mut buf = vec![0u8; 64 * 1024];
@@ -765,6 +776,7 @@ pub async fn start_udp_recv(
                     log::warn!("udp recv 结束（{}）", if inbox.is_some() { "inbox 关闭" } else { "socket 出错" });
                     break;
                 };
+                last_rx_ms.store(unix_ms(), Ordering::Relaxed);
                 if n == 0 {
                     continue;
                 }
@@ -801,6 +813,8 @@ pub async fn start_udp_recv(
         let htx = tx.clone();
         let closed = closed.clone();
         let ping_at = ping_at.clone();
+        let last_rx_ms = last_rx_ms.clone();
+        let rid = remote_machine_id.clone();
         tokio::spawn(async move {
             loop {
                 if closed.load(Ordering::Relaxed) {
@@ -808,6 +822,22 @@ pub async fn start_udp_recv(
                 }
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 if closed.load(Ordering::Relaxed) {
+                    return;
+                }
+                // 第 209 步：UDP 隧道**死链检测** —— 每 3s 发一次 PING（对端必回 PONG），
+                // 若连续 `DEAD_RX_TIMEOUT_MS` 没收到任何数据报（PONG / 数据 / PING 都算）→
+                // 判定这条隧道已死（NAT 映射失效 / 对端重启 / 半开），发 FIN 标 closed 并退出；
+                // 上层（`attach_tuntap_channel` 等）收到流出结束会摘掉隧道 → 出包时按需重建。
+                // 偏差（自加）：C# 只算 Delay 不判死，实测能「隧道在但 ICMP 12 小时不通」。
+                let now = unix_ms();
+                let last = last_rx_ms.load(Ordering::Relaxed);
+                if now.saturating_sub(last) > DEAD_RX_TIMEOUT_MS {
+                    log::warn!(
+                        "隧道死链：对端 {rid} 已 {}ms 没收到任何数据报（心跳无回应）→ 关闭隧道，等待自动重建",
+                        now.saturating_sub(last)
+                    );
+                    let _ = htx.send(Wire::Ctrl(FLAG_FIN, Vec::new())).await;
+                    closed.store(true, Ordering::Relaxed);
                     return;
                 }
                 let payload = rand::random::<u64>().to_le_bytes().to_vec();
@@ -1074,5 +1104,43 @@ mod start_stream_tests {
         }
         assert!(got >= 0, "收到 PONG 后 Delay 应为 >= 0，实测 {got}");
         assert!(got < 3000, "本地 duplex 的往返应远小于 3s，实测 {got}");
+    }
+    /// 第 209 步：UDP 隧道**死链检测** — 对端一个数据报都不回 → `DEAD_RX_TIMEOUT_MS` 后被标 `closed`。
+    /// 依据：实测「隧道在但 ICMP 12 小时不通」（NAT 映射失效 / 对端重启后隧道对象还在），
+    /// 靠它在 15s 内摘掉隧道（上层 `attach_tuntap_channel` 收流结束 → 摘 peer → 出包按需重建）。
+    #[tokio::test]
+    async fn udp_tunnel_marks_closed_when_peer_never_answers() {
+        let sock = Arc::new(crate::net::bind_udp_dual(0).unwrap());
+        // 对端 socket 存在但没有任何东西回包（模拟对端重启 / NAT 映射失效）
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let remote = peer.local_addr().unwrap();
+        let (conn, _rx) = start_udp(
+            sock,
+            remote,
+            "PEER".to_string(),
+            "tuntap".to_string(),
+            "UdpP2PNAT".to_string(),
+            false,
+            None,
+            UdpMode::Raw,
+        )
+        .await;
+        assert!(!conn.is_closed(), "刚建立不该已关闭");
+        // 没到死链超时前不能关（否则测不到超时逻辑，比如收发循环直接报错退出）
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!conn.is_closed(), "1s 内不该已关闭（还没到死链超时）");
+        let mut closed = false;
+        for _ in 0..250 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if conn.is_closed() {
+                closed = true;
+                break;
+            }
+        }
+        assert!(
+            closed,
+            "{}ms 没收到任何数据报应判死链并关闭",
+            DEAD_RX_TIMEOUT_MS
+        );
     }
 }

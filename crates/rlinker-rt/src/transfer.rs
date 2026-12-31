@@ -110,6 +110,10 @@ pub struct TunnelShare {
     /// `signInClientState.Connection.Address` = 信令服务器 IP + **控制端口**；节点自注册的 host 是 `127.0.0.1`，
     /// 远端客户端必须回落到这里才能连上中继节点）
     pub control_port: Option<u16>,
+    /// 第 209 步：本机是否**真有**端口映射（UPnP/NAT-PMP 下发成功，或显式配了 PortMapLan/Wan）。
+    /// `false` → 对外 `PortMapLan/PortMapWan` 报 0（对端就跳过 `UdpPortMap`/`TcpPortMap`，
+    /// 否则双方各白等 5s×多个组合 ≈ 30s 才轮到 `UdpP2PNAT`）；`RLINKER_PORTMAP_FORCE=1` 可按 C# 原样强制报。
+    pub map_active: bool,
 }
 
 /// C# `TunnelTransfer.RefreshNetwork` 里的局部函数 `GetLocalIP(server)`：
@@ -161,12 +165,17 @@ fn wan_port_fields_of(
         }
     }
     let pm = s.map_info.unwrap_or_default();
-    (
-        ips,
-        s.route_level as i32 + s.route_level_plus,
-        pm.private_port,
-        pm.public_port,
-    )
+    // 第 209 步：只有**真有**端口映射才对外报 `PortMapLan/PortMapWan`（否则报 0 → 对端跳过 PortMap 传输）。
+    // 想按 C# 原样无条件报：设 `RLINKER_PORTMAP_FORCE=1`。
+    let forced = std::env::var("RLINKER_PORTMAP_FORCE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let (lan, wan) = if s.map_active || forced {
+        (pm.private_port, pm.public_port)
+    } else {
+        (0, 0)
+    };
+    (ips, s.route_level as i32 + s.route_level_plus, lan, wan)
 }
 
 /// 第 192 步：C# `OperatingMultipleManager`（`linker.libs\OperatingManager.cs`）——
@@ -420,6 +429,8 @@ impl Transfer {
         };
         if lan > 0 {
             self.set_map(lan, wan);
+            // 第 209 步：显式配了 PortMapLan/Wan（`/api/tunnel/setroutelevel` 之类）→ 算真端口映射
+            self.share.lock().unwrap().map_active = true;
         } else if let Some(IpAddr::V4(v4)) = local_ip_toward(self.beacon_addr()).await {
             // C# `tunnelUpnpTransfer.SetMap(18180 + ip.GetAddressBytes()[3])`（内外网端口相同）。
             // 偏差（见 `default_map_port`）：端口被别的进程占了就顺延，端口空闲时与 C# 完全一致。
@@ -562,6 +573,8 @@ impl Transfer {
                 log::info!("tunnel SetMap：PMP 设备 WAN IP = {w}");
             }
             share.lock().unwrap().wan_ip = wan_ip;
+            // 第 209 步：本轮 UPnP/PMP 有没有一个真的成功（→ `map_active`）
+            let mut mapped = false;
             for (proto, desc) in [
                 (rlinker_core::portmap::PortProto::Tcp, "linker tunnel tcp"),
                 (rlinker_core::portmap::PortProto::Udp, "linker tunnel udp"),
@@ -577,6 +590,9 @@ impl Transfer {
                 };
                 for d in &devs {
                     let ok = crate::portmap::add_upnp(d, &m).await;
+                    if ok {
+                        mapped = true;
+                    }
                     log::info!(
                         "tunnel SetMap：UPnP {desc} {}/{} → 网关 {} = {ok}",
                         pp,
@@ -593,6 +609,9 @@ impl Transfer {
                         7 * 24 * 60 * 60,
                     )
                     .await;
+                    if r.is_some() {
+                        mapped = true;
+                    }
                     log::info!(
                         "tunnel SetMap：PMP {desc} {}/{} → 网关 {} = {r:?}",
                         pp,
@@ -607,6 +626,9 @@ impl Transfer {
                         pubp
                     );
                 }
+            }
+            if mapped {
+                share.lock().unwrap().map_active = true;
             }
         });
     }
@@ -952,14 +974,24 @@ impl Transfer {
         proto: WanPortProtocolType,
         configure: &[(String, String)],
     ) -> Option<(TunnelConn, mpsc::Receiver<Vec<u8>>)> {
-        let Some(local) = self.build_wan_port_info(proto).await else {
-            return None;
-        };
         let Some(remote) = self
             .signal
             .get_remote_wan_port(remote_machine_id, proto.0)
             .await
         else {
+            return None;
+        };
+        // 第 209 步：本机没有真端口映射（无 UPnP 网关也没显式配）+ 对端也报 PortMapWan=0 →
+        // UdpPortMap/TcpPortMap 这一路必失败，连 STUN 都不用打、直接跳过；
+        // 不然每次重建都要在这两种传输上白等（Forward 500ms×候选 + Reverse WaitConnect 5s，×4 组合 ≈ 30s）。
+        if !self.share.lock().unwrap().map_active && remote.port_map_wan <= 0 {
+            log::debug!(
+                "{name}（{proto:?}）跳过：本机/对端都没有真实端口映射（远端 PortMapWan={}）",
+                remote.port_map_wan
+            );
+            return None;
+        }
+        let Some(local) = self.build_wan_port_info(proto).await else {
             return None;
         };
         for direction in [TunnelDirection::Forward, TunnelDirection::Reverse] {
@@ -1417,6 +1449,7 @@ mod tests {
                 private_port: 18180,
                 public_port: 18181,
             }),
+            map_active: true,
             ..Default::default()
         };
         let (ips, level, lan, wan) = wan_port_fields_of(&s, Some("10.0.0.1".parse().unwrap()));
@@ -1424,6 +1457,11 @@ mod tests {
         assert_eq!(ips[2].to_string(), "203.0.113.9");
         assert_eq!(level, 3, "RouteLevel + RouteLevelPlus");
         assert_eq!((lan, wan), (18180, 18181));
+        // 第 209 步：没有「真实端口映射」（`map_active=false`）→ 对外报 0/0（对端就不会白试 PortMap 传输）
+        let mut no_map = s.clone();
+        no_map.map_active = false;
+        let (_, _, lan, wan) = wan_port_fields_of(&no_map, None);
+        assert_eq!((lan, wan), (0, 0), "无真端口映射时不报 PortMapWan");
 
         // 空 share：0 / 0、LocalIps 回落 local_ip（C# 的 networkInfo 至少由构造时的 Refresh 填上）
         let empty = TunnelShare::default();
