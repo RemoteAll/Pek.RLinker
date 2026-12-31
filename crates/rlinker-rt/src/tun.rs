@@ -870,6 +870,62 @@ async fn run_cmd(program: &str, args: &[String], what: &str) -> io::Result<Strin
     Ok(stdout)
 }
 
+/// 第 211 步：虚拟网卡默认 MTU —— C# `TuntapConfigTransfer.Mtu` = `Info.Mtu>0 ? … : networkInfo.Mtu>0 ? … : 1420`。
+/// C# `LinkerTunDeviceAdapter.Setup` 末尾 `linkerTunDevice.SetMtu(info.Mtu)`（Windows: `netsh interface ipv4/ipv6
+/// set subinterface {n} mtu=1420 store=persistent` + `Set-NetConnectionProfile … Private`）。
+/// 不设（wintun 默认 1500）→ 远程桌面这类大包走隧道会超过公网 MTU（常见 1492）→ 被分片/丢弃 → 卡、3 FPS。
+pub const DEFAULT_MTU: u32 = 1420;
+
+/// Windows `netsh interface ipv4/ipv6 set subinterface {device} mtu={mtu} store=persistent`（两条，C# 同）。
+pub fn mtu_netsh_commands(device: &str, mtu: u32) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    for family in ["ipv4", "ipv6"] {
+        out.push(vec![
+            "interface".to_string(),
+            family.to_string(),
+            "set".to_string(),
+            "subinterface".to_string(),
+            device.to_string(),
+            format!("mtu={mtu}"),
+            "store=persistent".to_string(),
+        ]);
+    }
+    out
+}
+
+/// 设置虚拟网卡 MTU（Windows: `netsh … set subinterface`；Linux: `ip link set dev … mtu`）。
+pub async fn set_mtu(device_name: &str, mtu: u32) -> io::Result<()> {
+    let what = format!("设置网卡 {device_name} MTU {mtu}");
+    #[cfg(windows)]
+    {
+        for args in mtu_netsh_commands(device_name, mtu) {
+            run_cmd("netsh", &args, &what).await?;
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let args = vec![
+            "link".to_string(),
+            "set".to_string(),
+            "dev".to_string(),
+            device_name.to_string(),
+            "mtu".to_string(),
+            mtu.to_string(),
+        ];
+        run_cmd("ip", &args, &what).await?;
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (device_name, mtu);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "当前平台不支持设置虚拟网卡 MTU".to_string(),
+        ))
+    }
+}
+
 /// 配置系统 TUN 设备的 IPv4 地址（Linux: `ip`；Windows: `netsh`）。需要 root/管理员权限。
 pub async fn configure_address(device_name: &str, ip: Ipv4Addr, prefix: u8) -> io::Result<()> {
     let prefix = prefix.min(32);
@@ -888,6 +944,10 @@ pub async fn configure_address(device_name: &str, ip: Ipv4Addr, prefix: u8) -> i
             format!("mask={mask}"),
         ];
         run_cmd("netsh", &args, &what).await?;
+        // 第 211 步：C# `LinkerTunDeviceAdapter.Setup` 末尾 `linkerTunDevice.SetMtu(info.Mtu)`
+        if let Err(e) = set_mtu(device_name, DEFAULT_MTU).await {
+            log::warn!("虚拟网卡 {device_name} 设 MTU {DEFAULT_MTU} 失败（不影响连通，大包可能分片）：{e}");
+        }
         Ok(())
     }
     #[cfg(target_os = "linux")]
@@ -908,6 +968,10 @@ pub async fn configure_address(device_name: &str, ip: Ipv4Addr, prefix: u8) -> i
             "up".to_string(),
         ];
         run_cmd("ip", &up, &format!("启用网卡 {device_name}")).await?;
+        // 第 211 步：同 C# `SetMtu`（Linux 实现是 `ip link set dev … mtu`）
+        if let Err(e) = set_mtu(device_name, DEFAULT_MTU).await {
+            log::warn!("虚拟网卡 {device_name} 设 MTU {DEFAULT_MTU} 失败：{e}");
+        }
         Ok(())
     }
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -1264,5 +1328,31 @@ mod tests {
         assert!(sys.contains("hidden_std_command(\"whoami\")"));
         assert!(sys.contains("hidden_std_command(\"cmd\")"));
         assert!(!sys.contains("Command::new(\"cmd\")"), "cmd /C ver 不能裸起");
+    }
+}
+
+#[cfg(test)]
+mod mtu_tests {
+    use super::*;
+
+    /// 第 211 步：C# 默认 1420；netsh 命令与 C# `LinkerWinTunDevice.SetMtu` 同形（ipv4+ipv6 两条，store=persistent）。
+    #[test]
+    fn mtu_netsh_commands_match_csharp_set_mtu() {
+        assert_eq!(DEFAULT_MTU, 1420, "C# `TuntapConfigTransfer.Mtu` 默认 1420");
+        let cmds = mtu_netsh_commands("rlinker", 1420);
+        assert_eq!(cmds.len(), 2, "ipv4 + ipv6");
+        assert_eq!(
+            cmds[0],
+            vec![
+                "interface".to_string(),
+                "ipv4".to_string(),
+                "set".to_string(),
+                "subinterface".to_string(),
+                "rlinker".to_string(),
+                "mtu=1420".to_string(),
+                "store=persistent".to_string(),
+            ]
+        );
+        assert_eq!(cmds[1][1], "ipv6");
     }
 }

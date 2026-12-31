@@ -414,6 +414,9 @@ pub struct VnetState {
     pub fw_repair_count: u32,
     /// 第 196 步：检测到「同组两台机器同一个虚拟 IP」时本端迁走（重新申请空闲 IP）的上次时间（毫秒）
     pub last_dup_fix_ms: u64,
+    /// 第 210 步：各对端**连续**几轮 ping 不通（`ping_peers` 每 30s 一轮）；成功/无隧道即清零。
+    /// 连续 2 轮才确认「ICMP 不通」→ 才重写防火墙 / 重建隧道（单次超时多是大流量拥塞，如远程桌面）。
+    pub ping_fail_streak: HashMap<String, u32>,
     /// C# `TuntapInfo.Switch` 的位（`SWITCH_AUTO_CONNECT = 8`，默认 0 = 不开自动连接）
     pub tuntap_switch: i32,
     /// 最近收到的 IP 包记录（诊断用，最多 256 条）
@@ -448,6 +451,7 @@ impl Default for VnetState {
             last_fw_repair_ms: 0,
             fw_repair_count: 0,
             last_dup_fix_ms: 0,
+            ping_fail_streak: HashMap::new(),
             tuntap_switch: 0,
             rx: Vec::new(),
             device: None,
@@ -915,7 +919,19 @@ pub async fn ping_peers(state: &Arc<AppState>, my_id: &str) -> usize {
     }
     let mut handles = Vec::with_capacity(n);
     for (id, ip) in targets {
-        handles.push((id, tokio::spawn(async move { rlinker_rt::icmp::ping(ip, 500).await })));
+        handles.push((
+            id,
+            tokio::spawn(async move {
+                // 第 210 步：**失败再补一次**（1000ms）—— 远程桌面等大流量时首次 ping 可能超过 500ms，
+                // 单次超时会把「拥塞」误报成「ICMP 不通」（进而重写防火墙 / 重建隧道，把远程连接切掉）。
+                // C# `TuntapPingTransfer.Ping` 是单次 500ms；这里只多试一次，结果口径不变。
+                let mut d = rlinker_rt::icmp::ping(ip, 500).await;
+                if d.is_none() {
+                    d = rlinker_rt::icmp::ping(ip, 1000).await;
+                }
+                d
+            }),
+        ));
     }
     let mut results: Vec<(String, i32)> = Vec::with_capacity(n);
     for (id, h) in handles {
@@ -947,11 +963,35 @@ pub async fn ping_peers(state: &Arc<AppState>, my_id: &str) -> usize {
     // 对端不通但**隧道在** → 说明不是打洞/隧道问题，大概率是本机（或被对方拦）的防火墙规则丢了/没写进去。
     // 本端节流（60s）重写一次防火墙规则（幂等），并把自修复次数暴露在 `/api/vnet` 的 `firewall_repairs`。
     // 第 201 步：加上限 `FW_REPAIR_MAX`（否则对端自身拦 ICMP 时，本端每 60s 无限重跑 8 条 netsh）。
-    let failed_ids: Vec<String> = results
-        .iter()
-        .filter(|(id, d)| *d < 0 && id.as_str() != my_id && state.tuntap.has_peer(id.as_str()))
-        .map(|(id, _)| id.clone())
-        .collect();
+    // 第 210 步：**连续两轮**（30s 一轮）都 ping 不通才算「ICMP 不通」→ 才去重写防火墙 / 重建隧道。
+    // 原因（用户实测 2026-12-31）：「用远程工具的时候连接 P2P 时导致 ICMP 不通」—— 远程桌面在隧道上
+    // 有大流量，ping 偶尔超时一次；旧逻辑单次失败就重写 8 条 netsh、3 次后还重建隧道 → 远程连接被切。
+    // 单次失败只记 debug，成功 / 没隧道时清零。
+    let failed_ids: Vec<String> = {
+        let mut vn = state.vnet.lock().unwrap();
+        let mut confirmed: Vec<String> = Vec::new();
+        for (id, d) in &results {
+            if id.as_str() == my_id || !state.tuntap.has_peer(id.as_str()) {
+                vn.ping_fail_streak.remove(id);
+                continue;
+            }
+            if *d >= 0 {
+                vn.ping_fail_streak.remove(id);
+                continue;
+            }
+            let c = vn.ping_fail_streak.entry(id.clone()).or_insert(0);
+            *c = c.saturating_add(1);
+            let streak = *c;
+            if streak >= 2 {
+                confirmed.push(id.clone());
+            } else {
+                log::debug!(
+                    "Ping：对端 {id} 一次 ICMP 不通（隧道在，第 {streak} 轮）→ 等下一轮确认，先不动防火墙/隧道"
+                );
+            }
+        }
+        confirmed
+    };
     let failed_with_tunnel = failed_ids.len();
     if failed_with_tunnel > 0 {
         let now_ms = std::time::SystemTime::now()
@@ -2243,6 +2283,8 @@ pub fn own_tuntap_info(state: &AppState, my_id: &str) -> rlinker_core::tuntap_si
         },
         ip,
         prefix_length: prefix,
+        // 第 211 步：C# `TuntapAdapter.cs:175 Mtu = tuntapConfigTransfer.Mtu`（默认 1420）随 decenter 上报
+        mtu: rlinker_rt::tun::DEFAULT_MTU as i32,
         lans,
         discoverys,
         switch,
@@ -14039,5 +14081,17 @@ mod tests {
         let js = include_str!("../web/app.js");
         assert!(js.contains("n.args.appver"), "面板要读 args.appver 显示程序版本");
         assert!(include_str!("../web/index.html").contains("app.js?v=30"));
+    }
+    /// 第 210 步：远程工具大流量时 ping 偶尔超时 → 不能单次就重写防火墙 / 重建隧道。
+    #[test]
+    fn ping_failures_need_consecutive_rounds_and_retry() {
+        let src = include_str!("web.rs");
+        assert!(src.contains("pub ping_fail_streak: HashMap<String, u32>"), "要有连续失败计数");
+        assert!(src.contains("if streak >= 2 {"), "连续两轮才确认 ICMP 不通");
+        assert!(
+            src.contains("d = rlinker_rt::icmp::ping(ip, 1000).await;"),
+            "500ms 失败后再补一次 1000ms 的 ping"
+        );
+        assert!(src.contains("一次 ICMP 不通"), "单次失败只记 debug");
     }
 }
