@@ -677,6 +677,7 @@ pub async fn run() -> anyhow::Result<()> {
         resign_retrying: AtomicBool::new(false),
         super_: AtomicBool::new(false),
         ever_signed_in: AtomicBool::new(false),
+        decenter_repush: std::sync::atomic::AtomicU64::new(0),
         transfer: Mutex::new(None),
         connections: Mutex::new(Vec::new()),
         tuntap,
@@ -1247,10 +1248,19 @@ pub async fn run() -> anyhow::Result<()> {
             // 登录成功 → `PushVersion++`（这里直接置标志，首轮就会推一次）
             let mut need_push = true;
             let mut tick: u32 = 0;
+            let mut repush_seen: u64 = st.decenter_repush.load(std::sync::atomic::Ordering::Relaxed);
             loop {
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 if !st.connected.load(std::sync::atomic::Ordering::Relaxed) {
                     continue;
+                }
+                // 第 207 步：每次「登录成功（含断线重连 ReSignIn）」都重推一次（= C# `OnSignInSuccess` 的
+                // `DecenterClientTransfer` / `AccessDecenter` / `Socks5Decenter` → `PushVersion++`）——
+                // 否则服务端临时重启/丢数据后要等 30s 的 `CheckData` 才重推，这 30s 对端看不到本机 → ICMP 不通。
+                let repush_now = st.decenter_repush.load(std::sync::atomic::Ordering::Relaxed);
+                if repush_now != repush_seen {
+                    repush_seen = repush_now;
+                    need_push = true;
                 }
                 let own = web::own_tuntap_info(&st, &my_id);
                 let bytes = own.serialize();
@@ -1348,11 +1358,20 @@ pub async fn run() -> anyhow::Result<()> {
             let mut last_own: Option<Vec<u8>> = None;
             let mut need_push = true;
             let mut tick: u32 = 0;
+            let mut repush_seen: u64 = st.decenter_repush.load(std::sync::atomic::Ordering::Relaxed);
             let mut last_seq: u64 = 0;
             loop {
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 if !st.connected.load(std::sync::atomic::Ordering::Relaxed) {
                     continue;
+                }
+                // 第 207 步：每次「登录成功（含断线重连 ReSignIn）」都重推一次（= C# `OnSignInSuccess` 的
+                // `DecenterClientTransfer` / `AccessDecenter` / `Socks5Decenter` → `PushVersion++`）——
+                // 否则服务端临时重启/丢数据后要等 30s 的 `CheckData` 才重推，这 30s 对端看不到本机 → ICMP 不通。
+                let repush_now = st.decenter_repush.load(std::sync::atomic::Ordering::Relaxed);
+                if repush_now != repush_seen {
+                    repush_seen = repush_now;
+                    need_push = true;
                 }
                 // C# `Socks5Decenter.Refresh()` → `PushVersion.Increment()`（API `refresh` 递增 `socks5_push_seq`）
                 let seq = st.socks5_push_seq.load(std::sync::atomic::Ordering::Relaxed);
@@ -1429,10 +1448,19 @@ pub async fn run() -> anyhow::Result<()> {
             let mut last_own: Option<Vec<u8>> = None;
             let mut need_push = true;
             let mut tick: u32 = 0;
+            let mut repush_seen: u64 = st.decenter_repush.load(std::sync::atomic::Ordering::Relaxed);
             loop {
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 if !st.connected.load(std::sync::atomic::Ordering::Relaxed) {
                     continue;
+                }
+                // 第 207 步：每次「登录成功（含断线重连 ReSignIn）」都重推一次（= C# `OnSignInSuccess` 的
+                // `DecenterClientTransfer` / `AccessDecenter` / `Socks5Decenter` → `PushVersion++`）——
+                // 否则服务端临时重启/丢数据后要等 30s 的 `CheckData` 才重推，这 30s 对端看不到本机 → ICMP 不通。
+                let repush_now = st.decenter_repush.load(std::sync::atomic::Ordering::Relaxed);
+                if repush_now != repush_seen {
+                    repush_seen = repush_now;
+                    need_push = true;
                 }
                 let own = web::access_own_info(&st, &my_id);
                 let bytes = own.serialize();
@@ -1506,10 +1534,19 @@ pub async fn run() -> anyhow::Result<()> {
             let mut last_seq: u64 = 0;
             let mut need_push = true;
             let mut tick: u32 = 0;
+            let mut repush_seen: u64 = st.decenter_repush.load(std::sync::atomic::Ordering::Relaxed);
             loop {
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 if !st.connected.load(std::sync::atomic::Ordering::Relaxed) {
                     continue;
+                }
+                // 第 207 步：每次「登录成功（含断线重连 ReSignIn）」都重推一次（= C# `OnSignInSuccess` 的
+                // `DecenterClientTransfer` / `AccessDecenter` / `Socks5Decenter` → `PushVersion++`）——
+                // 否则服务端临时重启/丢数据后要等 30s 的 `CheckData` 才重推，这 30s 对端看不到本机 → ICMP 不通。
+                let repush_now = st.decenter_repush.load(std::sync::atomic::Ordering::Relaxed);
+                if repush_now != repush_seen {
+                    repush_seen = repush_now;
+                    need_push = true;
                 }
                 // 第 166 步：C# 由变更事件驱动的 5 类环境计数（transport / upnp-d|r|l|w / reverse）
                 // 按当前状态重算（值没变就不写不推，见 `counter_set_if_changed`）
@@ -1567,10 +1604,19 @@ pub async fn run() -> anyhow::Result<()> {
             let mut last_own: Option<Vec<u8>> = None;
             let mut need_push = true;
             let mut tick: u32 = 0;
+            let mut repush_seen: u64 = st.decenter_repush.load(std::sync::atomic::Ordering::Relaxed);
             loop {
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 if !st.connected.load(std::sync::atomic::Ordering::Relaxed) {
                     continue;
+                }
+                // 第 207 步：每次「登录成功（含断线重连 ReSignIn）」都重推一次（= C# `OnSignInSuccess` 的
+                // `DecenterClientTransfer` / `AccessDecenter` / `Socks5Decenter` → `PushVersion++`）——
+                // 否则服务端临时重启/丢数据后要等 30s 的 `CheckData` 才重推，这 30s 对端看不到本机 → ICMP 不通。
+                let repush_now = st.decenter_repush.load(std::sync::atomic::Ordering::Relaxed);
+                if repush_now != repush_seen {
+                    repush_seen = repush_now;
+                    need_push = true;
                 }
                 let name = st.config.lock().unwrap().machine_name.clone();
                 let bytes = st

@@ -3050,6 +3050,10 @@ pub struct AppState {
     /// 本进程是否已经成功登录过信令（含已断线待重连）：首次登录循环还在跑时改信令地址
     /// 不必再叠一条 `resign_in`（由登录循环读取新地址重试）；登录过则立即热重连。
     pub ever_signed_in: AtomicBool,
+    /// 第 207 步：每次「登录成功」（含断线重连 `resign_in`）递增 → 5 个 decenter 循环立刻重推一次
+    /// （= C# `OnSignInSuccess` 的 `DecenterClientTransfer` / `AccessDecenter` / `Socks5Decenter` → `PushVersion++`）。
+    /// 不然服务端临时重启/丢数据后要等 30s 的 `CheckData` 才重推，这 30s 里对端看不到本机 → 「ICMP 不通」。
+    pub decenter_repush: std::sync::atomic::AtomicU64,
     pub transfer: Mutex<Option<Transfer>>,
     pub connections: Mutex<Vec<ConnInfo>>,
     /// 虚拟网卡数据面代理（对齐 C# `linker.messenger.tuntap.client.TuntapProxy`，`tuntap` 通道，跑原始 IP 包）
@@ -3363,6 +3367,17 @@ impl AppState {
         self.super_
             .store(is_super, std::sync::atomic::Ordering::Relaxed);
         log::info!("CheckSuper：super={is_super}");
+        // 第 207 步：每次登录成功（含断线重连）都像 C# `OnSignInSuccess` 那样触发各子系统重推：
+        //  ① decenter（tuntap/socks5/access/counter/tunnel）立刻重推（这里递增 `decenter_repush`）
+        //  ② C# `OnSignInSuccessBefore` → `RefreshRouteLevel()` + `tunnelTransfer.Refresh()`（这里 `Transfer::refresh`）
+        // 这些只**重算/重报本机本来就有的数据**，不改虚拟 IP / 网段 / 系统网卡
+        // （`auto_lease_ip` 不在重连路径上，对齐 C# `LeaseClientTreansfer.OnSignInSuccess` 只 `GetNetwork` 不 `LeaseIP`）。
+        self.decenter_repush
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        {
+            let tt = t.clone();
+            tokio::spawn(async move { tt.refresh().await; });
+        }
     }
     /// C# `ForwardClientStore.Add`（同组同机同端口冲突且 Id 不同 → 拒；Id≠0 只改 9 字段；否则自分配 Id 插入）。
     pub fn forward_item_add(&self, mut info: rlinker_core::forward_signal::ForwardItemInfo) -> bool {
@@ -13961,5 +13976,31 @@ mod tests {
         let src = include_str!("web.rs");
         assert!(src.contains("/api/signin/delete 发送 2 Delete 失败（machine_id={machine_id}）：信令写通道不可用"));
         assert!(include_str!("../web/index.html").contains("app.js?v=29"));
+    }
+
+    /// 第 207 步：每次登录成功（含断线重连）→ 5 个 decenter 立刻重推（= C# `OnSignInSuccess` → `PushVersion++`），
+    /// 且重连路径**不调用** `auto_lease_ip`（不动虚拟 IP/网段/系统网卡；C# `OnSignInSuccess` 也只 `GetNetwork` 不 `LeaseIP`）。
+    #[test]
+    fn re_sign_in_repushes_decenter_without_touching_local_vnet() {
+        let lib = include_str!("lib.rs");
+        assert_eq!(
+            lib.matches("st.decenter_repush.load").count(),
+            10,
+            "5 个 decenter 循环各 2 处（seen + 比较）"
+        );
+        let w = include_str!("web.rs");
+        assert!(w.contains("self.decenter_repush"));
+        assert!(w.contains(".fetch_add(1, std::sync::atomic::Ordering::Relaxed);"));
+        assert!(w.contains("tokio::spawn(async move { tt.refresh().await; });"));
+        // 重连路径（resign_in / after_sign_in）不得调 auto_lease_ip
+        let snap = &w[w.find("pub async fn resign_in").unwrap()..];
+        let end = snap.find("async fn after_sign_in").unwrap();
+        let body = &snap[..end];
+        assert!(!body.contains("auto_lease_ip("), "resign_in 不能重新申请 IP");
+        let snap2 = &snap[end..];
+        let end2 = snap2
+            .find("pub fn forward_item_add")
+            .unwrap_or(snap2.len().min(4000));
+        assert!(!snap2[..end2].contains("auto_lease_ip("), "after_sign_in 不能重新申请 IP");
     }
 }

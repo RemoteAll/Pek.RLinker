@@ -8,7 +8,7 @@ Set-Location $root
 $fail = 0
 $minCore = 232
 $minRt = 85
-$minAgent = 52
+$minAgent = 53
 $minSignal = 65
 $minMobile = 2
 
