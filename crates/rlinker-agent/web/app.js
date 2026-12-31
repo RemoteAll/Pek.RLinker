@@ -552,7 +552,10 @@ function renderOverview() {
         + `<div class="svc-name">${esc(name)}${me ? ' <span class="csl-tip">本机 ★</span>' : ''}</div>`
         + `<div class="csl-sub mono" style="font-size:11px">${idq}</div></div>`;
       // 版本（旧于最高版本标红）
-      const verCell = `<span class="csl-ver${(maxVer && n.version && n.version !== maxVer) ? ' bad' : ''}">${esc(n.version || '')}</span>`;
+      // 第 208 步：版本列 = 协议版本（C# `VersionHelper.Version` v2.0.22）+ 程序版本（登录 args 的 `appver`，0.1.31）
+      const appver = (n.args && n.args.appver) || '';
+      const verCell = `<span class="csl-ver${(maxVer && n.version && n.version !== maxVer) ? ' bad' : ''}">${esc(n.version || '')}</span>`
+        + (appver ? `<div class="csl-sub mono" style="font-size:11px" title="程序版本">${esc(appver)}</div>` : '');
       // 网络（照 C# `tunnel/Tunnel.vue`：ISP / NAT 成功率% / 网关层级 `RouteLevel+RouteLevelPlus`；点击 → 打洞/连接弹窗）
       const ti = (s.tunnel_infos || {})[n.machine_id] || null;
       const tiNet = (ti && ti.Net) ? ti.Net : null;

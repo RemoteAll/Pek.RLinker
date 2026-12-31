@@ -3112,7 +3112,7 @@ async fn handle_messenger(
                         args: c
                             .args
                             .iter()
-                            .filter(|(k, _)| k == "userid" || k == "avatar")
+                            .filter(|(k, _)| list_args_keep(k))
                             .cloned()
                             .collect(),
                         ip: c.ip.clone(),
@@ -7373,6 +7373,13 @@ async fn export_resolver_resolve(mut stream: TcpStream, peer: SocketAddr) {
     }
 }
 
+/// 第 208 步：`1 List` 回复里每项 `Args` 只留 `userid`/`avatar`（= C# `SignInClientTransfer` 的过滤），
+/// 外加本项目自加的 `appver`（程序版本，面板「版本」列要显示）。口令类键（`signin-key`/`signin-password`）
+/// 与 `tunnelNet` 等一律不外带。
+fn list_args_keep(key: &str) -> bool {
+    key == "userid" || key == "avatar" || key == "appver"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9975,5 +9982,15 @@ apnic|JP|ipv4|5.6.7.0|1024|20110101|allocated\n";
         assert!(src.contains("offline_same_group"));
         assert!(src.contains("Delete：{from} 删除登录记录 {target}（online={online}）→ {ok}"));
         assert!(src.contains("if online || offline_same_group"));
+    }
+    /// 第 208 步：`1 List` 回包保留 `appver`（程序版本），口令类键不外带。
+    #[test]
+    fn list_args_keep_userid_avatar_and_appver() {
+        assert!(super::list_args_keep("userid"));
+        assert!(super::list_args_keep("avatar"));
+        assert!(super::list_args_keep("appver"));
+        assert!(!super::list_args_keep("signin-key"), "口令类键不能带出来");
+        assert!(!super::list_args_keep("signin-password"));
+        assert!(!super::list_args_keep("tunnelNet"));
     }
 }

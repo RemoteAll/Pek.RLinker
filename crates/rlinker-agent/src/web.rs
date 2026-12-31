@@ -3234,6 +3234,7 @@ impl AppState {
         )?;
         // 第 169 步：C# `ReSignIn` 同样是 `SignIn` → 带 `SNLTTY_ACTION_ARGS`
         append_action_arg(self, &mut args);
+        append_appver(&mut args);
         let sign = rlinker_core::signin_signal::SignInfo {
             machine_id: cfg.machine_id.clone(),
             machine_name: name.clone(),
@@ -3274,7 +3275,7 @@ impl AppState {
                             break;
                         };
                         let net_json = ctx.net_state.lock().unwrap().args_net_json();
-                        let args = match rlinker_core::signin_signal::signin_client_args(
+                        let mut args = match rlinker_core::signin_signal::signin_client_args(
                             &cfg.group_password,
                             &cfg.super_key,
                             &cfg.super_password,
@@ -3290,6 +3291,7 @@ impl AppState {
                                 continue;
                             }
                         };
+                        append_appver(&mut args);
                         let sign = rlinker_core::signin_signal::SignInfo {
                             machine_id: cfg.machine_id.clone(),
                             machine_name: name.clone(),
@@ -12395,6 +12397,17 @@ pub fn append_action_arg(state: &AppState, args: &mut Vec<(String, String)>) -> 
     }
 }
 
+/// 第 208 步：往登录 args 追加 `appver`（程序版本 = `Cargo.toml` 的版本号，如 0.1.31）。
+///
+/// `SignInfo.Version` 是 C# 的 `VersionHelper.Version`（= 协议版本 v2.0.22），与程序版本是两回事；
+/// C# 没有「程序版本」字段 → 这是本项目自加的 args 键（对 C# 服务端只是多一个字典键，无害）。
+/// 服务端 `1 List` 回包保留它、面板「版本」列读 `args.appver` 显示程序版本。
+pub fn append_appver(args: &mut Vec<(String, String)>) {
+    if !args.iter().any(|(k, _)| k == "appver") {
+        args.push(("appver".to_string(), env!("CARGO_PKG_VERSION").to_string()));
+    }
+}
+
 /// C# 各 `*ClientStore` 里「运行时状态 = 落盘数据」的子系统（第 156 步）：
 /// 启动时从 `AgentConfig` 灌进运行时（C# 构造时 `liteCollection.FindAll()` / `config.Data.Client.X`），
 /// 变更后写回配置并落盘（C# 每次 `Insert/Update/UpdateMany` + `runningConfig.Data.Update()`）。
@@ -13915,7 +13928,7 @@ mod tests {
         let js = include_str!("../web/app.js");
         assert!(js.contains("本机到该对端：隧道在（P2P）"));
         assert!(js.contains("对端防火墙未放行（对端 agent 需管理员"));
-        assert!(include_str!("../web/index.html").contains("app.js?v=29"));
+        assert!(include_str!("../web/index.html").contains("app.js?v=30"));
         // 第 201 步（ICMP 不通根治）：对端 agent 收到 ICMP Echo Request 后用户态直接回 Echo Reply
         assert!(src.contains("vnet::icmp_echo_reply(&pkt)"));
         assert!(src.contains("ICMP echo request → 本机直接回 Echo Reply"));
@@ -13975,7 +13988,7 @@ mod tests {
         assert!(js.contains("toast('已改名', 'success'); refreshSigninListNow(); loadStatus();"));
         let src = include_str!("web.rs");
         assert!(src.contains("/api/signin/delete 发送 2 Delete 失败（machine_id={machine_id}）：信令写通道不可用"));
-        assert!(include_str!("../web/index.html").contains("app.js?v=29"));
+        assert!(include_str!("../web/index.html").contains("app.js?v=30"));
     }
 
     /// 第 207 步：每次登录成功（含断线重连）→ 5 个 decenter 立刻重推（= C# `OnSignInSuccess` → `PushVersion++`），
@@ -14002,5 +14015,29 @@ mod tests {
             .find("pub fn forward_item_add")
             .unwrap_or(snap2.len().min(4000));
         assert!(!snap2[..end2].contains("auto_lease_ip("), "after_sign_in 不能重新申请 IP");
+    }
+    /// 第 208 步：3 处登录入口都带 `appver`（程序版本）→ 面板「版本」列显示程序版本。
+    #[test]
+    fn signin_args_carry_app_version_for_device_list() {
+        let lib = include_str!("lib.rs");
+        let lib_calls = lib.lines().filter(|l| l.trim() == "web::append_appver(&mut args);").count();
+        assert_eq!(lib_calls, 1, "首登（lib.rs）要带 appver");
+        let w = include_str!("web.rs");
+        let w_calls = w.lines().filter(|l| l.trim() == "append_appver(&mut args);").count();
+        assert_eq!(w_calls, 2, "web.rs：resign_in 与 ReSignIn 重试两处都要带 appver");
+        // 调用本身只做「已存在不重复插」（= C# TryAdd 语义）
+        let mut args: Vec<(String, String)> = vec![("userid".to_string(), "u1".to_string())];
+        super::append_appver(&mut args);
+        assert_eq!(
+            args.iter().find(|(k, _)| k == "appver").map(|(_, v)| v.as_str()),
+            Some(env!("CARGO_PKG_VERSION")),
+            "appver = Cargo 版本号"
+        );
+        super::append_appver(&mut args);
+        assert_eq!(args.iter().filter(|(k, _)| k == "appver").count(), 1, "不重复插入");
+        // 面板版本列读 args.appver
+        let js = include_str!("../web/app.js");
+        assert!(js.contains("n.args.appver"), "面板要读 args.appver 显示程序版本");
+        assert!(include_str!("../web/index.html").contains("app.js?v=30"));
     }
 }

@@ -910,6 +910,7 @@ pub async fn run() -> anyhow::Result<()> {
             // 第 169 步：C# `SignInArgsAction`（Bottom）→ `ActionClientStore.TryAddActionArg`：
             // 动态参数 > 静态参数，非空就往登录 args 里塞 `SNLTTY_ACTION_ARGS`
             web::append_action_arg(&state, &mut args);
+            web::append_appver(&mut args);
             let sign_info = SignInfo {
                 machine_id: cur.machine_id.clone(),
                 machine_name: cur_name.clone(),
